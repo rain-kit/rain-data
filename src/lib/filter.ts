@@ -1,0 +1,109 @@
+import { quoteIdent } from "./format";
+import type { DbKind } from "./types";
+
+export const FILTER_OPS = [
+  "eq",
+  "ne",
+  "gt",
+  "ge",
+  "lt",
+  "le",
+  "contains",
+  "notContains",
+  "startsWith",
+  "endsWith",
+  "in",
+  "notIn",
+  "between",
+  "isNull",
+  "notNull",
+  "isEmpty",
+  "notEmpty",
+] as const;
+
+export type FilterOp = (typeof FILTER_OPS)[number];
+
+/** 不需要填写值的运算符。 */
+export const NO_VALUE_OPS: FilterOp[] = ["isNull", "notNull", "isEmpty", "notEmpty"];
+
+export interface Condition {
+  column: string;
+  op: FilterOp;
+  value: string;
+  /** between 的上限。 */
+  value2: string;
+}
+
+const NUMBER = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
+
+/** 字符串字面量；MySQL 默认把反斜杠当转义符，要再转义一次。 */
+export function sqlString(kind: DbKind, s: string): string {
+  const v = s.replaceAll("'", "''");
+  return `'${kind === "mysql" ? v.replaceAll("\\", "\\\\") : v}'`;
+}
+
+/** 数值列里填的数字原样写，其余按字符串。 */
+const literal = (kind: DbKind, numeric: boolean, s: string) => (numeric && NUMBER.test(s.trim()) ? s.trim() : sqlString(kind, s));
+
+/** LIKE 用 ! 作转义符，三种数据库写法一致。 */
+const likeEscape = (s: string) => s.replace(/[!%_]/g, (m) => `!${m}`);
+
+/** 一个条件对应的 SQL。 */
+export function conditionSql(kind: DbKind, cond: Condition, numeric: boolean): string {
+  const col = quoteIdent(kind, cond.column);
+  // PostgreSQL 不能对数字、日期等列直接用 LIKE 或和 '' 比较。
+  const text = kind === "postgres" ? `CAST(${col} AS TEXT)` : col;
+  const lit = (s: string) => literal(kind, numeric, s);
+  const like = (pattern: string, not = false) => `${text} ${not ? "NOT LIKE" : "LIKE"} ${sqlString(kind, pattern)} ESCAPE '!'`;
+  const list = () =>
+    cond.value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(lit)
+      .join(", ");
+  switch (cond.op) {
+    case "eq":
+      return `${col} = ${lit(cond.value)}`;
+    case "ne":
+      return `${col} <> ${lit(cond.value)}`;
+    case "gt":
+      return `${col} > ${lit(cond.value)}`;
+    case "ge":
+      return `${col} >= ${lit(cond.value)}`;
+    case "lt":
+      return `${col} < ${lit(cond.value)}`;
+    case "le":
+      return `${col} <= ${lit(cond.value)}`;
+    case "contains":
+      return like(`%${likeEscape(cond.value)}%`);
+    case "notContains":
+      return like(`%${likeEscape(cond.value)}%`, true);
+    case "startsWith":
+      return like(`${likeEscape(cond.value)}%`);
+    case "endsWith":
+      return like(`%${likeEscape(cond.value)}`);
+    case "in":
+      return `${col} IN (${list() || lit("")})`;
+    case "notIn":
+      return `${col} NOT IN (${list() || lit("")})`;
+    case "between":
+      return `${col} BETWEEN ${lit(cond.value)} AND ${lit(cond.value2)}`;
+    case "isNull":
+      return `${col} IS NULL`;
+    case "notNull":
+      return `${col} IS NOT NULL`;
+    case "isEmpty":
+      return `(${col} IS NULL OR ${text} = '')`;
+    case "notEmpty":
+      return `(${col} IS NOT NULL AND ${text} <> '')`;
+  }
+}
+
+/** 把条件拼成 WHERE 后面的部分；any 为 true 时用 OR 连接。 */
+export function buildWhere(kind: DbKind, conds: Condition[], any: boolean, isNumeric: (column: string) => boolean): string {
+  return conds
+    .filter((c) => c.column)
+    .map((c) => conditionSql(kind, c, isNumeric(c.column)))
+    .join(any ? " OR " : " AND ");
+}

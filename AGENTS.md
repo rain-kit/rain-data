@@ -1,0 +1,67 @@
+# AGENTS.md
+
+Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接管理、对象树、SQL 查询、表数据浏览与编辑、数据传输与同步）。显示名是 Rain Data，仓库是 `rain-kit/rain-data`，包名、可执行文件和数据目录都是 `rain-data`，identifier 是 `com.rain-data.desktop`。后端 Rust 在 `src-tauri`，前端 React + TypeScript 在 `src`。待接入的数据库见 [docs/todolist.md](./docs/todolist.md)。
+
+## 分层
+
+- `commands/`：前端 `invoke` 调用的接口，只做参数转换，返回数据和国际化 key（`Msg`、`ApiError`），不返回文案。
+- `service/`：业务逻辑和状态（连接配置、会话池、查询执行）。
+- `core/`：数据库驱动（`core/db`）、Redis（`core/redis`）和 SQL 处理（`core/sql`），不依赖 Tauri，方便单独测试。
+- 普通请求用 `invoke`；查询结果这类连续数据用 `tauri::ipc::Channel`，前端每处理完一批调用 `query_ack`，后端未确认的批次过多时暂停读取；列表和状态变化用 `emit` 事件通知前端刷新。
+- 新增 SQL 数据库时实现 `core/db` 的 `Session` 并在 `Capabilities` 里声明能力（有没有模式、切换数据库是否要重连等）。键值数据库实现 `core/redis` 的 `KvSession`，数据模型标成 `KeyValue`。前端按能力显示，不按数据库类型写分支。
+
+## 文档（必须）
+
+新增或去掉一种数据库客户端，或新增、删除一个功能模块时，同一批改动里更新下面这些说明，不要留着已经没有的数据库或功能：
+
+- [README.md](./README.md)：开头的支持列表和功能说明。这种数据库或功能有集成测试、示例数据或性能测试时，开发一节的命令和说明一起改。
+- [docs/todolist.md](./docs/todolist.md)：已支持的数据库，以及对应待办的勾选状态。功能写在待办里时，做完或取消也要改这一份。
+- [AGENTS.md](./AGENTS.md)：驱动放在哪一层、能力怎么声明、功能落在哪一层。集成测试或性能测试的范围变了，就改下面的检查一节。
+- [ChangeLog.md](./ChangeLog.md)：按下一节写用户能看到的变化。
+
+## 国际化（必须）
+
+界面支持简体中文、繁體中文、English 三种语言。
+
+- 界面文案改动要同时更新 `src/locales` 下的 `zh-CN.ts`、`zh-TW.ts`、`en.ts`。
+- 后端新增的错误和提示用 `error.rs` 的错误码或 `msg!` 宏定义国际化 key，并在三个语言文件里补上翻译。
+- 数据库返回的错误原文作为 `cause` 附在后面，不翻译。
+- 日期、文件大小、耗时等格式化放在 `src/lib/format.ts`。
+
+## 位置和偏移
+
+编辑器里的位置统一用 UTF-16 偏移（与 CodeMirror 一致）。后端拆分语句、回报出错位置时负责把字节或字符位置换算成 UTF-16（见 `core/sql`），前端不再换算。
+
+## 更新日志（必须）
+
+每次改动用户能感知到的功能、修复或行为，都要在 [ChangeLog.md](./ChangeLog.md) 记一条，和代码改动一起提交。
+
+- 写进最上面那一节 `## vX.Y.Z`。如果这个版本已经发布（`git tag` 里有 `vX.Y.Z`），就在最上面新建下一个版本的一节，并同步修改版本号（见下文“发布版本”）。
+- 每个版本号只能有一节。再次修改尚未发布的版本时，改原来那一节，把新变化合并进去。
+- 标题只能是 `## vX.Y.Z`，不要用 `Unreleased` 之类的写法：发布脚本按版本号取内容，找不到当前版本的一节时发布会失败。
+- 这一节会原样显示在 Release 说明和应用内的更新页面里，写给用户看：
+  - 中文，每条以 `- ` 开头，一句话说清楚变化；
+  - 写用户能看到的效果，不写内部实现、文件名和重构细节；
+  - 同一个功能在一个版本内多次修改时，更新原来那条，不要重复追加。
+- 纯重构、测试、CI、文档等用户无感知的改动不用写。
+
+## 发布版本
+
+1. 三处版本号保持一致：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（`Cargo.lock` 随编译更新）。
+2. `ChangeLog.md` 中有对应的 `## vX.Y.Z` 一节。
+3. 推送 `vX.Y.Z` 标签，标签与 `tauri.conf.json` 的版本不一致时发布会失败。
+
+## 依赖管理（必须）
+
+每次增加、删除或升级 npm 依赖，都要同步更新 `package-lock.json`，并和 `package.json` 一起提交。CI 用 `npm ci` 安装依赖，两者不一致时所有平台都会在安装依赖这一步失败。
+
+- 用和 CI 相同版本的 npm 更新锁文件：`npx -y npm@<版本> install --package-lock-only`（目前是 `11.20.0`）。
+- 提交前验证锁文件：`npx -y npm@<版本> ci --dry-run --ignore-scripts`，没有报错才算通过。
+- 不要手动编辑 `package-lock.json`。
+
+## 改动后的检查
+
+- 前端：`npx tsc --noEmit`
+- 后端：在 `src-tauri` 下运行 `cargo test`，编译不能有警告。
+- 集成测试 `src-tauri/tests/db.rs` 用 Docker 启动 MySQL、PostgreSQL 和 Redis（`tests/docker/compose.yaml`，含 Redis 5、TLS、Cluster 和 Sentinel）；没有 Docker 时只跑 SQLite，设置环境变量 `RAIN_DATA_SKIP_DOCKER=1` 可以跳过 Docker。
+- 性能测试 `src-tauri/tests/perf.rs`（百万行表的数据同步，以及 Redis 百万键扫描和 hash、zset 分页，统计耗时和堆内存峰值）默认跳过。改动数据同步、驱动读取或写入、Redis 扫描或分页时，设置 `RAIN_DATA_PERF=1` 用 `cargo test --release --test perf -- --nocapture` 运行；`RAIN_DATA_PERF_ROWS` 可以改行数或键数，`RAIN_DATA_PERF_MEMBERS` 可以改成员数。

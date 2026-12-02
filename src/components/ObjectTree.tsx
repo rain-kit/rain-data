@@ -1,0 +1,1082 @@
+import {
+  Activity,
+  ArrowRightLeft,
+  ChartColumnBig,
+  ChevronRight,
+  Copy,
+  CopyPlus,
+  Database,
+  DatabaseZap,
+  Download,
+  Ellipsis,
+  Eraser,
+  FileCode2,
+  Filter,
+  FilterX,
+  Folder,
+  FolderPlus,
+  FolderTree,
+  Import,
+  LayoutList,
+  List,
+  Loader2,
+  Lock,
+  Pencil,
+  Plug,
+  Plus,
+  Radio,
+  RefreshCw,
+  ScrollText,
+  Search,
+  ShieldAlert,
+  SquareTerminal,
+  Timer,
+  Trash2,
+  Unplug,
+  Upload,
+} from "lucide-react";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { connApi, connFileApi, errorMessage } from "../lib/api";
+import { cacheKey, useDb } from "../lib/db";
+import { colorClass, connAddress } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } from "../lib/kv";
+import { buildKeyTree, kvConfig, scanKey, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
+import { isRelation, OBJECT_KINDS, objId, objLabel, objRef } from "../lib/objects";
+import { useConns, useToast } from "../lib/store";
+import type { ConnView, DbObject, ObjectKind } from "../lib/types";
+import BackupDialog, { type BackupTask } from "./BackupDialog";
+import ConnEditor from "./ConnEditor";
+import KeyTypeIcon from "./KeyTypeIcon";
+import KindIcon from "./KindIcon";
+import KvDialog, { type KvTask } from "./KvDialogs";
+import { useObjectActions } from "./ObjectActions";
+import ObjectIcon from "./ObjectIcon";
+import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
+import { Button, Confirm, ContextMenu, cx, IconButton, Input, Menu, type MenuItem } from "./ui";
+
+/** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
+export interface TreeTarget {
+  connId: string;
+  database: string;
+  schema: string;
+}
+
+interface Props {
+  onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
+  onNewQuery: (conn: ConnView, database: string) => void;
+  onOpenObjects: (conn: ConnView, database: string, schema: string) => void;
+  onOpenServer: (conn: ConnView) => void;
+  /** 打开键值数据库的发布订阅页。 */
+  onOpenPubSub: (conn: ConnView) => void;
+  /** 打开键值数据库的大键分析。 */
+  onOpenAnalysis: (conn: ConnView, db: number) => void;
+  /** 新建键值数据库的 Lua 脚本标签。 */
+  onOpenLua: (conn: ConnView, db: number) => void;
+  /** 打开键值数据库的一个键。 */
+  onOpenKey: (conn: ConnView, db: number, key: Bytes, type: string) => void;
+  /** 打开命令行标签，text 是预先填好的命令。 */
+  onOpenConsole: (conn: ConnView, db: number, text?: string) => void;
+  /** 选中的位置变化后调用，没有选中连接时为 null。 */
+  onSelect: (target: TreeTarget | null) => void;
+}
+
+type Row =
+  | { type: "group"; id: string; depth: number; name: string; count: number }
+  | { type: "conn"; id: string; depth: number; conn: ConnView }
+  | { type: "db"; id: string; depth: number; conn: ConnView; database: string }
+  | { type: "schema"; id: string; depth: number; conn: ConnView; database: string; schema: string }
+  | { type: "cat"; id: string; depth: number; conn: ConnView; database: string; schema: string; kind: ObjectKind; count: number }
+  | { type: "obj"; id: string; depth: number; conn: ConnView; database: string; schema: string; obj: DbObject }
+  | { type: "loading"; id: string; depth: number }
+  | { type: "empty"; id: string; depth: number }
+  /** 键值数据库：按分隔符分组的文件夹，prefix 含末尾的分隔符。 */
+  | { type: "kvfolder"; id: string; depth: number; conn: ConnView; database: string; prefix: string; name: string; count: number }
+  | { type: "kvkey"; id: string; depth: number; conn: ConnView; database: string; entry: KeyEntry; name: string }
+  /** 扫描进度：已加载的键数、加载更多、停止。 */
+  | { type: "kvmore"; id: string; depth: number; conn: ConnView; database: string; scan: KvScan }
+  /** 一个文件夹下的键太多，没有全部列出。 */
+  | { type: "kvlimit"; id: string; depth: number; conn: ConnView; database: string; count: number };
+
+/** 一个文件夹下最多列出的键数，其余的用筛选查找。 */
+const KEYS_PER_FOLDER = 50_000;
+/** 行数超过这么多时只渲染可见的行。 */
+const VIRTUAL_ROWS = 300;
+/** 可见范围上下多渲染的行数。 */
+const OVERSCAN = 20;
+/** 键按列表显示（不分组）的连接。 */
+const KV_LIST_KEY = "tree.kvList";
+
+function loadKvList(): Set<string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(KV_LIST_KEY) ?? "[]") as unknown;
+    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+const byName = <T extends { name: string }>(a: T, b: T) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+const WIDTH: SizeSpec = { key: "tree.width", initial: 0.22, min: 0.1, max: 0.5 };
+const EXPANDED_KEY = "tree.expanded";
+
+const nodeId = (...parts: string[]) => parts.join("\u0000");
+
+/** 拖动连接或分组：按下后移动超过几像素才开始。 */
+const DRAG_THRESHOLD = 4;
+
+type DragItem = { type: "conn"; id: string } | { type: "group"; name: string };
+/** 放下的位置：某一行的上方、下方、分组里，或列表末尾（未分组）。 */
+type DropAt = { rowId: string; pos: "before" | "after" | "into" } | { rowId: null; pos: "end" };
+
+/** 分组按其中第一个连接出现的位置排序。 */
+function groupOrder(conns: ConnView[]): string[] {
+  const out: string[] = [];
+  for (const c of conns) if (c.group && !out.includes(c.group)) out.push(c.group);
+  return out;
+}
+
+/** 按分组顺序稳定排序，保证调整组内顺序时分组之间的先后不变；未分组的排在最后。 */
+function sortByGroup(ids: string[], groupOf: (id: string) => string, groups: string[]): string[] {
+  const rank = (id: string) => {
+    const i = groups.indexOf(groupOf(id));
+    return i < 0 ? groups.length : i;
+  };
+  return ids.map((id, i) => ({ id, i, r: rank(id) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.id);
+}
+
+/** 菜单里的一组：第一项上方加分隔线。 */
+const grouped = (items: MenuItem[]): MenuItem[] => items.map((x, i) => (i === 0 ? { ...x, divider: true } : x));
+
+function loadExpanded(): Set<string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? "[]") as unknown;
+    // 只记住分组的展开状态，连接重启后都是关闭的。
+    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.startsWith("g")) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+/** 左侧的对象树：分组 → 连接 → 数据库 → 模式 → 对象分类 → 对象。 */
+export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onOpenServer, onOpenPubSub, onOpenAnalysis, onOpenLua, onOpenKey, onOpenConsole, onSelect }: Props) {
+  const { t, tx } = useI18n();
+  const toast = useToast();
+  const { conns, loaded, move, reorder } = useConns();
+  const db = useDb();
+  const kv = useKv();
+  const [kvTask, setKvTask] = useState<KvTask | null>(null);
+  /** 分组好的键，扫描结果变化后重新分组。 */
+  const keyTrees = useRef(new Map<string, { keys: KeyEntry[]; version: number; sep: string; tree: KeyNode }>());
+  const keyTree = (k: string, s: KvScan, sep: string) => {
+    const hit = keyTrees.current.get(k);
+    if (hit && hit.keys === s.keys && hit.version === s.version && hit.sep === sep) return hit.tree;
+    const tree = buildKeyTree(s.keys, bytesLabel, sep);
+    keyTrees.current.set(k, { keys: s.keys, version: s.version, sep, tree });
+    return tree;
+  };
+  /** 列表显示时按名称排好的键。 */
+  const keyLists = useRef(new Map<string, { keys: KeyEntry[]; version: number; list: { entry: KeyEntry; name: string }[] }>());
+  const keyList = (k: string, s: KvScan) => {
+    const hit = keyLists.current.get(k);
+    if (hit && hit.keys === s.keys && hit.version === s.version) return hit.list;
+    const list = s.keys.map((entry) => ({ entry, name: bytesLabel(entry.key) })).sort(byName);
+    keyLists.current.set(k, { keys: s.keys, version: s.version, list });
+    return list;
+  };
+  const [kvList, setKvList] = useState(loadKvList);
+  const toggleKvList = (connId: string) =>
+    setKvList((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(connId)) next.add(connId);
+      localStorage.setItem(KV_LIST_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  const isKv = (c: ConnView) => c.caps.model === "keyValue";
+  const actions = useObjectActions();
+  const [q, setQ] = useState("");
+  const [expanded, setExpanded] = useState(loadExpanded);
+  /** 默认展开的节点（表、视图分类和打开后的连接）中被手动折叠的。 */
+  const [folded, setFolded] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<string | null>(null);
+  const [editor, setEditor] = useState<{ open: boolean; conn: ConnView | null; group?: string }>({ open: false, conn: null });
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; row: Row | null } | null>(null);
+  const [deleting, setDeleting] = useState<ConnView | null>(null);
+  const [backup, setBackup] = useState<BackupTask | null>(null);
+  const [width, setWidth, commitWidth] = useStoredSize(WIDTH);
+
+  const setOpen = (id: string, open: boolean) =>
+    setExpanded((cur) => {
+      if (cur.has(id) === open) return cur;
+      const next = new Set(cur);
+      if (open) next.add(id);
+      else next.delete(id);
+      localStorage.setItem(EXPANDED_KEY, JSON.stringify([...next].filter((x) => x.startsWith("g"))));
+      return next;
+    });
+
+  const toggleFolded = (id: string) =>
+    setFolded((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+
+  const run = async (fn: () => Promise<unknown>, ok?: string) => {
+    try {
+      await fn();
+      if (ok) toast.success(ok);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  /** 展开节点时读取下一层。 */
+  const loadChildren = (row: Row) => {
+    if (row.type === "conn" && !row.conn.caps.databases) db.loadObjects(row.conn.id, "main", "");
+    if (row.type === "db") {
+      if (isKv(row.conn)) {
+        if (!kv.scanOf(row.conn.id, Number(row.database))) kv.load(row.conn.id, Number(row.database), "first");
+      } else if (row.conn.caps.schemas) db.loadSchemas(row.conn.id, row.database);
+      else db.loadObjects(row.conn.id, row.database, "");
+    }
+    if (row.type === "schema") db.loadObjects(row.conn.id, row.database, row.schema);
+  };
+
+  const openConn = async (c: ConnView) => {
+    const info = await db.open(c.id);
+    if (!info) return;
+    setOpen(`c${c.id}`, true);
+    if (isKv(c)) kv.loadCounts(c.id);
+    else if (!c.caps.databases) db.loadObjects(c.id, "main", "");
+    // 设置了默认数据库时直接展开它。
+    if (c.caps.databases && c.database && info.databases.includes(c.database)) {
+      setOpen(nodeId(`d${c.id}`, c.database), true);
+      if (isKv(c)) kv.load(c.id, Number(c.database), "first");
+      else if (c.caps.schemas) db.loadSchemas(c.id, c.database);
+      else db.loadObjects(c.id, c.database, "");
+    }
+  };
+
+  const toggle = (row: Row) => {
+    if (row.type === "group") return setOpen(row.id, !expanded.has(row.id));
+    if (row.type === "cat") return toggleFolded(row.id);
+    if (row.type === "conn" && db.states[row.conn.id]?.status !== "open") {
+      openConn(row.conn);
+      return;
+    }
+    const open = !expanded.has(row.id);
+    setOpen(row.id, open);
+    if (open) loadChildren(row);
+  };
+
+  const qn = q.trim().toLowerCase();
+  const rows = useMemo(() => {
+    const out: Row[] = [];
+    const matchConn = (c: ConnView) => !qn || [c.name, connAddress(c)].some((v) => v.toLowerCase().includes(qn));
+    const matchObj = (o: DbObject) => !qn || o.name.toLowerCase().includes(qn);
+
+    const pushObjects = (c: ConnView, database: string, schema: string, depth: number, all: boolean) => {
+      const key = cacheKey(c.id, database, schema);
+      const list = db.objects[key];
+      if (!list) {
+        if (db.loading[key]) out.push({ type: "loading", id: `l${key}`, depth });
+        return;
+      }
+      for (const kind of OBJECT_KINDS) {
+        const items = list.filter((o) => o.kind === kind && (all || matchObj(o)));
+        if (kind !== "table" && items.length === 0) continue;
+        const id = nodeId(`k${c.id}`, database, schema, kind);
+        out.push({ type: "cat", id, depth, conn: c, database, schema, kind, count: items.length });
+        if (folded.has(id) && !qn) continue;
+        for (const obj of items) out.push({ type: "obj", id: nodeId(`o${c.id}`, database, schema, objId(obj)), depth: depth + 1, conn: c, database, schema, obj });
+      }
+    };
+
+    const pushKeys = (c: ConnView, database: string, depth: number, all: boolean) => {
+      const sk = scanKey(c.id, Number(database));
+      const scan = kv.scans[sk];
+      if (!scan) return;
+      const pushList = (keys: { entry: KeyEntry; name: string }[], depth: number, limitId: string) => {
+        for (const k of keys.slice(0, KEYS_PER_FOLDER))
+          out.push({ type: "kvkey", id: nodeId(`y${c.id}`, database, bytesId(k.entry.key)), depth, conn: c, database, entry: k.entry, name: k.name });
+        if (keys.length > KEYS_PER_FOLDER) out.push({ type: "kvlimit", id: limitId, depth, conn: c, database, count: keys.length - KEYS_PER_FOLDER });
+      };
+      if (!all) {
+        // 搜索时列出名称匹配的键，不分组。
+        const hits = scan.keys.map((entry) => ({ entry, name: bytesLabel(entry.key) })).filter((k) => k.name.toLowerCase().includes(qn));
+        pushList(hits.sort(byName), depth, `z${sk}`);
+      } else if (kvList.has(c.id)) {
+        pushList(keyList(sk, scan), depth, `z${sk}`);
+      } else {
+        const sep = kvConfig(c).separator;
+        const walk = (node: KeyNode, prefix: string, depth: number) => {
+          for (const [name, child] of node.folders) {
+            const p = prefix + name + sep;
+            const fid = nodeId(`f${c.id}`, database, p);
+            out.push({ type: "kvfolder", id: fid, depth, conn: c, database, prefix: p, name, count: child.count });
+            if (expanded.has(fid)) walk(child, p, depth + 1);
+          }
+          pushList(node.keys, depth, nodeId(`z${c.id}`, database, prefix));
+        };
+        walk(keyTree(sk, scan, sep), "", depth);
+      }
+      out.push({ type: "kvmore", id: `m${sk}`, depth, conn: c, database, scan });
+    };
+
+    const pushConn = (c: ConnView, depth: number) => {
+      const st = db.states[c.id];
+      const all = matchConn(c);
+      const id = `c${c.id}`;
+      out.push({ type: "conn", id, depth, conn: c });
+      if (st?.status !== "open" || !st.info || !expanded.has(id)) return;
+      if (!c.caps.databases) return pushObjects(c, "main", "", depth + 1, all);
+      for (const database of st.info.databases) {
+        const did = nodeId(`d${c.id}`, database);
+        out.push({ type: "db", id: did, depth: depth + 1, conn: c, database });
+        if (!expanded.has(did)) continue;
+        if (isKv(c)) {
+          pushKeys(c, database, depth + 2, all);
+          continue;
+        }
+        if (!c.caps.schemas) {
+          pushObjects(c, database, "", depth + 2, all);
+          continue;
+        }
+        const skey = cacheKey(c.id, database);
+        const schemas = db.schemas[skey];
+        if (!schemas) {
+          if (db.loading[skey]) out.push({ type: "loading", id: `l${skey}`, depth: depth + 2 });
+          continue;
+        }
+        for (const schema of schemas) {
+          const sid = nodeId(`s${c.id}`, database, schema);
+          out.push({ type: "schema", id: sid, depth: depth + 2, conn: c, database, schema });
+          if (expanded.has(sid)) pushObjects(c, database, schema, depth + 3, all);
+        }
+      }
+    };
+
+    // 搜索时连接名匹配，或者已读取的对象里有匹配的，都显示出来。
+    const visible = conns.filter((c) => {
+      if (matchConn(c)) return true;
+      const mine = (k: string) => k.startsWith(c.id + "\u0000");
+      if (Object.entries(db.objects).some(([k, list]) => mine(k) && list.some(matchObj))) return true;
+      return Object.entries(kv.scans).some(([k, s]) => mine(k) && s.keys.some((e) => bytesLabel(e.key).toLowerCase().includes(qn)));
+    });
+    const groups = new Map<string, ConnView[]>();
+    for (const c of visible) {
+      const g = c.group ?? "";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g)!.push(c);
+    }
+    const ungrouped = groups.get("") ?? [];
+    groups.delete("");
+    for (const [g, list] of groups) {
+      const id = `g${g}`;
+      out.push({ type: "group", id, depth: 0, name: g, count: list.length });
+      if (!expanded.has(id) && !qn) continue;
+      for (const c of list) pushConn(c, 1);
+    }
+    for (const c of ungrouped) pushConn(c, 0);
+    return out;
+  }, [conns, db.states, db.objects, db.schemas, db.loading, kv.scans, expanded, folded, qn, kvList]);
+
+  const target = (row: Row | null): TreeTarget | null => {
+    if (!row || row.type === "group" || row.type === "loading" || row.type === "empty") return null;
+    const database = row.type === "conn" ? (db.states[row.conn.id]?.info?.database ?? row.conn.database ?? "") : row.database;
+    return { connId: row.conn.id, database, schema: "schema" in row ? row.schema : "" };
+  };
+  const selectedRow = rows.find((r) => r.id === selected) ?? null;
+  const selTarget = target(selectedRow);
+  const selectRef = useRef(onSelect);
+  selectRef.current = onSelect;
+  useEffect(() => {
+    selectRef.current(selTarget);
+  }, [selTarget?.connId, selTarget?.database, selTarget?.schema]);
+  const newQuery = (row: Row | null) => {
+    const tg = target(row);
+    const c = tg && conns.find((x) => x.id === tg.connId);
+    if (c && tg) onNewQuery(c, tg.database);
+  };
+
+  const refresh = (row: Row) => {
+    if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isKv(row.conn)) {
+      const c = row.conn;
+      kv.loadCounts(c.id);
+      if (row.type !== "conn") return kv.load(c.id, Number(row.database), "first");
+      for (const database of db.states[c.id]?.info?.databases ?? []) if (kv.scanOf(c.id, Number(database))) kv.load(c.id, Number(database), "first");
+      return db.refresh(c.id);
+    }
+    if (row.type === "conn") return db.refresh(row.conn.id);
+    if (row.type === "db" && row.conn.caps.schemas) return db.loadSchemas(row.conn.id, row.database, true);
+    const tg = target(row);
+    if (tg) db.loadObjects(tg.connId, tg.database || "main", tg.schema, true);
+  };
+
+  // ---------- 拖动排序 ----------
+
+  const [drag, setDrag] = useState<DragItem | null>(null);
+  const [dropAt, setDropAt] = useState<DropAt | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  /** 拖动结束后紧接着的 click 不处理（例如松开在展开按钮上）。 */
+  const justDragged = useRef(false);
+
+  /** 列表的滚动位置和高度，行很多时只渲染可见的部分。行高按实际渲染的行测量。 */
+  const [view, setView] = useState({ top: 0, height: 0, rowH: 28 });
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const update = () => {
+      const r = el.querySelector<HTMLElement>("[data-row]");
+      setView((v) => {
+        const next = { top: el.scrollTop, height: el.clientHeight, rowH: r?.offsetHeight || v.rowH };
+        return next.top === v.top && next.height === v.height && next.rowH === v.rowH ? v : next;
+      });
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    el.addEventListener("scroll", update, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener("scroll", update);
+    };
+  }, []);
+  const virtual = rows.length > VIRTUAL_ROWS;
+  const first = virtual ? Math.max(0, Math.floor(view.top / view.rowH) - OVERSCAN) : 0;
+  const last = virtual ? Math.min(rows.length, Math.ceil((view.top + (view.height || 1000)) / view.rowH) + OVERSCAN) : rows.length;
+
+  /** 指针下方可以放下的位置；不能放时返回 null。 */
+  const dropTarget = (item: DragItem, x: number, y: number): DropAt | null => {
+    const el = document.elementFromPoint(x, y);
+    if (!el || !listRef.current?.contains(el)) return null;
+    const rowEl = el.closest<HTMLElement>("[data-row]");
+    if (!rowEl) return item.type === "conn" ? { rowId: null, pos: "end" } : null;
+    const row = rows.find((r) => r.id === rowEl.dataset.row);
+    if (!row) return null;
+    const rect = rowEl.getBoundingClientRect();
+    const upper = y < rect.top + rect.height / 2;
+    if (item.type === "group") {
+      if (row.type !== "group" || row.name === item.name) return null;
+      return { rowId: row.id, pos: upper ? "before" : "after" };
+    }
+    if (row.type === "group") return { rowId: row.id, pos: "into" };
+    if (row.type !== "conn" || row.conn.id === item.id) return null;
+    return { rowId: row.id, pos: upper ? "before" : "after" };
+  };
+
+  const drop = (item: DragItem, at: DropAt) => {
+    const groups = groupOrder(conns);
+    const groupOf = new Map(conns.map((c) => [c.id, c.group ?? ""]));
+    if (item.type === "group") {
+      const target = rows.find((r) => r.id === at.rowId);
+      if (target?.type !== "group") return;
+      const next = groups.filter((g) => g !== item.name);
+      next.splice(next.indexOf(target.name) + (at.pos === "after" ? 1 : 0), 0, item.name);
+      reorder(sortByGroup(conns.map((c) => c.id), (id) => groupOf.get(id)!, next));
+      return;
+    }
+    const ids = conns.map((c) => c.id).filter((id) => id !== item.id);
+    let group = "";
+    if (at.rowId === null) {
+      ids.push(item.id);
+    } else {
+      const target = rows.find((r) => r.id === at.rowId);
+      if (target?.type === "group") {
+        group = target.name;
+        let last = ids.length - 1;
+        while (last >= 0 && groupOf.get(ids[last]) !== group) last--;
+        ids.splice(last < 0 ? ids.length : last + 1, 0, item.id);
+      } else if (target?.type === "conn") {
+        group = target.conn.group ?? "";
+        ids.splice(ids.indexOf(target.conn.id) + (at.pos === "after" ? 1 : 0), 0, item.id);
+      } else return;
+    }
+    groupOf.set(item.id, group);
+    const sorted = sortByGroup(ids, (id) => groupOf.get(id)!, groups);
+    if (sorted.join() === conns.map((c) => c.id).join() && group === (conns.find((c) => c.id === item.id)?.group ?? "")) return;
+    move(item.id, group, sorted);
+  };
+
+  /** 在连接或分组上按下鼠标：移动超过阈值后开始拖动，松开时放下。搜索时不能拖动。 */
+  const startDrag = (row: Row, e: React.PointerEvent) => {
+    if (e.button !== 0 || qn || (row.type !== "conn" && row.type !== "group")) return;
+    const item: DragItem = row.type === "conn" ? { type: "conn", id: row.conn.id } : { type: "group", name: row.name };
+    const sx = e.clientX;
+    const sy = e.clientY;
+    let active = false;
+    let at: DropAt | null = null;
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < DRAG_THRESHOLD) return;
+        active = true;
+        setDrag(item);
+      }
+      at = dropTarget(item, ev.clientX, ev.clientY);
+      setDropAt(at);
+    };
+    const end = (commit: boolean) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("keydown", onKey);
+      if (active) {
+        justDragged.current = true;
+        setTimeout(() => (justDragged.current = false));
+        if (commit && at) drop(item, at);
+      }
+      setDrag(null);
+      setDropAt(null);
+    };
+    const onUp = () => end(true);
+    const onKey = (ev: KeyboardEvent) => ev.key === "Escape" && end(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("keydown", onKey);
+  };
+
+  const dropClass = (row: Row) => {
+    if (!dropAt || dropAt.rowId !== row.id) return undefined;
+    if (dropAt.pos === "into") return "bg-accent/15 ring-1 ring-accent/50 ring-inset";
+    return dropAt.pos === "before" ? "shadow-[inset_0_2px_0_var(--color-accent)]" : "shadow-[inset_0_-2px_0_var(--color-accent)]";
+  };
+
+  const importBackup = () =>
+    run(async () => {
+      const path = await connFileApi.pickImport();
+      if (path) setBackup({ mode: "import", path });
+    });
+
+  const importNavicat = () =>
+    run(async () => {
+      const r = await connFileApi.importNavicat();
+      if (!r) return;
+      if (r.imported) toast.success(t("backup.imported", { count: r.imported }));
+      for (const f of r.failed) toast.error(t("backup.skipped", { name: f.name, error: errorMessage(f.error) }));
+    });
+
+  const connFileItems: MenuItem[] = [
+    { label: t("backup.exportAll"), icon: <Upload size={14} />, disabled: !conns.length, onClick: () => setBackup({ mode: "export", ids: [] }) },
+    { label: t("backup.importMenu"), icon: <Download size={14} />, onClick: importBackup },
+    { label: t("backup.importNavicat"), icon: <Import size={14} />, onClick: importNavicat },
+  ];
+
+  const rowMenu = (row: Row | null): MenuItem[] => {
+    const newConn: MenuItem = { label: t("conn.new"), icon: <Plus size={14} />, onClick: () => setEditor({ open: true, conn: null }) };
+    if (!row) return [newConn, ...grouped(connFileItems)];
+    if (row.type === "group")
+      return [{ label: t("conn.newInGroup"), icon: <Plus size={14} />, onClick: () => setEditor({ open: true, conn: null, group: row.name }) }];
+    if (row.type === "loading" || row.type === "empty") return [];
+    const c = row.conn;
+    const open = db.states[c.id]?.status === "open";
+    const ro = !!c.readOnly;
+    const query: MenuItem = isKv(c)
+      ? { label: t("kv.console.new"), icon: <SquareTerminal size={14} />, onClick: () => newQuery(row) }
+      : { label: t("query.new"), icon: <FileCode2 size={14} />, onClick: () => newQuery(row) };
+    const reload: MenuItem = { label: t("common.refresh"), icon: <RefreshCw size={14} />, onClick: () => refresh(row) };
+    if (isKv(c) && row.type !== "conn") return kvMenu(row, query, reload);
+    const objects = (database: string, schema: string): MenuItem => ({
+      label: t("objects.open"),
+      icon: <LayoutList size={14} />,
+      onClick: () => onOpenObjects(c, database, schema),
+    });
+    const createDatabase: MenuItem = {
+      label: t("obj.createDatabase"),
+      icon: <DatabaseZap size={14} />,
+      divider: true,
+      disabled: ro,
+      onClick: () => actions.open({ type: "op", target: { conn: c, database: "", schema: "" }, op: { type: "createDatabase", name: "" } }),
+    };
+    if (row.type === "conn")
+      return [
+        open
+          ? { label: t("conn.close"), icon: <Unplug size={14} />, onClick: () => db.close(c.id) }
+          : { label: t("conn.open"), icon: <Plug size={14} />, onClick: () => openConn(c) },
+        query,
+        ...(open && !c.caps.databases ? [objects("main", "")] : []),
+        ...(open ? [reload] : []),
+        ...(open && c.caps.databases && !isKv(c) ? [createDatabase] : []),
+        ...(open && isKv(c)
+          ? [
+              { label: t("server.open"), icon: <Activity size={14} />, divider: true, onClick: () => onOpenServer(c) },
+              { label: t("kv.pubsub.open"), icon: <Radio size={14} />, onClick: () => onOpenPubSub(c) },
+              {
+                label: t("kv.flush.allMenu"),
+                icon: <Eraser size={14} />,
+                divider: true,
+                danger: true,
+                disabled: ro,
+                onClick: () => setKvTask({ type: "flush", conn: c, db: null }),
+              },
+            ]
+          : []),
+        ...(open && !isKv(c)
+          ? grouped([
+              ...actions.transferMenu({ conn: c, database: c.caps.databases ? "" : "main", schema: "" }, !c.caps.databases),
+              { label: t("server.open"), icon: <Activity size={14} />, onClick: () => onOpenServer(c) },
+            ])
+          : []),
+        { label: t("conn.edit"), icon: <Pencil size={14} />, divider: true, onClick: () => setEditor({ open: true, conn: c }) },
+        { label: t("conn.duplicate"), icon: <CopyPlus size={14} />, onClick: () => run(() => connApi.duplicate(c.id), t("conn.duplicated")) },
+        { label: t("backup.exportOne"), icon: <Upload size={14} />, onClick: () => setBackup({ mode: "export", ids: [c.id] }) },
+        { label: t("conn.delete"), icon: <Trash2 size={14} />, danger: true, onClick: () => setDeleting(c) },
+        { ...newConn, divider: true },
+      ];
+    if (row.type === "db") {
+      const target = { conn: c, database: row.database, schema: "" };
+      return [
+        query,
+        ...(c.caps.schemas ? [] : [objects(row.database, ""), ...actions.newMenu(target)]),
+        reload,
+        ...(c.caps.schemas
+          ? [
+              {
+                label: t("obj.createSchema"),
+                icon: <FolderPlus size={14} />,
+                divider: true,
+                disabled: ro,
+                onClick: () => actions.open({ type: "op", target, op: { type: "createSchema", name: "" } }),
+              },
+            ]
+          : []),
+        ...grouped(actions.transferMenu(target, !c.caps.schemas)),
+        createDatabase,
+        {
+          label: t("obj.dropDatabase"),
+          icon: <Trash2 size={14} />,
+          danger: true,
+          disabled: ro,
+          onClick: () => actions.open({ type: "op", target, op: { type: "dropDatabase", name: row.database } }),
+        },
+      ];
+    }
+    if (row.type === "schema") {
+      const target = { conn: c, database: row.database, schema: row.schema };
+      return [
+        query,
+        objects(row.database, row.schema),
+        ...actions.newMenu(target),
+        reload,
+        ...grouped(actions.transferMenu(target, true)),
+        {
+          label: t("obj.createSchema"),
+          icon: <FolderPlus size={14} />,
+          divider: true,
+          disabled: ro,
+          onClick: () => actions.open({ type: "op", target, op: { type: "createSchema", name: "" } }),
+        },
+        {
+          label: t("obj.dropSchema"),
+          icon: <Trash2 size={14} />,
+          danger: true,
+          disabled: ro,
+          onClick: () => actions.open({ type: "op", target, op: { type: "dropSchema", name: row.schema, cascade: false } }),
+        },
+      ];
+    }
+    if (row.type === "cat")
+      return [
+        query,
+        ...(isRelation(row.kind) ? [objects(row.database, row.schema)] : []),
+        ...actions.newMenu({ conn: c, database: row.database, schema: row.schema }, row.kind),
+        reload,
+      ];
+    if (row.type === "obj") {
+      const target = { conn: c, database: row.database, schema: row.schema };
+      const items = actions.objectMenu(target, objRef(row.obj), () => onOpenTable(c, row.database, row.schema, row.obj.name));
+      const at = isRelation(row.obj.kind) ? 1 : 0;
+      return [...items.slice(0, at), query, ...items.slice(at), { ...reload, divider: true }];
+    }
+    return [query, reload];
+  };
+
+  const kvMenu = (row: Row & { conn: ConnView; database: string }, cli: MenuItem, reload: MenuItem): MenuItem[] => {
+    const c = row.conn;
+    const n = Number(row.database);
+    const ro = !!c.readOnly;
+    const scan = kv.scanOf(c.id, n);
+    const filtered = !!(scan?.pattern || scan?.type);
+    const filter: MenuItem[] = [
+      { label: t("kv.filter.menu"), icon: <Filter size={14} />, divider: true, onClick: () => setKvTask({ type: "filter", conn: c, db: n }) },
+      ...(filtered ? [{ label: t("kv.filter.clear"), icon: <FilterX size={14} />, onClick: () => kv.setFilter(c.id, n, "", "") }] : []),
+    ];
+    const newKey: MenuItem = { label: t("kv.newKey.menu"), icon: <Plus size={14} />, disabled: ro, onClick: () => setKvTask({ type: "newKey", conn: c, db: n }) };
+    const batch = (action: "delete" | "expire", pattern: string, label: string): MenuItem => ({
+      label,
+      icon: action === "delete" ? <Trash2 size={14} /> : <Timer size={14} />,
+      danger: action === "delete",
+      disabled: ro,
+      onClick: () => setKvTask({ type: "batch", conn: c, db: n, action, pattern, keyType: scan?.type ?? "" }),
+    });
+    if (row.type === "db")
+      return [
+        cli,
+        { label: t("kv.lua.new"), icon: <ScrollText size={14} />, onClick: () => onOpenLua(c, n) },
+        newKey,
+        ...filter,
+        { ...batch("expire", scan?.pattern ?? "", t("kv.batch.expireMenu")), divider: true },
+        batch("delete", scan?.pattern ?? "", t("kv.batch.deleteMenu")),
+        {
+          label: t("kv.flush.menu"),
+          icon: <Eraser size={14} />,
+          danger: true,
+          disabled: ro,
+          onClick: () => setKvTask({ type: "flush", conn: c, db: n }),
+        },
+        { label: t("kv.analyze.menu"), icon: <ChartColumnBig size={14} />, divider: true, onClick: () => onOpenAnalysis(c, n) },
+        { label: t("kv.listView"), icon: <List size={14} />, checked: kvList.has(c.id), divider: true, onClick: () => toggleKvList(c.id) },
+        reload,
+      ];
+    if (row.type === "kvfolder") {
+      const prefix = row.prefix.replace(/[*?[\]\\]/g, "\\$&") + "*";
+      return [
+        cli,
+        { label: t("kv.copyPrefix"), icon: <Copy size={14} />, onClick: () => run(() => writeText(row.prefix)) },
+        newKey,
+        {
+          label: t("kv.filter.prefix"),
+          icon: <Filter size={14} />,
+          divider: true,
+          onClick: () => kv.setFilter(c.id, n, prefix, scan?.type ?? ""),
+        },
+        ...(filtered ? [{ label: t("kv.filter.clear"), icon: <FilterX size={14} />, onClick: () => kv.setFilter(c.id, n, "", "") }] : []),
+        { ...batch("expire", prefix, t("kv.batch.expirePrefix")), divider: true },
+        batch("delete", prefix, t("kv.batch.deletePrefix")),
+        { ...reload, divider: true },
+      ];
+    }
+    if (row.type === "kvkey") {
+      const { key, type } = row.entry;
+      return [
+        { label: t("kv.openKey"), icon: <KeyTypeIcon type={type} size={14} />, onClick: () => onOpenKey(c, n, key, type) },
+        { label: t("kv.openInConsole"), icon: <SquareTerminal size={14} />, onClick: () => onOpenConsole(c, n, keyCommand(type, key)) },
+        { label: t("kv.copyName"), icon: <Copy size={14} />, onClick: () => run(() => writeText(bytesLabel(key))) },
+        { label: t("kv.rename.menu"), icon: <Pencil size={14} />, divider: true, disabled: ro, onClick: () => setKvTask({ type: "rename", conn: c, db: n, key }) },
+        { label: t("kv.copy.menu"), icon: <CopyPlus size={14} />, disabled: ro, onClick: () => setKvTask({ type: "copy", conn: c, db: n, key, keyType: type }) },
+        ...((db.states[c.id]?.info?.databases.length ?? 0) > 1
+          ? [{ label: t("kv.move.menu"), icon: <ArrowRightLeft size={14} />, disabled: ro, onClick: () => setKvTask({ type: "move", conn: c, db: n, key, keyType: type }) }]
+          : []),
+        {
+          label: t("kv.ttl.menu"),
+          icon: <Timer size={14} />,
+          disabled: ro,
+          onClick: () =>
+            run(async () => {
+              const info = await kvApi.keyInfo(c.id, n, key);
+              setKvTask({ type: "ttl", conn: c, db: n, key, ttl: info.ttl });
+            }),
+        },
+        { label: t("common.delete"), icon: <Trash2 size={14} />, danger: true, disabled: ro, onClick: () => setKvTask({ type: "delete", conn: c, db: n, keys: [key] }) },
+        { ...reload, divider: true },
+      ];
+    }
+    return [cli, newKey, ...filter, { ...reload, divider: true }];
+  };
+
+  const icon = (row: Row): ReactNode => {
+    switch (row.type) {
+      case "group":
+        return <Folder size={14} className="shrink-0 text-muted" />;
+      case "conn":
+        return <KindIcon kind={row.conn.kind} />;
+      case "db":
+        return <Database size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />;
+      case "schema":
+        return <FolderTree size={14} className="shrink-0 text-muted" />;
+      case "cat":
+        return <ObjectIcon kind={row.kind} muted />;
+      case "obj":
+        return <ObjectIcon kind={row.obj.kind} />;
+      case "kvfolder":
+        return <Folder size={14} className="shrink-0 text-amber-600/80 dark:text-amber-400/80" />;
+      case "kvkey":
+        return <KeyTypeIcon type={row.entry.type} />;
+      default:
+        return null;
+    }
+  };
+
+  const expandable = (row: Row) =>
+    row.type !== "obj" && row.type !== "loading" && row.type !== "empty" && row.type !== "kvkey" && row.type !== "kvmore" && row.type !== "kvlimit";
+  const isOpen = (row: Row) => {
+    if (row.type === "cat") return !folded.has(row.id) || !!qn;
+    if (row.type === "conn") return db.states[row.conn.id]?.status === "open" && expanded.has(row.id);
+    if (row.type === "group") return expanded.has(row.id) || !!qn;
+    return expanded.has(row.id);
+  };
+
+  const label = (row: Row): ReactNode => {
+    switch (row.type) {
+      case "group":
+        return (
+          <>
+            <span className="truncate text-[11px] font-semibold tracking-wide text-muted">{row.name}</span>
+            <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
+          </>
+        );
+      case "conn": {
+        const color = colorClass(row.conn.color);
+        const st = db.states[row.conn.id];
+        return (
+          <>
+            {color && <span className={cx("size-2 shrink-0 rounded-full", color)} />}
+            <span className={cx("truncate", st?.status === "open" && "font-medium", row.conn.production && "text-red-600 dark:text-red-400")}>
+              {row.conn.name}
+            </span>
+            {row.conn.production && (
+              <span title={t("conn.production")}>
+                <ShieldAlert size={12} className="shrink-0 text-red-500" />
+              </span>
+            )}
+            {row.conn.readOnly && (
+              <span title={t("conn.readOnly")}>
+                <Lock size={11} className="shrink-0 text-muted" />
+              </span>
+            )}
+            {st?.status === "opening" && <Loader2 size={12} className="shrink-0 animate-spin text-muted" />}
+          </>
+        );
+      }
+      case "db": {
+        if (!isKv(row.conn)) return <span className="truncate">{row.database}</span>;
+        const count = kv.counts[row.conn.id]?.[Number(row.database)];
+        return (
+          <>
+            <span className="truncate">{t("kv.dbName", { n: row.database })}</span>
+            {count !== undefined && <span className="ml-auto text-[11px] text-muted tabular-nums">{count}</span>}
+          </>
+        );
+      }
+      case "kvfolder":
+        return (
+          <>
+            <span className="truncate">{row.name || t("kv.emptySegment")}</span>
+            <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
+          </>
+        );
+      case "kvkey":
+        return (
+          <span className="truncate" title={bytesLabel(row.entry.key)}>
+            {row.name || t("kv.emptySegment")}
+          </span>
+        );
+      case "kvlimit":
+        return <span className="truncate text-xs text-muted">{t("kv.moreInFolder", { count: row.count })}</span>;
+      case "kvmore":
+        return <ScanStatus row={row} />;
+      case "schema":
+        return <span className="truncate">{row.schema}</span>;
+      case "cat":
+        return (
+          <>
+            <span className="truncate">{t(`tree.kind.${row.kind}`)}</span>
+            <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
+          </>
+        );
+      case "obj":
+        return (
+          <>
+            <span className="truncate" title={row.obj.comment || undefined}>
+              {objLabel(row.obj)}
+            </span>
+            {row.obj.table && <span className="truncate text-[11px] text-muted">{row.obj.table}</span>}
+          </>
+        );
+      case "loading":
+        return (
+          <span className="flex items-center gap-1.5 text-xs text-muted">
+            <Loader2 size={12} className="animate-spin" />
+            {t("common.loading")}
+          </span>
+        );
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <aside className="relative flex min-w-0 shrink-0 flex-col border-r border-line bg-surface/60" style={{ width: `${width * 100}%` }}>
+      <ResizeHandle spec={WIDTH} side="right" size={width} onChange={setWidth} onCommit={commitWidth} />
+      <div className="shrink-0 px-3 pt-2.5">
+        <Input
+          className="h-8 text-[13px]"
+          placeholder={t("tree.search")}
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          suffix={<Search size={13} className="mr-1.5 text-muted" />}
+        />
+      </div>
+      <div className="flex h-11 shrink-0 items-center gap-1 pr-2 pl-4">
+        <span className="flex-1 truncate text-xs font-semibold tracking-wide text-muted">{t("tree.title")}</span>
+        <IconButton label={t("query.new")} size="sm" disabled={!target(selectedRow)} onClick={() => newQuery(selectedRow)}>
+          <FileCode2 size={15} />
+        </IconButton>
+        <IconButton label={t("conn.new")} size="sm" onClick={() => setEditor({ open: true, conn: null })}>
+          <Plus size={16} />
+        </IconButton>
+        <Menu
+          trigger={(open) => (
+            <IconButton label={t("tree.more")} size="sm" onClick={open}>
+              <Ellipsis size={16} />
+            </IconButton>
+          )}
+          items={connFileItems}
+        />
+      </div>
+
+      <div
+        ref={listRef}
+        className={cx("min-h-0 flex-1 overflow-y-auto px-2 pb-3", drag && "cursor-grabbing")}
+        onContextMenu={(e) => {
+          if (e.defaultPrevented) return;
+          e.preventDefault();
+          setMenu({ at: { x: e.clientX, y: e.clientY }, row: null });
+        }}
+      >
+        {first > 0 && <div style={{ height: first * view.rowH }} />}
+        {loaded && conns.length === 0 ? (
+          <div className="flex flex-col items-center px-3 pt-10 text-center">
+            <div className="text-[13px] font-medium">{t("conn.empty")}</div>
+            <div className="mt-1 text-xs text-muted">{t("conn.emptyDesc")}</div>
+            <Button className="mt-4" size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => setEditor({ open: true, conn: null })}>
+              {t("conn.new")}
+            </Button>
+          </div>
+        ) : rows.length === 0 && qn ? (
+          <div className="px-3 pt-10 text-center text-xs text-muted">{t("tree.noMatch")}</div>
+        ) : (
+          rows.slice(first, last).map((row) => (
+            <div
+              key={row.id}
+              data-row={row.id}
+              title={row.type === "conn" ? connAddress(row.conn) : undefined}
+              onPointerDown={(e) => startDrag(row, e)}
+              onMouseDown={(e) => e.button === 0 && setSelected(row.id)}
+              onDoubleClick={() => {
+                if (row.type === "obj") {
+                  if (isRelation(row.obj.kind)) onOpenTable(row.conn, row.database, row.schema, row.obj.name);
+                  else actions.open({ type: "ddl", target: { conn: row.conn, database: row.database, schema: row.schema }, obj: objRef(row.obj) });
+                } else if (row.type === "kvkey") onOpenKey(row.conn, Number(row.database), row.entry.key, row.entry.type);
+                else if (expandable(row)) toggle(row);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setSelected(row.id);
+                setMenu({ at: { x: e.clientX, y: e.clientY }, row });
+              }}
+              style={{ paddingLeft: 4 + row.depth * 14 }}
+              className={cx(
+                "flex h-7 items-center gap-1.5 rounded-md pr-2 text-[13px] select-none",
+                selected === row.id ? "bg-accent/10" : !drag && "hover:bg-subtle",
+                drag && ((drag.type === "conn" && row.type === "conn" && row.conn.id === drag.id) || (drag.type === "group" && row.type === "group" && row.name === drag.name)) && "opacity-50",
+                dropClass(row),
+              )}
+            >
+              {expandable(row) ? (
+                <button
+                  className="flex size-4 shrink-0 items-center justify-center rounded text-muted hover:text-ink"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => !justDragged.current && toggle(row)}
+                >
+                  <ChevronRight size={13} className={cx("transition-transform", isOpen(row) && "rotate-90")} />
+                </button>
+              ) : (
+                <span className="w-4 shrink-0" />
+              )}
+              {icon(row)}
+              {label(row)}
+            </div>
+          ))
+        )}
+        {last < rows.length && <div style={{ height: (rows.length - last) * view.rowH }} />}
+        {dropAt?.pos === "end" && <div className="mx-1 mt-0.5 h-0.5 rounded bg-accent" />}
+      </div>
+
+      <ContextMenu at={menu?.at ?? null} items={menu ? rowMenu(menu.row) : []} onClose={() => setMenu(null)} />
+
+      <ConnEditor
+        open={editor.open}
+        conn={editor.conn}
+        group={editor.group}
+        onClose={() => setEditor((s) => ({ ...s, open: false }))}
+        onSaved={(c) => {
+          // 修改后后端已关闭这个连接的会话。
+          if (editor.conn) db.forget(c.id);
+        }}
+      />
+
+      <Confirm
+        open={!!deleting}
+        title={t("conn.deleteTitle")}
+        message={tx("conn.deleteMessage", { name: <span className="font-medium text-ink">{deleting?.name}</span> })}
+        confirmText={t("common.delete")}
+        danger
+        onConfirm={() =>
+          deleting &&
+          run(async () => {
+            await connApi.remove(deleting.id);
+            db.forget(deleting.id);
+          }, t("conn.deleted"))
+        }
+        onClose={() => setDeleting(null)}
+      />
+      <BackupDialog task={backup} onClose={() => setBackup(null)} />
+      <KvDialog
+        task={kvTask}
+        onClose={() => setKvTask(null)}
+        onCreated={(key, type) => kvTask && kvTask.db !== null && onOpenKey(kvTask.conn, kvTask.db, key, type)}
+      />
+    </aside>
+  );
+}
+
+/** 键列表末尾的一行：已加载的键数、筛选条件，以及加载更多、全部加载、停止。 */
+function ScanStatus({ row }: { row: Extract<Row, { type: "kvmore" }> }) {
+  const { t } = useI18n();
+  const kv = useKv();
+  const { scan } = row;
+  const n = Number(row.database);
+  const link = (label: string, onClick: () => void) => (
+    <button
+      type="button"
+      className="shrink-0 text-accent hover:underline"
+      onMouseDown={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onClick={onClick}
+    >
+      {label}
+    </button>
+  );
+  const filter = [scan.pattern, scan.type && t(`kv.type.${scan.type}` as "kv.type.string")].filter(Boolean).join(" · ");
+  return (
+    <span className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted">
+      {scan.running && <Loader2 size={12} className="shrink-0 animate-spin" />}
+      <span className="truncate">
+        {!scan.started
+          ? t("common.loading")
+          : scan.done
+            ? scan.keys.length
+              ? t("kv.scan.total", { count: scan.keys.length })
+              : t("kv.scan.none")
+            : t("kv.scan.loaded", { count: scan.keys.length })}
+      </span>
+      {filter && (
+        <span className="truncate rounded bg-subtle px-1 font-mono text-[11px]" title={t("kv.filter.active")}>
+          {filter}
+        </span>
+      )}
+      <span className="ml-auto flex shrink-0 items-center gap-2">
+        {scan.running
+          ? link(t("kv.scan.stop"), () => kv.stop(row.conn.id, n))
+          : scan.started &&
+            !scan.done && (
+              <>
+                {link(t("kv.scan.more"), () => kv.load(row.conn.id, n, "more"))}
+                {link(t("kv.scan.all"), () => kv.load(row.conn.id, n, "all"))}
+              </>
+            )}
+      </span>
+    </span>
+  );
+}

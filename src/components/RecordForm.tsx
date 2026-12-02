@@ -1,0 +1,158 @@
+import { ChevronLeft, ChevronRight, Eraser, KeyRound } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { cellText } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { useSettings } from "../lib/store";
+import type { Cell, Column, ColumnInfo, EditValue } from "../lib/types";
+import type { CellMark, RowMark } from "./ResultGrid";
+import { cx, IconButton } from "./ui";
+
+interface Props {
+  columns: Column[];
+  /** 表结构里的列，用来显示类型、注释和主键。 */
+  info: ColumnInfo[];
+  row: Cell[];
+  index: number;
+  total: number;
+  rowMark: RowMark;
+  cellMark: (c: number) => CellMark;
+  /** 不传时只读。 */
+  onEdit?: (c: number, v: EditValue) => void;
+  onMove: (index: number) => void;
+  /** 输入框后面追加的按钮。 */
+  actions?: (c: number) => ReactNode;
+}
+
+/** 记录表单：一次看一行，每列一个输入框。 */
+export default function RecordForm({ columns, info, row, index, total, rowMark, cellMark, onEdit, onMove, actions }: Props) {
+  const { t } = useI18n();
+  const { settings } = useSettings();
+  const nullText = settings?.data.nullText ?? "(NULL)";
+  const byName = new Map(info.map((c) => [c.name, c]));
+  const editable = !!onEdit && rowMark !== "deleted";
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-3 text-xs text-muted">
+        <IconButton label={t("table.prevRecord")} size="sm" disabled={index <= 0} onClick={() => onMove(index - 1)}>
+          <ChevronLeft size={15} />
+        </IconButton>
+        <span className="tabular-nums">{t("table.record", { n: index + 1, total })}</span>
+        <IconButton label={t("table.nextRecord")} size="sm" disabled={index >= total - 1} onClick={() => onMove(index + 1)}>
+          <ChevronRight size={15} />
+        </IconButton>
+        {rowMark === "new" && <span className="ml-2 text-emerald-600 dark:text-emerald-400">{t("table.newRow")}</span>}
+        {rowMark === "deleted" && <span className="ml-2 text-red-600 dark:text-red-400">{t("table.deletedRow")}</span>}
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto px-4 py-3">
+        <div className="grid max-w-3xl grid-cols-[minmax(120px,auto)_1fr] items-start gap-x-4 gap-y-2">
+          {columns.map((col, c) => {
+            const meta = byName.get(col.name);
+            return (
+              <div key={c} className="contents">
+                <div className="flex min-h-7.5 items-center gap-1.5 text-[13px]" title={meta?.comment || undefined}>
+                  {meta?.primaryKey && <KeyRound size={12} className="shrink-0 text-amber-500" />}
+                  <span className="truncate font-medium">{col.name}</span>
+                  <span className="truncate text-[11px] text-muted">{meta?.typeName ?? col.typeName}</span>
+                </div>
+                <Field
+                  value={row[c]}
+                  mark={cellMark(c)}
+                  nullText={nullText}
+                  defaultText={t("grid.default")}
+                  editable={editable}
+                  setNullLabel={t("grid.setNull")}
+                  onCommit={(v) => onEdit?.(c, v)}
+                  actions={actions?.(c)}
+                />
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Field({
+  value,
+  mark,
+  nullText,
+  defaultText,
+  editable,
+  setNullLabel,
+  onCommit,
+  actions,
+}: {
+  value: Cell;
+  mark: CellMark;
+  nullText: string;
+  defaultText: string;
+  editable: boolean;
+  setNullLabel: string;
+  onCommit: (v: EditValue) => void;
+  actions?: ReactNode;
+}) {
+  const binary = value !== null && typeof value === "object";
+  const text = typeof value === "string" ? value : "";
+  const [draft, setDraft] = useState(text);
+  const [dirty, setDirty] = useState(false);
+  useEffect(() => {
+    setDraft(text);
+    setDirty(false);
+  }, [value, mark]);
+
+  const placeholder = mark === "default" ? defaultText : value === null ? nullText : undefined;
+  const commit = () => {
+    if (dirty) onCommit({ t: "text", v: draft });
+    setDirty(false);
+  };
+  const multiline = text.includes("\n") || text.length > 80;
+  const cls = cx(
+    "w-full rounded-md border border-line bg-surface px-2 py-1 font-mono text-[13px] outline-none focus:border-accent disabled:opacity-70",
+    mark && "bg-amber-400/15",
+  );
+  return (
+    <div className="flex items-start gap-1">
+      {binary ? (
+        <div className="min-h-7.5 flex-1 truncate rounded-md border border-line bg-subtle/40 px-2 py-1 font-mono text-[13px] text-muted">
+          {cellText(value, nullText)}
+        </div>
+      ) : multiline ? (
+        <textarea
+          rows={Math.min(8, Math.max(3, draft.split("\n").length))}
+          spellCheck={false}
+          disabled={!editable}
+          value={draft}
+          placeholder={placeholder}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setDirty(true);
+          }}
+          onBlur={commit}
+          className={cx(cls, "resize-y")}
+        />
+      ) : (
+        <input
+          spellCheck={false}
+          disabled={!editable}
+          value={draft}
+          placeholder={placeholder}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setDirty(true);
+          }}
+          onBlur={commit}
+          onKeyDown={(e) => e.key === "Enter" && commit()}
+          className={cx(cls, "h-7.5")}
+        />
+      )}
+      {editable && !binary && (
+        <IconButton label={setNullLabel} size="sm" disabled={value === null && mark !== "default"} onClick={() => onCommit({ t: "null" })}>
+          <Eraser size={13} />
+        </IconButton>
+      )}
+      {actions}
+    </div>
+  );
+}

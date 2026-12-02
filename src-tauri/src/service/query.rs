@@ -1,0 +1,620 @@
+//! 执行 SQL：按语句拆开依次执行，结果分批经 Channel 推给前端。
+//! 前端每处理完一批调用 ack，未确认的批数达到上限时暂停读取，避免结果太多把界面撑爆。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tokio::sync::Semaphore;
+use tracing::{info, warn};
+
+use super::history::{History, HistoryEntry};
+use super::pool::Tab;
+use crate::core::db::explain::{self, Plan};
+use crate::core::db::{Cell, Collect, Column, DbKind, ResultSink};
+use crate::core::sql::classify::{self, Tx};
+use crate::core::sql::{char_to_utf16, dml, split::split};
+use crate::error::{self, ApiError, ApiResult};
+
+/// 前端可以积压的批数。
+const IN_FLIGHT: usize = 4;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum QueryEvent {
+    /// 开始执行第 index 条语句，start/end 是它在编辑器里的 UTF-16 偏移。
+    Stmt {
+        index: usize,
+        start: usize,
+        end: usize,
+    },
+    /// 一个结果集开始。
+    Columns {
+        columns: Vec<Column>,
+    },
+    Rows {
+        rows: Vec<Vec<Cell>>,
+    },
+    /// 一个结果集或一条不返回行的语句结束。truncated 表示超过最大行数后没有再读取。
+    Done {
+        affected: Option<u64>,
+        rows: usize,
+        truncated: bool,
+        elapsed_ms: u64,
+    },
+    Error {
+        error: ApiError,
+    },
+    /// 全部结束。database 是执行后所在的数据库（可能被 USE 改变），in_tx 表示还有没结束的事务。
+    Finished {
+        elapsed_ms: u64,
+        cancelled: bool,
+        database: String,
+        in_tx: bool,
+    },
+}
+
+struct Run {
+    sem: Arc<Semaphore>,
+    stop: Arc<AtomicBool>,
+}
+
+pub(crate) struct Occupied<'a> {
+    svc: &'a QueryService,
+    tab_id: String,
+    pub stop: Arc<AtomicBool>,
+}
+
+impl Drop for Occupied<'_> {
+    fn drop(&mut self) {
+        self.svc.runs.lock().unwrap().remove(&self.tab_id);
+    }
+}
+
+#[derive(Default)]
+pub struct QueryService {
+    runs: Mutex<HashMap<String, Run>>,
+    history: Option<Arc<History>>,
+}
+
+struct ChannelSink {
+    ch: Channel<QueryEvent>,
+    sem: Arc<Semaphore>,
+    stop: Arc<AtomicBool>,
+    max_rows: usize,
+    rows: usize,
+    truncated: bool,
+    started: Instant,
+}
+
+impl ChannelSink {
+    fn send(&self, ev: QueryEvent) {
+        if self.ch.send(ev).is_err() {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[async_trait]
+impl ResultSink for ChannelSink {
+    /// 查询结果来自一张表并且带着它的键时可以直接编辑，要知道每列来自哪里。
+    fn wants_source(&self) -> bool {
+        true
+    }
+
+    async fn columns(&mut self, columns: Vec<Column>) {
+        self.rows = 0;
+        self.truncated = false;
+        self.send(QueryEvent::Columns { columns });
+    }
+
+    async fn rows(&mut self, mut rows: Vec<Vec<Cell>>) -> bool {
+        if self.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let left = self.max_rows - self.rows;
+        if rows.len() >= left {
+            rows.truncate(left);
+            self.truncated = true;
+        }
+        match self.sem.acquire().await {
+            Ok(p) => p.forget(),
+            Err(_) => return false,
+        }
+        self.rows += rows.len();
+        if !rows.is_empty() {
+            self.send(QueryEvent::Rows { rows });
+        }
+        !self.truncated && !self.stop.load(Ordering::Relaxed)
+    }
+
+    async fn done(&mut self, affected: Option<u64>) {
+        self.send(QueryEvent::Done {
+            affected,
+            rows: self.rows,
+            truncated: self.truncated,
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+        });
+        self.rows = 0;
+        self.truncated = false;
+        self.started = Instant::now();
+    }
+}
+
+/// 打开表时的分页请求。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageReq {
+    pub database: String,
+    #[serde(default)]
+    pub schema: String,
+    pub table: String,
+    /// 从 0 开始。
+    #[serde(default)]
+    pub page: u64,
+    pub page_size: u32,
+    #[serde(default)]
+    pub sort: Vec<Sort>,
+    /// 用户输入的 WHERE 条件，原样拼进语句。
+    #[serde(default)]
+    pub filter: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sort {
+    pub column: String,
+    #[serde(default)]
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageResult {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Cell>>,
+    /// 后面还有数据。
+    pub has_more: bool,
+    /// 实际执行的语句，界面上显示。
+    pub sql: String,
+    pub elapsed_ms: u64,
+}
+
+fn where_clause(filter: &str) -> String {
+    let f = filter.trim();
+    if f.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {f}")
+    }
+}
+
+/// 整张表按筛选和排序查询，导出表时用。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableReq {
+    pub database: String,
+    #[serde(default)]
+    pub schema: String,
+    pub table: String,
+    #[serde(default)]
+    pub sort: Vec<Sort>,
+    #[serde(default)]
+    pub filter: String,
+}
+
+pub fn select_sql(kind: DbKind, t: &TableReq) -> String {
+    let mut sql = format!(
+        "SELECT * FROM {}{}",
+        kind.qualified(&t.database, &t.schema, &t.table),
+        where_clause(&t.filter)
+    );
+    if !t.sort.is_empty() {
+        let order: Vec<String> = t
+            .sort
+            .iter()
+            .map(|s| {
+                let dir = if s.desc { " DESC" } else { "" };
+                format!("{}{dir}", kind.quote_ident(&s.column))
+            })
+            .collect();
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&order.join(", "));
+    }
+    sql
+}
+
+pub fn page_sql(kind: DbKind, req: &PageReq) -> String {
+    let mut sql = select_sql(
+        kind,
+        &TableReq {
+            database: req.database.clone(),
+            schema: req.schema.clone(),
+            table: req.table.clone(),
+            sort: req.sort.clone(),
+            filter: req.filter.clone(),
+        },
+    );
+    let size = u64::from(req.page_size);
+    // 多取一行，用来判断后面还有没有数据。
+    sql.push_str(&format!(" LIMIT {} OFFSET {}", size + 1, req.page * size));
+    sql
+}
+
+pub fn count_sql(kind: DbKind, req: &PageReq) -> String {
+    format!(
+        "SELECT COUNT(*) FROM {}{}",
+        kind.qualified(&req.database, &req.schema, &req.table),
+        where_clause(&req.filter)
+    )
+}
+
+impl QueryService {
+    /// 执行过的 SQL 记入 history。
+    pub fn with_history(history: Arc<History>) -> Self {
+        QueryService {
+            history: Some(history),
+            ..Default::default()
+        }
+    }
+
+    /// 在标签的会话上执行 sql。base 是 sql 在编辑器里的起始 UTF-16 偏移，用于回报语句和出错位置。
+    /// manual 为手动提交：没有事务时先开始事务，由用户提交或回滚。
+    pub fn run(
+        self: &Arc<Self>,
+        tab: Arc<Tab>,
+        sql: String,
+        base: usize,
+        manual: bool,
+        max_rows: usize,
+        ch: Channel<QueryEvent>,
+    ) -> ApiResult<()> {
+        let sem = Arc::new(Semaphore::new(IN_FLIGHT));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut runs = self.runs.lock().unwrap();
+            if runs.contains_key(&tab.id) {
+                return Err(error::SESSION_BUSY.err());
+            }
+            runs.insert(
+                tab.id.clone(),
+                Run {
+                    sem: sem.clone(),
+                    stop: stop.clone(),
+                },
+            );
+        }
+        let this = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let started = Instant::now();
+            let mut sink = ChannelSink {
+                ch: ch.clone(),
+                sem,
+                stop: stop.clone(),
+                max_rows: max_rows.max(1),
+                rows: 0,
+                truncated: false,
+                started,
+            };
+            let stmts = split(&sql, tab.kind);
+            let mut st = tab.state.lock().await;
+            let database = st.database.clone();
+            let mut tx = st.tx;
+            let mut failed = false;
+            for (index, stmt) in stmts.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (start, end) = (base + stmt.start16, base + stmt.end16);
+                sink.send(QueryEvent::Stmt { index, start, end });
+                sink.started = Instant::now();
+                failed = true;
+                if !st.connected() {
+                    tx = false;
+                }
+                let session = match st.session(&tab).await {
+                    Ok(s) => s,
+                    Err(error) => {
+                        sink.send(QueryEvent::Error { error });
+                        break;
+                    }
+                };
+                let text = stmt.text(&sql);
+                if tab.read_only() && !classify::is_read_only(text, tab.kind) {
+                    let mut error = error::READ_ONLY.err();
+                    error.position = Some(start);
+                    sink.send(QueryEvent::Error { error });
+                    break;
+                }
+                let effect = classify::tx_effect(text, tab.kind);
+                let begin = manual && !tx && effect.is_none();
+                let r = async {
+                    if begin {
+                        session
+                            .execute(dml::begin(tab.kind), &mut Collect::with_limit(1))
+                            .await
+                            .map_err(|mut e| {
+                                e.position = None;
+                                e
+                            })?;
+                        tx = true;
+                    }
+                    session.execute(text, &mut sink).await
+                }
+                .await;
+                if let Err(e) = r {
+                    let lost = e.connection_lost;
+                    let mut error = ApiError::from(e);
+                    error.position = error.position.map(|p| start + char_to_utf16(text, p));
+                    if lost {
+                        st.discard();
+                        tx = false;
+                    }
+                    if !stop.load(Ordering::Relaxed) {
+                        sink.send(QueryEvent::Error { error });
+                    }
+                    break;
+                }
+                match effect {
+                    Some(Tx::Begin) => tx = true,
+                    Some(Tx::End) => tx = false,
+                    None => {}
+                }
+                failed = false;
+            }
+            st.tx = tx;
+            st.refresh_database(&tab).await;
+            let after = st.database.clone();
+            drop(st);
+            this.runs.lock().unwrap().remove(&tab.id);
+            let cancelled = stop.load(Ordering::Relaxed);
+            if let Some(h) = &this.history {
+                h.add(HistoryEntry {
+                    at: chrono::Local::now(),
+                    conn_id: tab.conn_id.clone(),
+                    database,
+                    sql: sql.trim().to_string(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ok: !failed && !cancelled,
+                });
+            }
+            info!(
+                statements = stmts.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                cancelled,
+                "SQL 执行结束"
+            );
+            let _ = ch.send(QueryEvent::Finished {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cancelled,
+                database: after,
+                in_tx: tx,
+            });
+        });
+        Ok(())
+    }
+
+    /// 前端处理完一批结果。
+    pub fn ack(&self, tab_id: &str) {
+        if let Some(r) = self.runs.lock().unwrap().get(tab_id) {
+            r.sem.add_permits(1);
+        }
+    }
+
+    /// 停止执行：不再读取结果，并让数据库中断当前语句。
+    pub async fn cancel(&self, tab: &Tab) {
+        let running = {
+            let runs = self.runs.lock().unwrap();
+            runs.get(&tab.id).map(|r| {
+                r.stop.store(true, Ordering::Relaxed);
+                r.sem.close();
+            })
+        };
+        if running.is_some() {
+            tab.cancel().await;
+        } else {
+            warn!(tab = %tab.id, "没有正在执行的语句");
+        }
+    }
+
+    pub fn is_running(&self, tab_id: &str) -> bool {
+        self.runs.lock().unwrap().contains_key(tab_id)
+    }
+
+    /// 把标签标记为正在执行（导出等长时间操作用），可以用 cancel 停止。guard 释放时结束。
+    pub(crate) fn occupy(&self, tab_id: &str) -> ApiResult<Occupied<'_>> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut runs = self.runs.lock().unwrap();
+        if runs.contains_key(tab_id) {
+            return Err(error::SESSION_BUSY.err());
+        }
+        runs.insert(
+            tab_id.to_string(),
+            Run {
+                sem: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+                stop: stop.clone(),
+            },
+        );
+        Ok(Occupied {
+            svc: self,
+            tab_id: tab_id.to_string(),
+            stop,
+        })
+    }
+
+    /// 提交或回滚标签会话上的事务。
+    pub async fn end_tx(&self, tab: &Tab, commit: bool) -> ApiResult<()> {
+        if self.is_running(&tab.id) {
+            return Err(error::SESSION_BUSY.err());
+        }
+        tab.state.lock().await.end_tx(commit).await?;
+        info!(tab = %tab.id, commit, "事务已结束");
+        Ok(())
+    }
+
+    pub async fn page(&self, tab: &Tab, req: &PageReq) -> ApiResult<PageResult> {
+        if self.is_running(&tab.id) {
+            return Err(error::SESSION_BUSY.err());
+        }
+        let sql = page_sql(tab.kind, req);
+        let size = req.page_size as usize;
+        let started = Instant::now();
+        let mut c = Collect::with_limit(size + 1);
+        let mut st = tab.state.lock().await;
+        let r = st.session(tab).await?.execute(&sql, &mut c).await;
+        if let Err(e) = r {
+            if e.connection_lost {
+                st.discard();
+            }
+            return Err(e.into());
+        }
+        let has_more = c.rows.len() > size;
+        c.rows.truncate(size);
+        Ok(PageResult {
+            columns: c.columns,
+            rows: c.rows,
+            has_more,
+            sql,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// 执行一条查询语句，最多取 limit 行（视图编辑器预览结果用），可以用 cancel 停止。
+    /// 出错位置换算成在 sql 里的 UTF-16 偏移。
+    pub async fn preview(&self, tab: &Tab, sql: &str, limit: usize) -> ApiResult<PageResult> {
+        let stmts = split(sql, tab.kind);
+        let [stmt] = stmts.as_slice() else {
+            return Err(error::PREVIEW_NOT_QUERY.err());
+        };
+        let text = stmt.text(sql);
+        if !classify::is_pure_query(text, tab.kind) {
+            return Err(error::PREVIEW_NOT_QUERY.err());
+        }
+        let _busy = self.occupy(&tab.id)?;
+        let started = Instant::now();
+        let mut c = Collect::with_limit(limit + 1);
+        let mut st = tab.state.lock().await;
+        let r = st.session(tab).await?.execute(text, &mut c).await;
+        if let Err(e) = r {
+            if e.connection_lost {
+                st.discard();
+            }
+            let position = e.position.map(|p| stmt.start16 + char_to_utf16(text, p));
+            let mut err = ApiError::from(e);
+            err.position = position;
+            return Err(err);
+        }
+        let has_more = c.rows.len() > limit;
+        c.rows.truncate(limit);
+        Ok(PageResult {
+            columns: c.columns,
+            rows: c.rows,
+            has_more,
+            sql: text.to_string(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// 查看一条语句的执行计划，不执行语句本身。base 是 sql 在编辑器里的起始 UTF-16 偏移。
+    pub async fn explain(&self, tab: &Tab, sql: &str, base: usize) -> ApiResult<Plan> {
+        let stmts = split(sql, tab.kind);
+        let [stmt] = stmts.as_slice() else {
+            return Err(error::EXPLAIN_ONE.err());
+        };
+        let text = stmt.text(sql);
+        let _busy = self.occupy(&tab.id)?;
+        let mut st = tab.state.lock().await;
+        let r = explain::explain(&mut **st.session(tab).await?, tab.kind, text).await;
+        r.map_err(|e| {
+            if e.connection_lost {
+                st.discard();
+            }
+            let position = e.position.map(|p| base + stmt.start16 + char_to_utf16(text, p));
+            let mut err = ApiError::from(e);
+            err.position = position;
+            err
+        })
+    }
+
+    pub async fn count(&self, tab: &Tab, req: &PageReq) -> ApiResult<u64> {
+        if self.is_running(&tab.id) {
+            return Err(error::SESSION_BUSY.err());
+        }
+        let sql = count_sql(tab.kind, req);
+        let mut st = tab.state.lock().await;
+        let s = st.session(tab).await?;
+        let v = crate::core::db::query_scalar(&mut **s, &sql).await?;
+        v.parse()
+            .map_err(|_| error::DB_EXEC_FAILED.cause(format!("COUNT = {v}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req() -> PageReq {
+        PageReq {
+            database: "shop".into(),
+            schema: "public".into(),
+            table: "orders".into(),
+            page: 2,
+            page_size: 100,
+            sort: vec![
+                Sort {
+                    column: "created".into(),
+                    desc: true,
+                },
+                Sort {
+                    column: "id".into(),
+                    desc: false,
+                },
+            ],
+            filter: " status = 1 ".into(),
+        }
+    }
+
+    #[test]
+    fn page_statements() {
+        assert_eq!(
+            page_sql(DbKind::Mysql, &req()),
+            "SELECT * FROM `shop`.`orders` WHERE status = 1 ORDER BY `created` DESC, `id` LIMIT 101 OFFSET 200"
+        );
+        assert_eq!(
+            count_sql(DbKind::Postgres, &req()),
+            "SELECT COUNT(*) FROM \"public\".\"orders\" WHERE status = 1"
+        );
+        let mut r = req();
+        r.filter.clear();
+        r.sort.clear();
+        r.page = 0;
+        r.database = "main".into();
+        assert_eq!(
+            page_sql(DbKind::Sqlite, &r),
+            "SELECT * FROM \"orders\" LIMIT 101 OFFSET 0"
+        );
+    }
+
+    #[test]
+    fn event_serialization() {
+        let v = serde_json::to_value(QueryEvent::Done {
+            affected: Some(3),
+            rows: 0,
+            truncated: false,
+            elapsed_ms: 5,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({ "type": "done", "affected": 3, "rows": 0, "truncated": false, "elapsedMs": 5 })
+        );
+    }
+}

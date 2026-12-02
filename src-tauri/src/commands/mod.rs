@@ -1,0 +1,13 @@
+//! Tauri 命令：只做参数转换，业务逻辑在 service。
+
+pub mod conn;
+pub mod db;
+pub mod design;
+pub mod file;
+pub mod kv;
+pub mod object;
+pub mod routine;
+pub mod settings;
+pub mod sync;
+pub mod transfer;
+pub mod update;

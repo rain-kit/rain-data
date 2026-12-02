@@ -1,0 +1,150 @@
+# 待办：接入更多数据库
+
+已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入 SQL Server、Oracle、ClickHouse、Elasticsearch、OpenSearch 和 MongoDB。
+
+优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。
+
+## 约定
+
+- SQL 类（SQL Server、Oracle、ClickHouse）实现 `Session`，差异放在 `Dialect` 和能力声明里。能读出统一结构模型并补上类型映射的，自动支持数据传输、数据同步和结构同步。
+- MongoDB 新增 `DocSession`，单独的对象树、数据视图和查询编辑器，共用连接管理、SSH 隧道、密码存储、标签框架、导入导出任务框架。
+- Elasticsearch 和 OpenSearch 共用一套 HTTP 客户端，对象是索引和文档。文档的表格、JSON 展示与 MongoDB 同一套交互，查询用 Query DSL，不实现 `Session`。连接类型分开选，也可以根据根路径返回的版本信息识别。
+
+## SQL Server
+
+`tiberius`（TDS）。2012 及以上、Azure SQL Database。约 4 周，做完全部 P0，以及表设计器、DDL、执行计划、数据传输和同步的 P1。
+
+- [ ] P0 主机、端口（默认 1433）、实例名（SQL Server Browser 的 UDP 1434）；SQL Server 身份验证
+- [ ] P0 加密：关闭 / 优先 / 必须，信任服务器证书，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
+- [ ] P0 对象树：数据库 → 模式 → 表、视图，按需加载；`USE` 后跟随当前库
+- [ ] P0 语法高亮；按 `GO` 拆分批次（`GO n` 重复 n 次，`GO` 必须单独一行）
+- [ ] P0 执行、取消（attention 包）、多结果集；出错位置按批次内行号换算成 UTF-16 偏移
+- [ ] P0 `PRINT`、`RAISERROR` 等消息与影响行数按顺序显示在消息页
+- [ ] P0 分页（`OFFSET ... FETCH`）、排序、筛选、编辑；有 `IDENTITY` 的表新增行不写自增列
+- [ ] P0 类型：`datetime2`、`datetimeoffset`、`money`、`decimal(38)`、`uniqueidentifier`、`xml`、`nvarchar(max)`、`varbinary(max)`、`sql_variant`、`hierarchyid`；`geography` / `geometry` 显示为 WKT；`rowversion` 只读
+- [ ] P1 Windows 身份验证：Windows 用当前用户（SSPI），macOS、Linux 用 Kerberos
+- [ ] P1 从 Navicat 导入 SQL Server 连接
+- [ ] P1 函数、存储过程、触发器、序列、同义词、用户定义类型
+- [ ] P1 对象列表页；由系统视图拼出表的 DDL
+- [ ] P1 执行计划：`SET SHOWPLAN_XML ON`，显示为树，标出扫描和估计行数
+- [ ] P1 手动提交；表名、列名补全
+- [ ] P1 表设计器：字段（`IDENTITY`、计算列、排序规则）、聚集和非聚集索引、包含列、筛选索引、外键、唯一和检查约束；注释用 `MS_Description`
+- [ ] P1 视图、函数、存储过程编辑和执行（参数、OUTPUT、返回值）
+- [ ] P1 导出、导入、转储为 SQL、运行 SQL 文件（按 `GO` 拆分）
+- [ ] P1 与 MySQL、PostgreSQL、SQLite 互传；类型映射含 `NVARCHAR`、`BIT`、`DATETIMEOFFSET`、`UNIQUEIDENTIFIER`、`MONEY`；写入用 TDS 批量插入
+- [ ] P1 同类型之间的结构同步、数据同步
+- [ ] P1 进程列表（`sys.dm_exec_sessions`、`sys.dm_exec_requests`），`KILL` 结束会话
+- [ ] P1 服务器配置（`sys.configurations`）和状态
+- [ ] P2 Microsoft Entra ID 认证
+- [ ] P2 SQL Server 代理作业
+- [ ] P2 登录名、用户、角色和权限
+
+先验证 `tiberius` 的 Windows 身份验证和 TDS 8.0 严格加密，不可用时再维护补丁。官方测试镜像只有 x64，CI 在 x64 上跑。
+
+## Oracle
+
+`oracle` crate（ODPI-C）。12c 及以上。约 4 周，做完全部 P0，以及表设计器、DDL、执行计划、数据传输和同步的 P1。不随安装包附带 Instant Client（许可），连接页检测本机是否已安装并给出下载指引。
+
+- [ ] P0 主机、端口（默认 1521）、服务名或 SID；用户名密码，角色（默认 / SYSDBA / SYSOPER）
+- [ ] P0 SSH 隧道、HTTP / SOCKS5 代理
+- [ ] P0 对象树：模式 → 表、视图，按需加载；`ALTER SESSION SET CURRENT_SCHEMA` 后跟随当前模式
+- [ ] P0 语法高亮；SQL 按分号拆分，PL/SQL 块以单独一行的 `/` 结束
+- [ ] P0 执行、取消（OCI break）；`DBMS_OUTPUT` 与影响行数按顺序显示在消息页；出错位置换算成 UTF-16 偏移
+- [ ] P0 分页（`OFFSET ... FETCH`）、排序、筛选、编辑；`IDENTITY` 列新增行时不写
+- [ ] P0 类型：`NUMBER`、`FLOAT`、`BINARY_FLOAT`、`BINARY_DOUBLE`、`VARCHAR2`、`NVARCHAR2`、`CHAR`、`NCHAR`、`DATE`、`TIMESTAMP`、`TIMESTAMP WITH TIME ZONE`、`TIMESTAMP WITH LOCAL TIME ZONE`、`INTERVAL`、`CLOB`、`NCLOB`、`BLOB`、`RAW`、`ROWID`、`XMLType`；`LONG` 只读
+- [ ] P1 TCPS、钱包；`tnsnames.ora` 别名
+- [ ] P1 从 Navicat 导入 Oracle 连接
+- [ ] P1 函数、存储过程、包、触发器、序列、同义词、类型、物化视图
+- [ ] P1 对象列表页；用 `DBMS_METADATA.GET_DDL` 查看 DDL
+- [ ] P1 执行计划，显示为树，标出全表扫描和估计行数
+- [ ] P1 手动提交；表名、列名补全
+- [ ] P1 表设计器：字段、主键、唯一和检查约束、外键、索引、注释
+- [ ] P1 视图、函数、存储过程、包的编辑和执行（参数、OUT 参数）
+- [ ] P1 导出、导入、转储为 SQL、运行 SQL 文件（按 `/` 拆分 PL/SQL）
+- [ ] P1 与 MySQL、PostgreSQL、SQLite 互传；类型映射含 `NUMBER`、`VARCHAR2`、`DATE`、`TIMESTAMP WITH TIME ZONE`、`CLOB`、`BLOB`；写入用数组绑定批量插入
+- [ ] P1 同类型之间的结构同步、数据同步
+- [ ] P1 会话列表（`V$SESSION`），`ALTER SYSTEM KILL SESSION` 结束会话
+- [ ] P1 参数（`V$PARAMETER`）和状态
+- [ ] P2 用户、角色和权限
+- [ ] P2 `DBMS_SCHEDULER` 作业
+- [ ] P2 CDB 下列出 PDB
+
+## ClickHouse
+
+HTTP 接口。约 3 周：全部 P0，加上表设计和导入导出的 P1。`UPDATE` / `DELETE` 是异步变更，界面要提示，默认只读。
+
+- [ ] P0 HTTP / HTTPS，用户名密码，SSH 隧道
+- [ ] P0 对象树：数据库 → 表、视图、物化视图、字典
+- [ ] P0 流式读取，按 query_id `KILL QUERY` 取消；显示读取行数、字节数、耗时
+- [ ] P0 表数据浏览、筛选、排序（只读）
+- [ ] P0 类型：`Array`、`Map`、`Tuple`、`Nullable`、`LowCardinality`、`Decimal256`、`DateTime64`
+- [ ] P1 表设计：MergeTree 家族、`ORDER BY`、`PARTITION BY`、`TTL`、副本与分布式表
+- [ ] P1 编辑走 `ALTER TABLE ... UPDATE / DELETE` 或轻量删除，提交前提示异步变更
+- [ ] P1 导入导出 CSV、TSV、JSON、Parquet；大文件走 HTTP 插入并显示进度
+- [ ] P1 正在执行的查询、变更进度、分区和磁盘占用
+- [ ] P2 集群拓扑（`system.clusters`）
+
+## Elasticsearch / OpenSearch
+
+同一套 HTTP 接口。Elasticsearch 8 及以上，OpenSearch 2 及以上。约 4 周：两边的全部 P0，加上文档编辑、索引管理和导入导出的 P1。分页用 `search_after`，不用深度 `from`。
+
+- [ ] P0 HTTP / HTTPS，主机、端口（默认 9200）；用户名密码；SSH 隧道
+- [ ] P0 Elasticsearch 的 API Key
+- [ ] P0 对象树：索引、数据流 → 字段映射；显示文档数、存储大小
+- [ ] P0 文档视图：表格（展开顶层字段）、JSON；筛选、排序、`_source` 投影
+- [ ] P0 类型：`text`、`keyword`、`date`、数值、`boolean`、`object`、`nested`、`geo_point`
+- [ ] P0 查询编辑器执行 Query DSL；取消走任务接口
+- [ ] P1 按 `_id` 新增、更新、删除文档
+- [ ] P1 新建、删除索引，查看和修改映射；别名
+- [ ] P1 Elasticsearch 的 ES|QL
+- [ ] P1 OpenSearch 的 SQL、PPL
+- [ ] P1 集群健康、节点、分片、索引统计
+- [ ] P1 导入导出 JSON、NDJSON（`_bulk`），显示进度
+- [ ] P2 索引模板；Elasticsearch 的 ILM，OpenSearch 的 ISM
+- [ ] P2 用户和角色
+
+## MongoDB
+
+官方 `mongodb` crate，独立界面。约 5 周，放在最后：全部 P0，加上索引管理和导入导出的 P1。不嵌入 JS 引擎，只解析常用命令和参数（JSON 加 `ObjectId()`、`ISODate()` 等），不支持变量和循环，界面里写明。
+
+- [ ] P0 标准连接串和 `mongodb+srv://`；用户名密码（SCRAM）、认证库
+- [ ] P0 TLS；SSH 隧道只支持直连单节点，副本集给出提示
+- [ ] P0 对象树：数据库 → 集合、视图 → 索引；显示文档数、大小
+- [ ] P0 文档视图：表格（展开顶层字段）、JSON、树；分页
+- [ ] P0 筛选、排序、投影（JSON 条件）
+- [ ] P0 新增、编辑、删除文档；保留 `ObjectId`、`Date`、`Decimal128`、`Long`、`Binary`，用 Extended JSON 显示
+- [ ] P0 shell 语法：`find`、`findOne`、`aggregate`、`countDocuments`、`insertOne/Many`、`updateOne/Many`、`deleteOne/Many`、`distinct`
+- [ ] P0 执行、`killOp` 取消、结果分页
+- [ ] P1 副本集、读偏好
+- [ ] P1 按筛选条件 `updateMany` / `deleteMany`，执行前显示影响数量并确认
+- [ ] P1 新建、删除、重命名集合；集合统计
+- [ ] P1 聚合管道按阶段编辑，每个阶段预览输出
+- [ ] P1 `explain`，标出全集合扫描
+- [ ] P1 采样文档做字段名补全
+- [ ] P1 索引：单字段、复合、唯一、TTL、文本、2dsphere；删除；使用统计
+- [ ] P1 采样统计字段、类型分布、缺失率
+- [ ] P1 JSON Schema 校验规则的查看与编辑
+- [ ] P1 导出 JSON（Extended JSON）、CSV（选择字段，嵌套字段展开）
+- [ ] P1 导入 JSON、CSV，字段类型映射
+- [ ] P2 X.509、LDAP、Kerberos
+- [ ] P2 生成 Node.js / Python / Java 代码
+- [ ] P2 `currentOp`、服务器状态、用户和角色
+- [ ] P2 与关系型数据库互传
+
+## 测试
+
+每种数据库建一张覆盖常用类型的表，检查读取、显示、编辑、导出、导入往返不丢精度、不乱码。
+
+| 数据库 | 环境 |
+| :--- | :--- |
+| SQL Server | Docker `mcr.microsoft.com/mssql/server`（2017、2019、2022） |
+| Oracle | Docker `gvenzl/oracle-free`（23ai） |
+| ClickHouse | Docker `clickhouse/clickhouse-server` |
+| Elasticsearch | Docker `elasticsearch`（8，开启安全认证） |
+| OpenSearch | Docker `opensearchproject/opensearch`（2，开启安全认证） |
+| MongoDB | Docker `mongo`（单节点 + 三节点副本集） |
+
+- [ ] SQL Server：`GO` 拆分、多结果集和消息的顺序、`datetimeoffset` 和 `uniqueidentifier` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
+- [ ] Oracle：`/` 拆分、`DBMS_OUTPUT` 的顺序、`NUMBER` 精度和 `TIMESTAMP WITH TIME ZONE` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
+- [ ] Elasticsearch、OpenSearch：`keyword` 与 `text`、`date`、`nested`、`geo_point` 往返，`search_after` 分页；OpenSearch 再测 SQL、PPL
+- [ ] MongoDB：`ObjectId`、`Long`、`Decimal128`、`Date`、`Binary`、嵌套文档和数组往返

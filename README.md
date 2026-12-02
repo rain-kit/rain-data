@@ -1,0 +1,85 @@
+![Rain Data](./public/logo.svg)
+
+# Rain Data
+
+基于 Tauri 的轻量数据库客户端，支持 MySQL（含 MariaDB）、PostgreSQL、SQLite 和 Redis。
+
+[![Release](https://img.shields.io/github/v/release/rain-kit/rain-data?style=flat-square)](https://github.com/rain-kit/rain-data/releases)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)
+
+## 界面
+
+![查询和结果](./docs/images/query.png)
+
+![表数据](./docs/images/table.png)
+
+![快捷键](./docs/images/shortcuts.png)
+
+## 安装
+
+前往 [Release 页面](https://github.com/rain-kit/rain-data/releases) 下载对应平台的安装包。
+
+> [!NOTE]
+> 安装包暂未签名。
+>
+> - **Windows**：SmartScreen 拦截时点击“更多信息”，再点“仍要运行”。
+> - **macOS**：提示“已损坏，无法打开”时，在终端执行一次：
+>
+>   ```shell
+>   xattr -cr "/Applications/Rain Data.app"
+>   ```
+
+## 功能
+
+- **连接管理**：MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis，分组、颜色标记、备注、复制连接，保存前测试连接；SSH 隧道（含多级跳板）、SSL、HTTP / SOCKS5 代理；生产环境和只读标记；导入导出连接，可以导入 Navicat 的 `.ncx` 文件。
+- **对象树**：连接 → 数据库 → 模式 → 对象，表、视图、函数、存储过程、触发器、事件、序列；查看 DDL，重命名、复制、清空、删除；对象列表显示行数、大小等信息。
+- **SQL 查询**
+  - 语法高亮，关键字、表名、列名补全，格式化，查询历史，打开和保存 SQL 文件。
+  - `Ctrl+Enter` 执行光标所在语句或选中部分，`Ctrl+Shift+Enter` 执行全部，执行中随时停止；多条语句的结果分别显示，出错时在编辑器里标出位置。
+  - 执行计划、手动事务，危险语句执行前确认。
+- **结果表格**：虚拟滚动，十万行结果也流畅；冻结和隐藏列、多选、复制为 INSERT / CSV / JSON / Markdown；来自单表的结果可以直接修改。
+- **表数据**：分页、排序、WHERE 过滤和条件构建器；直接编辑单元格、增删行，提交前预览 SQL，失败整体回滚；外键跳转和选择参考值。
+- **设计和编辑**：表设计器（字段、索引、外键、约束、表选项），视图、函数、存储过程编辑。
+- **导入导出**：CSV、JSON、Excel、SQL、Markdown 导出，导入向导，转储和运行 SQL 文件（GB 级文件边读边执行）。
+- **传输和同步**：不同数据库之间的数据传输，结构同步和数据同步（百万行的表也只占很少内存）。
+- **服务器监控**：进程列表、服务器变量和状态。
+- **Redis**：键按前缀浏览，查看和编辑各类型的值，命令行、Lua、发布订阅、大键分析和服务器监控；支持 ACL、Sentinel、Cluster 和 TLS。不参与数据传输、结构同步和数据同步。
+- **快捷键**：设置页可以查看和修改全部快捷键，`Ctrl+P` 快速打开表、视图和 SQL 文件。
+- **安全**：密码加密后保存在本机，与连接配置分开；也可以选择不保存密码。
+
+后续要接入的数据库见 [待办](./docs/todolist.md)，各版本的变化见 [更新日志](./ChangeLog.md)。
+
+## 开发
+
+需要 Node.js 22+ 和 Rust（stable）。
+
+```shell
+npm ci
+npm run tauri dev
+```
+
+检查：
+
+```shell
+npx tsc --noEmit
+cd src-tauri && cargo test
+```
+
+集成测试会用 Docker 启动 MySQL、PostgreSQL 和 Redis（含 Redis 5、TLS、Cluster 和 Sentinel）；没有 Docker 时只测试 SQLite，设置 `RAIN_DATA_SKIP_DOCKER=1` 可以跳过。
+
+生成一个包含各种对象和类型的 SQLite 示例库，并添加到连接列表（`--rows` 是大表的行数，`--tables` 额外生成多少张空表）。本机已经有 Redis 时，加上 `--redis 主机:端口` 会写入示例键并添加连接：
+
+```shell
+cd src-tauri && cargo run --example dev_db -- --rows 100000
+cd src-tauri && cargo run --example dev_db -- --redis 127.0.0.1:6379 --redis-password redispw
+```
+
+性能测试默认跳过，设置 `RAIN_DATA_PERF=1` 运行（`RAIN_DATA_PERF_ROWS`、`RAIN_DATA_PERF_TABLES`、`RAIN_DATA_PERF_SQL_MB` 调整关系型负载的规模，`RAIN_DATA_PERF_MEMBERS` 调整 Redis 大 hash 和大 zset 的成员数）：
+
+```shell
+cd src-tauri && cargo test --release --test perf -- --nocapture
+```
+
+## 许可
+
+[MIT](./LICENSE)

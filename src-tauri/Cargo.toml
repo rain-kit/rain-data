@@ -1,0 +1,68 @@
+[package]
+name = "rain-data"
+version = "0.1.0"
+description = "数据库客户端"
+license = "MIT"
+edition = "2024"
+default-run = "rain-data"
+
+[lib]
+name = "rain_data"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rain-data"
+path = "src/main.rs"
+
+[dependencies]
+aes = "0.9.4"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+blowfish = "0.10.0"
+calamine = { version = "0.38.0", features = ["dates"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+csv = "1.4.0"
+dirs = "7.0.0"
+encoding_rs = "0.8.44"
+encoding_rs_io = "0.1.8"
+flate2 = "1.1.11"
+fontdb = "0.24.0"
+futures-util = "0.3.34"
+hmac = "0.13.0"
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
+native-tls = "0.2.18"
+postgres-native-tls = "0.5.3"
+redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "acl", "streams"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls", "system-proxy"] }
+ring = "0.17.14"
+roxmltree = "0.21.2"
+rusqlite = { version = "0.43.0", features = ["bundled", "column_decltype", "column_metadata"] }
+russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
+rust_xlsxwriter = { version = "0.104.0", features = ["constant_memory"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_yaml = "0.9.34"
+sha1 = "0.11.0"
+sys-locale = "0.3.2"
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-native-tls = "0.3"
+tokio-postgres = { version = "0.7.18", features = ["runtime"], default-features = false }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "registry", "chrono", "fmt"] }
+uuid = { version = "1.29.2", features = ["v4"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

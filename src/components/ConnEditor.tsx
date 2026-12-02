@@ -1,0 +1,799 @@
+import { Check, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
+import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { connApi } from "../lib/api";
+import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, type ConnColor } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { useConns, useToast } from "../lib/store";
+import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type SaveConnReq } from "../lib/types";
+import { netFromConn, netToReq, ProxyFields, SecretInput, SshPanel, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
+import KindIcon from "./KindIcon";
+import { Button, ComboInput, cx, Dialog, Field, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
+
+type EditorTab = "general" | "ssh" | "ssl" | "advanced";
+
+const ADVANCED_KEYS = ["connectTimeout", "keepalive", "timeZone", "showDatabases", "commandTimeout", "separator", "scanCount"];
+const MAX_COMMAND_TIMEOUT = 3600;
+const MAX_SCAN_COUNT = 100_000;
+const MAX_SEPARATOR_LEN = 8;
+
+/** 错误键属于哪个页签：SSH、跳板机在 SSH 页，代理和连接参数在高级页。 */
+const tabOf = (key: string): EditorTab =>
+  key.startsWith("ssh.") || key.startsWith("jump.")
+    ? "ssh"
+    : key.startsWith("ssl.")
+      ? "ssl"
+      : key.startsWith("proxy.") || ADVANCED_KEYS.includes(key)
+        ? "advanced"
+        : "general";
+
+let kindsCache: Promise<KindInfo[]> | null = null;
+const loadKinds = () =>
+  (kindsCache ??= connApi.kinds().catch((e) => {
+    kindsCache = null;
+    throw e;
+  }));
+
+const TIME_ZONE_RE = /^[A-Za-z0-9+\-:/_]*$/;
+
+interface Form {
+  kind: DbKind;
+  name: string;
+  group: string;
+  color: string;
+  note: string;
+  host: string;
+  port: string;
+  user: string;
+  password: string;
+  savePassword: boolean;
+  clearPassword: boolean;
+  database: string;
+  showDatabases: string;
+  file: string;
+  connectTimeout: string;
+  production: boolean;
+  readOnly: boolean;
+  charset: string;
+  timeZone: string;
+  keepalive: string;
+  initSql: string;
+  commandTimeout: string;
+  separator: string;
+  scanCount: string;
+  /** 经 Sentinel 连接（Redis）。 */
+  sentinel: boolean;
+  master: string;
+  /** 其他 Sentinel，一行一个。 */
+  sentinelNodes: string;
+  sentinelUser: string;
+  sentinelPassword: string;
+  /** 按 Cluster 连接（Redis）。 */
+  cluster: boolean;
+  /** 其他种子节点，一行一个。 */
+  clusterNodes: string;
+  net: NetForm;
+}
+
+type Deploy = "direct" | "sentinel" | "cluster";
+const deployOf = (f: Form): Deploy => (f.sentinel ? "sentinel" : f.cluster ? "cluster" : "direct");
+
+/** host:port 或 host，IPv6 写成 [::1]:26379；规则与后端的 parse_addr 一致。 */
+function addrOk(s: string): boolean {
+  let host = s;
+  let port: string | null = null;
+  if (s.startsWith("[")) {
+    const i = s.indexOf("]");
+    if (i < 0) return false;
+    host = s.slice(1, i);
+    const tail = s.slice(i + 1);
+    if (tail) {
+      if (!tail.startsWith(":")) return false;
+      port = tail.slice(1);
+    }
+  } else {
+    const i = s.lastIndexOf(":");
+    if (i >= 0 && !s.slice(0, i).includes(":")) {
+      host = s.slice(0, i);
+      port = s.slice(i + 1);
+    }
+  }
+  return !!host && !/\s/.test(host) && (port === null || isInt(port, 1, 65535));
+}
+
+const MAX_SENTINELS = 16;
+const MAX_SEEDS = 16;
+
+/** 键是 Form 的字段名，或 ConnNetwork 里的 ssh.*、jump.*、ssl.*、proxy.*。 */
+type Errors = Record<string, string | undefined>;
+
+const isInt = (v: string, min: number, max: number) => /^\d+$/.test(v.trim()) && Number(v) >= min && Number(v) <= max;
+
+/** 表单里显示的端口。没保存过端口时用该数据库的默认端口，SQLite 没有端口。 */
+function portText(kind: DbKind, port?: number): string {
+  if (port) return String(port);
+  return kind === "sqlite" ? "" : String(DEFAULT_PORT[kind]);
+}
+
+function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
+  const k = c?.kind ?? kind;
+  const kvConf = { ...DEFAULT_KV_CONFIG, ...c?.kv };
+  return {
+    kind: k,
+    name: c?.name ?? "",
+    group: c?.group ?? group ?? "",
+    color: c?.color ?? "",
+    note: c?.note ?? "",
+    host: c?.host ?? (k === "sqlite" ? "" : "localhost"),
+    port: portText(k, c?.port),
+    user: c?.user ?? DEFAULT_USER[k],
+    password: "",
+    savePassword: c?.savePassword ?? true,
+    clearPassword: false,
+    database: c?.database ?? "",
+    showDatabases: (c?.showDatabases ?? []).join("\n"),
+    file: c?.file ?? "",
+    connectTimeout: String(c?.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT),
+    production: c?.production ?? false,
+    readOnly: c?.readOnly ?? false,
+    charset: c?.charset ?? "",
+    timeZone: c?.timeZone ?? "",
+    keepalive: String(c?.keepalive ?? 0),
+    initSql: c?.initSql ?? "",
+    commandTimeout: String(kvConf.commandTimeout),
+    separator: kvConf.separator,
+    scanCount: String(kvConf.scanCount),
+    sentinel: !!kvConf.sentinel?.master,
+    master: kvConf.sentinel?.master ?? "",
+    sentinelNodes: (kvConf.sentinel?.nodes ?? []).join("\n"),
+    sentinelUser: kvConf.sentinel?.user ?? "",
+    sentinelPassword: "",
+    cluster: !kvConf.sentinel?.master && !!kvConf.cluster?.enabled,
+    clusterNodes: (kvConf.cluster?.nodes ?? []).join("\n"),
+    net: netFromConn(c),
+  };
+}
+
+const lines = (s: string) =>
+  s
+    .split(/[\n,]/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+const sentinelNodes = (f: Form) => lines(f.sentinelNodes);
+const clusterNodes = (f: Form) => lines(f.clusterNodes);
+
+function toReq(f: Form, id: string): SaveConnReq {
+  return {
+    id,
+    name: f.name.trim(),
+    kind: f.kind,
+    group: f.group.trim(),
+    color: f.color,
+    note: f.note,
+    host: f.host.trim(),
+    port: f.port.trim() ? Number(f.port) : 0,
+    user: f.user.trim(),
+    password: f.password,
+    savePassword: f.savePassword,
+    clearPassword: f.clearPassword,
+    database: f.database.trim(),
+    showDatabases: f.showDatabases
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    file: f.file.trim(),
+    connectTimeout: Number(f.connectTimeout) || DEFAULT_CONNECT_TIMEOUT,
+    production: f.production,
+    readOnly: f.readOnly,
+    charset: f.charset,
+    timeZone: f.timeZone.trim(),
+    keepalive: Number(f.keepalive) || 0,
+    initSql: f.initSql,
+    kv: {
+      commandTimeout: Number(f.commandTimeout) || 0,
+      separator: f.separator,
+      scanCount: Number(f.scanCount) || DEFAULT_KV_CONFIG.scanCount,
+      sentinel: f.sentinel
+        ? { master: f.master.trim(), nodes: sentinelNodes(f), user: f.sentinelUser.trim(), password: f.sentinelPassword }
+        : undefined,
+      cluster: f.cluster && !f.sentinel ? { enabled: true, nodes: clusterNodes(f) } : undefined,
+    },
+    ...netToReq(f.net),
+  };
+}
+
+/** 新建或编辑连接。kind 和 group 是新建时的初始值。 */
+export default function ConnEditor({
+  open,
+  conn,
+  kind = "mysql",
+  group,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  conn: ConnView | null;
+  kind?: DbKind;
+  group?: string;
+  onClose: () => void;
+  onSaved?: (c: ConnView) => void;
+}) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const { conns } = useConns();
+  const [f, setF] = useState<Form>(() => fromConn(conn, kind, group));
+  const [errors, setErrors] = useState<Errors>({});
+  const [tab, setTab] = useState<EditorTab>("general");
+  const [busy, setBusy] = useState<"test" | "save" | null>(null);
+  const [kinds, setKinds] = useState<KindInfo[]>([]);
+
+  useEffect(() => {
+    loadKinds().then(setKinds, () => {});
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setF(fromConn(conn, kind, group));
+    setErrors({});
+    setTab("general");
+  }, [open, conn, kind, group]);
+
+  const groups = useMemo(() => [...new Set(conns.map((c) => c.group).filter((g): g is string => !!g))], [conns]);
+  const file = f.kind === "sqlite";
+  const info = kinds.find((k) => k.kind === f.kind);
+  const charsets = info?.charsets ?? [];
+  const kv = info?.caps.model === "keyValue";
+
+  const set = <K extends keyof Form>(k: K, v: Form[K]) => {
+    setF((cur) => ({ ...cur, [k]: v }));
+    setErrors((cur) => (cur[k] ? { ...cur, [k]: undefined } : cur));
+  };
+
+  const setNet = (net: NetForm, key?: string) => {
+    setF((cur) => ({ ...cur, net }));
+    if (key) setErrors((cur) => (cur[key] ? { ...cur, [key]: undefined } : cur));
+  };
+
+  const setKind = (k: DbKind) => {
+    if (k === "sqlite" && (tab === "ssh" || tab === "ssl")) setTab("general");
+    setF((cur) => ({
+      ...cur,
+      kind: k,
+      // 用户名、端口还是上一种数据库的默认值时跟着换。
+      user: cur.user === DEFAULT_USER[cur.kind] ? DEFAULT_USER[k] : cur.user,
+      port: !cur.port.trim() || Number(cur.port) === DEFAULT_PORT[cur.kind] ? portText(k) : cur.port,
+      host: k !== "sqlite" && !cur.host ? "localhost" : cur.host,
+    }));
+  };
+
+  /** 切换连接方式；端口还是原来方式的默认值时跟着换。 */
+  const setDeploy = (d: Deploy) => {
+    const portOf = (x: Deploy) => (x === "sentinel" ? SENTINEL_PORT : DEFAULT_PORT[f.kind]);
+    const [from, to] = [portOf(deployOf(f)), portOf(d)];
+    setF((cur) => ({
+      ...cur,
+      sentinel: d === "sentinel",
+      cluster: d === "cluster",
+      port: !cur.port.trim() || Number(cur.port) === from ? String(to) : cur.port,
+    }));
+    setErrors((cur) => ({ ...cur, master: undefined, sentinelNodes: undefined, clusterNodes: undefined, database: undefined }));
+  };
+
+  const validate = (): Errors => {
+    const e: Errors = {};
+    if (file) {
+      if (!f.file.trim()) e.file = t("err.conn.fileRequired");
+    } else {
+      if (!f.host.trim()) e.host = t("err.conn.hostRequired");
+      if (f.port.trim() && !isInt(f.port, 1, 65535)) e.port = t("editor.portInvalid");
+      if (!f.user.trim() && !info?.caps.optionalUser) e.user = t("err.conn.userRequired");
+      if (kv) {
+        const bad = (v: string) => v && !/^\d+$/.test(v);
+        if (!f.cluster && bad(f.database.trim())) e.database = t("err.conn.dbNumberInvalid", { value: f.database.trim() });
+        const shown = toReq(f, "").showDatabases?.find(bad);
+        if (shown) e.showDatabases = t("err.conn.dbNumberInvalid", { value: shown });
+        if (!isInt(f.commandTimeout, 0, MAX_COMMAND_TIMEOUT))
+          e.commandTimeout = t("err.conn.commandTimeoutInvalid", { max: MAX_COMMAND_TIMEOUT, value: f.commandTimeout.trim() });
+        if (!isInt(f.scanCount, 10, MAX_SCAN_COUNT)) e.scanCount = t("err.conn.scanCountInvalid", { max: MAX_SCAN_COUNT, value: f.scanCount.trim() });
+        if ([...f.separator].length > MAX_SEPARATOR_LEN) e.separator = t("err.conn.separatorInvalid", { max: MAX_SEPARATOR_LEN });
+        if (f.sentinel) {
+          if (!f.master.trim()) e.master = t("editor.sentinelMasterRequired");
+          const nodes = sentinelNodes(f);
+          const bad = nodes.find((n) => !addrOk(n));
+          if (bad) e.sentinelNodes = t("err.conn.sentinelAddrInvalid", { value: bad });
+          else if (nodes.length + 1 > MAX_SENTINELS) e.sentinelNodes = t("err.conn.sentinelTooMany", { max: MAX_SENTINELS });
+        } else if (f.cluster) {
+          const nodes = clusterNodes(f);
+          const bad = nodes.find((n) => !addrOk(n));
+          if (bad) e.clusterNodes = t("err.conn.clusterAddrInvalid", { value: bad });
+          else if (nodes.length + 1 > MAX_SEEDS) e.clusterNodes = t("err.conn.clusterTooMany", { max: MAX_SEEDS });
+        }
+      }
+      Object.assign(e, validateNet(f.net, t));
+      if (!isInt(f.keepalive, 0, MAX_KEEPALIVE)) e.keepalive = t("editor.keepaliveInvalid", { max: MAX_KEEPALIVE });
+    }
+    if (!isInt(f.connectTimeout, 1, MAX_CONNECT_TIMEOUT)) e.connectTimeout = t("editor.timeoutInvalid", { max: MAX_CONNECT_TIMEOUT });
+    if (info?.caps.timeZone && !TIME_ZONE_RE.test(f.timeZone.trim())) e.timeZone = t("editor.timeZoneInvalid");
+    return e;
+  };
+
+  const check = () => {
+    const errs = validate();
+    setErrors(errs);
+    const tabs = Object.keys(errs).map(tabOf);
+    if (tabs.length && !tabs.includes(tab)) setTab(tabs[0]);
+    return tabs.length === 0;
+  };
+
+  const submit = async () => {
+    if (busy || !check()) return;
+    setBusy("save");
+    try {
+      const saved = await connApi.save(toReq(f, conn?.id ?? ""));
+      toast.success(t(conn ? "editor.saved" : "editor.created"));
+      onSaved?.(saved);
+      onClose();
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const test = async () => {
+    if (busy || !check()) return;
+    setBusy("test");
+    try {
+      const r = await connApi.test(toReq(f, conn?.id ?? ""));
+      toast.success(
+        r.mode
+          ? t("editor.testOkMode", { ms: r.elapsedMs, version: r.serverVersion, mode: t(`kv.mode.${r.mode}`) })
+          : t("editor.testOk", { ms: r.elapsedMs, version: r.serverVersion }),
+      );
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const pickFile = async () => {
+    try {
+      const p = await connApi.pickSqliteFile();
+      if (p) set("file", p);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  const onEnter = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") submit();
+  };
+
+  const tabError = (which: EditorTab) => Object.entries(errors).some(([k, v]) => v && tabOf(k) === which);
+  const tabLabel = (which: EditorTab, icon: ReactNode, label: string) => (
+    <>
+      {icon}
+      <span>{label}</span>
+      {tabError(which) && <span className="size-1.5 rounded-full bg-red-500" />}
+    </>
+  );
+  const netProps = { net: f.net, onChange: setNet, errors, saved: conn?.savedSecrets ?? [], onEnter };
+
+  return (
+    <Dialog
+      open={open}
+      onClose={busy ? undefined : onClose}
+      divided
+      bodyClassName="px-5 py-3.5"
+      title={
+        <span className="flex items-center gap-2">
+          <KindIcon kind={f.kind} />
+          <span className="truncate">{t(conn ? "editor.titleEdit" : "editor.titleNew", { kind: KIND_LABEL[f.kind] })}</span>
+          {conn?.name && <span className="truncate text-xs font-normal text-muted">· {conn.name}</span>}
+        </span>
+      }
+      width="max-w-xl"
+      footer={
+        <>
+          <Button icon={busy === "test" ? <Loader2 size={14} className="animate-spin" /> : <PlugZap size={14} />} onClick={test} disabled={!!busy}>
+            {t(busy === "test" ? "editor.testing" : "editor.test")}
+          </Button>
+          <span className="flex-1" />
+          <Button onClick={onClose} disabled={!!busy}>
+            {t("common.cancel")}
+          </Button>
+          <Button variant="primary" icon={busy === "save" ? <Loader2 size={14} className="animate-spin" /> : undefined} onClick={submit} disabled={!!busy}>
+            {t("common.save")}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        {!conn && (
+          <div className="grid grid-cols-4 gap-2">
+            {KINDS.map((k) => {
+              const active = f.kind === k;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setKind(k)}
+                  className={cx(
+                    "flex items-center gap-2 rounded-xl border px-2.5 py-2.5 text-left transition-all",
+                    active ? "border-accent bg-accent/6 ring-1 ring-accent/25" : "border-line bg-surface hover:bg-subtle/60",
+                  )}
+                >
+                  <KindIcon kind={k} size={20} />
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{KIND_LABEL[k]}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <Segmented<EditorTab>
+          value={tab}
+          onChange={setTab}
+          className="flex w-full [&>button]:flex-1 [&>button]:justify-center"
+          options={[
+            { value: "general" as EditorTab, label: tabLabel("general", <Settings2 size={14} />, t("editor.tab.general")) },
+            ...(file
+              ? []
+              : [
+                  { value: "ssh" as EditorTab, label: tabLabel("ssh", <Network size={14} />, "SSH") },
+                  { value: "ssl" as EditorTab, label: tabLabel("ssl", <Lock size={14} />, "SSL") },
+                ]),
+            { value: "advanced" as EditorTab, label: tabLabel("advanced", <SlidersHorizontal size={14} />, t("editor.tab.advanced")) },
+          ]}
+        />
+
+        {tab === "ssh" ? (
+          <SshPanel {...netProps} />
+        ) : tab === "ssl" ? (
+          <SslPanel kind={f.kind} prefer={info?.caps.sslPrefer ?? true} {...netProps} />
+        ) : tab === "general" ? (
+          <>
+            <div className="flex flex-col gap-3 rounded-xl border border-line bg-subtle/30 p-3.5">
+              {file ? (
+                <Field label={t("editor.file")} error={errors.file}>
+                  <div className="flex gap-2">
+                    <Input
+                      mono
+                      className="flex-1"
+                      placeholder={t("editor.filePlaceholder")}
+                      value={f.file}
+                      invalid={!!errors.file}
+                      onChange={(e) => set("file", e.target.value)}
+                      onKeyDown={onEnter}
+                    />
+                    <Button type="button" icon={<FolderOpen size={14} />} onClick={pickFile}>
+                      {t("editor.browse")}
+                    </Button>
+                  </div>
+                </Field>
+              ) : (
+                <>
+                  {kv && (
+                    <Field label={t("editor.deploy")}>
+                      <Segmented
+                        className="self-start"
+                        value={deployOf(f)}
+                        options={[
+                          { value: "direct", label: t("editor.deployDirect") },
+                          { value: "sentinel", label: "Sentinel" },
+                          { value: "cluster", label: "Cluster" },
+                        ]}
+                        onChange={setDeploy}
+                      />
+                    </Field>
+                  )}
+                  <div className="flex items-start gap-3">
+                    <Field
+                      label={t(f.sentinel ? "editor.sentinelHost" : f.cluster ? "editor.clusterHost" : "editor.host")}
+                      error={errors.host}
+                      className="min-w-0 flex-1"
+                    >
+                      <Input
+                        mono
+                        autoFocus={!conn}
+                        value={f.host}
+                        invalid={!!errors.host}
+                        onChange={(e) => set("host", e.target.value)}
+                        onKeyDown={onEnter}
+                      />
+                    </Field>
+                    <Field label={t("editor.port")} error={errors.port} className="w-28">
+                      <Input
+                        mono
+                        placeholder={String(f.sentinel ? SENTINEL_PORT : DEFAULT_PORT[f.kind])}
+                        value={f.port}
+                        invalid={!!errors.port}
+                        onChange={(e) => set("port", e.target.value)}
+                        onKeyDown={onEnter}
+                      />
+                    </Field>
+                  </div>
+                  {f.sentinel && (
+                    <>
+                      <Field label={t("editor.sentinelNodes")} error={errors.sentinelNodes} hint={t("editor.sentinelNodesHint")}>
+                        <textarea
+                          rows={2}
+                          spellCheck={false}
+                          value={f.sentinelNodes}
+                          placeholder="10.0.0.2:26379"
+                          onChange={(e) => set("sentinelNodes", e.target.value)}
+                          className={cx(
+                            "w-full resize-none rounded-lg border bg-surface px-2.5 py-1.5 font-mono text-sm outline-none transition-colors focus:border-accent focus:ring-3 focus:ring-accent/15",
+                            errors.sentinelNodes ? "border-red-500" : "border-line",
+                          )}
+                        />
+                      </Field>
+                      <Field label={t("editor.sentinelMaster")} error={errors.master}>
+                        <Input mono placeholder="mymaster" value={f.master} invalid={!!errors.master} onChange={(e) => set("master", e.target.value)} onKeyDown={onEnter} />
+                      </Field>
+                      <div className="flex items-start gap-3">
+                        <Field label={t("editor.sentinelUser")} className="min-w-0 flex-1">
+                          <Input mono placeholder={t("editor.userOptional")} value={f.sentinelUser} onChange={(e) => set("sentinelUser", e.target.value)} onKeyDown={onEnter} />
+                        </Field>
+                        <SecretInput
+                          label={t("editor.sentinelPassword")}
+                          value={f.sentinelPassword}
+                          saved={!!conn?.savedSecrets.includes("sentinel.password")}
+                          onChange={(v) => set("sentinelPassword", v)}
+                          onEnter={onEnter}
+                        />
+                      </div>
+                    </>
+                  )}
+                  {f.cluster && (
+                    <Field label={t("editor.clusterNodes")} error={errors.clusterNodes} hint={t("editor.clusterNodesHint")}>
+                      <textarea
+                        rows={2}
+                        spellCheck={false}
+                        value={f.clusterNodes}
+                        placeholder="10.0.0.2:6379"
+                        onChange={(e) => set("clusterNodes", e.target.value)}
+                        className={cx(
+                          "w-full resize-none rounded-lg border bg-surface px-2.5 py-1.5 font-mono text-sm outline-none transition-colors focus:border-accent focus:ring-3 focus:ring-accent/15",
+                          errors.clusterNodes ? "border-red-500" : "border-line",
+                        )}
+                      />
+                    </Field>
+                  )}
+                  <div className="flex items-start gap-3">
+                    <Field label={t("editor.user")} error={errors.user} className="min-w-0 flex-1">
+                      <Input
+                        mono
+                        placeholder={info?.caps.optionalUser ? t("editor.userOptional") : undefined}
+                        value={f.user}
+                        invalid={!!errors.user}
+                        onChange={(e) => set("user", e.target.value)}
+                        onKeyDown={onEnter}
+                      />
+                    </Field>
+                    <Field
+                      label={t("conn.password")}
+                      className="min-w-0 flex-1"
+                      hint={conn?.hasPassword && f.savePassword && !f.clearPassword ? t("editor.passwordKeep") : undefined}
+                    >
+                      <PasswordInput
+                        value={f.password}
+                        disabled={f.clearPassword}
+                        placeholder={!f.savePassword ? t("editor.passwordTestOnly") : conn?.hasPassword ? "••••••" : ""}
+                        onChange={(e) => set("password", e.target.value)}
+                        onKeyDown={onEnter}
+                      />
+                    </Field>
+                  </div>
+                  <SwitchRow
+                    title={t("editor.savePassword")}
+                    desc={t(f.savePassword ? "editor.savePasswordDesc" : "editor.askPasswordDesc")}
+                    checked={f.savePassword}
+                    onChange={(v) => set("savePassword", v)}
+                  />
+                  {conn?.hasPassword && f.savePassword && (
+                    <SwitchRow title={t("editor.clearPassword")} checked={f.clearPassword} onChange={(v) => set("clearPassword", v)} />
+                  )}
+                  {kv && f.cluster ? null : kv ? (
+                    <Field label={t("editor.dbNumber")} error={errors.database} hint={t("editor.dbNumberHint")}>
+                      <Input
+                        mono
+                        className="w-28"
+                        placeholder="0"
+                        value={f.database}
+                        invalid={!!errors.database}
+                        onChange={(e) => set("database", e.target.value)}
+                        onKeyDown={onEnter}
+                      />
+                    </Field>
+                  ) : (
+                    <Field label={t("editor.database")} hint={t(f.kind === "postgres" ? "editor.databaseHintPg" : "editor.databaseHint")}>
+                      <Input mono placeholder={f.kind === "postgres" ? "postgres" : ""} value={f.database} onChange={(e) => set("database", e.target.value)} onKeyDown={onEnter} />
+                    </Field>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-3 rounded-xl border border-line bg-subtle/30 p-3.5">
+              <div className="flex items-start gap-3">
+                <Field label={t("editor.name")} className="min-w-0 flex-1">
+                  <Input placeholder={t("editor.namePlaceholder")} value={f.name} onChange={(e) => set("name", e.target.value)} onKeyDown={onEnter} />
+                </Field>
+                <Field label={t("editor.group")} className="min-w-0 flex-1">
+                  <ComboInput
+                    options={groups}
+                    placeholder={t("editor.groupPlaceholder")}
+                    emptyLabel={t("editor.groupPlaceholder")}
+                    value={f.group}
+                    onChange={(v) => set("group", v)}
+                  />
+                </Field>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-medium text-muted">{t("editor.color")}</span>
+                <div className="flex items-center gap-2 py-0.5">
+                  <button
+                    type="button"
+                    title={t("editor.colorNone")}
+                    onClick={() => set("color", "")}
+                    className={cx(
+                      "flex size-5 items-center justify-center rounded-full border border-dashed border-muted/60 transition-transform hover:scale-110",
+                      !f.color && "ring-2 ring-accent ring-offset-2 ring-offset-surface",
+                    )}
+                  />
+                  {(Object.keys(CONN_COLORS) as ConnColor[]).map((c) => {
+                    const active = f.color === c;
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => set("color", c)}
+                        className={cx(
+                          "flex size-5 items-center justify-center rounded-full text-white transition-transform hover:scale-110",
+                          CONN_COLORS[c],
+                          active && "ring-2 ring-accent ring-offset-2 ring-offset-surface",
+                        )}
+                      >
+                        {active && <Check size={11} strokeWidth={3} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <SwitchRow title={t("editor.production")} desc={t("editor.productionDesc")} checked={f.production} onChange={(v) => set("production", v)} />
+              <SwitchRow title={t("editor.readOnly")} desc={t("editor.readOnlyDesc")} checked={f.readOnly} onChange={(v) => set("readOnly", v)} />
+              <Field label={t("editor.note")}>
+                <textarea
+                  rows={2}
+                  spellCheck={false}
+                  value={f.note}
+                  onChange={(e) => set("note", e.target.value)}
+                  className="w-full resize-none rounded-lg border border-line bg-surface px-2.5 py-1.5 text-sm outline-none transition-colors focus:border-accent focus:ring-3 focus:ring-accent/15"
+                />
+              </Field>
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-col gap-3.5 rounded-xl border border-line bg-subtle/30 p-3.5">
+            <div className="flex items-start gap-3">
+              <Field label={t("editor.connectTimeout")} error={errors.connectTimeout} hint={t("editor.connectTimeoutHint")} className="min-w-0 flex-1">
+                <Input
+                  mono
+                  className="w-28"
+                  value={f.connectTimeout}
+                  invalid={!!errors.connectTimeout}
+                  onChange={(e) => set("connectTimeout", e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </Field>
+              {!file && (
+                <Field label={t("editor.keepalive")} error={errors.keepalive} hint={t("editor.keepaliveHint")} className="min-w-0 flex-1">
+                  <Input
+                    mono
+                    className="w-28"
+                    value={f.keepalive}
+                    invalid={!!errors.keepalive}
+                    onChange={(e) => set("keepalive", e.target.value)}
+                    onKeyDown={onEnter}
+                  />
+                </Field>
+              )}
+            </div>
+            {kv && (
+              <>
+                <div className="flex items-start gap-3">
+                  <Field label={t("editor.commandTimeout")} error={errors.commandTimeout} hint={t("editor.commandTimeoutHint")} className="min-w-0 flex-1">
+                    <Input
+                      mono
+                      className="w-28"
+                      value={f.commandTimeout}
+                      invalid={!!errors.commandTimeout}
+                      onChange={(e) => set("commandTimeout", e.target.value)}
+                      onKeyDown={onEnter}
+                    />
+                  </Field>
+                  <Field label={t("editor.scanCount")} error={errors.scanCount} hint={t("editor.scanCountHint")} className="min-w-0 flex-1">
+                    <Input
+                      mono
+                      className="w-28"
+                      value={f.scanCount}
+                      invalid={!!errors.scanCount}
+                      onChange={(e) => set("scanCount", e.target.value)}
+                      onKeyDown={onEnter}
+                    />
+                  </Field>
+                </div>
+                <Field label={t("editor.separator")} error={errors.separator} hint={t("editor.separatorHint")}>
+                  <Input
+                    mono
+                    className="w-28"
+                    value={f.separator}
+                    invalid={!!errors.separator}
+                    onChange={(e) => set("separator", e.target.value)}
+                    onKeyDown={onEnter}
+                  />
+                </Field>
+              </>
+            )}
+            {(charsets.length > 0 || info?.caps.timeZone) && (
+              <div className="flex items-start gap-3">
+                {charsets.length > 0 && (
+                  <Field label={t("editor.charset")} hint={t("editor.charsetHint")} className="min-w-0 flex-1">
+                    <Select
+                      value={f.charset}
+                      onChange={(v) => set("charset", v)}
+                      options={[{ value: "", label: t("editor.charsetDefault", { charset: charsets[0] }) }, ...charsets.map((c) => ({ value: c, label: c }))]}
+                    />
+                  </Field>
+                )}
+                {info?.caps.timeZone && (
+                  <Field label={t("editor.timeZone")} error={errors.timeZone} hint={t("editor.timeZoneHint")} className="min-w-0 flex-1">
+                    <Input
+                      mono
+                      placeholder={t("editor.timeZonePlaceholder")}
+                      value={f.timeZone}
+                      invalid={!!errors.timeZone}
+                      onChange={(e) => set("timeZone", e.target.value)}
+                      onKeyDown={onEnter}
+                    />
+                  </Field>
+                )}
+              </div>
+            )}
+            {!kv && (
+              <Field label={t("editor.initSql")} hint={t("editor.initSqlHint")}>
+                <textarea
+                  rows={3}
+                  spellCheck={false}
+                  value={f.initSql}
+                  onChange={(e) => set("initSql", e.target.value)}
+                  className="w-full resize-none rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-[13px] outline-none transition-colors focus:border-accent focus:ring-3 focus:ring-accent/15"
+                />
+              </Field>
+            )}
+            {!file && (
+              <Field
+                label={t("editor.showDatabases")}
+                error={errors.showDatabases}
+                hint={t(kv ? "editor.showDatabasesHintKv" : "editor.showDatabasesHint")}
+              >
+                <textarea
+                  rows={4}
+                  spellCheck={false}
+                  value={f.showDatabases}
+                  onChange={(e) => set("showDatabases", e.target.value)}
+                  className={cx(
+                    "w-full resize-none rounded-lg border bg-surface px-2.5 py-1.5 font-mono text-[13px] outline-none transition-colors focus:border-accent focus:ring-3 focus:ring-accent/15",
+                    errors.showDatabases ? "border-red-500" : "border-line",
+                  )}
+                />
+              </Field>
+            )}
+            {!file && <ProxyFields {...netProps} />}
+          </div>
+        )}
+      </div>
+    </Dialog>
+  );
+}

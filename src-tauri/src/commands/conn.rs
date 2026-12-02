@@ -1,0 +1,274 @@
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use tauri::{AppHandle, State, Wry};
+use tauri_plugin_dialog::{DialogExt, FileDialogBuilder};
+use tracing::info;
+
+use super::file::pick_save;
+use crate::app::AppState;
+use crate::core::db::{Capabilities, DbKind};
+use crate::error::{self, ApiResult};
+use crate::i18n::pick;
+use crate::model::{ConnView, HostKeyPrompt, SaveConnReq, TestResult};
+use crate::service::conn::ImportConnResult;
+use crate::service::connfile::{self, Settings};
+use crate::service::navicat;
+use crate::util::write_file_atomic;
+
+type S<'a> = State<'a, AppState>;
+
+#[tauri::command]
+pub async fn conn_list(s: S<'_>) -> ApiResult<Vec<ConnView>> {
+    s.conns.list()
+}
+
+#[tauri::command]
+pub async fn conn_get(s: S<'_>, id: String) -> ApiResult<ConnView> {
+    s.conns.get(&id)
+}
+
+/// 保存后关闭这个连接已打开的会话，下次打开时使用新的配置。
+#[tauri::command]
+pub async fn conn_save(s: S<'_>, req: SaveConnReq) -> ApiResult<ConnView> {
+    let id = req.conn.id.clone();
+    let v = s.conns.save(req)?;
+    if !id.is_empty() {
+        s.pool.close(&id);
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+pub async fn conn_duplicate(s: S<'_>, id: String) -> ApiResult<ConnView> {
+    s.conns.duplicate(&id)
+}
+
+#[tauri::command]
+pub async fn conn_delete(s: S<'_>, id: String) -> ApiResult<()> {
+    s.conns.delete(&id)?;
+    s.pool.close(&id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn conn_reorder(s: S<'_>, ids: Vec<String>) -> ApiResult<()> {
+    s.conns.reorder(&ids)
+}
+
+/// 把连接移到另一个分组（空字符串表示未分组），同时按 ids 调整顺序。
+#[tauri::command]
+pub async fn conn_move(s: S<'_>, id: String, group: String, ids: Vec<String>) -> ApiResult<()> {
+    s.conns.move_to_group(&id, &group, &ids)
+}
+
+#[tauri::command]
+pub async fn conn_test(s: S<'_>, req: SaveConnReq) -> ApiResult<TestResult> {
+    s.conns.test(req).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KindInfo {
+    kind: DbKind,
+    caps: Capabilities,
+    charsets: &'static [&'static str],
+}
+
+/// 各种数据库的能力和可选的字符集，编辑连接时据此显示选项。
+#[tauri::command]
+pub async fn conn_kinds() -> ApiResult<Vec<KindInfo>> {
+    Ok(DbKind::ALL
+        .into_iter()
+        .map(|kind| KindInfo {
+            kind,
+            caps: kind.caps(),
+            charsets: kind.charsets(),
+        })
+        .collect())
+}
+
+/// 选择 SQLite 数据库文件，取消时返回 None。
+#[tauri::command]
+pub async fn pick_sqlite_file(app: AppHandle) -> ApiResult<Option<String>> {
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick([
+            "选择 SQLite 数据库文件",
+            "選擇 SQLite 資料庫檔案",
+            "Choose a SQLite database file",
+        ]))
+        .add_filter("SQLite", &["db", "sqlite", "sqlite3", "db3"])
+        .add_filter("*", &["*"]);
+    Ok(choose(dlg).await.map(|p| p.display().to_string()))
+}
+
+/// 选择 SSH 私钥、证书或证书私钥文件（kind 为 sshKey / cert / key），取消时返回 None。
+/// SSH 私钥默认打开 ~/.ssh。
+#[tauri::command]
+pub async fn pick_key_file(app: AppHandle, kind: String) -> ApiResult<Option<String>> {
+    let (title, exts): (_, &[&str]) = match kind.as_str() {
+        "sshKey" => (
+            pick(["选择私钥文件", "選擇私鑰檔案", "Choose a private key file"]),
+            &[],
+        ),
+        "cert" => (
+            pick(["选择证书文件", "選擇憑證檔案", "Choose a certificate file"]),
+            &["pem", "crt", "cer"],
+        ),
+        _ => (
+            pick(["选择私钥文件", "選擇私鑰檔案", "Choose a private key file"]),
+            &["pem", "key"],
+        ),
+    };
+    let mut dlg = app.dialog().file().set_title(title);
+    if !exts.is_empty() {
+        dlg = dlg.add_filter("PEM", exts);
+    }
+    dlg = dlg.add_filter("*", &["*"]);
+    if kind == "sshKey"
+        && let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir())
+    {
+        dlg = dlg.set_directory(dir);
+    }
+    Ok(choose(dlg).await.map(|p| p.display().to_string()))
+}
+
+#[tauri::command]
+pub async fn hostkey_pending(s: S<'_>) -> ApiResult<Vec<HostKeyPrompt>> {
+    Ok(s.host_keys.pending())
+}
+
+#[tauri::command]
+pub async fn hostkey_answer(s: S<'_>, request_id: String, accept: bool) -> ApiResult<()> {
+    s.host_keys.answer(&request_id, accept)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    path: String,
+    connections: usize,
+}
+
+/// 选择保存位置，把连接导出到一个文件；ids 为空时导出全部连接和设置。
+/// 连接里的密码用 password 加密。取消时返回 None。
+#[tauri::command]
+pub async fn conn_export(
+    app: AppHandle,
+    s: S<'_>,
+    ids: Vec<String>,
+    password: String,
+) -> ApiResult<Option<ExportResult>> {
+    if password.is_empty() {
+        return Err(error::EXPORT_PASSWORD_REQUIRED.err());
+    }
+    let name = format!("rain-data-{}.json", chrono::Local::now().format("%Y%m%d"));
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导出", "匯出", "Export"]))
+        .add_filter("JSON", &["json"]);
+    let Some(path) = pick_save(dlg, &name).await else {
+        return Ok(None);
+    };
+    let conns = s.conns.export(&ids)?;
+    let count = conns.len();
+    let settings = ids
+        .is_empty()
+        .then(|| Settings::from_config(&s.config.lock().unwrap()));
+    let text = tokio::task::spawn_blocking(move || connfile::export(conns, settings, &password))
+        .await
+        .map_err(|e| error::SERVICE_ERROR.cause(e))??;
+    write_file_atomic(&path, text.as_bytes()).map_err(|e| error::FILE_IO.cause(e))?;
+    info!(connections = count, "已导出");
+    Ok(Some(ExportResult {
+        path: path.display().to_string(),
+        connections: count,
+    }))
+}
+
+/// 选择本应用导出的文件并检查格式，返回文件路径，之后再询问导出密码；取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_pick(app: AppHandle) -> ApiResult<Option<String>> {
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["导入", "匯入", "Import"]))
+        .add_filter("JSON", &["json"]);
+    let Some(path) = choose(dlg).await else {
+        return Ok(None);
+    };
+    connfile::read_import_file(&path)?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    connections: usize,
+    /// 文件里带有设置，已经替换。
+    settings: bool,
+}
+
+/// 用导出密码导入 conn_import_pick 选好的文件；文件里带有设置时一并替换。
+/// 先检查全部内容，有一项无效时什么都不导入。
+#[tauri::command]
+pub async fn conn_import(
+    app: AppHandle,
+    s: S<'_>,
+    path: String,
+    password: String,
+) -> ApiResult<ImportResult> {
+    let text = connfile::read_import_file(Path::new(&path))?;
+    let r = tokio::task::spawn_blocking(move || connfile::import(&text, &password))
+        .await
+        .map_err(|e| error::SERVICE_ERROR.cause(e))??;
+    let connections = if r.connections.is_empty() {
+        0
+    } else {
+        let done = s.conns.import(r.connections)?;
+        if let Some(f) = done.failed.into_iter().next() {
+            return Err(f.error);
+        }
+        done.imported
+    };
+    let settings = r.settings.is_some();
+    if let Some(cfg) = r.settings {
+        super::settings::import_settings(&app, &s, cfg)?;
+    }
+    Ok(ImportResult {
+        connections,
+        settings,
+    })
+}
+
+/// 选择 Navicat 导出的 .ncx 文件并导入其中的连接（含已保存的密码）。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_navicat(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["从 Navicat 导入", "從 Navicat 匯入", "Import from Navicat"]))
+        .add_filter("Navicat", &["ncx"])
+        .add_filter("*", &["*"]);
+    let Some(path) = choose(dlg).await else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(&path).map_err(|e| error::FILE_IO.cause(e))?;
+    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+    let conns = navicat::parse(text.trim_start()).map_err(|e| error::NAVICAT_FILE_INVALID.cause(e))?;
+    if conns.is_empty() {
+        return Err(error::CONN_IMPORT_FAILED.msg(msg!("err.import.empty", "文件中没有可以导入的连接")));
+    }
+    s.conns.import(conns).map(Some)
+}
+
+pub(crate) async fn choose(dlg: FileDialogBuilder<Wry>) -> Option<PathBuf> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dlg.pick_file(move |p| {
+        let _ = tx.send(p);
+    });
+    rx.await.ok().flatten().and_then(|p| p.into_path().ok())
+}

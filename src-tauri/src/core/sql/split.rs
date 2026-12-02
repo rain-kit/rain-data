@@ -1,0 +1,486 @@
+//! 把一段 SQL 拆成多条语句：识别字符串、引号标识符、注释、PostgreSQL 的 $$ 字符串、
+//! MySQL 的 DELIMITER 命令和 SQLite 触发器里的 BEGIN ... END。
+
+use serde::Serialize;
+
+use crate::core::db::DbKind;
+
+/// 一条语句在原文中的位置，不含结尾的分隔符和前后空白。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stmt {
+    /// 字节偏移，后端截取语句用。
+    #[serde(skip)]
+    pub start: usize,
+    #[serde(skip)]
+    pub end: usize,
+    /// UTF-16 偏移，前端编辑器用。
+    #[serde(rename = "start")]
+    pub start16: usize,
+    #[serde(rename = "end")]
+    pub end16: usize,
+}
+
+impl Stmt {
+    pub fn text<'a>(&self, sql: &'a str) -> &'a str {
+        &sql[self.start..self.end]
+    }
+}
+
+struct Splitter<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    kind: DbKind,
+    i: usize,
+    delimiter: String,
+    out: Vec<(usize, usize)>,
+    /// 当前语句第一个有效字符的位置，还没有内容时为 None。
+    start: Option<usize>,
+    /// 当前语句开头的几个关键字（大写），用来识别 CREATE TRIGGER。
+    words: Vec<String>,
+    /// SQLite 触发器体内 BEGIN/CASE 与 END 的嵌套深度。
+    depth: usize,
+    /// 已经完整处理到的位置：最后一个分隔符或 DELIMITER 命令之后。
+    consumed: usize,
+}
+
+fn is_ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+}
+
+impl<'a> Splitter<'a> {
+    fn new(src: &'a str, kind: DbKind, delimiter: &str) -> Self {
+        Splitter {
+            src,
+            b: src.as_bytes(),
+            kind,
+            i: 0,
+            delimiter: delimiter.into(),
+            out: Vec::new(),
+            start: None,
+            words: Vec::new(),
+            depth: 0,
+            consumed: 0,
+        }
+    }
+
+    fn peek(&self, off: usize) -> Option<u8> {
+        self.b.get(self.i + off).copied()
+    }
+
+    fn starts_with(&self, s: &str) -> bool {
+        self.b[self.i..].starts_with(s.as_bytes())
+    }
+
+    fn mark_content(&mut self) {
+        if self.start.is_none() {
+            self.start = Some(self.i);
+        }
+    }
+
+    /// 结束当前语句，end 是语句内容之后的位置（分隔符之前）。
+    fn finish(&mut self, end: usize) {
+        if let Some(start) = self.start.take() {
+            let end = start + self.src[start..end].trim_end().len();
+            if end > start {
+                self.out.push((start, end));
+            }
+        }
+        self.words.clear();
+        self.depth = 0;
+    }
+
+    fn skip_line(&mut self) {
+        while let Some(c) = self.peek(0) {
+            self.i += 1;
+            if c == b'\n' {
+                break;
+            }
+        }
+    }
+
+    fn skip_block_comment(&mut self) {
+        let nested = self.kind == DbKind::Postgres;
+        let mut level = 0usize;
+        while self.i < self.b.len() {
+            if self.starts_with("/*") {
+                level += 1;
+                self.i += 2;
+                if !nested && level > 1 {
+                    level = 1;
+                }
+            } else if self.starts_with("*/") {
+                self.i += 2;
+                level -= 1;
+                if level == 0 {
+                    return;
+                }
+            } else {
+                self.i += 1;
+            }
+        }
+    }
+
+    /// 从 self.i 处的引号开始，跳到对应的结束引号之后。引号重复两次表示引号本身。
+    fn skip_quoted(&mut self, close: u8, backslash: bool) {
+        self.i += 1;
+        while let Some(c) = self.peek(0) {
+            if backslash && c == b'\\' {
+                self.i += 2;
+                continue;
+            }
+            self.i += 1;
+            if c == close {
+                if self.peek(0) == Some(close) && close != b']' {
+                    self.i += 1;
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+
+    /// PostgreSQL 的 $tag$ ... $tag$，self.i 指向第一个 $。不是 $ 字符串时返回 false。
+    fn try_dollar(&mut self) -> bool {
+        if self.i > 0 && is_ident(self.b[self.i - 1]) {
+            return false;
+        }
+        let mut j = self.i + 1;
+        while j < self.b.len() && is_ident(self.b[j]) && self.b[j] != b'$' {
+            j += 1;
+        }
+        if j >= self.b.len() || self.b[j] != b'$' {
+            return false;
+        }
+        let tag = &self.src[self.i..=j];
+        if tag.len() > 2 && tag.as_bytes()[1].is_ascii_digit() {
+            return false;
+        }
+        let body = j + 1;
+        self.i = match self.src[body..].find(tag) {
+            Some(p) => body + p + tag.len(),
+            None => self.b.len(),
+        };
+        true
+    }
+
+    /// MySQL 客户端命令 DELIMITER xx，只在语句开头识别，整行不算语句。
+    fn try_delimiter_command(&mut self) -> bool {
+        const KW: &str = "DELIMITER";
+        let rest = &self.src[self.i..];
+        let b = rest.as_bytes();
+        if b.len() <= KW.len()
+            || !b[..KW.len()].eq_ignore_ascii_case(KW.as_bytes())
+            || !b[KW.len()].is_ascii_whitespace()
+        {
+            return false;
+        }
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        let d = rest[KW.len()..line_end].trim();
+        if d.is_empty() {
+            return false;
+        }
+        self.delimiter = d.to_string();
+        self.i += line_end;
+        true
+    }
+
+    fn word(&mut self) {
+        let s = self.i;
+        while self.peek(0).is_some_and(is_ident) {
+            self.i += 1;
+        }
+        if self.kind != DbKind::Sqlite {
+            return;
+        }
+        let w = self.src[s..self.i].to_ascii_uppercase();
+        if self.words.len() < 4 {
+            self.words.push(w.clone());
+        }
+        if !self.in_trigger() {
+            return;
+        }
+        match w.as_str() {
+            "BEGIN" | "CASE" => self.depth += 1,
+            "END" => self.depth = self.depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    fn in_trigger(&self) -> bool {
+        let w: Vec<&str> = self.words.iter().map(String::as_str).collect();
+        matches!(
+            w.as_slice(),
+            ["CREATE", "TRIGGER", ..] | ["CREATE", "TEMP" | "TEMPORARY", "TRIGGER", ..]
+        )
+    }
+
+    /// eof 为 false 时，最后一段没有分隔符结尾的内容不算语句，留给调用方和后面的内容一起再拆。
+    fn run(mut self, eof: bool) -> Self {
+        let mysql = self.kind == DbKind::Mysql;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if self.start.is_none() && mysql && self.try_delimiter_command() {
+                self.consumed = self.i;
+                continue;
+            }
+            if self.depth == 0 && self.starts_with(&self.delimiter.clone()) {
+                let end = self.i;
+                self.i += self.delimiter.len();
+                self.finish(end);
+                self.consumed = self.i;
+                continue;
+            }
+            match c {
+                b'-' if self.peek(1) == Some(b'-')
+                    && (!mysql || self.peek(2).is_none_or(|c| c.is_ascii_whitespace())) =>
+                {
+                    self.skip_line()
+                }
+                b'#' if mysql => self.skip_line(),
+                // MySQL 的 /*! ... */ 是会执行的条件注释，当作语句内容。
+                b'/' if self.peek(1) == Some(b'*') && !(mysql && self.peek(2) == Some(b'!')) => {
+                    self.skip_block_comment()
+                }
+                b'\'' => {
+                    self.mark_content();
+                    let backslash = mysql
+                        || (self.kind == DbKind::Postgres
+                            && self.i > 0
+                            && matches!(self.b[self.i - 1], b'e' | b'E')
+                            && (self.i < 2 || !is_ident(self.b[self.i - 2])));
+                    self.skip_quoted(b'\'', backslash);
+                }
+                b'"' => {
+                    self.mark_content();
+                    self.skip_quoted(b'"', mysql);
+                }
+                b'`' if self.kind != DbKind::Postgres => {
+                    self.mark_content();
+                    self.skip_quoted(b'`', false);
+                }
+                b'[' if self.kind == DbKind::Sqlite => {
+                    self.mark_content();
+                    self.skip_quoted(b']', false);
+                }
+                b'$' if self.kind == DbKind::Postgres => {
+                    self.mark_content();
+                    if !self.try_dollar() {
+                        self.i += 1;
+                    }
+                }
+                c if c.is_ascii_whitespace() => self.i += 1,
+                c if is_ident(c) => {
+                    self.mark_content();
+                    self.word();
+                }
+                _ => {
+                    self.mark_content();
+                    self.i += 1;
+                }
+            }
+        }
+        if eof {
+            self.finish(self.b.len());
+            self.consumed = self.b.len();
+        }
+        self
+    }
+}
+
+/// 流式拆分的结果，见 [`split_complete`]。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    /// 完整语句的字节范围。
+    pub stmts: Vec<(usize, usize)>,
+    /// 这个位置之前的内容已经处理完，之后的内容要和后面读到的内容一起再拆。
+    pub consumed: usize,
+    /// 处理到 consumed 时的分隔符（MySQL 的 DELIMITER 命令会改变它），下一段从它开始。
+    pub delimiter: String,
+}
+
+/// 拆分大文件的一段。delimiter 是上一段结束时的分隔符，开始时为 ";"。
+/// eof 为 false 时只返回以分隔符结尾的语句；调用方应在换行处截断，保证 DELIMITER 命令所在的行是完整的。
+pub fn split_complete(sql: &str, kind: DbKind, delimiter: &str, eof: bool) -> Chunk {
+    let s = Splitter::new(sql, kind, delimiter).run(eof);
+    Chunk {
+        stmts: s.out,
+        consumed: s.consumed,
+        delimiter: s.delimiter,
+    }
+}
+
+/// 拆分语句，空语句和只有注释的部分不算。
+pub fn split(sql: &str, kind: DbKind) -> Vec<Stmt> {
+    let ranges = Splitter::new(sql, kind, ";").run(true).out;
+    let mut out = Vec::with_capacity(ranges.len());
+    let (mut pos, mut pos16) = (0usize, 0usize);
+    for (start, end) in ranges {
+        let start16 = pos16 + super::utf16_len(&sql[pos..start]);
+        let end16 = start16 + super::utf16_len(&sql[start..end]);
+        out.push(Stmt {
+            start,
+            end,
+            start16,
+            end16,
+        });
+        (pos, pos16) = (end, end16);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(sql: &str, kind: DbKind) -> Vec<String> {
+        split(sql, kind)
+            .iter()
+            .map(|s| s.text(sql).to_string())
+            .collect()
+    }
+
+    #[test]
+    fn basic() {
+        assert_eq!(
+            texts("select 1; select 2;\n\n  select 3  ", DbKind::Mysql),
+            ["select 1", "select 2", "select 3"]
+        );
+        assert!(texts("  ;; -- only comment\n /* x */ ", DbKind::Postgres).is_empty());
+    }
+
+    #[test]
+    fn strings_and_identifiers() {
+        assert_eq!(
+            texts(r"select 'a;b', 'it''s;', `x;y`; select 2", DbKind::Mysql),
+            [r"select 'a;b', 'it''s;', `x;y`", "select 2"]
+        );
+        assert_eq!(
+            texts(r"select 'a\';b'; select 2", DbKind::Mysql),
+            [r"select 'a\';b'", "select 2"]
+        );
+        // PostgreSQL 普通字符串里的反斜杠不转义，E'' 才转义。
+        assert_eq!(
+            texts(r"select 'a\'; select E'b\';c'; select 3", DbKind::Postgres),
+            [r"select 'a\'", r"select E'b\';c'", "select 3"]
+        );
+        assert_eq!(
+            texts(r#"select "a;b" from [t;1]; select 2"#, DbKind::Sqlite),
+            [r#"select "a;b" from [t;1]"#, "select 2"]
+        );
+    }
+
+    #[test]
+    fn comments() {
+        assert_eq!(
+            texts(
+                "select 1 -- a;b\n; # c;d\nselect 2 /* e;f */;",
+                DbKind::Mysql
+            ),
+            ["select 1 -- a;b", "select 2 /* e;f */"]
+        );
+        // MySQL 的 -- 后面必须有空白才是注释。
+        assert_eq!(
+            texts("select 1--1; select 2", DbKind::Mysql),
+            ["select 1--1", "select 2"]
+        );
+        // PostgreSQL 块注释可以嵌套。
+        assert_eq!(
+            texts("/* a /* b; */ c; */ select 1; select 2", DbKind::Postgres),
+            ["select 1", "select 2"]
+        );
+        // 开头的注释不算语句内容。
+        assert_eq!(texts("-- note\nselect 1", DbKind::Sqlite), ["select 1"]);
+        // MySQL 条件注释会执行，是语句内容。
+        assert_eq!(
+            texts("/*!40101 SET NAMES utf8 */;\nselect 1", DbKind::Mysql),
+            ["/*!40101 SET NAMES utf8 */", "select 1"]
+        );
+    }
+
+    #[test]
+    fn dollar_quoted() {
+        let sql = "create function f() returns int as $$ begin; return 1; end $$ language plpgsql;\n\
+                   select $tag$ ; $$ $tag$; select $1";
+        assert_eq!(
+            texts(sql, DbKind::Postgres),
+            [
+                "create function f() returns int as $$ begin; return 1; end $$ language plpgsql",
+                "select $tag$ ; $$ $tag$",
+                "select $1"
+            ]
+        );
+    }
+
+    #[test]
+    fn mysql_delimiter() {
+        let sql = "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END //\nDELIMITER ;\nCALL p();";
+        assert_eq!(
+            texts(sql, DbKind::Mysql),
+            [
+                "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END",
+                "CALL p()"
+            ]
+        );
+    }
+
+    #[test]
+    fn sqlite_trigger() {
+        let sql = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = CASE WHEN 1 THEN 2 END; DELETE FROM u; END; SELECT 1";
+        assert_eq!(
+            texts(sql, DbKind::Sqlite),
+            [
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = CASE WHEN 1 THEN 2 END; DELETE FROM u; END",
+                "SELECT 1"
+            ]
+        );
+        assert_eq!(texts("BEGIN; COMMIT;", DbKind::Sqlite), ["BEGIN", "COMMIT"]);
+    }
+
+    /// 按任意位置切成几段依次拆分，结果应与一次拆完相同。
+    fn streamed(sql: &str, kind: DbKind, cut: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut delimiter = ";".to_string();
+        let mut rest = sql;
+        loop {
+            let take = rest.char_indices().nth(cut).map_or(rest.len(), |(i, _)| i);
+            buf.push_str(&rest[..take]);
+            rest = &rest[take..];
+            let eof = rest.is_empty();
+            let limit = if eof { buf.len() } else { buf.rfind('\n').map_or(0, |i| i + 1) };
+            let c = split_complete(&buf[..limit], kind, &delimiter, eof);
+            out.extend(c.stmts.iter().map(|&(s, e)| buf[s..e].to_string()));
+            delimiter = c.delimiter;
+            buf.drain(..c.consumed);
+            if eof {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn streaming() {
+        let sql = "select 1;\nselect 'a;\nb';\nDELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END //\n\
+                   DELIMITER ;\n/* c;\n */ select 2;\nselect 3";
+        let want = texts(sql, DbKind::Mysql);
+        assert_eq!(want.len(), 5);
+        for cut in 1..12 {
+            assert_eq!(streamed(sql, DbKind::Mysql, cut), want, "cut = {cut}");
+        }
+        let c = split_complete("select 1; sel", DbKind::Postgres, ";", false);
+        assert_eq!(c.stmts, [(0, 8)]);
+        assert_eq!(c.consumed, 9);
+        let c = split_complete("DELIMITER $$\nselect 1$$\nselect", DbKind::Mysql, ";", false);
+        assert_eq!((c.stmts.len(), c.delimiter.as_str()), (1, "$$"));
+    }
+
+    #[test]
+    fn utf16_offsets() {
+        let sql = "select '中文😀'; select 2";
+        let s = split(sql, DbKind::Mysql);
+        assert_eq!((s[0].start16, s[0].end16), (0, 13));
+        assert_eq!((s[1].start16, s[1].end16), (15, 23));
+        assert_eq!(s[1].text(sql), "select 2");
+    }
+}

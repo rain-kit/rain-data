@@ -1,0 +1,1240 @@
+/** 与后端 src-tauri/src 中的结构一一对应。 */
+
+/** 后端返回的国际化消息，见 src-tauri/src/i18n.rs。 */
+export interface I18nMsg {
+  i18n: string;
+  params?: Record<string, string | I18nMsg>;
+}
+
+export type ThemeMode = "system" | "light" | "dark";
+export type DbKind = "mysql" | "postgres" | "sqlite" | "redis";
+
+/** 数据模型：关系型数据库，或键值数据库（Redis）。 */
+export type DataModel = "sql" | "keyValue";
+
+/** 本机安装的字体（src-tauri/src/service/fonts.rs）。 */
+export interface FontFamily {
+  /** 保存到设置里的族名，一般是英文名。 */
+  name: string;
+  /** 简体中文族名，和 name 相同时没有。 */
+  zhCn?: string;
+  /** 繁体中文族名，和 name 相同时没有。 */
+  zhTw?: string;
+  monospace: boolean;
+}
+
+export interface EditorSettings {
+  fontFamily: string;
+  fontSize: number;
+  /** 启动时恢复上次打开的标签和查询内容。 */
+  restoreTabs: boolean;
+}
+
+export interface DataSettings {
+  pageSize: number;
+  maxRows: number;
+  nullText: string;
+}
+
+export interface Settings {
+  theme: ThemeMode;
+  language: "system" | "zh-CN" | "zh-TW" | "en";
+  systemLanguage: "zh-CN" | "zh-TW" | "en";
+  editor: EditorSettings;
+  data: DataSettings;
+  /** 改过的快捷键：命令 ID → 按键，空数组表示不绑定。见 lib/keys.ts。 */
+  keymap: Record<string, string[]>;
+  version: string;
+  dataDir: string;
+}
+
+export interface SettingsInput {
+  theme: ThemeMode;
+  language: Settings["language"];
+  editor?: EditorSettings;
+  data?: DataSettings;
+  keymap?: Record<string, string[]>;
+}
+
+/** 驱动的能力，见 core/db/mod.rs。 */
+export interface Capabilities {
+  model: DataModel;
+  /** 用户名可以不填。 */
+  optionalUser: boolean;
+  /** SSL 有 prefer 模式（服务器支持时才加密）。 */
+  sslPrefer: boolean;
+  /** 数据库下面还有模式一层。 */
+  schemas: boolean;
+  /** 一条连接只能访问一个数据库。 */
+  databasePerSession: boolean;
+  databases: boolean;
+  cancel: boolean;
+  /** 有 TRUNCATE TABLE。 */
+  truncate: boolean;
+  /** 表维护：分析、检查、优化、修复。 */
+  maintenance: boolean;
+  /** 表和列可以有注释。 */
+  comments: boolean;
+  /** 列和表可以指定字符集。 */
+  charset: boolean;
+  /** 表选项：存储引擎、自增起始值。 */
+  tableOptions: boolean;
+  /** 修改表时可以调整已有列的顺序。 */
+  columnOrder: boolean;
+  /** 列可以设置 ON UPDATE。 */
+  onUpdate: boolean;
+  /** 可以编辑和执行函数、存储过程。 */
+  routines: boolean;
+  /** 视图选项：ALGORITHM、DEFINER、SQL SECURITY。 */
+  viewOptions: boolean;
+  /** 视图可以加 WITH CHECK OPTION。 */
+  checkOption: boolean;
+  /** 能查看进程列表、结束进程。 */
+  processes: boolean;
+  /** 能查看服务器状态。 */
+  serverStatus: boolean;
+  /** 变量和状态分会话和全局两种范围。 */
+  variableScope: boolean;
+  /** 能在服务器监控页修改变量（Redis 的 CONFIG SET）。 */
+  variableEdit: boolean;
+  /** 有慢查询日志可以查看和清空。 */
+  slowlog: boolean;
+  /** 连接时可以设置会话的时区。 */
+  timeZone: boolean;
+}
+
+/** 一种数据库的能力和连接可选的字符集（不支持选择时为空）。 */
+export interface KindInfo {
+  kind: DbKind;
+  caps: Capabilities;
+  charsets: string[];
+}
+
+export interface Connection {
+  id: string;
+  name: string;
+  kind: DbKind;
+  group?: string;
+  color?: string;
+  note?: string;
+  host?: string;
+  /** 0 表示默认端口。 */
+  port: number;
+  user?: string;
+  /** 只在保存请求里出现。 */
+  password?: string;
+  savePassword: boolean;
+  database?: string;
+  showDatabases?: string[];
+  file?: string;
+  connectTimeout: number;
+  /** 生产环境：红色标出，执行写入语句和提交修改前确认。 */
+  production?: boolean;
+  /** 只读：拒绝执行查询以外的语句，表格不能编辑。 */
+  readOnly?: boolean;
+  /** 连接字符集，为空时用默认值。 */
+  charset?: string;
+  /** 会话时区，为空时用服务器的设置。 */
+  timeZone?: string;
+  /** 保活间隔（秒），0 或不出现表示不保活。 */
+  keepalive?: number;
+  /** 每个会话建立后执行的语句。 */
+  initSql?: string;
+  /** 没有开启过时不出现。 */
+  ssh?: SshConfig;
+  ssl?: SslConfig;
+  proxy?: ProxyConfig;
+  /** Redis 的选项，都是默认值时不出现。 */
+  kv?: KvConfig;
+  createdAt?: string;
+}
+
+export interface KvConfig {
+  /** 对象树、键查看的命令超时（秒），0 不限制。 */
+  commandTimeout: number;
+  /** 键名分组的分隔符，为空时不分组。 */
+  separator: string;
+  /** 每次 SCAN 的 COUNT。 */
+  scanCount: number;
+  sentinel?: SentinelConfig;
+  cluster?: ClusterConfig;
+}
+
+/** 按 Cluster 连接：主机和端口是第一个种子节点，其他节点从槽位表里发现。 */
+export interface ClusterConfig {
+  enabled: boolean;
+  /** 其他种子节点的地址（host:port）。 */
+  nodes?: string[];
+}
+
+/** 经 Sentinel 连接：主机和端口是第一个 Sentinel。密码只在保存请求里出现。 */
+export interface SentinelConfig {
+  /** 主节点名称，为空时直接连接主机。 */
+  master: string;
+  /** 其他 Sentinel 的地址（host:port）。 */
+  nodes?: string[];
+  user?: string;
+  password?: string;
+}
+
+export const DEFAULT_KV_CONFIG: KvConfig = { commandTimeout: 30, separator: ":", scanCount: 500 };
+export const SENTINEL_PORT = 26379;
+
+export type SshAuth = "password" | "key" | "agent";
+
+/** SSH 主机：隧道主机或跳板机。密码只在保存请求里出现。 */
+export interface SshHost {
+  /** 跳板机的 ID，按它保存密码；隧道主机没有。 */
+  id?: string;
+  host: string;
+  /** 0 表示 22。 */
+  port: number;
+  user: string;
+  auth: SshAuth;
+  keyFile?: string;
+  password?: string;
+  passphrase?: string;
+}
+
+export interface SshConfig extends SshHost {
+  enabled: boolean;
+  /** 依次经过的跳板机，最后一台连接隧道主机。 */
+  jumps?: SshHost[];
+}
+
+export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
+
+export interface SslConfig {
+  mode: SslMode;
+  caFile?: string;
+  /** PKCS#12（.p12 / .pfx）或 PEM 证书。 */
+  certFile?: string;
+  keyFile?: string;
+  /** PKCS#12 的密码，只在保存请求里出现。 */
+  password?: string;
+}
+
+export type ProxyKind = "none" | "http" | "socks5";
+
+export interface ProxyConfig {
+  kind: ProxyKind;
+  host?: string;
+  port: number;
+  user?: string;
+  password?: string;
+}
+
+export interface ConnView extends Connection {
+  hasPassword: boolean;
+  /** 已保存的密码种类：password、ssh.password、ssh.passphrase、jump.<id>.password、jump.<id>.passphrase、proxy.password、ssl.password、sentinel.password。 */
+  savedSecrets: string[];
+  caps: Capabilities;
+}
+
+/** 等待确认的 SSH 主机指纹。 */
+export interface HostKeyPrompt {
+  requestId: string;
+  connId: string;
+  connName: string;
+  host: string;
+  keyType: string;
+  fingerprint: string;
+}
+
+export interface SaveConnReq extends Omit<Connection, "createdAt"> {
+  clearPassword?: boolean;
+}
+
+export interface TestResult {
+  elapsedMs: number;
+  serverVersion: string;
+  /** Redis 的部署方式。 */
+  mode?: KvMode;
+}
+
+/** Redis 的部署方式。 */
+export type KvMode = "standalone" | "cluster" | "sentinel";
+
+export interface KvServerInfo {
+  version: string;
+  mode: KvMode;
+  /** 主版本号，用来判断命令是否可用。 */
+  major: number;
+}
+
+export interface OpenInfo {
+  serverVersion: string;
+  databases: string[];
+  database: string;
+  caps: Capabilities;
+  /** Redis 连接才有。 */
+  kv?: KvServerInfo;
+}
+
+export type ObjectKind = "table" | "view" | "materializedView" | "function" | "procedure" | "trigger" | "event" | "sequence";
+
+export interface DbObject {
+  name: string;
+  kind: ObjectKind;
+  comment: string;
+  /** 触发器所在的表。 */
+  table?: string;
+  /** PostgreSQL 函数和存储过程的参数类型，用来区分重载。 */
+  args?: string;
+}
+
+/** 快速打开里的一个表或视图。 */
+export interface Relation {
+  database: string;
+  schema: string;
+  name: string;
+  kind: ObjectKind;
+}
+
+/** 指定一个对象，字段同 DbObject。 */
+export type ObjRef = Omit<DbObject, "comment">;
+
+/** 对象列表页的一行，数据库提供不了的项为 null 或空字符串。 */
+export interface TableStat {
+  name: string;
+  kind: ObjectKind | null;
+  /** 估计的行数。 */
+  rows: number | null;
+  dataSize: number | null;
+  indexSize: number | null;
+  engine: string;
+  collation: string;
+  autoIncrement: number | null;
+  created: string;
+  updated: string;
+  owner: string;
+  comment: string;
+}
+
+export interface ColumnInfo {
+  name: string;
+  typeName: string;
+  nullable: boolean;
+  default: string | null;
+  primaryKey: boolean;
+  autoIncrement: boolean;
+  /** 生成列，值由表达式计算。 */
+  generated: boolean;
+  comment: string;
+}
+
+/** 结果里的值：null、文本，或二进制（开头部分的十六进制和总长度）。 */
+export type Cell = string | null | { hex: string; len: number };
+
+export interface Column {
+  name: string;
+  typeName: string;
+  numeric: boolean;
+  /** 查询结果里直接取自表的列：来自哪张表的哪一列。 */
+  source?: ColumnSource;
+}
+
+export interface ColumnSource {
+  /** MySQL 的数据库、SQLite 附加的数据库，PostgreSQL 为空。 */
+  database: string;
+  /** 只有 PostgreSQL 有。 */
+  schema: string;
+  table: string;
+  column: string;
+}
+
+export interface TabInfo {
+  id: string;
+  database: string;
+}
+
+/** 语句位置（UTF-16 偏移）。 */
+export interface Stmt {
+  start: number;
+  end: number;
+  /** 只读取数据的语句。 */
+  readOnly: boolean;
+  /** 执行前需要确认的危险语句。 */
+  danger?: Danger;
+}
+
+export type Danger = "updateNoWhere" | "deleteNoWhere" | "drop" | "truncate";
+
+/** 对象管理操作，见 src-tauri/src/service/object.rs。 */
+export type ObjectOp =
+  | { type: "drop"; obj: ObjRef }
+  | { type: "rename"; name: string; to: string }
+  | { type: "truncate"; name: string }
+  | { type: "empty"; name: string }
+  | { type: "copy"; name: string; to: string; data: boolean }
+  | { type: "createDatabase"; name: string; charset?: string; collation?: string }
+  | { type: "dropDatabase"; name: string }
+  | { type: "createSchema"; name: string }
+  | { type: "dropSchema"; name: string; cascade: boolean };
+
+export interface ObjectReq {
+  database: string;
+  schema: string;
+  op: ObjectOp;
+}
+
+export interface RunResult {
+  statements: number;
+  elapsedMs: number;
+}
+
+/** 表结构，见 src-tauri/src/core/schema.rs。数据库不支持的项为空。 */
+export interface TableDef {
+  name: string;
+  columns: ColumnDef[];
+  primaryKey: string[];
+  primaryKeyName: string;
+  indexes: IndexDef[];
+  foreignKeys: ForeignKeyDef[];
+  checks: CheckDef[];
+  engine: string;
+  charset: string;
+  collation: string;
+  autoIncrement: number | null;
+  comment: string;
+  /** SQLite 的 WITHOUT ROWID、STRICT，界面上不修改。 */
+  options: string;
+  /** 以下表选项界面上不修改，保存时原样带回。 */
+  rowFormat?: string;
+  keyBlockSize?: number | null;
+  partitionBy?: string;
+  partitionOf?: string;
+  partitionBound?: string;
+  inherits?: string[];
+  unlogged?: boolean;
+  tablespace?: string;
+  storage?: string[];
+  exclusions?: CheckDef[];
+}
+
+export interface ColumnDef {
+  name: string;
+  /** 完整的类型，如 varchar(20)、decimal(10,2) unsigned。 */
+  dataType: string;
+  notNull: boolean;
+  /** 默认值表达式，字符串要带引号；空表示没有默认值。 */
+  default: string;
+  autoIncrement: boolean;
+  /** 生成列的表达式，空表示不是生成列。 */
+  generated: string;
+  stored: boolean;
+  onUpdate: string;
+  charset: string;
+  collation: string;
+  comment: string;
+  /** 读取时的列名，新加的列为空。 */
+  orig: string;
+  /** PostgreSQL 的 GENERATED ALWAYS 标识列。 */
+  always?: boolean;
+  /** PostgreSQL 从父表继承来的列。 */
+  inherited?: boolean;
+}
+
+export interface IndexDef {
+  name: string;
+  columns: IndexPart[];
+  unique: boolean;
+  /** MySQL 的 FULLTEXT、SPATIAL。 */
+  kind: string;
+  method: string;
+  /** 由唯一约束建立。 */
+  constraint: boolean;
+  sql: string;
+  /** PostgreSQL 分区上的索引要挂到的父表索引。 */
+  attachTo?: string;
+}
+
+export interface IndexPart {
+  column: string;
+  /** 表达式索引的表达式，此时 column 为空。 */
+  expr: string;
+  length: number | null;
+  desc: boolean;
+}
+
+export interface ForeignKeyDef {
+  name: string;
+  columns: string[];
+  refSchema: string;
+  refTable: string;
+  refColumns: string[];
+  onUpdate: string;
+  onDelete: string;
+}
+
+export interface CheckDef {
+  name: string;
+  expr: string;
+}
+
+export interface DesignInfo {
+  types: string[];
+  engines: string[];
+  charsets: { name: string; collation: string }[];
+  collations: { name: string; charset: string }[];
+  indexKinds: string[];
+  indexMethods: string[];
+  fkRules: string[];
+}
+
+export interface DesignReq {
+  database: string;
+  schema: string;
+  /** 修改前的表结构，新建表时为 null。 */
+  original: TableDef | null;
+  table: TableDef;
+}
+
+/** 视图定义，见 src-tauri/src/core/schema.rs。数据库不支持的项为空。 */
+export interface ViewDef {
+  name: string;
+  /** 视图名后括号里的列名原文，没有时为空。 */
+  columns: string;
+  /** AS 后面的查询。 */
+  definition: string;
+  algorithm: string;
+  definer: string;
+  security: string;
+  /** CASCADED 或 LOCAL，空表示没有 CHECK OPTION。 */
+  checkOption: string;
+}
+
+export interface ViewReq {
+  database: string;
+  schema: string;
+  /** 修改前的定义，新建视图时为 null。 */
+  original: ViewDef | null;
+  view: ViewDef;
+}
+
+export interface RoutineParam {
+  name: string;
+  /** IN、OUT、INOUT、VARIADIC、TABLE。 */
+  mode: string;
+  dataType: string;
+}
+
+export interface RoutineDef {
+  /** 完整的 CREATE 语句。 */
+  source: string;
+  params: RoutineParam[];
+  /** 函数的返回类型，存储过程为空。 */
+  returns: string;
+}
+
+export interface RoutineReq {
+  database: string;
+  schema: string;
+  /** 修改前的对象，新建时为 null。 */
+  original: ObjRef | null;
+  source: string;
+}
+
+export interface RoutineSaveResult {
+  /** 保存后的对象，改名或改参数后与原来不同。 */
+  obj: ObjRef;
+  elapsedMs: number;
+}
+
+export interface CallReq {
+  database: string;
+  schema: string;
+  kind: ObjectKind;
+  name: string;
+  params: RoutineParam[];
+  /** 与 params 一一对应的 SQL 表达式，空表示 NULL。 */
+  values: string[];
+}
+
+/** 执行计划：MySQL 是表格，PostgreSQL、SQLite 是树。 */
+export interface Plan {
+  sql: string;
+  columns: Column[];
+  rows: Cell[][];
+  nodes: PlanNode[];
+}
+
+export interface PlanNode {
+  title: string;
+  /** 估计的启动和总代价，如 0.00..35.50。 */
+  cost: string;
+  rows: string;
+  details: [string, string][];
+  children: PlanNode[];
+}
+
+export type Maintain = "analyze" | "check" | "optimize" | "repair";
+
+export interface MaintainResult {
+  columns: Column[];
+  rows: Cell[][];
+}
+
+export interface ApiErrorBody extends I18nMsg {
+  code: number;
+  /** SQL 出错位置（编辑器里的 UTF-16 偏移）。 */
+  position?: number;
+}
+
+export type QueryEvent =
+  | { type: "stmt"; index: number; start: number; end: number }
+  | { type: "columns"; columns: Column[] }
+  | { type: "rows"; rows: Cell[][] }
+  | { type: "done"; affected: number | null; rows: number; truncated: boolean; elapsedMs: number }
+  | { type: "error"; error: ApiErrorBody }
+  | { type: "finished"; elapsedMs: number; cancelled: boolean; database: string; inTx: boolean };
+
+export interface Sort {
+  column: string;
+  desc: boolean;
+}
+
+export interface PageReq {
+  database: string;
+  schema: string;
+  table: string;
+  page: number;
+  pageSize: number;
+  sort: Sort[];
+  filter: string;
+}
+
+export interface PageResult {
+  columns: Column[];
+  rows: Cell[][];
+  hasMore: boolean;
+  sql: string;
+  elapsedMs: number;
+}
+
+export interface TableMeta {
+  columns: ColumnInfo[];
+  /** 定位一行的列（主键或不允许 NULL 的唯一键），为空时表不能编辑。 */
+  key: string[];
+  foreignKeys: ForeignKeyDef[];
+}
+
+/** 选择的要载入到单元格的文件。 */
+export interface BinFile {
+  path: string;
+  len: number;
+  /** 开头部分的十六进制。 */
+  hex: string;
+}
+
+/** 编辑后的值，default 表示列的默认值，file 表示提交时读取文件内容。 */
+export type EditValue = { t: "null" } | { t: "text"; v: string } | { t: "default" } | { t: "file"; v: BinFile };
+
+/** 表里的一个单元格，按键定位行。 */
+export interface CellReq {
+  database: string;
+  schema: string;
+  table: string;
+  key: KeyPart[];
+  column: string;
+}
+
+export interface KeyPart {
+  column: string;
+  value: Cell;
+}
+
+export interface Assign {
+  column: string;
+  value: EditValue;
+}
+
+export type Change =
+  | { op: "update"; key: KeyPart[]; set: Assign[] }
+  | { op: "insert"; values: Assign[] }
+  | { op: "delete"; key: KeyPart[] };
+
+export interface EditReq {
+  database: string;
+  schema: string;
+  table: string;
+  changes: Change[];
+  /** 新增行提交后要带回的列（表的键）。 */
+  returning?: string[];
+}
+
+export interface ApplyResult {
+  statements: number;
+  elapsedMs: number;
+  /** 会话上还有没结束的事务（手动提交模式）。 */
+  inTx: boolean;
+  /** 按顺序每条新增行在 returning 列上的值，不知道时为 null。 */
+  inserted: (Cell[] | null)[];
+}
+
+export interface RowsReq {
+  database: string;
+  schema: string;
+  table: string;
+  columns: string[];
+  keys: KeyPart[][];
+}
+
+export interface HistoryEntry {
+  at: string;
+  connId: string;
+  database: string;
+  sql: string;
+  elapsedMs: number;
+  ok: boolean;
+}
+
+export interface SqlFile {
+  path: string;
+  content: string;
+}
+
+export type ExportFormat = "csv" | "json" | "xlsx" | "sql" | "markdown";
+
+export interface ExportOptions {
+  format: ExportFormat;
+  /** CSV：第一行写列名。 */
+  header: boolean;
+  /** CSV：编码为 UTF-8 时写 BOM，Excel 才能正确识别中文。UTF-16 总是写 BOM。 */
+  bom: boolean;
+  delimiter: string;
+  /** Excel 以外的格式的编码。 */
+  encoding: string;
+  /** CSV、Markdown、Excel 里 NULL 写成的文字。 */
+  nullText: string;
+  /** 日期的写法（YYYY、YY、MM、M、DD、D），为空时原样写出；SQL 格式不用。 */
+  dateFormat: string;
+}
+
+/** 整张表按筛选和排序导出。 */
+export type TableSource = Omit<PageReq, "page" | "pageSize">;
+
+export interface ExportReq {
+  path: string;
+  options: ExportOptions;
+  /** 导出查询结果：重新执行这条只读语句。 */
+  sql?: string;
+  table?: TableSource;
+  /** SQL 格式 INSERT 语句里的表名，导出查询结果时用。 */
+  insertTable?: string;
+}
+
+export interface ExportResult {
+  rows: number;
+  elapsedMs: number;
+  cancelled: boolean;
+  /** 所选编码里没有、写成 ? 的字符数。 */
+  replaced: number;
+}
+
+/** 运行 SQL 文件，见 service/sqlfile.rs。 */
+export interface RunFileReq {
+  connId: string;
+  database: string;
+  path: string;
+  encoding: string;
+  continueOnError: boolean;
+}
+
+export interface RunFileProgress {
+  bytes: number;
+  total: number;
+  statements: number;
+  errors: number;
+}
+
+export interface StmtError {
+  /** 语句开始的行号，从 1 开始。 */
+  line: number;
+  sql: string;
+  error: ApiErrorBody;
+}
+
+export interface RunFileResult {
+  statements: number;
+  errors: number;
+  elapsedMs: number;
+  cancelled: boolean;
+  log: StmtError[];
+}
+
+export type DumpContent = "structure" | "data" | "both";
+
+/** 转储，见 service/dump.rs。objects 为空时转储全部。 */
+export interface DumpReq {
+  connId: string;
+  database: string;
+  schema: string;
+  path: string;
+  objects: ObjRef[];
+  content: DumpContent;
+  drop: boolean;
+}
+
+export interface DumpProgress {
+  object: string;
+  done: number;
+  total: number;
+  rows: number;
+}
+
+export interface DumpResult {
+  objects: number;
+  rows: number;
+  elapsedMs: number;
+  cancelled: boolean;
+}
+
+/** 数据传输的源，见 service/data_transfer.rs。 */
+export interface TransferEndpoint {
+  connId: string;
+  database: string;
+  schema: string;
+}
+
+/** 目标：connId 为空时写入 SQL 文件，kind 是文件的方言。 */
+export interface TransferTarget extends TransferEndpoint {
+  path: string;
+  kind: DbKind | null;
+}
+
+export interface TransferTableOpt {
+  name: string;
+  /** 为空时按名称大小写选项取源表名。 */
+  target: string;
+  /** WHERE 后面的条件。 */
+  filter: string;
+  /** 指定的目标列类型，按源列名。 */
+  types: Record<string, string>;
+}
+
+export type NameCase = "keep" | "lower" | "upper";
+
+export interface TransferOptions {
+  content: DumpContent;
+  create: boolean;
+  drop: boolean;
+  empty: boolean;
+  indexes: boolean;
+  foreignKeys: boolean;
+  nameCase: NameCase;
+  batchRows: number;
+  transaction: boolean;
+  continueOnError: boolean;
+  disableFkChecks: boolean;
+  indexesAfterData: boolean;
+}
+
+/** objects 为空时传输全部对象。 */
+export interface TransferReq {
+  source: TransferEndpoint;
+  target: TransferTarget;
+  objects: ObjRef[];
+  tables: TransferTableOpt[];
+  options: TransferOptions;
+}
+
+export interface TransferMapReq {
+  source: TransferEndpoint;
+  targetKind: DbKind;
+  targetSchema: string;
+  tables: TransferTableOpt[];
+  options: TransferOptions;
+}
+
+export interface ColumnMap {
+  name: string;
+  target: string;
+  sourceType: string;
+  targetType: string;
+  /** 值和约束都不会丢。 */
+  exact: boolean;
+  /** 目标是生成列时不复制。 */
+  copy: boolean;
+}
+
+export interface TableMap {
+  name: string;
+  target: string;
+  columns: ColumnMap[];
+  /** 转换时去掉的默认值、索引、检查约束等。 */
+  warnings: I18nMsg[];
+}
+
+export type TransferTableState = "pending" | "running" | "done" | "failed" | "skipped";
+
+export interface TransferLog {
+  /** 毫秒时间戳。 */
+  time: number;
+  level: "info" | "warn" | "error";
+  msg: I18nMsg;
+  sql?: string;
+  error?: ApiErrorBody;
+}
+
+export type TransferEvent =
+  | { type: "plan"; tables: { name: string; target: string }[]; objects: number }
+  | { type: "table"; index: number; state: TransferTableState; rows: number; total: number | null; errors: number; elapsedMs: number }
+  | { type: "log"; entry: TransferLog };
+
+export interface TransferResult {
+  tables: number;
+  objects: number;
+  rows: number;
+  errors: number;
+  warnings: number;
+  elapsedMs: number;
+  cancelled: boolean;
+  log: TransferLog[];
+}
+
+/** 结构比较的选项，见 src-tauri/src/core/sync/diff.rs。 */
+export interface SchemaCompareOptions {
+  comments: boolean;
+  charset: boolean;
+  autoIncrement: boolean;
+  tableOptions: boolean;
+  ignoreCase: boolean;
+  ignoreWhitespace: boolean;
+}
+
+/** 结构比较的源：connId 为空时是快照文件。 */
+export interface SchemaSource extends TransferEndpoint {
+  snapshot: string;
+}
+
+export interface SchemaCompareReq {
+  source: SchemaSource;
+  target: TransferEndpoint;
+  options: SchemaCompareOptions;
+  kinds: ObjectKind[];
+}
+
+export type DiffStatus = "create" | "drop" | "alter" | "same";
+
+/** 部署脚本里的一段，后端按 phase、order 排序。 */
+export interface SyncStep {
+  phase: number;
+  order: number;
+  sql: string;
+}
+
+export interface ObjectDiff {
+  kind: ObjectKind;
+  name: string;
+  table: string;
+  args: string;
+  status: DiffStatus;
+  sourceDdl: string;
+  targetDdl: string;
+  notes: I18nMsg[];
+  dataLoss: I18nMsg[];
+  error: I18nMsg | null;
+  steps: SyncStep[];
+}
+
+export interface SchemaReadProgress {
+  side: "source" | "target";
+  done: number;
+  total: number;
+  object: string;
+}
+
+export interface SchemaCompareResult {
+  kind: DbKind;
+  diffs: ObjectDiff[];
+  elapsedMs: number;
+  cancelled: boolean;
+}
+
+/** 结构快照文件的概况。 */
+export interface SnapshotInfo {
+  path: string;
+  kind: DbKind;
+  database: string;
+  schema: string;
+  serverVersion: string;
+  createdAt: number;
+  tables: number;
+  objects: number;
+}
+
+export interface SchemaRunReq extends TransferEndpoint {
+  script: string;
+  continueOnError: boolean;
+}
+
+export type SchemaRunEvent =
+  | { type: "plan"; total: number }
+  | { type: "stmt"; index: number; line: number; sql: string; error: ApiErrorBody | null; elapsedMs: number };
+
+export interface SchemaRunResult {
+  statements: number;
+  errors: number;
+  elapsedMs: number;
+  cancelled: boolean;
+}
+
+/** 保存的结构同步配置。 */
+export interface SchemaSyncConfig {
+  source: SchemaSource;
+  target: TransferEndpoint;
+  options: SchemaCompareOptions;
+  kinds: ObjectKind[];
+}
+
+/** 数据同步里的一对表：key 和 exclude 是源表的列名，key 为空时用主键或唯一键。 */
+export interface DataSyncPair {
+  source: string;
+  target: string;
+  key: string[];
+  exclude: string[];
+}
+
+export interface DataCompareReq {
+  source: TransferEndpoint;
+  target: TransferEndpoint;
+  tables: DataSyncPair[];
+}
+
+/** 一张表的比较结果，比较过程中也用它推送进度。 */
+export interface DataTableSummary {
+  source: string;
+  target: string;
+  /** 比较的列（目标表的列名），前 key 列是比较键。 */
+  columns: string[];
+  key: number;
+  state: TransferTableState;
+  rows: number;
+  total: number | null;
+  same: number;
+  insert: number;
+  update: number;
+  delete: number;
+  /** 可能因两行互换唯一值而冲突的修改。 */
+  conflicts: number;
+  error: ApiErrorBody | null;
+  elapsedMs: number;
+}
+
+export type DataTableProgress = DataTableSummary & { index: number };
+
+export interface DataCompareResult {
+  /** 查看明细、生成脚本和执行时用，不再需要时调用 dataSyncApi.close。 */
+  id: string;
+  kind: DbKind;
+  tables: DataTableSummary[];
+  elapsedMs: number;
+  cancelled: boolean;
+}
+
+export type DataSyncOp = "insert" | "update" | "delete";
+
+export interface DataDiffRow {
+  /** 在这一种差异里的序号，取消勾选时用。 */
+  index: number;
+  /** 新增和修改时是源表的值。 */
+  source: Cell[];
+  /** 删除和修改时是目标表的值。 */
+  target: Cell[];
+  /** 修改了的列在 columns 里的位置。 */
+  changed: number[];
+  conflict: boolean;
+}
+
+export interface DataRowsPage {
+  total: number;
+  rows: DataDiffRow[];
+}
+
+/** 一张表要执行哪些差异，skip 是取消勾选的行的序号。 */
+export interface DataTableSel {
+  index: number;
+  insert: boolean;
+  update: boolean;
+  delete: boolean;
+  skipInsert: number[];
+  skipUpdate: number[];
+  skipDelete: number[];
+}
+
+export interface DataExecOptions {
+  /** 在一个事务里执行，出错停止时全部回滚。 */
+  transaction: boolean;
+  continueOnError: boolean;
+  disableFkChecks: boolean;
+}
+
+export interface DataExecReq {
+  tables: DataTableSel[];
+  options: DataExecOptions;
+}
+
+export interface DataScriptPreview {
+  sql: string;
+  /** 脚本太长，只有开头部分。 */
+  truncated: boolean;
+}
+
+export type DataRunEvent =
+  | { type: "plan"; insert: number; update: number; delete: number }
+  | { type: "progress"; insert: number; update: number; delete: number; errors: number }
+  | { type: "error"; table: string; op: DataSyncOp; sql: string; error: ApiErrorBody };
+
+export interface DataRunResult {
+  insert: number;
+  update: number;
+  delete: number;
+  errors: number;
+  elapsedMs: number;
+  cancelled: boolean;
+  /** 在事务里执行且出错停止或取消，已全部回滚。 */
+  rolledBack: boolean;
+}
+
+export interface DataSyncConfig {
+  source: TransferEndpoint;
+  target: TransferEndpoint;
+  tables: DataSyncPair[];
+  options: DataExecOptions;
+}
+
+/** 保存的配置，config 由各功能自己解释。 */
+export interface Profile<T = unknown> {
+  id: string;
+  name: string;
+  kind: "transfer" | "structureSync" | "dataSync";
+  updatedAt: number;
+  config: T;
+}
+
+export type RunStatus = "success" | "failed" | "stopped";
+
+/** 一次数据传输或同步的运行记录。列表接口不带 log，查看时再取。 */
+export interface RunLog {
+  id: string;
+  startedAt: number;
+  elapsedMs: number;
+  kind: Profile["kind"];
+  profileName: string;
+  source: string;
+  target: string;
+  result: RunStatus;
+  rows: number;
+  errors: number;
+  log?: string;
+}
+
+/** 列名和文本值组成的表格。 */
+export interface Grid {
+  columns: string[];
+  rows: (string | null)[][];
+}
+
+export interface Variable {
+  name: string;
+  value: string;
+  description?: string;
+  /** 所在的分组（Redis INFO 的节名）。 */
+  group?: string;
+}
+
+/** 慢查询日志的一条。 */
+export interface SlowEntry {
+  id: number;
+  /** Unix 时间（秒）。 */
+  at: number;
+  durationUs: number;
+  command: string;
+  client: string;
+  clientName: string;
+}
+
+export type ImportFormat = "csv" | "json" | "excel";
+export type ImportMode = "append" | "update" | "upsert" | "replace";
+
+export interface SourceOptions {
+  format: ImportFormat;
+  encoding: string;
+  delimiter: string;
+  header: boolean;
+  sheet: string;
+}
+
+export interface ImportPreview {
+  columns: string[];
+  rows: (string | null)[][];
+  sheets: string[];
+  /** 新建表时各列建议的类型。 */
+  types: string[];
+}
+
+export interface MapCol {
+  target: string;
+  /** 来源列在预览 columns 里的下标。 */
+  source: number;
+  typeName?: string;
+}
+
+export interface ImportReq {
+  connId: string;
+  database: string;
+  schema: string;
+  path: string;
+  source: SourceOptions;
+  table: string;
+  create: boolean;
+  columns: MapCol[];
+  mode: ImportMode;
+  continueOnError: boolean;
+  emptyAsNull: boolean;
+}
+
+export interface ImportProgress {
+  read: number;
+  imported: number;
+  errors: number;
+  done: number;
+  total: number;
+}
+
+export interface ImportResult {
+  read: number;
+  imported: number;
+  errors: number;
+  elapsedMs: number;
+  cancelled: boolean;
+  rolledBack: boolean;
+  log: { row: number; error: ApiErrorBody }[];
+}
+
+export interface ConnExportResult {
+  path: string;
+  connections: number;
+}
+
+export interface ConnImportResult {
+  connections: number;
+  /** 文件里带有设置，已经替换。 */
+  settings: boolean;
+}
+
+export interface ImportConnResult {
+  imported: number;
+  failed: { name: string; error: ApiErrorBody }[];
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest?: string;
+  hasUpdate: boolean;
+  checkedAt?: string;
+  notes?: string;
+  publishedAt?: string;
+  canInstall: boolean;
+}

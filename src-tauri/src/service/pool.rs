@@ -1,0 +1,857 @@
+//! 会话管理：每个打开的连接有元数据会话（对象树用，PostgreSQL 每个数据库一个），
+//! 每个查询标签和表数据标签各有一个独占会话，互不阻塞。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tracing::{info, warn};
+
+use super::conn::{ConnService, open_session};
+use super::kv::KvPool;
+use crate::core::db::{
+    Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DbKind, DbObject, DbResult, Grid,
+    ObjRef, Relation, Session, TableStat, Variable,
+};
+use crate::core::redis::ServerInfo;
+use crate::core::redis::server::SlowEntry;
+use crate::core::schema::{DesignInfo, ForeignKeyDef, RoutineDef, TableDef, ViewDef};
+use crate::error::{self, ApiError, ApiResult};
+use crate::model::Connection;
+use crate::util::new_id;
+
+type Shared = Arc<tokio::sync::Mutex<Box<dyn Session>>>;
+
+/// 检查哪些连接到了保活时间的间隔。
+const KEEPALIVE_TICK: Duration = Duration::from_secs(1);
+
+struct Opened {
+    conn: Connection,
+    opts: ConnectOptions,
+    /// 元数据会话，键为数据库名（只有 PostgreSQL 区分，其他数据库都用空字符串）。
+    meta: HashMap<String, Shared>,
+    /// 下次保活的时间，不保活时为 None。
+    next_ping: Option<Instant>,
+}
+
+fn next_ping(conn: &Connection) -> Option<Instant> {
+    (conn.keepalive > 0).then(|| Instant::now() + Duration::from_secs(conn.keepalive.into()))
+}
+
+/// 打开连接的结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenInfo {
+    pub server_version: String,
+    pub databases: Vec<String>,
+    /// 连接后所在的数据库。
+    pub database: String,
+    pub caps: Capabilities,
+    /// Redis 的服务器信息（部署方式、主版本号）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv: Option<ServerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableMeta {
+    pub columns: Vec<ColumnInfo>,
+    /// 定位一行的列，为空表示没有主键或唯一键，不能编辑。
+    pub key: Vec<String>,
+    /// 表的外键，表数据里用来跳转到关联记录和选择参考值。
+    pub foreign_keys: Vec<ForeignKeyDef>,
+}
+
+pub struct DbPool {
+    conns: Arc<ConnService>,
+    opened: Mutex<HashMap<String, Opened>>,
+    tabs: Mutex<HashMap<String, Arc<Tab>>>,
+    /// 正在关闭的标签会话，关闭完成后引用失效。
+    closing: Mutex<Vec<Weak<Tab>>>,
+    /// 键值数据库（Redis）的连接。
+    kv: KvPool,
+}
+
+/// 查询标签或表数据标签的会话。断开后下次使用时自动重连并回到原来的数据库。
+pub struct Tab {
+    pub id: String,
+    pub conn_id: String,
+    pub kind: DbKind,
+    opts: ConnectOptions,
+    pub state: tokio::sync::Mutex<TabState>,
+    canceller: Mutex<Option<Arc<dyn Canceller>>>,
+}
+
+pub struct TabState {
+    session: Option<Box<dyn Session>>,
+    pub database: String,
+    /// 会话上有没结束的事务。
+    pub tx: bool,
+}
+
+impl Tab {
+    async fn connect(&self, database: &str) -> ApiResult<Box<dyn Session>> {
+        let mut opts = self.opts.clone();
+        if self.kind.caps().database_per_session && !database.is_empty() {
+            opts.database = database.to_string();
+        }
+        let mut s = open_session(&opts).await?;
+        if self.kind == DbKind::Mysql && !database.is_empty() {
+            s.use_database(database).await?;
+        }
+        *self.canceller.lock().unwrap() = Some(s.canceller());
+        Ok(s)
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.opts.read_only
+    }
+
+    /// 中断正在执行的语句。
+    pub async fn cancel(&self) {
+        let c = self.canceller.lock().unwrap().clone();
+        if let Some(c) = c
+            && let Err(e) = c.cancel().await
+        {
+            warn!(err = %e, "取消执行失败");
+        }
+    }
+}
+
+impl TabState {
+    /// 当前会话，断开时先重连。
+    pub async fn session(&mut self, tab: &Tab) -> ApiResult<&mut Box<dyn Session>> {
+        if self.session.as_ref().is_none_or(|s| s.is_closed()) {
+            self.discard();
+            self.session = Some(tab.connect(&self.database).await?);
+        }
+        Ok(self.session.as_mut().unwrap())
+    }
+
+    pub fn connected(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| !s.is_closed())
+    }
+
+    /// 连接已经不可用，下次使用时重连。没提交的事务随连接一起丢掉。
+    pub fn discard(&mut self) {
+        self.session = None;
+        self.tx = false;
+    }
+
+    /// 提交或回滚当前事务。
+    pub async fn end_tx(&mut self, commit: bool) -> ApiResult<()> {
+        let Some(s) = self.session.as_mut().filter(|s| !s.is_closed()) else {
+            self.tx = false;
+            return Ok(());
+        };
+        let sql = if commit { "COMMIT" } else { "ROLLBACK" };
+        if let Err(e) = s.execute(sql, &mut Collect::with_limit(1)).await {
+            if e.connection_lost {
+                self.discard();
+            }
+            return Err(e.into());
+        }
+        self.tx = false;
+        Ok(())
+    }
+
+    /// 执行完 USE 之类的语句后，同步当前数据库。
+    pub async fn refresh_database(&mut self, tab: &Tab) {
+        if tab.kind.caps().database_per_session {
+            return;
+        }
+        if let Some(s) = self.session.as_mut()
+            && let Ok(db) = s.current_database().await
+        {
+            self.database = db;
+        }
+    }
+
+    /// 切换数据库：PostgreSQL 重新连接，MySQL 执行 USE。
+    async fn use_database(&mut self, tab: &Tab, database: &str) -> ApiResult<()> {
+        if self.tx && tab.kind.caps().database_per_session {
+            return Err(error::TX_OPEN.err());
+        }
+        if tab.kind.caps().database_per_session {
+            let s = tab.connect(database).await?;
+            if let Some(old) = self.session.replace(s) {
+                old.close().await;
+            }
+        } else if !database.is_empty() {
+            self.session(tab).await?.use_database(database).await?;
+        }
+        self.database = database.to_string();
+        Ok(())
+    }
+}
+
+impl DbPool {
+    pub fn new(conns: Arc<ConnService>) -> Arc<Self> {
+        let pool = Arc::new(DbPool {
+            conns,
+            opened: Mutex::new(HashMap::new()),
+            tabs: Mutex::new(HashMap::new()),
+            closing: Mutex::new(Vec::new()),
+            kv: KvPool::default(),
+        });
+        let weak = Arc::downgrade(&pool);
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(KEEPALIVE_TICK);
+            loop {
+                tick.tick().await;
+                let Some(pool) = weak.upgrade() else { break };
+                pool.keepalive();
+            }
+        });
+        pool
+    }
+
+    pub fn kv(&self) -> &KvPool {
+        &self.kv
+    }
+
+    /// 到了保活时间的连接，在它空闲的会话上各 ping 一次；正在使用的会话跳过。
+    fn keepalive(&self) {
+        self.kv.keepalive();
+        let now = Instant::now();
+        let mut metas = Vec::new();
+        let mut due = Vec::new();
+        for (id, o) in self.opened.lock().unwrap().iter_mut() {
+            if o.next_ping.is_some_and(|t| t <= now) {
+                o.next_ping = next_ping(&o.conn);
+                metas.extend(o.meta.values().cloned());
+                due.push(id.clone());
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let tabs: Vec<Arc<Tab>> = self
+            .tabs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| due.contains(&t.conn_id))
+            .cloned()
+            .collect();
+        for m in metas {
+            tauri::async_runtime::spawn(async move {
+                if let Ok(mut s) = m.try_lock()
+                    && !s.is_closed()
+                {
+                    let _ = s.ping().await;
+                }
+            });
+        }
+        for t in tabs {
+            tauri::async_runtime::spawn(async move {
+                if let Ok(mut st) = t.state.try_lock()
+                    && let Some(s) = st.session.as_mut().filter(|s| !s.is_closed())
+                {
+                    let _ = s.ping().await;
+                }
+            });
+        }
+    }
+
+    /// 先中断正在执行的语句，再关闭会话。
+    fn spawn_close_tab(&self, t: Arc<Tab>) {
+        self.closing.lock().unwrap().push(Arc::downgrade(&t));
+        tauri::async_runtime::spawn(async move {
+            t.cancel().await;
+            let s = t.state.lock().await.session.take();
+            if let Some(s) = s {
+                s.close().await;
+            }
+        });
+    }
+
+    fn meta_key(kind: DbKind, database: &str) -> String {
+        if kind.caps().database_per_session {
+            database.to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// 打开连接：建立元数据会话，返回服务器版本和数据库列表。已经打开时重新读取。
+    pub async fn open(&self, conn_id: &str, password: Option<String>) -> ApiResult<OpenInfo> {
+        let (conn, opts) = self.conns.connect_options(conn_id, password)?;
+        if !conn.kind.is_sql() {
+            let info = self.kv.open(conn.clone(), opts).await?;
+            self.conns.remember_password(&conn);
+            return Ok(info);
+        }
+        let mut s = open_session(&opts).await?;
+        let info = async {
+            let server_version = s.server_version().await?;
+            let database = s.current_database().await?;
+            let databases = filter_databases(&conn, s.databases().await?);
+            DbResult::Ok(OpenInfo {
+                server_version,
+                databases,
+                database,
+                caps: conn.kind.caps(),
+                kv: None,
+            })
+        }
+        .await;
+        let info = match info {
+            Ok(i) => i,
+            Err(e) => {
+                s.close().await;
+                return Err(e.into());
+            }
+        };
+        self.conns.remember_password(&conn);
+        info!(conn = %conn.name, version = %info.server_version, "连接已打开");
+        let key = Self::meta_key(conn.kind, &info.database);
+        let old = self.opened.lock().unwrap().insert(
+            conn_id.to_string(),
+            Opened {
+                next_ping: next_ping(&conn),
+                conn,
+                opts,
+                meta: HashMap::from([(key, Arc::new(tokio::sync::Mutex::new(s)))]),
+            },
+        );
+        if let Some(old) = old {
+            close_shared(old.meta.into_values().collect());
+        }
+        Ok(info)
+    }
+
+    pub fn is_open(&self, conn_id: &str) -> bool {
+        self.opened.lock().unwrap().contains_key(conn_id) || self.kv.is_open(conn_id)
+    }
+
+    /// 关闭连接的全部会话，包括它的查询标签。
+    pub fn close(&self, conn_id: &str) {
+        self.kv.close(conn_id);
+        let opened = self.opened.lock().unwrap().remove(conn_id);
+        let tabs: Vec<Arc<Tab>> = {
+            let mut map = self.tabs.lock().unwrap();
+            let ids: Vec<String> = map
+                .values()
+                .filter(|t| t.conn_id == conn_id)
+                .map(|t| t.id.clone())
+                .collect();
+            ids.iter().filter_map(|id| map.remove(id)).collect()
+        };
+        if let Some(o) = opened {
+            info!(conn = %o.conn.name, "连接已关闭");
+            close_shared(o.meta.into_values().collect());
+        }
+        for t in tabs {
+            self.spawn_close_tab(t);
+        }
+    }
+
+    pub fn close_all(&self) {
+        self.kv.close_all();
+        let ids: Vec<String> = self.opened.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.close(&id);
+        }
+    }
+
+    fn opened_opts(&self, conn_id: &str) -> ApiResult<(DbKind, ConnectOptions)> {
+        let map = self.opened.lock().unwrap();
+        let o = map.get(conn_id).ok_or(error::SESSION_NOT_FOUND)?;
+        Ok((o.conn.kind, o.opts.clone()))
+    }
+
+    /// 取元数据会话，没有或已断开时新建。
+    async fn meta(&self, conn_id: &str, database: &str) -> ApiResult<(Shared, String)> {
+        let (kind, mut opts) = self.opened_opts(conn_id)?;
+        let key = Self::meta_key(kind, database);
+        let existing = {
+            let map = self.opened.lock().unwrap();
+            map.get(conn_id).and_then(|o| o.meta.get(&key).cloned())
+        };
+        if let Some(s) = existing {
+            let closed = s.try_lock().is_ok_and(|g| g.is_closed());
+            if !closed {
+                return Ok((s, key));
+            }
+        }
+        if !key.is_empty() {
+            opts.database = key.clone();
+        }
+        let s: Shared = Arc::new(tokio::sync::Mutex::new(open_session(&opts).await?));
+        let mut map = self.opened.lock().unwrap();
+        let o = map.get_mut(conn_id).ok_or(error::SESSION_NOT_FOUND)?;
+        o.meta.insert(key.clone(), s.clone());
+        Ok((s, key))
+    }
+
+    fn drop_meta(&self, conn_id: &str, key: &str, s: &Shared) {
+        let mut map = self.opened.lock().unwrap();
+        if let Some(o) = map.get_mut(conn_id)
+            && o.meta.get(key).is_some_and(|x| Arc::ptr_eq(x, s))
+        {
+            o.meta.remove(key);
+        }
+    }
+
+    /// 在元数据会话上执行 f；连接断开时重连再试一次。
+    async fn with_meta<T, F>(&self, conn_id: &str, database: &str, f: F) -> ApiResult<T>
+    where
+        F: for<'a> Fn(
+            &'a mut dyn Session,
+        ) -> std::pin::Pin<Box<dyn Future<Output = DbResult<T>> + Send + 'a>>,
+    {
+        let mut retried = false;
+        loop {
+            let (shared, key) = self.meta(conn_id, database).await?;
+            let r = {
+                let mut g = shared.lock().await;
+                f(&mut **g).await
+            };
+            match r {
+                Err(e) if e.connection_lost => {
+                    self.drop_meta(conn_id, &key, &shared);
+                    if retried {
+                        return Err(e.into());
+                    }
+                    retried = true;
+                }
+                r => return r.map_err(ApiError::from),
+            }
+        }
+    }
+
+    pub async fn databases(&self, conn_id: &str) -> ApiResult<Vec<String>> {
+        if self.kv.is_open(conn_id) {
+            return self.kv.databases(conn_id).await;
+        }
+        let conn = {
+            let map = self.opened.lock().unwrap();
+            map.get(conn_id)
+                .ok_or(error::SESSION_NOT_FOUND)?
+                .conn
+                .clone()
+        };
+        let default_db = if conn.kind.caps().database_per_session {
+            conn.database.clone()
+        } else {
+            String::new()
+        };
+        let list = self
+            .with_meta(conn_id, &default_db, |s| Box::pin(s.databases()))
+            .await?;
+        Ok(filter_databases(&conn, list))
+    }
+
+    pub async fn schemas(&self, conn_id: &str, database: &str) -> ApiResult<Vec<String>> {
+        self.with_meta(conn_id, database, |s| Box::pin(s.schemas()))
+            .await
+    }
+
+    pub async fn objects(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+    ) -> ApiResult<Vec<DbObject>> {
+        let (db, sc) = (database.to_string(), schema.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc) = (db.clone(), sc.clone());
+            Box::pin(async move { s.objects(&db, &sc).await })
+        })
+        .await
+    }
+
+    /// 快速打开用的表和视图，只保留对象树里显示的数据库。每个数据库要单独连接时（PostgreSQL）
+    /// 只读 databases 里的这些，读取失败的数据库跳过。
+    pub async fn relations(&self, conn_id: &str, databases: &[String]) -> ApiResult<Vec<Relation>> {
+        let conn = {
+            let map = self.opened.lock().unwrap();
+            map.get(conn_id)
+                .ok_or(error::SESSION_NOT_FOUND)?
+                .conn
+                .clone()
+        };
+        let mut out = Vec::new();
+        if conn.kind.caps().database_per_session {
+            for db in filter_databases(&conn, databases.to_vec()) {
+                match self.with_meta(conn_id, &db, |s| Box::pin(s.relations())).await {
+                    Ok(list) => out.extend(list.into_iter().map(|r| Relation {
+                        database: db.clone(),
+                        ..r
+                    })),
+                    Err(e) => warn!(database = %db, error = ?e, "读取表和视图失败"),
+                }
+            }
+        } else {
+            out = self
+                .with_meta(conn_id, "", |s| Box::pin(s.relations()))
+                .await?;
+            if !conn.show_databases.is_empty() {
+                out.retain(|r| conn.show_databases.contains(&r.database));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn columns(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> ApiResult<Vec<ColumnInfo>> {
+        let (db, sc, t) = (database.to_string(), schema.to_string(), table.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, t) = (db.clone(), sc.clone(), t.clone());
+            Box::pin(async move { s.columns(&db, &sc, &t).await })
+        })
+        .await
+    }
+
+    pub async fn table_stats(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+    ) -> ApiResult<Vec<TableStat>> {
+        let (db, sc) = (database.to_string(), schema.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc) = (db.clone(), sc.clone());
+            Box::pin(async move { s.table_stats(&db, &sc).await })
+        })
+        .await
+    }
+
+    /// 对象的定义，对象不存在或没有权限查看时报错。
+    pub async fn ddl(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        obj: &ObjRef,
+    ) -> ApiResult<String> {
+        let (db, sc, o) = (database.to_string(), schema.to_string(), obj.clone());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, o) = (db.clone(), sc.clone(), o.clone());
+            Box::pin(async move { s.ddl(&db, &sc, &o).await })
+        })
+        .await?
+        .ok_or_else(|| error::DDL_NOT_FOUND.err())
+    }
+
+    /// 表设计器用的表结构，表不存在时返回 None。
+    pub async fn table_def(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> ApiResult<Option<TableDef>> {
+        let (db, sc, t) = (database.to_string(), schema.to_string(), table.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, t) = (db.clone(), sc.clone(), t.clone());
+            Box::pin(async move { s.table_def(&db, &sc, &t).await })
+        })
+        .await
+    }
+
+    pub async fn design_info(&self, conn_id: &str, database: &str) -> ApiResult<DesignInfo> {
+        self.with_meta(conn_id, database, |s| Box::pin(async move { s.design_info().await }))
+            .await
+    }
+
+    /// 视图编辑器用的视图定义，视图不存在时返回 None。
+    pub async fn view_def(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        view: &str,
+    ) -> ApiResult<Option<ViewDef>> {
+        let (db, sc, v) = (database.to_string(), schema.to_string(), view.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, v) = (db.clone(), sc.clone(), v.clone());
+            Box::pin(async move { s.view_def(&db, &sc, &v).await })
+        })
+        .await
+    }
+
+    /// 函数或存储过程的源码和参数，不存在或没有权限查看时返回 None。
+    pub async fn routine_def(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        obj: &ObjRef,
+    ) -> ApiResult<Option<RoutineDef>> {
+        let (db, sc, o) = (database.to_string(), schema.to_string(), obj.clone());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, o) = (db.clone(), sc.clone(), o.clone());
+            Box::pin(async move { s.routine_def(&db, &sc, &o).await })
+        })
+        .await
+    }
+
+    /// 服务器监控用的数据库：每个会话只能连一个库时用连接的默认库。
+    fn server_database(&self, conn_id: &str) -> ApiResult<String> {
+        let conn = self.conn(conn_id)?;
+        Ok(if conn.kind.caps().database_per_session {
+            conn.database
+        } else {
+            String::new()
+        })
+    }
+
+    fn is_kv(&self, conn_id: &str) -> bool {
+        self.kv.conn(conn_id).is_some()
+    }
+
+    /// 修改服务器变量（`Capabilities::variable_edit`，目前只有 Redis 的 `CONFIG SET`）。
+    pub async fn set_variable(&self, conn_id: &str, name: &str, value: &str) -> ApiResult<()> {
+        if !self.is_kv(conn_id) {
+            return Err(error::OBJECT_UNSUPPORTED.err());
+        }
+        self.kv.set_config(conn_id, name, value).await
+    }
+
+    /// 慢查询日志（`Capabilities::slowlog`）。
+    pub async fn slowlog(&self, conn_id: &str, count: u32) -> ApiResult<Vec<SlowEntry>> {
+        if !self.is_kv(conn_id) {
+            return Err(error::OBJECT_UNSUPPORTED.err());
+        }
+        self.kv.slowlog(conn_id, count).await
+    }
+
+    pub async fn slowlog_reset(&self, conn_id: &str) -> ApiResult<()> {
+        if !self.is_kv(conn_id) {
+            return Err(error::OBJECT_UNSUPPORTED.err());
+        }
+        self.kv.slowlog_reset(conn_id).await
+    }
+
+    /// 集群节点；不是集群时返回 None。
+    pub async fn cluster_nodes(&self, conn_id: &str) -> ApiResult<Option<Grid>> {
+        if !self.is_kv(conn_id) {
+            return Ok(None);
+        }
+        self.kv.cluster_nodes(conn_id).await
+    }
+
+    /// 进程列表；Redis 为 `CLIENT LIST`。
+    pub async fn processes(&self, conn_id: &str) -> ApiResult<Grid> {
+        if self.is_kv(conn_id) {
+            return self.kv.clients(conn_id).await;
+        }
+        let db = self.server_database(conn_id)?;
+        self.with_meta(conn_id, &db, |s| Box::pin(s.processes())).await
+    }
+
+    /// 结束进程；Redis 为 `CLIENT KILL`，query_only 时 `CLIENT UNBLOCK`。
+    pub async fn kill(&self, conn_id: &str, id: u64, query_only: bool) -> ApiResult<()> {
+        if self.is_kv(conn_id) {
+            return self.kv.kill_client(conn_id, id, query_only).await;
+        }
+        if self.conn(conn_id)?.read_only {
+            return Err(error::READ_ONLY.err());
+        }
+        let db = self.server_database(conn_id)?;
+        self.with_meta(conn_id, &db, move |s| Box::pin(s.kill(id, query_only)))
+            .await
+    }
+
+    /// 服务器变量或状态；Redis 为 `CONFIG GET *` 或 `INFO`。
+    pub async fn variables(&self, conn_id: &str, status: bool, global: bool) -> ApiResult<Vec<Variable>> {
+        if self.is_kv(conn_id) {
+            return self.kv.variables(conn_id, status).await;
+        }
+        let db = self.server_database(conn_id)?;
+        self.with_meta(conn_id, &db, move |s| Box::pin(s.variables(status, global)))
+            .await
+    }
+
+    /// 连接的数据库类型和配置。
+    pub fn conn(&self, conn_id: &str) -> ApiResult<Connection> {
+        if let Some(c) = self.kv.conn(conn_id) {
+            return Ok(c);
+        }
+        let map = self.opened.lock().unwrap();
+        Ok(map
+            .get(conn_id)
+            .ok_or(error::SESSION_NOT_FOUND)?
+            .conn
+            .clone())
+    }
+
+    /// 新建一个临时会话执行结构修改，避免长时间占住对象树用的元数据会话；database 为空时用默认数据库。
+    pub async fn temp_session(&self, conn_id: &str, database: &str) -> ApiResult<Box<dyn Session>> {
+        let (kind, mut opts) = self.opened_opts(conn_id)?;
+        if kind.caps().database_per_session && !database.is_empty() {
+            opts.database = database.to_string();
+        }
+        let mut s = open_session(&opts).await?;
+        if kind == DbKind::Mysql
+            && !database.is_empty()
+            && let Err(e) = s.use_database(database).await
+        {
+            s.close().await;
+            return Err(e.into());
+        }
+        Ok(s)
+    }
+
+    /// 删除数据库前关掉连在它上面的元数据会话和标签会话（PostgreSQL 不能删除有连接的数据库）。
+    pub async fn release_database(&self, conn_id: &str, database: &str) {
+        let meta = {
+            let mut map = self.opened.lock().unwrap();
+            map.get_mut(conn_id).and_then(|o| o.meta.remove(database))
+        };
+        // 正在执行语句的标签不动，删除时由数据库报错。
+        let gone: Vec<String> = {
+            let map = self.tabs.lock().unwrap();
+            map.values()
+                .filter(|t| {
+                    t.conn_id == conn_id
+                        && t.state.try_lock().is_ok_and(|st| st.database == database)
+                })
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        for id in gone {
+            self.tab_close(&id);
+        }
+        if let Some(m) = meta {
+            // 别的任务还在用时等它用完。
+            drop(m.lock().await);
+            if let Ok(m) = Arc::try_unwrap(m) {
+                m.into_inner().close().await;
+            }
+        }
+        // 等这个连接正在关闭的标签会话都断开，最多等几秒。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let pending = {
+                let mut list = self.closing.lock().unwrap();
+                list.retain(|w| w.strong_count() > 0);
+                list.iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|t| t.conn_id == conn_id)
+            };
+            if !pending {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// 表的列和用来定位一行的键：主键，没有主键时用列都不允许 NULL 的唯一索引；都没有时 key 为空，表只读。
+    pub async fn table_meta(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> ApiResult<TableMeta> {
+        let (db, sc, t) = (database.to_string(), schema.to_string(), table.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, t) = (db.clone(), sc.clone(), t.clone());
+            Box::pin(async move {
+                let columns = s.columns(&db, &sc, &t).await?;
+                let mut key: Vec<String> = columns
+                    .iter()
+                    .filter(|c| c.primary_key)
+                    .map(|c| c.name.clone())
+                    .collect();
+                if key.is_empty() {
+                    let not_null = |n: &String| columns.iter().any(|c| &c.name == n && !c.nullable);
+                    key = s
+                        .unique_keys(&db, &sc, &t)
+                        .await?
+                        .into_iter()
+                        .find(|k| k.iter().all(not_null))
+                        .unwrap_or_default();
+                }
+                let foreign_keys = s.foreign_keys(&db, &sc, &t).await?;
+                Ok(TableMeta { columns, key, foreign_keys })
+            })
+        })
+        .await
+    }
+
+    /// 为标签新建会话，database 为空时用连接的默认数据库。
+    pub async fn tab_open(&self, conn_id: &str, database: &str) -> ApiResult<Arc<Tab>> {
+        let (kind, opts) = self.opened_opts(conn_id)?;
+        let tab = Arc::new(Tab {
+            id: new_id(),
+            conn_id: conn_id.to_string(),
+            kind,
+            opts,
+            state: tokio::sync::Mutex::new(TabState {
+                session: None,
+                database: database.to_string(),
+                tx: false,
+            }),
+            canceller: Mutex::new(None),
+        });
+        {
+            let mut st = tab.state.lock().await;
+            st.session(&tab).await?;
+            if st.database.is_empty() {
+                st.refresh_database(&tab).await;
+                if kind.caps().database_per_session {
+                    st.database = tab.opts.database.clone();
+                }
+            }
+        }
+        self.tabs
+            .lock()
+            .unwrap()
+            .insert(tab.id.clone(), tab.clone());
+        Ok(tab)
+    }
+
+    pub fn tab(&self, id: &str) -> ApiResult<Arc<Tab>> {
+        self.tabs
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| error::SESSION_NOT_FOUND.err())
+    }
+
+    pub async fn tab_use(&self, id: &str, database: &str) -> ApiResult<()> {
+        let tab = self.tab(id)?;
+        let mut st = tab.state.lock().await;
+        st.use_database(&tab, database).await
+    }
+
+    pub fn tab_close(&self, id: &str) {
+        let t = self.tabs.lock().unwrap().remove(id);
+        if let Some(t) = t {
+            self.spawn_close_tab(t);
+        }
+    }
+}
+
+fn filter_databases(conn: &Connection, list: Vec<String>) -> Vec<String> {
+    if conn.show_databases.is_empty() {
+        return list;
+    }
+    list.into_iter()
+        .filter(|d| conn.show_databases.contains(d))
+        .collect()
+}
+
+fn close_shared(list: Vec<Shared>) {
+    if list.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        for s in list {
+            if let Ok(m) = Arc::try_unwrap(s) {
+                m.into_inner().close().await;
+            }
+        }
+    });
+}

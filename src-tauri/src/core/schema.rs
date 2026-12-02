@@ -1,0 +1,246 @@
+//! 表结构模型：各驱动把表读成 TableDef，表设计器修改后由 core/sql/design 生成 CREATE / ALTER。
+//! 数据库不支持的项为空。
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TableDef {
+    pub name: String,
+    pub columns: Vec<ColumnDef>,
+    /// 主键的列，按主键里的顺序。
+    pub primary_key: Vec<String>,
+    /// 主键约束名，没有时由数据库命名。
+    pub primary_key_name: String,
+    pub indexes: Vec<IndexDef>,
+    pub foreign_keys: Vec<ForeignKeyDef>,
+    pub checks: Vec<CheckDef>,
+    /// MySQL 的表选项。
+    pub engine: String,
+    pub charset: String,
+    pub collation: String,
+    pub auto_increment: Option<u64>,
+    pub comment: String,
+    /// SQLite 写在右括号后面的 WITHOUT ROWID、STRICT，重建表时原样保留。
+    pub options: String,
+    /// MySQL 建表时写明的 ROW_FORMAT、KEY_BLOCK_SIZE，没写时为空。
+    pub row_format: String,
+    pub key_block_size: Option<u32>,
+    /// PARTITION BY 后面的部分：MySQL 是分区方式和各分区的定义原文，PostgreSQL 是分区键，如 `RANGE (created_at)`。
+    pub partition_by: String,
+    /// PostgreSQL：这张表是哪张表的分区，以及分区范围（`FOR VALUES ...` 或 `DEFAULT`）。
+    /// 父表名和 inherits 一样，同一模式的只写表名，其他模式的是带引号的 `"模式"."表"`。
+    pub partition_of: String,
+    pub partition_bound: String,
+    /// PostgreSQL 继承的父表（不含分区的父表）。
+    pub inherits: Vec<String>,
+    pub unlogged: bool,
+    pub tablespace: String,
+    /// PostgreSQL 的存储参数，如 `fillfactor=70`。
+    pub storage: Vec<String>,
+    /// PostgreSQL 的排除约束，expr 是 `EXCLUDE USING ...` 的完整写法。
+    pub exclusions: Vec<CheckDef>,
+}
+
+impl TableDef {
+    /// PostgreSQL 的分区或继承表：继承来的列不写在 CREATE TABLE 里。
+    pub fn has_parent(&self) -> bool {
+        !self.partition_of.is_empty() || !self.inherits.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ColumnDef {
+    pub name: String,
+    /// 完整的类型，如 `varchar(20)`、`decimal(10,2) unsigned`、`timestamp(3) without time zone`。
+    pub data_type: String,
+    pub not_null: bool,
+    /// 默认值表达式，字符串要带引号；为空表示没有默认值。
+    pub default: String,
+    /// MySQL AUTO_INCREMENT、PostgreSQL 标识列、SQLite AUTOINCREMENT。
+    pub auto_increment: bool,
+    /// 生成列的表达式，为空表示不是生成列。
+    pub generated: String,
+    /// 生成列存储在表里（STORED），否则是虚拟列。
+    pub stored: bool,
+    /// MySQL 的 ON UPDATE，如 CURRENT_TIMESTAMP。
+    pub on_update: String,
+    pub charset: String,
+    pub collation: String,
+    pub comment: String,
+    /// 读取时的列名，新加的列为空；保存时据此识别重命名。
+    pub orig: String,
+    /// PostgreSQL 标识列是 GENERATED ALWAYS（否则是 BY DEFAULT）。
+    pub always: bool,
+    /// PostgreSQL 从父表继承来的列（分区的列全部继承）。
+    pub inherited: bool,
+}
+
+/// 普通索引和唯一索引（主键单独放在 TableDef 里）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IndexDef {
+    pub name: String,
+    pub columns: Vec<IndexPart>,
+    pub unique: bool,
+    /// MySQL 的 FULLTEXT、SPATIAL。
+    pub kind: String,
+    /// 索引方法：MySQL BTREE / HASH，PostgreSQL btree / hash / gin / gist / brin 等。
+    pub method: String,
+    /// 由唯一约束建立（PostgreSQL、SQLite），删除时要删约束。
+    pub constraint: bool,
+    /// 读取时的完整定义；索引没有修改时按它重建，保留部分索引等设计器表达不了的写法。
+    pub sql: String,
+    /// PostgreSQL 分区上的索引挂在父表的哪个索引下面。父表索引用 ON ONLY 建、还没挂齐时才有，
+    /// 建好后要 ATTACH；父表索引完整时分区的索引随父表自动建立，不单独读出。
+    pub attach_to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IndexPart {
+    pub column: String,
+    /// 表达式索引的表达式，此时 column 为空。
+    pub expr: String,
+    /// MySQL 前缀索引的长度。
+    pub length: Option<u32>,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ForeignKeyDef {
+    /// SQLite 的外键没有名字。
+    pub name: String,
+    pub columns: Vec<String>,
+    /// 引用的表所在的数据库（MySQL）或模式（PostgreSQL），为空表示同一个。
+    pub ref_schema: String,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    /// CASCADE、SET NULL、SET DEFAULT、RESTRICT、NO ACTION，为空表示数据库的默认行为。
+    pub on_update: String,
+    pub on_delete: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CheckDef {
+    pub name: String,
+    /// 条件表达式，不含外层的 CHECK ( )。
+    pub expr: String,
+}
+
+/// 表设计器的选项：类型、存储引擎、字符集、排序规则等。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesignInfo {
+    /// 常用类型，类型框里可以选择，也可以直接输入。
+    pub types: Vec<String>,
+    pub engines: Vec<String>,
+    pub charsets: Vec<Charset>,
+    pub collations: Vec<Collation>,
+    pub index_kinds: Vec<String>,
+    pub index_methods: Vec<String>,
+    pub fk_rules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Charset {
+    pub name: String,
+    /// 默认的排序规则。
+    pub collation: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Collation {
+    pub name: String,
+    /// 所属字符集，PostgreSQL、SQLite 为空。
+    pub charset: String,
+}
+
+/// 视图编辑器用的视图定义，数据库不支持的选项为空。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ViewDef {
+    pub name: String,
+    /// 视图名后面括号里的列名（原文），为空时用查询结果的列名。
+    pub columns: String,
+    /// AS 后面的查询。
+    pub definition: String,
+    /// MySQL 的 ALGORITHM：UNDEFINED、MERGE、TEMPTABLE。
+    pub algorithm: String,
+    /// MySQL 的 DEFINER 原文，如 `` `root`@`%` ``。
+    pub definer: String,
+    /// MySQL 的 SQL SECURITY：DEFINER、INVOKER。
+    pub security: String,
+    /// WITH CHECK OPTION：CASCADED、LOCAL，为空表示没有。
+    pub check_option: String,
+}
+
+/// 函数或存储过程：编辑用的源码和执行时要填写的参数。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineDef {
+    /// 可以直接执行的 CREATE 语句，不带 DELIMITER。
+    pub source: String,
+    pub params: Vec<RoutineParam>,
+    /// 函数的返回类型，存储过程为空。
+    pub returns: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoutineParam {
+    pub name: String,
+    /// IN、OUT、INOUT、VARIADIC。
+    pub mode: String,
+    pub data_type: String,
+}
+
+/// 外键动作，与 SQL 写法一致。
+pub const FK_RULES: [&str; 5] = ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"];
+
+/// 去掉外面一层完整的括号：`(a > 0)` → `a > 0`，`(a) + (b)` 不变。
+pub fn strip_parens(s: &str) -> &str {
+    let t = s.trim();
+    if !(t.starts_with('(') && t.ends_with(')')) {
+        return t;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, c) in t.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i != t.len() - 1 {
+                        return t;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    t[1..t.len() - 1].trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_outer_parens() {
+        assert_eq!(strip_parens("(a > 0)"), "a > 0");
+        assert_eq!(strip_parens(" ((a > 0)) "), "(a > 0)");
+        assert_eq!(strip_parens("(a) + (b)"), "(a) + (b)");
+        assert_eq!(strip_parens("(x = ')')"), "x = ')'");
+        assert_eq!(strip_parens("a"), "a");
+    }
+}

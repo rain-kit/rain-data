@@ -1,0 +1,790 @@
+//! 表结构转换：把源表的定义转换成目标数据库的定义。
+//! 同类型数据库之间只改名称；不同类型时映射类型、转换默认值，去掉目标数据库表达不了的部分并给出提示。
+
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::type_map::{Family, base_name, family, map_type, mysql_unindexable, precision};
+use crate::core::db::DbKind;
+use crate::core::export::is_number;
+use crate::core::schema::{TableDef, strip_parens};
+use crate::core::sql::dml::text_literal;
+use crate::i18n::Msg;
+
+/// 目标对象名的大小写。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NameCase {
+    #[default]
+    Keep,
+    Lower,
+    Upper,
+}
+
+impl NameCase {
+    pub fn apply(self, s: &str) -> String {
+        match self {
+            NameCase::Keep => s.to_string(),
+            NameCase::Lower => s.to_lowercase(),
+            NameCase::Upper => s.to_uppercase(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConvertOptions {
+    pub name_case: NameCase,
+    pub indexes: bool,
+    pub foreign_keys: bool,
+    /// 目标与源同类型、可以沿用读取时的索引定义原文（保留部分索引、ON ONLY 等写法）：
+    /// PostgreSQL 换了模式和表名也可以；SQLite 要求同名、在同一个库里。
+    pub keep_index_sql: bool,
+}
+
+/// 源列和目标列的对应关系，界面上显示，导入数据时按它取值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnMap {
+    pub name: String,
+    pub target: String,
+    pub source_type: String,
+    pub target_type: String,
+    pub exact: bool,
+    /// 复制这一列的数据；目标是生成列时不能写入。
+    pub copy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Converted {
+    pub table: TableDef,
+    pub columns: Vec<ColumnMap>,
+    pub warnings: Vec<Msg>,
+}
+
+/// 转换一张表。overrides 是用户指定的目标类型（按源列名）；tables 把源表名换成目标表名，用于外键；
+/// used 是目标里已经用掉的索引和约束名（小写），转换时去重并加入新名称。
+#[allow(clippy::too_many_arguments)]
+pub fn convert_table(
+    from: DbKind,
+    to: DbKind,
+    t: &TableDef,
+    target_name: &str,
+    opts: &ConvertOptions,
+    overrides: &HashMap<String, String>,
+    tables: &dyn Fn(&str) -> String,
+    used: &mut HashSet<String>,
+) -> Converted {
+    let same = from == to;
+    let case = opts.name_case;
+    let mut warnings = Vec::new();
+    let mut out = t.clone();
+    out.name = target_name.to_string();
+    let col_name = |n: &str| case.apply(n);
+
+    let single_pk = (t.primary_key.len() == 1).then(|| t.primary_key[0].as_str());
+    let mut maps = Vec::with_capacity(t.columns.len());
+    for (src, c) in t.columns.iter().zip(out.columns.iter_mut()) {
+        let source_type = c.data_type.clone();
+        c.name = col_name(&c.name);
+        c.orig.clear();
+        if from == DbKind::Postgres && c.default.trim_start().starts_with("nextval(") {
+            c.auto_increment = true;
+            c.default.clear();
+        }
+        let is_pk = single_pk == Some(src.name.as_str());
+        // SQLite 的 INTEGER PRIMARY KEY 是 rowid 的别名，不写值时自动编号。
+        if from == DbKind::Sqlite && !same && is_pk && c.data_type.eq_ignore_ascii_case("integer") {
+            c.auto_increment = true;
+        }
+        let mut exact = true;
+        match overrides.get(&src.name).filter(|s| !s.trim().is_empty()) {
+            Some(ty) => c.data_type = ty.trim().to_string(),
+            None if !same => {
+                let m = map_type(from, to, &c.data_type);
+                c.data_type = m.data_type;
+                exact = m.exact;
+            }
+            None => {}
+        }
+        if !same {
+            if !c.generated.trim().is_empty() {
+                warnings.push(msg!("transfer.warn.generated", "生成列 {column} 改为普通列，复制计算好的值", column = &c.name));
+                c.generated.clear();
+                c.stored = false;
+            }
+            if !c.default.trim().is_empty() {
+                match convert_default(from, to, &c.default, &c.data_type) {
+                    Some(d) => c.default = d,
+                    None => {
+                        warnings.push(msg!(
+                            "transfer.warn.default",
+                            "列 {column} 的默认值 {value} 无法转换，已去掉",
+                            column = &c.name,
+                            value = c.default.trim()
+                        ));
+                        c.default.clear();
+                    }
+                }
+            }
+            if !c.on_update.trim().is_empty() {
+                warnings.push(msg!("transfer.warn.onUpdate", "列 {column} 的 ON UPDATE 已去掉", column = &c.name));
+                c.on_update.clear();
+            }
+            c.charset.clear();
+            c.collation.clear();
+        }
+        if c.auto_increment {
+            match to {
+                DbKind::Postgres if family(to, &c.data_type) != Family::Integer || base_name(&c.data_type) == "numeric" => {
+                    c.data_type = "bigint".into();
+                    exact = false;
+                }
+                DbKind::Sqlite if !same => {
+                    if is_pk {
+                        c.data_type = "INTEGER".into();
+                    } else {
+                        c.auto_increment = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        maps.push(ColumnMap {
+            name: src.name.clone(),
+            target: c.name.clone(),
+            source_type,
+            target_type: c.data_type.clone(),
+            exact,
+            copy: c.generated.trim().is_empty(),
+        });
+    }
+    let map_col = |n: &String| col_name(n);
+    out.primary_key = t.primary_key.iter().map(map_col).collect();
+    // SQLite 允许主键列为 NULL，其他数据库的主键列必须 NOT NULL。
+    if to != DbKind::Sqlite {
+        for c in out.columns.iter_mut().filter(|c| out.primary_key.contains(&c.name)) {
+            c.not_null = true;
+        }
+    }
+
+    // 索引
+    let keep_sql = opts.keep_index_sql && same && from != DbKind::Mysql && case == NameCase::Keep;
+    if !opts.indexes {
+        out.indexes.clear();
+    }
+    let mut indexes = Vec::new();
+    for mut idx in std::mem::take(&mut out.indexes) {
+        if !same {
+            let expr = idx.columns.iter().any(|p| !p.expr.trim().is_empty());
+            let partial = from == DbKind::Postgres && idx.sql.to_ascii_uppercase().contains(" WHERE ");
+            let json = to == DbKind::Mysql
+                && idx.columns.iter().any(|p| {
+                    out.columns.iter().any(|c| c.name == col_name(&p.column) && base_name(&c.data_type) == "json")
+                });
+            if !idx.kind.is_empty() || expr || partial || json {
+                warnings.push(msg!("transfer.warn.index", "索引 {name} 无法转换，已去掉", name = &idx.name));
+                continue;
+            }
+            idx.method.clear();
+            if to != DbKind::Mysql {
+                idx.columns.iter_mut().for_each(|p| p.length = None);
+            }
+        }
+        for p in idx.columns.iter_mut() {
+            p.column = col_name(&p.column);
+        }
+        let original = idx.name.clone();
+        if idx.name.trim().is_empty() && !(to == DbKind::Sqlite && idx.constraint) {
+            let cols: Vec<&str> = idx.columns.iter().map(|p| p.column.as_str()).collect();
+            idx.name = format!("{target_name}_{}_{}", cols.join("_"), if idx.unique { "key" } else { "idx" });
+        } else {
+            idx.name = case.apply(&idx.name);
+        }
+        if to != DbKind::Mysql && !idx.name.is_empty() {
+            idx.name = unique_name(&idx.name, used);
+        }
+        if !idx.attach_to.is_empty() {
+            idx.attach_to = case.apply(&idx.attach_to);
+        }
+        // PostgreSQL 建索引时会把定义里的表名和索引名换成目标的，改了名也能按定义建。
+        if !(keep_sql && (to == DbKind::Postgres || (idx.name == original && target_name == t.name))) {
+            idx.sql.clear();
+        }
+        indexes.push(idx);
+    }
+    out.indexes = indexes;
+
+    // MySQL 不能整列索引 TEXT、BLOB：主键和索引里的这类列改成可变长度的类型。
+    if to == DbKind::Mysql && !same {
+        let keyed: HashSet<String> = out
+            .primary_key
+            .iter()
+            .cloned()
+            .chain(out.indexes.iter().flat_map(|i| i.columns.iter().map(|p| p.column.clone())))
+            .chain(out.foreign_keys.iter().flat_map(|f| f.columns.iter().map(map_col)))
+            .collect();
+        for (c, m) in out.columns.iter_mut().zip(maps.iter_mut()) {
+            if keyed.contains(&c.name) && mysql_unindexable(&c.data_type) && !overrides.contains_key(&m.name) {
+                let b = base_name(&c.data_type);
+                c.data_type = if b.ends_with("blob") { "varbinary(255)" } else { "varchar(255)" }.into();
+                m.target_type = c.data_type.clone();
+                m.exact = false;
+            }
+        }
+    }
+
+    // MySQL 的自增列必须是某个索引的第一列，一张表只能有一个。
+    if to == DbKind::Mysql {
+        let mut seen = false;
+        for c in out.columns.iter_mut().filter(|c| c.auto_increment) {
+            let keyed = out.primary_key.first() == Some(&c.name)
+                || out.indexes.iter().any(|i| i.columns.first().is_some_and(|p| p.column == c.name));
+            if seen || !keyed {
+                c.auto_increment = false;
+            }
+            seen |= c.auto_increment;
+        }
+    }
+
+    if !same || target_name != t.name {
+        out.primary_key_name.clear();
+    } else if !out.primary_key_name.is_empty() && to != DbKind::Mysql {
+        used.insert(out.primary_key_name.to_lowercase());
+    }
+
+    // 外键
+    if !opts.foreign_keys {
+        out.foreign_keys.clear();
+    }
+    let mut fks = Vec::new();
+    for mut fk in std::mem::take(&mut out.foreign_keys) {
+        if !same && !fk.ref_schema.is_empty() {
+            warnings.push(msg!("transfer.warn.foreignKey", "外键 {name} 引用其他数据库的表，已去掉", name = &fk.name));
+            continue;
+        }
+        fk.columns = fk.columns.iter().map(map_col).collect();
+        fk.ref_columns = fk.ref_columns.iter().map(map_col).collect();
+        if fk.ref_schema.is_empty() {
+            fk.ref_table = tables(&fk.ref_table);
+        }
+        if to == DbKind::Mysql {
+            for rule in [&mut fk.on_update, &mut fk.on_delete] {
+                if rule.eq_ignore_ascii_case("SET DEFAULT") {
+                    warnings.push(msg!("transfer.warn.fkRule", "外键 {name} 的 SET DEFAULT 规则 MySQL 不支持，已去掉", name = &fk.name));
+                    rule.clear();
+                }
+            }
+        }
+        fk.name = case.apply(&fk.name);
+        if !fk.name.is_empty() && (to == DbKind::Mysql || (same && target_name != t.name)) {
+            fk.name = unique_name(&fk.name, used);
+        }
+        fks.push(fk);
+    }
+    out.foreign_keys = fks;
+
+    // 检查约束的表达式是数据库的方言，不同类型之间不转换。
+    if !same {
+        for ck in out.checks.drain(..) {
+            warnings.push(msg!("transfer.warn.check", "检查约束 {name} 已去掉", name = &ck.name));
+        }
+        for x in out.exclusions.drain(..) {
+            warnings.push(msg!("transfer.warn.check", "检查约束 {name} 已去掉", name = &x.name));
+        }
+        if !t.partition_by.is_empty() || t.has_parent() {
+            warnings.push(msg!("transfer.warn.partition", "表的分区和继承关系无法转换，已建成普通表"));
+        }
+        out.engine.clear();
+        out.charset.clear();
+        out.collation.clear();
+        out.options.clear();
+        out.auto_increment = None;
+        out.row_format.clear();
+        out.key_block_size = None;
+        out.partition_by.clear();
+        out.partition_of.clear();
+        out.partition_bound.clear();
+        out.inherits.clear();
+        out.unlogged = false;
+        out.tablespace.clear();
+        out.storage.clear();
+        for c in &mut out.columns {
+            c.inherited = false;
+            c.always = false;
+        }
+        out.indexes.iter_mut().for_each(|i| i.attach_to.clear());
+    } else {
+        if target_name != t.name {
+            out.checks.iter_mut().for_each(|c| c.name.clear());
+            out.exclusions.iter_mut().for_each(|c| c.name.clear());
+        }
+        let parent = |p: &String| if p.starts_with('"') { p.clone() } else { tables(p) };
+        if !out.partition_of.is_empty() {
+            out.partition_of = parent(&out.partition_of);
+        }
+        out.inherits = out.inherits.iter().map(parent).collect();
+    }
+
+    Converted {
+        table: out,
+        columns: maps,
+        warnings,
+    }
+}
+
+/// 名称已被使用时加上 _2、_3……
+fn unique_name(name: &str, used: &mut HashSet<String>) -> String {
+    let mut out = name.to_string();
+    let mut n = 2;
+    while used.contains(&out.to_lowercase()) {
+        out = format!("{name}_{n}");
+        n += 1;
+    }
+    used.insert(out.to_lowercase());
+    out
+}
+
+enum Lit {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Now(Now),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Now {
+    Timestamp,
+    Date,
+    Time,
+}
+
+/// 转换默认值，无法转换时返回 None，没有默认值时返回空字符串。
+pub fn convert_default(from: DbKind, to: DbKind, default: &str, target_type: &str) -> Option<String> {
+    render_default(to, parse_default(from, default)?, target_type)
+}
+
+fn parse_default(from: DbKind, s: &str) -> Option<Lit> {
+    let mut t = s.trim();
+    loop {
+        let before = t;
+        t = strip_parens(t);
+        if from == DbKind::Postgres {
+            t = strip_cast(t);
+        }
+        if t == before {
+            break;
+        }
+    }
+    let upper = t.to_ascii_uppercase();
+    if upper == "NULL" {
+        return Some(Lit::Null);
+    }
+    if upper == "TRUE" || upper == "FALSE" {
+        return Some(Lit::Bool(upper == "TRUE"));
+    }
+    let num = t.strip_prefix('+').unwrap_or(t);
+    if is_number(num) {
+        return Some(Lit::Num(num.to_string()));
+    }
+    if from == DbKind::Mysql && upper.starts_with("B'") && t.ends_with('\'') && t.len() >= 3 {
+        return u64::from_str_radix(&t[2..t.len() - 1], 2).ok().map(|n| Lit::Num(n.to_string()));
+    }
+    if let Some(s) = unquote(from, t) {
+        // PostgreSQL 的 'now'::timestamp 在建表时求值，这里按当前时间处理。
+        if from == DbKind::Postgres && s.eq_ignore_ascii_case("now") {
+            return Some(Lit::Now(Now::Timestamp));
+        }
+        return Some(Lit::Str(s));
+    }
+    let (name, rest) = match upper.find('(') {
+        Some(i) => (upper[..i].trim(), &upper[i..]),
+        None => (upper.as_str(), ""),
+    };
+    let args_ok = rest.is_empty()
+        || (rest.starts_with('(') && rest.ends_with(')') && rest[1..rest.len() - 1].trim().bytes().all(|b| b.is_ascii_digit()));
+    if !args_ok {
+        return None;
+    }
+    let now = match name {
+        "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIMESTAMP" | "TRANSACTION_TIMESTAMP" | "STATEMENT_TIMESTAMP" => Now::Timestamp,
+        "LOCALTIME" if from == DbKind::Mysql => Now::Timestamp,
+        "CURRENT_DATE" | "CURDATE" => Now::Date,
+        "CURRENT_TIME" | "CURTIME" | "LOCALTIME" => Now::Time,
+        _ => return None,
+    };
+    Some(Lit::Now(now))
+}
+
+/// 去掉 PostgreSQL 末尾的类型转换：`'a'::character varying` → `'a'`。
+fn strip_cast(s: &str) -> &str {
+    let mut quote = false;
+    let mut last = None;
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'\'' => quote = !quote,
+            b':' if !quote && b.get(i + 1) == Some(&b':') => last = Some(i),
+            _ => {}
+        }
+    }
+    match last {
+        Some(i) if s[i + 2..].bytes().all(|c| c.is_ascii_alphanumeric() || b" _\"()[],.".contains(&c)) => s[..i].trim(),
+        _ => s,
+    }
+}
+
+/// 字符串字面量的内容。MySQL 可能带字符集前缀（`_utf8mb4'a'`）和反斜杠转义。
+fn unquote(from: DbKind, s: &str) -> Option<String> {
+    let s = if from == DbKind::Mysql && s.starts_with('_') {
+        &s[s.find('\'')?..]
+    } else {
+        s
+    };
+    let inner = s.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                if chars.next() != Some('\'') {
+                    return None;
+                }
+                out.push('\'');
+            }
+            '\\' if from == DbKind::Mysql => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                c => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+fn render_default(to: DbKind, lit: Lit, ty: &str) -> Option<String> {
+    let fam = family(to, ty);
+    let bool_lit = |b: bool| -> String {
+        match (to, fam) {
+            (DbKind::Postgres, Family::Bool) => if b { "true" } else { "false" }.into(),
+            _ => if b { "1" } else { "0" }.into(),
+        }
+    };
+    // MySQL 的 TEXT、BLOB、JSON 列只能用表达式作默认值。
+    let quote = |s: &str| {
+        let l = text_literal(to, s, true);
+        if to == DbKind::Mysql && mysql_unindexable(ty) { format!("({l})") } else { l }
+    };
+    Some(match lit {
+        Lit::Null => String::new(),
+        Lit::Bool(b) => match fam {
+            Family::Text => quote(if b { "1" } else { "0" }),
+            _ => bool_lit(b),
+        },
+        Lit::Num(n) => match fam {
+            Family::Bool => bool_lit(n.parse::<f64>().is_ok_and(|v| v != 0.0)),
+            Family::Integer | Family::Numeric => n,
+            _ => quote(&n),
+        },
+        Lit::Str(s) => match fam {
+            Family::Bool => match s.to_ascii_lowercase().as_str() {
+                "1" | "t" | "true" | "y" | "yes" | "on" => bool_lit(true),
+                "0" | "f" | "false" | "n" | "no" | "off" => bool_lit(false),
+                _ => return None,
+            },
+            Family::Integer | Family::Numeric if is_number(&s) => s,
+            Family::Integer | Family::Numeric => return None,
+            _ => quote(&s),
+        },
+        Lit::Now(now) => {
+            if fam != Family::DateTime {
+                return None;
+            }
+            let base = base_name(ty);
+            match to {
+                DbKind::Mysql => match base.as_str() {
+                    "datetime" | "timestamp" => match precision(ty) {
+                        Some(p) if p > 0 => format!("CURRENT_TIMESTAMP({p})"),
+                        _ => "CURRENT_TIMESTAMP".into(),
+                    },
+                    "date" => "(CURRENT_DATE)".into(),
+                    "time" => "(CURRENT_TIME)".into(),
+                    _ => return None,
+                },
+                _ => match (now, base.as_str()) {
+                    (_, "date") => "CURRENT_DATE".into(),
+                    (_, "time") => "CURRENT_TIME".into(),
+                    (Now::Date, _) => "CURRENT_DATE".into(),
+                    (Now::Time, _) => "CURRENT_TIME".into(),
+                    (Now::Timestamp, _) => "CURRENT_TIMESTAMP".into(),
+                },
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::schema::{CheckDef, ColumnDef, ForeignKeyDef, IndexDef, IndexPart};
+    use DbKind::*;
+
+    fn col(name: &str, ty: &str) -> ColumnDef {
+        ColumnDef {
+            name: name.into(),
+            data_type: ty.into(),
+            ..Default::default()
+        }
+    }
+
+    fn opts() -> ConvertOptions {
+        ConvertOptions {
+            indexes: true,
+            foreign_keys: true,
+            ..Default::default()
+        }
+    }
+
+    fn run(from: DbKind, to: DbKind, t: &TableDef, o: &ConvertOptions) -> Converted {
+        convert_table(from, to, t, &o.name_case.apply(&t.name), o, &HashMap::new(), &|n| o.name_case.apply(n), &mut HashSet::new())
+    }
+
+    #[test]
+    fn defaults() {
+        assert_eq!(convert_default(Postgres, Mysql, "'abc'::character varying", "varchar(10)").as_deref(), Some("'abc'"));
+        assert_eq!(convert_default(Postgres, Mysql, "'a\\b'::text", "longtext").as_deref(), Some("('a\\\\b')"));
+        assert_eq!(convert_default(Postgres, Mysql, "(-1)", "int").as_deref(), Some("-1"));
+        assert_eq!(convert_default(Postgres, Mysql, "true", "tinyint(1)").as_deref(), Some("1"));
+        assert_eq!(convert_default(Postgres, Mysql, "now()", "datetime(3)").as_deref(), Some("CURRENT_TIMESTAMP(3)"));
+        assert_eq!(convert_default(Postgres, Mysql, "CURRENT_DATE", "date").as_deref(), Some("(CURRENT_DATE)"));
+        assert_eq!(convert_default(Postgres, Mysql, "NULL::character varying", "varchar(10)").as_deref(), Some(""));
+        assert_eq!(convert_default(Postgres, Mysql, "gen_random_uuid()", "char(36)"), None);
+        assert_eq!(convert_default(Postgres, Mysql, "now() + '1 day'::interval", "datetime"), None);
+        assert_eq!(convert_default(Mysql, Postgres, "'it''s'", "text").as_deref(), Some("'it''s'"));
+        assert_eq!(convert_default(Mysql, Postgres, "'a\\\\b'", "text").as_deref(), Some("'a\\b'"));
+        assert_eq!(convert_default(Mysql, Postgres, "1", "boolean").as_deref(), Some("true"));
+        assert_eq!(convert_default(Mysql, Postgres, "b'1'", "boolean").as_deref(), Some("true"));
+        assert_eq!(convert_default(Mysql, Postgres, "CURRENT_TIMESTAMP(6)", "timestamp(6)").as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(convert_default(Mysql, Postgres, "(_utf8mb4'x')", "text").as_deref(), Some("'x'"));
+        assert_eq!(convert_default(Mysql, Sqlite, "'0.00'", "NUMERIC(10,2)").as_deref(), Some("0.00"));
+        assert_eq!(convert_default(Sqlite, Postgres, "'abc'", "text").as_deref(), Some("'abc'"));
+        assert_eq!(convert_default(Sqlite, Postgres, "CURRENT_TIMESTAMP", "timestamp").as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(convert_default(Sqlite, Mysql, "datetime('now')", "datetime"), None);
+        assert_eq!(convert_default(Sqlite, Mysql, "'x'", "int"), None);
+    }
+
+    fn sample() -> TableDef {
+        TableDef {
+            name: "Orders".into(),
+            columns: vec![
+                ColumnDef {
+                    auto_increment: true,
+                    not_null: true,
+                    ..col("Id", "int unsigned")
+                },
+                ColumnDef {
+                    default: "'new'".into(),
+                    charset: "utf8mb4".into(),
+                    ..col("Status", "enum('new','paid')")
+                },
+                col("Note", "text"),
+                ColumnDef {
+                    generated: "`Id` * 2".into(),
+                    ..col("Twice", "bigint")
+                },
+                col("CustomerId", "int"),
+            ],
+            primary_key: vec!["Id".into()],
+            indexes: vec![
+                IndexDef {
+                    name: "idx_note".into(),
+                    columns: vec![IndexPart {
+                        column: "Note".into(),
+                        length: Some(20),
+                        ..Default::default()
+                    }],
+                    method: "BTREE".into(),
+                    ..Default::default()
+                },
+                IndexDef {
+                    name: "ft".into(),
+                    kind: "FULLTEXT".into(),
+                    columns: vec![IndexPart {
+                        column: "Note".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            foreign_keys: vec![ForeignKeyDef {
+                name: "fk_customer".into(),
+                columns: vec!["CustomerId".into()],
+                ref_table: "Customer".into(),
+                ref_columns: vec!["Id".into()],
+                on_delete: "CASCADE".into(),
+                ..Default::default()
+            }],
+            checks: vec![CheckDef {
+                name: "ck".into(),
+                expr: "`Id` > 0".into(),
+            }],
+            engine: "InnoDB".into(),
+            charset: "utf8mb4".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mysql_to_postgres() {
+        let o = ConvertOptions {
+            name_case: NameCase::Lower,
+            ..opts()
+        };
+        let c = run(Mysql, Postgres, &sample(), &o);
+        let t = &c.table;
+        assert_eq!(t.name, "orders");
+        let types: Vec<&str> = t.columns.iter().map(|c| c.data_type.as_str()).collect();
+        assert_eq!(types, ["bigint", "character varying(4)", "text", "bigint", "integer"]);
+        assert!(t.columns[0].auto_increment);
+        assert_eq!(t.columns[1].default, "'new'");
+        assert!(t.columns[1].charset.is_empty());
+        assert!(t.columns[3].generated.is_empty() && c.columns[3].copy);
+        assert_eq!(t.primary_key, ["id"]);
+        assert_eq!(t.indexes.len(), 1);
+        assert_eq!(t.indexes[0].columns[0].column, "note");
+        assert_eq!(t.indexes[0].columns[0].length, None);
+        assert!(t.indexes[0].method.is_empty());
+        assert_eq!(t.foreign_keys[0].ref_table, "customer");
+        assert_eq!(t.foreign_keys[0].ref_columns, ["id"]);
+        assert!(t.checks.is_empty() && t.engine.is_empty());
+        assert!(!c.columns[1].exact);
+        assert_eq!(c.columns[1].name, "Status");
+        assert_eq!(c.columns[1].target, "status");
+        // 生成列、FULLTEXT 索引、检查约束各一条提示。
+        assert_eq!(c.warnings.len(), 3);
+    }
+
+    #[test]
+    fn postgres_to_mysql() {
+        let t = TableDef {
+            name: "t".into(),
+            columns: vec![
+                ColumnDef {
+                    default: "nextval('t_id_seq'::regclass)".into(),
+                    not_null: true,
+                    ..col("id", "integer")
+                },
+                col("code", "text"),
+                col("data", "jsonb"),
+                ColumnDef {
+                    default: "gen_random_uuid()".into(),
+                    ..col("u", "uuid")
+                },
+            ],
+            primary_key: vec!["id".into()],
+            primary_key_name: "t_pkey".into(),
+            indexes: vec![
+                IndexDef {
+                    name: "t_code_key".into(),
+                    unique: true,
+                    constraint: true,
+                    columns: vec![IndexPart {
+                        column: "code".into(),
+                        ..Default::default()
+                    }],
+                    sql: "CREATE UNIQUE INDEX t_code_key ON public.t USING btree (code)".into(),
+                    ..Default::default()
+                },
+                IndexDef {
+                    name: "t_data_idx".into(),
+                    columns: vec![IndexPart {
+                        column: "data".into(),
+                        ..Default::default()
+                    }],
+                    method: "gin".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let c = run(Postgres, Mysql, &t, &opts());
+        let t = &c.table;
+        assert!(t.columns[0].auto_increment && t.columns[0].default.is_empty());
+        assert_eq!(t.columns[0].data_type, "int");
+        assert_eq!(t.columns[1].data_type, "varchar(255)");
+        assert!(!c.columns[1].exact);
+        assert_eq!(t.columns[2].data_type, "json");
+        assert!(t.columns[3].default.is_empty());
+        assert!(t.primary_key_name.is_empty());
+        assert_eq!(t.indexes.len(), 1);
+        assert!(t.indexes[0].sql.is_empty());
+        assert_eq!(c.warnings.len(), 2);
+    }
+
+    #[test]
+    fn to_sqlite() {
+        let c = run(Mysql, Sqlite, &sample(), &opts());
+        let t = &c.table;
+        assert_eq!(t.columns[0].data_type, "INTEGER");
+        assert!(t.columns[0].auto_increment);
+        let mut s = sample();
+        s.primary_key = vec!["Id".into(), "Note".into()];
+        let c = run(Mysql, Sqlite, &s, &opts());
+        assert!(!c.table.columns[0].auto_increment);
+    }
+
+    #[test]
+    fn same_kind_keeps_definitions() {
+        let mut used = HashSet::from(["idx_note".to_string()]);
+        let s = sample();
+        let c = convert_table(Mysql, Mysql, &s, "Orders", &opts(), &HashMap::new(), &|n| n.to_string(), &mut used);
+        assert_eq!(c.table.columns, s.columns.iter().map(|c| ColumnDef { orig: String::new(), ..c.clone() }).collect::<Vec<_>>());
+        assert_eq!(c.table.indexes.len(), 2);
+        // MySQL 的索引名在表内唯一，外键名在库内唯一。
+        assert_eq!(c.table.indexes[0].name, "idx_note");
+        assert_eq!(c.table.checks.len(), 1);
+        assert!(c.warnings.is_empty());
+
+        let pg = TableDef {
+            name: "t".into(),
+            columns: vec![col("a", "integer")],
+            indexes: vec![IndexDef {
+                name: "t_a_idx".into(),
+                columns: vec![IndexPart {
+                    column: "a".into(),
+                    ..Default::default()
+                }],
+                sql: "CREATE INDEX t_a_idx ON public.t USING btree (a) WHERE (a > 0)".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let keep = ConvertOptions {
+            keep_index_sql: true,
+            ..opts()
+        };
+        let mut used = HashSet::new();
+        let c = convert_table(Postgres, Postgres, &pg, "t", &keep, &HashMap::new(), &|n| n.to_string(), &mut used);
+        assert!(!c.table.indexes[0].sql.is_empty());
+        let c = convert_table(Postgres, Postgres, &pg, "t", &keep, &HashMap::new(), &|n| n.to_string(), &mut used);
+        assert_eq!(c.table.indexes[0].name, "t_a_idx_2");
+        // 改名后仍保留定义，建索引时换成新的索引名和表名。
+        assert_eq!(
+            crate::core::sql::design::pg_index_sql(&c.table.indexes[0].sql, false, "\"t_a_idx_2\"", "\"public\".\"t2\"").unwrap(),
+            "CREATE INDEX \"t_a_idx_2\" ON \"public\".\"t2\" USING btree (a) WHERE (a > 0)"
+        );
+    }
+
+    #[test]
+    fn type_overrides() {
+        let overrides = HashMap::from([("Note".to_string(), "varchar(500)".to_string())]);
+        let s = sample();
+        let c = convert_table(Mysql, Postgres, &s, "Orders", &opts(), &overrides, &|n| n.to_string(), &mut HashSet::new());
+        assert_eq!(c.table.columns[2].data_type, "varchar(500)");
+        assert!(c.columns[2].exact);
+    }
+}

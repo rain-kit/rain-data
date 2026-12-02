@@ -1,0 +1,178 @@
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ArrowRightLeft, ChevronDown, Copy, Minus, ScrollText, Settings, Square, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { isMac, isWindows } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { useUpdate } from "../lib/store";
+import { useRunHub } from "../lib/runs";
+import { dataTools, type DataPage } from "../pages/DataManage";
+import { Button, cx, IconButton, Menu } from "./ui";
+
+/** data 是数据管理页：数据传输、结构同步、数据同步和保存的配置。 */
+export type View = "main" | "data" | "settings";
+
+function WindowControls() {
+  const { t } = useI18n();
+  const win = getCurrentWindow();
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    win.isMaximized().then(setMaximized);
+    const un = win.onResized(() => win.isMaximized().then(setMaximized));
+    return () => {
+      un.then((f) => f());
+    };
+  }, [win]);
+  const btn = "flex h-full w-11.5 items-center justify-center text-muted transition-colors hover:text-ink";
+  return (
+    <div className="flex h-full">
+      <button className={cx(btn, "hover:bg-subtle")} onClick={() => win.minimize()} title={t("window.minimize")}>
+        <Minus size={16} strokeWidth={1.5} />
+      </button>
+      <button className={cx(btn, "hover:bg-subtle")} onClick={() => win.toggleMaximize()} title={t(maximized ? "window.restore" : "window.maximize")}>
+        {maximized ? <Copy size={12} strokeWidth={1.5} className="-scale-x-100" /> : <Square size={12} strokeWidth={1.5} />}
+      </button>
+      <button className={cx(btn, "hover:bg-red-600 hover:text-white")} onClick={() => win.close()} title={t("common.close")}>
+        <X size={17} strokeWidth={1.5} />
+      </button>
+    </div>
+  );
+}
+
+/** 正在运行或收到后台的任务。数字可点，回到对应向导。 */
+function TaskBadge() {
+  const { t } = useI18n();
+  const { tasks } = useRunHub();
+  const running = tasks.filter((task) => task.progress !== null);
+  const parked = tasks.filter((task) => task.hidden);
+  if (!running.length && !parked.length) return null;
+  const pct = running.length ? Math.round((running.reduce((sum, task) => sum + (task.progress ?? 0), 0) / running.length) * 100) : null;
+  const label = pct !== null ? `${running.length} · ${pct}%` : String(parked.length);
+  const cls = "ml-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent tabular-nums";
+  if (!parked.length) return <span className={cls}>{label}</span>;
+  if (parked.length === 1)
+    return (
+      <span
+        role="button"
+        title={t("run.restore")}
+        className={cls}
+        onClick={(e) => {
+          e.stopPropagation();
+          parked[0].restore();
+        }}
+      >
+        {label}
+      </span>
+    );
+  return (
+    <span onClick={(e) => e.stopPropagation()}>
+      <Menu
+        trigger={(open) => (
+          <span role="button" title={t("run.restore")} className={cls} onClick={open}>
+            {label}
+          </span>
+        )}
+        items={parked.map((task) => ({
+          label: task.progress !== null ? `${task.title} · ${Math.round(task.progress * 100)}%` : task.title,
+          onClick: task.restore,
+        }))}
+      />
+    </span>
+  );
+}
+
+/** 窗口顶栏，同时作为拖动区域：左侧是名称（点击回到主界面），右侧是数据管理（点开后在按钮下方选择工具）、设置（再点一次回到主界面）和 Windows 的窗口按钮。 */
+export default function TopBar({
+  view,
+  dataKind,
+  onChange,
+  onOpenData,
+}: {
+  view: View;
+  dataKind: DataPage;
+  onChange: (v: View) => void;
+  onOpenData: (kind: DataPage) => void;
+}) {
+  const { t } = useI18n();
+  const update = useUpdate().info;
+  return (
+    <header data-tauri-drag-region className="flex h-12 shrink-0 items-center gap-5 border-b border-line bg-surface/60">
+      {/* macOS 左侧留出红绿灯按钮的位置。 */}
+      <div data-tauri-drag-region className={cx("flex items-center", isMac ? "pl-20" : "pl-4")}>
+        {/* 不能放进拖动区域，否则按下鼠标就开始拖窗口，点击不生效。 */}
+        <button
+          onClick={() => onChange("main")}
+          title={t("nav.backToMain")}
+          className="-ml-1.5 flex h-8 items-center gap-2.5 rounded-lg px-1.5 transition-colors hover:bg-subtle"
+        >
+          <img src="/logo.svg" alt="" className="pointer-events-none size-6" />
+          <span className="font-bold tracking-tight">Rain Data</span>
+        </button>
+      </div>
+
+      <div data-tauri-drag-region className="flex-1 self-stretch" />
+
+      <div className="flex items-center gap-1">
+        <Menu
+          panelClassName="w-96"
+          trigger={(toggle, isOpen) => (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<ArrowRightLeft size={14} />}
+              title={t("dataManage.hint")}
+              onClick={toggle}
+              className={cx("h-8 text-muted hover:text-ink", (view === "data" || isOpen) && "bg-subtle text-ink")}
+            >
+              {t("dataManage.title")}
+              <ChevronDown size={14} className={cx("transition-transform", isOpen && "rotate-180")} />
+              <TaskBadge />
+            </Button>
+          )}
+          items={[
+            ...dataTools.map((tool) => {
+              const Icon = tool.Icon;
+              return {
+                label: t(tool.title),
+                desc: t(tool.desc),
+                icon: <Icon size={15} />,
+                checked: view === "data" && dataKind === tool.kind,
+                onClick: () => onOpenData(tool.kind),
+              };
+            }),
+            {
+              label: t("dataManage.runs"),
+              desc: t("dataManage.runsDesc"),
+              icon: <ScrollText size={15} />,
+              divider: true,
+              checked: view === "data" && dataKind === "runs",
+              onClick: () => onOpenData("runs"),
+            },
+          ]}
+        />
+        <IconButton
+          label={
+            view === "settings"
+              ? t("nav.backToMain")
+              : update?.hasUpdate
+                ? t("update.found", { version: update.latest ?? "" })
+                : t("nav.settings")
+          }
+          onClick={() => onChange(view === "settings" ? "main" : "settings")}
+          className={cx("relative", view === "settings" && "bg-subtle text-ink")}
+        >
+          {view === "settings" ? <X size={17} /> : <Settings size={17} />}
+          {update?.hasUpdate && view !== "settings" && <span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-red-500" />}
+        </IconButton>
+      </div>
+
+      {isWindows && isTauri() ? (
+        <div className="h-full">
+          <WindowControls />
+        </div>
+      ) : (
+        <div className="w-1" />
+      )}
+    </header>
+  );
+}

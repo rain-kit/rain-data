@@ -1,0 +1,850 @@
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+
+use crate::core::db::{Capabilities, DataModel, DbKind, SslConfig, SslMode};
+use crate::core::proxy::ProxyConfig;
+use crate::core::ssh::{MAX_JUMPS, SshAuth, SshHost};
+use crate::i18n::Msg;
+use crate::util::new_id;
+
+pub const DEFAULT_CONNECT_TIMEOUT: u32 = 10;
+pub const MAX_CONNECT_TIMEOUT: u32 = 300;
+pub const MAX_KEEPALIVE: u32 = 3600;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timeout() -> u32 {
+    DEFAULT_CONNECT_TIMEOUT
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+/// 保存的数据库连接。密码不写入 connections.json，由 secrets 加密存进 secrets.json。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Connection {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: DbKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    /// 标记颜色，取值见前端 src/lib/format.ts 的 CONN_COLORS，为空表示不标记。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// 0 表示默认端口。
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    /// 只在请求里出现，保存时移到 secrets。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    /// 不保存密码时，每次打开连接都要输入（程序运行期间记住）。
+    #[serde(default = "default_true")]
+    pub save_password: bool,
+    /// 默认数据库：PostgreSQL 连接后进入的库；MySQL 打开连接后选中的库。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub database: String,
+    /// 只显示这些数据库，为空时显示全部。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub show_databases: Vec<String>,
+    /// SQLite 数据库文件。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// 连接超时（秒）。
+    #[serde(default = "default_timeout")]
+    pub connect_timeout: u32,
+    /// 生产环境：界面上红色标出，执行写入语句和提交修改前确认。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub production: bool,
+    /// 只读：会话设为只读，并拒绝执行查询以外的语句。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// MySQL 连接的字符集，为空时用 utf8mb4。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub charset: String,
+    /// 会话时区，为空时用服务器的设置。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub time_zone: String,
+    /// 保活间隔（秒）：空闲会话每隔这么久执行一次查询，0 表示不保活。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub keepalive: u32,
+    /// 每个会话建立后执行的语句。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub init_sql: String,
+    #[serde(default, skip_serializing_if = "SshConfig::is_off")]
+    pub ssh: SshConfig,
+    #[serde(default, skip_serializing_if = "SslConfig::is_default")]
+    pub ssl: SslConfig,
+    /// 代理：连接 SSH 服务器（开启 SSH 隧道时）或数据库时经过。
+    #[serde(default, skip_serializing_if = "ProxyConfig::is_off")]
+    pub proxy: ProxyConfig,
+    /// 键值数据库（Redis）的选项。
+    #[serde(default, skip_serializing_if = "KvConfig::is_default")]
+    pub kv: KvConfig,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Local>>,
+}
+
+pub const DEFAULT_COMMAND_TIMEOUT: u32 = 30;
+pub const MAX_COMMAND_TIMEOUT: u32 = 3600;
+pub const DEFAULT_SCAN_COUNT: u32 = 500;
+pub const MAX_SCAN_COUNT: u32 = 100_000;
+const MAX_SEPARATOR_LEN: usize = 8;
+
+/// Redis 连接的选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvConfig {
+    /// 对象树、键查看等读写的命令超时（秒），0 不限制。命令行标签不限制，阻塞命令可以一直等。
+    #[serde(default = "default_command_timeout")]
+    pub command_timeout: u32,
+    /// 键名按这个分隔符分组成文件夹，为空时不分组。
+    #[serde(default = "default_separator")]
+    pub separator: String,
+    /// 每次 SCAN 的 COUNT。
+    #[serde(default = "default_scan_count")]
+    pub scan_count: u32,
+    #[serde(default, skip_serializing_if = "SentinelConfig::is_off")]
+    pub sentinel: SentinelConfig,
+    #[serde(default, skip_serializing_if = "ClusterConfig::is_off")]
+    pub cluster: ClusterConfig,
+}
+
+pub const SENTINEL_PORT: u16 = 26379;
+pub const REDIS_PORT: u16 = 6379;
+const MAX_SENTINELS: usize = 16;
+const MAX_SEEDS: usize = 16;
+
+/// Redis Cluster：连接的主机和端口填第一个种子节点，其他节点从槽位表里发现。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 其他种子节点的地址（host:port），前面的连不上时依次尝试。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
+}
+
+impl ClusterConfig {
+    pub fn is_off(&self) -> bool {
+        *self == ClusterConfig::default()
+    }
+}
+
+/// Redis Sentinel：连接的主机和端口填第一个 Sentinel，主节点的地址向 Sentinel 查询。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SentinelConfig {
+    /// 主节点名称，为空时直接连接主机。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub master: String,
+    /// 其他 Sentinel 的地址（host:port），前面的连不上时依次尝试。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<String>,
+    /// 登录 Sentinel 的用户名和密码，与 Redis 的分开设置，都为空时不认证。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user: String,
+    /// 只在请求里出现，保存时移到 secrets。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+impl SentinelConfig {
+    pub fn enabled(&self) -> bool {
+        !self.master.is_empty()
+    }
+
+    pub fn is_off(&self) -> bool {
+        *self == SentinelConfig::default()
+    }
+}
+
+/// 解析 host:port（IPv6 写成 [::1]:26379），没写端口时用 default_port。
+pub fn parse_addr(s: &str, default_port: u16) -> Option<(String, u16)> {
+    let s = s.trim();
+    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        match tail.strip_prefix(':') {
+            Some(p) => (h, port(p)?),
+            None if tail.is_empty() => (h, default_port),
+            None => return None,
+        }
+    } else {
+        match s.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, port(p)?),
+            // 没有方括号的 IPv6 地址
+            Some(_) => (s, default_port),
+            None => (s, default_port),
+        }
+    };
+    (!host.is_empty() && !host.contains(char::is_whitespace)).then(|| (host.to_string(), port))
+}
+
+fn default_command_timeout() -> u32 {
+    DEFAULT_COMMAND_TIMEOUT
+}
+
+fn default_separator() -> String {
+    ":".into()
+}
+
+fn default_scan_count() -> u32 {
+    DEFAULT_SCAN_COUNT
+}
+
+impl Default for KvConfig {
+    fn default() -> Self {
+        KvConfig {
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            separator: default_separator(),
+            scan_count: DEFAULT_SCAN_COUNT,
+            sentinel: SentinelConfig::default(),
+            cluster: ClusterConfig::default(),
+        }
+    }
+}
+
+impl KvConfig {
+    pub fn is_default(&self) -> bool {
+        *self == KvConfig::default()
+    }
+
+    pub fn command_timeout(&self) -> Option<std::time::Duration> {
+        (self.command_timeout > 0).then(|| std::time::Duration::from_secs(self.command_timeout.into()))
+    }
+}
+
+/// SSH 隧道：登录 SSH 服务器（可经跳板机），由它连接数据库。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub server: SshHost,
+    /// 依次经过的跳板机，最后一台连接 server。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jumps: Vec<SshHost>,
+}
+
+impl SshConfig {
+    pub fn is_off(&self) -> bool {
+        *self == SshConfig::default()
+    }
+
+    /// 依次要登录的主机：跳板机在前，隧道主机在最后。
+    pub fn chain(&self) -> Vec<SshHost> {
+        let mut hops = self.jumps.clone();
+        hops.push(self.server.clone());
+        hops
+    }
+}
+
+fn normalize_host(h: &mut SshHost) {
+    trim(&mut h.host);
+    trim(&mut h.user);
+    trim(&mut h.key_file);
+    if h.port == 22 {
+        h.port = 0;
+    }
+    if h.auth != SshAuth::Password {
+        h.password.clear();
+    }
+    if h.auth != SshAuth::Key {
+        h.key_file.clear();
+        h.passphrase.clear();
+    }
+}
+
+fn validate_host(h: &SshHost) -> Result<(), Msg> {
+    if h.host.is_empty() {
+        return Err(msg!("err.conn.sshHostRequired", "SSH 主机不能为空"));
+    }
+    if h.user.is_empty() {
+        return Err(msg!("err.conn.sshUserRequired", "SSH 用户名不能为空"));
+    }
+    if h.auth == SshAuth::Key && h.key_file.is_empty() {
+        return Err(msg!("err.conn.sshKeyRequired", "请选择私钥文件"));
+    }
+    Ok(())
+}
+
+fn trim(s: &mut String) {
+    let t = s.trim();
+    if t.len() != s.len() {
+        *s = t.to_string();
+    }
+}
+
+impl Connection {
+    /// 实际使用的端口。
+    pub fn port(&self) -> u16 {
+        if self.port == 0 {
+            self.kind.default_port()
+        } else {
+            self.port
+        }
+    }
+
+    /// 去掉首尾空白、填充默认值，清掉当前类型用不到的字段。
+    pub fn normalize(&mut self) {
+        for s in [
+            &mut self.name,
+            &mut self.group,
+            &mut self.color,
+            &mut self.host,
+            &mut self.user,
+            &mut self.database,
+            &mut self.file,
+            &mut self.charset,
+            &mut self.time_zone,
+        ] {
+            trim(s);
+        }
+        if self.init_sql.trim().is_empty() {
+            self.init_sql.clear();
+        }
+        let caps = self.kind.caps();
+        if !caps.charset {
+            self.charset.clear();
+        }
+        if !caps.time_zone {
+            self.time_zone.clear();
+        }
+        if !self.kind.is_sql() {
+            self.init_sql.clear();
+        }
+        if caps.model == DataModel::KeyValue {
+            if self.kv.scan_count == 0 {
+                self.kv.scan_count = DEFAULT_SCAN_COUNT;
+            }
+            let s = &mut self.kv.sentinel;
+            trim(&mut s.master);
+            if s.master.is_empty() {
+                *s = SentinelConfig::default();
+            } else {
+                trim(&mut s.user);
+                s.nodes.iter_mut().for_each(trim);
+                s.nodes.retain(|n| !n.is_empty());
+                s.nodes.dedup();
+            }
+            let c = &mut self.kv.cluster;
+            if !c.enabled || self.kv.sentinel.enabled() {
+                *c = ClusterConfig::default();
+            } else {
+                c.nodes.iter_mut().for_each(trim);
+                c.nodes.retain(|n| !n.is_empty());
+                c.nodes.dedup();
+                // Cluster 只有 0 号数据库。
+                self.database.clear();
+            }
+        } else {
+            self.kv = KvConfig::default();
+        }
+        if !caps.ssl_prefer && self.ssl.mode == SslMode::Prefer {
+            self.ssl.mode = SslMode::Disable;
+        }
+        self.show_databases.iter_mut().for_each(trim);
+        self.show_databases.retain(|d| !d.is_empty());
+        self.show_databases.dedup();
+        if self.connect_timeout == 0 {
+            self.connect_timeout = DEFAULT_CONNECT_TIMEOUT;
+        }
+        if self.kind.is_file() {
+            self.host.clear();
+            self.port = 0;
+            self.user.clear();
+            self.password.clear();
+            self.database.clear();
+            self.show_databases.clear();
+            self.save_password = true;
+            self.keepalive = 0;
+            self.ssh = SshConfig::default();
+            self.ssl = SslConfig::default();
+            self.proxy = ProxyConfig::default();
+        } else {
+            self.file.clear();
+            if self.port == self.kind.default_port() {
+                self.port = 0;
+            }
+            normalize_host(&mut self.ssh.server);
+            self.ssh.server.id.clear();
+            self.ssh.jumps.truncate(MAX_JUMPS);
+            for j in &mut self.ssh.jumps {
+                normalize_host(j);
+                if j.id.is_empty() {
+                    j.id = new_id();
+                }
+            }
+            for s in [
+                &mut self.ssl.ca_file,
+                &mut self.ssl.cert_file,
+                &mut self.ssl.key_file,
+            ] {
+                trim(s);
+            }
+            if self.ssl.pkcs12() {
+                self.ssl.key_file.clear();
+            } else {
+                self.ssl.password.clear();
+            }
+            if self.proxy.enabled() {
+                trim(&mut self.proxy.host);
+                trim(&mut self.proxy.user);
+                if self.proxy.user.is_empty() {
+                    self.proxy.password.clear();
+                }
+            } else {
+                self.proxy = ProxyConfig::default();
+            }
+        }
+        if !self.save_password {
+            self.password.clear();
+        }
+        if self.name.is_empty() {
+            self.name = self.default_name();
+        }
+    }
+
+    fn default_name(&self) -> String {
+        if self.kind.is_file() {
+            return std::path::Path::new(&self.file)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        if self.port == 0 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Msg> {
+        if self.kind.is_file() {
+            if self.file.is_empty() {
+                return Err(msg!("err.conn.fileRequired", "请选择数据库文件"));
+            }
+        } else {
+            if self.host.is_empty() {
+                return Err(msg!("err.conn.hostRequired", "主机不能为空"));
+            }
+            if self.user.is_empty() && !self.kind.caps().optional_user {
+                return Err(msg!("err.conn.userRequired", "用户名不能为空"));
+            }
+            if !self.kind.is_sql() {
+                let bad = std::iter::once(&self.database)
+                    .filter(|d| !d.is_empty())
+                    .chain(&self.show_databases)
+                    .find(|d| d.parse::<u32>().is_err());
+                if let Some(value) = bad {
+                    return Err(msg!(
+                        "err.conn.dbNumberInvalid",
+                        "数据库应填写编号，例如 0：{value}",
+                        value
+                    ));
+                }
+            }
+            if self.ssh.enabled {
+                validate_host(&self.ssh.server)?;
+                for (i, j) in self.ssh.jumps.iter().enumerate() {
+                    validate_host(j).map_err(|reason| {
+                        msg!("err.conn.jumpInvalid", "跳板机 {n}：{reason}", n = i + 1, reason)
+                    })?;
+                }
+            }
+            if self.proxy.enabled() && (self.proxy.host.is_empty() || self.proxy.port == 0) {
+                return Err(msg!("err.conn.proxyRequired", "请填写代理的主机和端口"));
+            }
+            if !self.ssl.pkcs12() && self.ssl.cert_file.is_empty() != self.ssl.key_file.is_empty() {
+                return Err(msg!(
+                    "err.conn.sslPairRequired",
+                    "客户端证书和客户端私钥需要同时填写"
+                ));
+            }
+        }
+        if self.connect_timeout > MAX_CONNECT_TIMEOUT {
+            let (value, max) = (self.connect_timeout, MAX_CONNECT_TIMEOUT);
+            return Err(msg!(
+                "err.conn.timeoutInvalid",
+                "连接超时应在 1 到 {max} 秒之间：{value}",
+                max,
+                value
+            ));
+        }
+        if self.keepalive > MAX_KEEPALIVE {
+            let (value, max) = (self.keepalive, MAX_KEEPALIVE);
+            return Err(msg!(
+                "err.conn.keepaliveInvalid",
+                "保活间隔应在 0 到 {max} 秒之间：{value}",
+                max,
+                value
+            ));
+        }
+        if self.kv.command_timeout > MAX_COMMAND_TIMEOUT {
+            let (value, max) = (self.kv.command_timeout, MAX_COMMAND_TIMEOUT);
+            return Err(msg!(
+                "err.conn.commandTimeoutInvalid",
+                "命令超时应在 0 到 {max} 秒之间：{value}",
+                max,
+                value
+            ));
+        }
+        if !(10..=MAX_SCAN_COUNT).contains(&self.kv.scan_count) {
+            let (value, max) = (self.kv.scan_count, MAX_SCAN_COUNT);
+            return Err(msg!(
+                "err.conn.scanCountInvalid",
+                "每次扫描的数量应在 10 到 {max} 之间：{value}",
+                max,
+                value
+            ));
+        }
+        let s = &self.kv.sentinel;
+        if s.nodes.len() + 1 > MAX_SENTINELS {
+            let max = MAX_SENTINELS;
+            return Err(msg!("err.conn.sentinelTooMany", "最多填写 {max} 个 Sentinel", max));
+        }
+        if let Some(value) = s.nodes.iter().find(|n| parse_addr(n, SENTINEL_PORT).is_none()) {
+            return Err(msg!(
+                "err.conn.sentinelAddrInvalid",
+                "Sentinel 地址应写成 主机:端口：{value}",
+                value
+            ));
+        }
+        let c = &self.kv.cluster;
+        if c.nodes.len() + 1 > MAX_SEEDS {
+            let max = MAX_SEEDS;
+            return Err(msg!("err.conn.clusterTooMany", "最多填写 {max} 个种子节点", max));
+        }
+        if let Some(value) = c.nodes.iter().find(|n| parse_addr(n, REDIS_PORT).is_none()) {
+            return Err(msg!(
+                "err.conn.clusterAddrInvalid",
+                "节点地址应写成 主机:端口：{value}",
+                value
+            ));
+        }
+        if self.kv.separator.chars().count() > MAX_SEPARATOR_LEN {
+            let max = MAX_SEPARATOR_LEN;
+            return Err(msg!(
+                "err.conn.separatorInvalid",
+                "分隔符最多 {max} 个字符",
+                max
+            ));
+        }
+        if !self.charset.is_empty() && !self.kind.charsets().contains(&self.charset.as_str()) {
+            let value = &self.charset;
+            return Err(msg!("err.conn.charsetInvalid", "不支持的字符集：{value}", value));
+        }
+        if !self
+            .time_zone
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-:/_".contains(c))
+        {
+            let value = &self.time_zone;
+            return Err(msg!(
+                "err.conn.timeZoneInvalid",
+                "时区格式不正确，例如 +08:00 或 Asia/Shanghai：{value}",
+                value
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn clear_secrets(&mut self) {
+        self.password.clear();
+        for h in std::iter::once(&mut self.ssh.server).chain(&mut self.ssh.jumps) {
+            h.password.clear();
+            h.passphrase.clear();
+        }
+        self.proxy.password.clear();
+        self.ssl.password.clear();
+        self.kv.sentinel.password.clear();
+    }
+
+    /// 要保存的密码类字段：(凭据种类, 值)。数据库密码只在勾选保存密码时保存；
+    /// SSH 和代理的密码只在用到时保存，跳板机的种类带它的 ID。
+    pub fn secrets_mut(&mut self) -> Vec<(String, &mut String)> {
+        let mut out = Vec::new();
+        if self.kind.is_file() {
+            return out;
+        }
+        if self.save_password {
+            out.push((crate::secrets::PASSWORD.to_string(), &mut self.password));
+        }
+        if self.ssh.enabled {
+            let hosts = std::iter::once(("ssh".to_string(), &mut self.ssh.server)).chain(
+                self.ssh
+                    .jumps
+                    .iter_mut()
+                    .map(|j| (format!("jump.{}", j.id), j)),
+            );
+            for (prefix, h) in hosts {
+                match h.auth {
+                    SshAuth::Password => out.push((format!("{prefix}.password"), &mut h.password)),
+                    SshAuth::Key => out.push((format!("{prefix}.passphrase"), &mut h.passphrase)),
+                    SshAuth::Agent => {}
+                }
+            }
+        }
+        if self.proxy.enabled() && !self.proxy.user.is_empty() {
+            out.push(("proxy.password".to_string(), &mut self.proxy.password));
+        }
+        if self.ssl.mode != SslMode::Disable && self.ssl.pkcs12() {
+            out.push(("ssl.password".to_string(), &mut self.ssl.password));
+        }
+        if self.kv.sentinel.enabled() {
+            out.push(("sentinel.password".to_string(), &mut self.kv.sentinel.password));
+        }
+        out
+    }
+}
+
+/// 返回给前端的连接：不包含密码，只告诉前端是否已保存。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnView {
+    #[serde(flatten)]
+    pub conn: Connection,
+    pub has_password: bool,
+    /// 已保存的密码种类（见 [`Connection::secrets_mut`]），编辑时据此提示“留空保持不变”。
+    pub saved_secrets: Vec<String>,
+    pub caps: Capabilities,
+}
+
+/// 等待用户确认的 SSH 主机指纹。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostKeyPrompt {
+    pub request_id: String,
+    /// 测试尚未保存的连接时为空。
+    pub conn_id: String,
+    pub conn_name: String,
+    pub host: String,
+    pub key_type: String,
+    pub fingerprint: String,
+}
+
+/// 新建或修改连接。编辑已有连接时，密码留空表示保持原值。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConnReq {
+    #[serde(flatten)]
+    pub conn: Connection,
+    #[serde(default)]
+    pub clear_password: bool,
+}
+
+/// 测试连接的结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestResult {
+    pub elapsed_ms: u64,
+    pub server_version: String,
+    /// Redis 的部署方式：standalone、cluster、sentinel。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn mysql(id: &str, group: &str) -> Connection {
+        Connection {
+            id: id.into(),
+            name: id.into(),
+            kind: DbKind::Mysql,
+            group: group.into(),
+            host: "127.0.0.1".into(),
+            user: "root".into(),
+            password: "pw".into(),
+            save_password: true,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn normalize_fills_defaults() {
+        let mut c = Connection {
+            kind: DbKind::Postgres,
+            host: " db.local ".into(),
+            port: 5432,
+            user: "u".into(),
+            show_databases: vec![" a ".into(), "".into(), "a".into()],
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!(c.host, "db.local");
+        assert_eq!(c.port, 0);
+        assert_eq!(c.port(), 5432);
+        assert_eq!(c.name, "db.local");
+        assert_eq!(c.show_databases, ["a"]);
+        assert_eq!(c.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+        assert!(c.validate().is_ok());
+
+        let mut s = Connection {
+            kind: DbKind::Sqlite,
+            host: "x".into(),
+            file: "/data/app.db".into(),
+            ..Default::default()
+        };
+        s.normalize();
+        assert!(s.host.is_empty());
+        assert_eq!(s.name, "app");
+        assert!(s.secrets_mut().is_empty());
+    }
+
+    #[test]
+    fn validation() {
+        let mut c = mysql("a", "");
+        c.host.clear();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.hostRequired");
+        let c = Connection {
+            kind: DbKind::Sqlite,
+            ..Default::default()
+        };
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.fileRequired");
+        let mut c = mysql("a", "");
+        c.charset = "klingon".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.charsetInvalid");
+        c.charset = "gbk".into();
+        c.time_zone = "+08:00'; DROP".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.timeZoneInvalid");
+        c.time_zone = "America/Port-au-Prince".into();
+        c.keepalive = MAX_KEEPALIVE + 1;
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.keepaliveInvalid");
+        c.keepalive = 60;
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn addr() {
+        assert_eq!(parse_addr("h", 26379), Some(("h".into(), 26379)));
+        assert_eq!(parse_addr(" h:26380 ", 26379), Some(("h".into(), 26380)));
+        assert_eq!(parse_addr("[::1]:7000", 26379), Some(("::1".into(), 7000)));
+        assert_eq!(parse_addr("[::1]", 26379), Some(("::1".into(), 26379)));
+        assert_eq!(parse_addr("fe80::1", 26379), Some(("fe80::1".into(), 26379)));
+        for bad in ["", "h:0", "h:x", ":1", "[::1]x", "a b:1"] {
+            assert_eq!(parse_addr(bad, 26379), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn kv_options() {
+        let mut c = Connection {
+            kind: DbKind::Redis,
+            host: "h".into(),
+            kv: KvConfig {
+                command_timeout: 0,
+                separator: "/".into(),
+                scan_count: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!(c.kv.scan_count, DEFAULT_SCAN_COUNT);
+        assert_eq!(c.kv.command_timeout(), None);
+        assert!(c.validate().is_ok());
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["kv"]["separator"], "/");
+        c.kv.separator = "123456789".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.separatorInvalid");
+        c.kv.separator = ":".into();
+        c.kv.scan_count = 5;
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.scanCountInvalid");
+        c.kv.scan_count = DEFAULT_SCAN_COUNT;
+        c.kv.command_timeout = MAX_COMMAND_TIMEOUT + 1;
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.commandTimeoutInvalid");
+        c.kv.command_timeout = DEFAULT_COMMAND_TIMEOUT;
+        assert!(c.kv.is_default());
+        assert!(serde_json::to_value(&c).unwrap().get("kv").is_none());
+
+        c.kv.sentinel = SentinelConfig {
+            master: " mymaster ".into(),
+            nodes: vec![" s2:26380 ".into(), "".into(), "[::1]".into()],
+            password: "pw".into(),
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!(c.kv.sentinel.master, "mymaster");
+        assert_eq!(c.kv.sentinel.nodes, ["s2:26380", "[::1]"]);
+        assert!(c.validate().is_ok());
+        assert!(c.secrets_mut().iter().any(|(k, _)| k == "sentinel.password"));
+        c.kv.sentinel.nodes.push("s3:x".into());
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.sentinelAddrInvalid");
+        c.kv.sentinel.master = "  ".into();
+        c.normalize();
+        assert!(c.kv.sentinel.is_off());
+
+        c.kv.cluster = ClusterConfig {
+            enabled: true,
+            nodes: vec![" n2:7001 ".into(), "".into(), "n2:7001".into()],
+        };
+        c.normalize();
+        assert_eq!(c.kv.cluster.nodes, ["n2:7001"]);
+        assert!(c.validate().is_ok());
+        c.kv.cluster.nodes.push("n3:x".into());
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.clusterAddrInvalid");
+        c.kv.cluster.enabled = false;
+        c.normalize();
+        assert!(c.kv.cluster.is_off());
+
+        // 其他类型丢掉 Redis 的选项。
+        let mut m = mysql("a", "");
+        m.kv.separator = "/".into();
+        m.normalize();
+        assert!(m.kv.is_default());
+    }
+
+    #[test]
+    fn normalize_session_params() {
+        let mut c = Connection {
+            kind: DbKind::Postgres,
+            host: "h".into(),
+            user: "u".into(),
+            charset: "gbk".into(),
+            time_zone: " UTC ".into(),
+            init_sql: " \n ".into(),
+            keepalive: 30,
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!((c.charset.as_str(), c.time_zone.as_str(), c.init_sql.as_str()), ("", "UTC", ""));
+        assert_eq!(c.keepalive, 30);
+        let mut s = Connection {
+            kind: DbKind::Sqlite,
+            file: "a.db".into(),
+            time_zone: "UTC".into(),
+            keepalive: 30,
+            init_sql: "PRAGMA foreign_keys = ON".into(),
+            ..Default::default()
+        };
+        s.normalize();
+        assert_eq!((s.time_zone.as_str(), s.keepalive), ("", 0));
+        assert_eq!(s.init_sql, "PRAGMA foreign_keys = ON");
+    }
+
+    #[test]
+    fn deserialize_defaults() {
+        let c: Connection = serde_json::from_str(r#"{"id":"x","kind":"postgres"}"#).unwrap();
+        assert!(c.save_password);
+        assert_eq!(c.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+        assert_eq!(c.kind, DbKind::Postgres);
+    }
+}

@@ -1,0 +1,162 @@
+import type { Cell, Connection, DbKind } from "./types";
+
+export const isMac = navigator.userAgent.includes("Mac");
+export const isWindows = navigator.userAgent.includes("Windows");
+/** 快捷键里的 Ctrl / ⌘。 */
+export const MOD = isMac ? "⌘" : "Ctrl";
+
+export const KIND_LABEL: Record<DbKind, string> = {
+  mysql: "MySQL",
+  postgres: "PostgreSQL",
+  sqlite: "SQLite",
+  redis: "Redis",
+};
+export const KINDS: DbKind[] = ["mysql", "postgres", "sqlite", "redis"];
+
+/** 与后端 core/db/mod.rs 的 default_port 一致。 */
+export const DEFAULT_PORT: Record<DbKind, number> = { mysql: 3306, postgres: 5432, sqlite: 0, redis: 6379 };
+export const DEFAULT_USER: Record<DbKind, string> = { mysql: "root", postgres: "postgres", sqlite: "", redis: "" };
+/** 与后端 model.rs 一致。 */
+export const DEFAULT_CONNECT_TIMEOUT = 10;
+export const MAX_CONNECT_TIMEOUT = 300;
+export const MAX_KEEPALIVE = 3600;
+
+/** 连接标记颜色，值保存在 connections.json 的 color 字段。 */
+export const CONN_COLORS = {
+  red: "bg-red-500",
+  orange: "bg-orange-500",
+  yellow: "bg-yellow-400",
+  green: "bg-emerald-500",
+  cyan: "bg-cyan-500",
+  blue: "bg-blue-500",
+  purple: "bg-violet-500",
+  pink: "bg-pink-500",
+} as const;
+
+export type ConnColor = keyof typeof CONN_COLORS;
+
+export const colorClass = (c?: string) => (c && c in CONN_COLORS ? CONN_COLORS[c as ConnColor] : undefined);
+
+export function hostPort(host: string, port: number) {
+  return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+/** 列表中连接名下面的一行：用户@主机，端口不是默认端口时带上端口；SQLite 显示文件名。 */
+export function connAddress(c: Connection): string {
+  if (c.kind === "sqlite") return c.file ?? "";
+  const host = c.port && c.port !== DEFAULT_PORT[c.kind] ? hostPort(c.host ?? "", c.port) : (c.host ?? "");
+  return c.user ? `${c.user}@${host}` : host;
+}
+
+/** 1234 → 1.23 s；不到 1 秒显示毫秒。 */
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(2)} s`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.round((ms % 60_000) / 1000);
+  return `${m} min ${s} s`;
+}
+
+/** 微秒：850 → 850 µs，1500 → 1.50 ms，更长的同 formatDuration。 */
+export function formatMicros(us: number): string {
+  if (us < 1000) return `${us} µs`;
+  if (us < 1_000_000) return `${(us / 1000).toFixed(2)} ms`;
+  return formatDuration(Math.round(us / 1000));
+}
+
+/** 剩余的过期时间：90061000 → 1d 1h 1m 1s，省略前面为 0 的单位；不到 1 秒显示毫秒。 */
+export function formatTtl(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  let s = Math.floor(ms / 1000);
+  const parts: string[] = [];
+  for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60]] as const) {
+    if (s >= size || parts.length) parts.push(`${Math.floor(s / size)}${unit}`);
+    s %= size;
+  }
+  parts.push(`${s}s`);
+  return parts.join(" ");
+}
+
+/** 1536 → 1.5 KB；字节数原样显示，其余保留一位小数。 */
+export function formatBytes(n: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return i === 0 ? `${n} B` : `${n.toFixed(1)} ${units[i]}`;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/** 毫秒时间戳 → 14:03:05（本地时间）。 */
+export function formatClock(ms: number): string {
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+const millis = (ms: number) => String(Math.floor(ms) % 1000).padStart(3, "0");
+
+/** 毫秒时间戳 → 14:03:05.123（本地时间）。 */
+export const formatClockMs = (ms: number) => `${formatClock(ms)}.${millis(ms)}`;
+
+/** 毫秒时间戳 → 2026-11-29 14:03:05（本地时间）。 */
+export function formatDateTime(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${formatClock(ms)}`;
+}
+
+/** 毫秒时间戳 → 2026-11-29 14:03:05.123（本地时间）。 */
+export const formatDateTimeMs = (ms: number) => `${formatDateTime(ms)}.${millis(ms)}`;
+
+/** 文件名里的时间：20261129-140305（本地时间）。 */
+export function fileStamp(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
+/** 按导出的日期写法改写日期部分，与后端 core/export.rs 的 DateFormat 一致：YYYY、YY、MM、M、DD、D，M 和 D 不补零。 */
+export function formatDatePattern(pattern: string, y: number, m: number, d: number): string {
+  const parts: Record<string, string> = {
+    YYYY: String(y).padStart(4, "0"),
+    YY: pad2(y % 100),
+    MM: pad2(m),
+    M: String(m),
+    DD: pad2(d),
+    D: String(d),
+  };
+  return pattern.replace(/YYYY|YY|MM|M|DD|D/g, (t) => parts[t]);
+}
+
+/** 1234567 → 1,234,567。 */
+export const formatNumber = (n: number) => n.toLocaleString("en-US");
+
+/** 表格里显示的文本：null 显示 nullText，二进制显示十六进制预览和长度。 */
+export function cellText(v: Cell, nullText: string): string {
+  if (v === null) return nullText;
+  if (typeof v === "string") return v;
+  const more = v.len * 2 > v.hex.length ? "…" : "";
+  return `0x${v.hex}${more} (${formatBytes(v.len)})`;
+}
+
+/** 复制到剪贴板的文本：null 为空，二进制为十六进制。 */
+export function cellCopyText(v: Cell): string {
+  if (v === null) return "";
+  if (typeof v === "string") return v;
+  return `0x${v.hex}`;
+}
+
+/** 给标识符加引号，与后端 DbKind::quote_ident 一致。 */
+export function quoteIdent(kind: DbKind, name: string): string {
+  return kind === "mysql" ? `\`${name.replaceAll("`", "``")}\`` : `"${name.replaceAll('"', '""')}"`;
+}
+
+/** 路径里的文件名（兼容 Windows 和 Unix 分隔符）。 */
+export const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+/** 表的完整名称，与后端 DbKind::qualified 一致。 */
+export function qualified(kind: DbKind, database: string, schema: string, table: string): string {
+  const prefix = kind === "mysql" ? database : kind === "postgres" ? schema : database === "main" ? "" : database;
+  return prefix ? `${quoteIdent(kind, prefix)}.${quoteIdent(kind, table)}` : quoteIdent(kind, table);
+}

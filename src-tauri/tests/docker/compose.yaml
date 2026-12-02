@@ -1,0 +1,217 @@
+# tests/db.rs 启动的测试环境：端口只映射到 127.0.0.1 的随机端口，用 docker compose port 查询。
+# Cluster 和 Sentinel 不映射端口。节点公布的是容器网络里的地址，测试经 SSH 隧道连过去。
+name: rain-data-it
+
+x-sshd: &sshd
+  build:
+    context: .
+    dockerfile_inline: |
+      FROM alpine:3.20
+      RUN apk add --no-cache openssh \
+        && ssh-keygen -A \
+        && adduser -D tunnel \
+        && echo 'tunnel:tunnelpw' | chpasswd \
+        && sed -i -e 's/^#\?AllowTcpForwarding.*/AllowTcpForwarding yes/' \
+                  -e 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+      CMD ["/usr/sbin/sshd", "-D", "-e"]
+  ports: ["127.0.0.1::22"]
+  healthcheck:
+    test: ["CMD", "sh", "-c", "nc -z 127.0.0.1 22"]
+    interval: 1s
+    retries: 60
+
+# 三主三从。hostname 就是服务名，节点用它互相发现；SSH 容器在同一网络里也能解析这些名字。
+x-cluster-node: &cluster-node
+  image: redis:7-alpine
+  command:
+    - sh
+    - -c
+    - exec redis-server --bind 0.0.0.0 --protected-mode no --port 6379 --cluster-enabled yes --cluster-config-file /data/nodes.conf --cluster-node-timeout 5000 --cluster-announce-hostname "$$(hostname)" --cluster-preferred-endpoint-type hostname
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 1s
+    retries: 30
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: shop
+    ports: ["127.0.0.1::3306"]
+    healthcheck:
+      # 初始化阶段 mysqld 不监听 TCP，能连上 127.0.0.1 才算真正就绪。
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpw"]
+      interval: 2s
+      retries: 90
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: pgpw
+      POSTGRES_DB: shop
+    ports: ["127.0.0.1::5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      retries: 60
+  # default 用户的密码是 redispw，另有 ACL 用户 app / apppw。
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "redispw", "--user", "app", "on", ">apppw", "~*", "&*", "+@all"]
+    ports: ["127.0.0.1::6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redispw", "--no-auth-warning", "ping"]
+      interval: 1s
+      retries: 60
+  # Redis 5：没有 SCAN TYPE、COPY、COMMAND DOCS。
+  redis5:
+    image: redis:5-alpine
+    command: ["redis-server", "--requirepass", "redispw"]
+    ports: ["127.0.0.1::6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redispw", "ping"]
+      interval: 1s
+      retries: 60
+  # 只开 TLS。证书在启动时生成，CN / SAN 是 127.0.0.1；客户端证书可选。
+  redis-tls:
+    image: redis:7-alpine
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        apk add --no-cache openssl >/dev/null
+        mkdir -p /tls
+        openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes -keyout /tls/ca.key -out /tls/ca.crt -subj "/CN=Rain Data Test CA"
+        cat > /tls/san.cnf <<'EOF'
+        subjectAltName=IP:127.0.0.1,DNS:localhost
+        basicConstraints=CA:FALSE
+        EOF
+        openssl req -newkey rsa:2048 -nodes -keyout /tls/redis.key -out /tls/redis.csr -subj "/CN=127.0.0.1"
+        openssl x509 -req -in /tls/redis.csr -CA /tls/ca.crt -CAkey /tls/ca.key -CAcreateserial -out /tls/redis.crt -days 3650 -extfile /tls/san.cnf
+        openssl req -newkey rsa:2048 -nodes -keyout /tls/client.key -out /tls/client.csr -subj "/CN=rain-data"
+        openssl x509 -req -in /tls/client.csr -CA /tls/ca.crt -CAkey /tls/ca.key -CAcreateserial -out /tls/client.crt -days 3650
+        openssl pkcs8 -topk8 -nocrypt -in /tls/client.key -out /tls/client.pk8
+        exec redis-server --bind 0.0.0.0 --protected-mode no --port 0 --tls-port 6379 --tls-cert-file /tls/redis.crt --tls-key-file /tls/redis.key --tls-ca-cert-file /tls/ca.crt --tls-auth-clients optional --requirepass redispw
+    ports: ["127.0.0.1::6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "--tls", "--insecure", "-a", "redispw", "--no-auth-warning", "ping"]
+      interval: 2s
+      retries: 60
+  c1:
+    <<: *cluster-node
+    hostname: c1
+  c2:
+    <<: *cluster-node
+    hostname: c2
+  c3:
+    <<: *cluster-node
+    hostname: c3
+  c4:
+    <<: *cluster-node
+    hostname: c4
+  c5:
+    <<: *cluster-node
+    hostname: c5
+  c6:
+    <<: *cluster-node
+    hostname: c6
+  cluster-init:
+    image: redis:7-alpine
+    depends_on:
+      c1: { condition: service_healthy }
+      c2: { condition: service_healthy }
+      c3: { condition: service_healthy }
+      c4: { condition: service_healthy }
+      c5: { condition: service_healthy }
+      c6: { condition: service_healthy }
+    # 已经组好时直接成功，避免测试重复 up 时因为节点非空而失败。
+    command:
+      - sh
+      - -c
+      - |
+        if redis-cli -h c1 cluster info 2>/dev/null | grep -q 'cluster_state:ok'; then
+          exit 0
+        fi
+        exec redis-cli --cluster create c1:6379 c2:6379 c3:6379 c4:6379 c5:6379 c6:6379 --cluster-replicas 1 --cluster-yes
+    restart: "no"
+  # --wait 只看健康检查。等组群建完且 cluster_state 为 ok。
+  cluster-ready:
+    image: redis:7-alpine
+    depends_on:
+      cluster-init:
+        condition: service_completed_successfully
+    command: ["sleep", "infinity"]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "redis-cli -h c1 cluster info | grep -q cluster_state:ok"]
+      interval: 1s
+      retries: 30
+  # 一主两从。密码 redispw。
+  sm:
+    image: redis:7-alpine
+    hostname: sm
+    command: ["redis-server", "--bind", "0.0.0.0", "--protected-mode", "no", "--requirepass", "redispw", "--masterauth", "redispw"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redispw", "--no-auth-warning", "ping"]
+      interval: 1s
+      retries: 30
+  sr1:
+    image: redis:7-alpine
+    hostname: sr1
+    command: ["redis-server", "--bind", "0.0.0.0", "--protected-mode", "no", "--requirepass", "redispw", "--masterauth", "redispw", "--replicaof", "sm", "6379"]
+    depends_on:
+      sm: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "sh", "-c", "redis-cli -a redispw --no-auth-warning info replication | grep -q master_link_status:up"]
+      interval: 1s
+      retries: 30
+  sr2:
+    image: redis:7-alpine
+    hostname: sr2
+    command: ["redis-server", "--bind", "0.0.0.0", "--protected-mode", "no", "--requirepass", "redispw", "--masterauth", "redispw", "--replicaof", "sm", "6379"]
+    depends_on:
+      sm: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "sh", "-c", "redis-cli -a redispw --no-auth-warning info replication | grep -q master_link_status:up"]
+      interval: 1s
+      retries: 30
+  # 三个 Sentinel，密码 sentinelpw，主节点名称 mymaster。公布主机名，方便经 SSH 连到 sm。
+  se1: &sentinel
+    image: redis:7-alpine
+    hostname: se1
+    command:
+      - sh
+      - -c
+      - |
+        cat > /data/sentinel.conf <<'EOF'
+        port 26379
+        bind 0.0.0.0
+        protected-mode no
+        requirepass sentinelpw
+        sentinel sentinel-pass sentinelpw
+        sentinel resolve-hostnames yes
+        sentinel announce-hostnames yes
+        sentinel monitor mymaster sm 6379 2
+        sentinel auth-pass mymaster redispw
+        sentinel down-after-milliseconds mymaster 3000
+        sentinel failover-timeout mymaster 10000
+        EOF
+        exec redis-sentinel /data/sentinel.conf
+    depends_on:
+      sm: { condition: service_healthy }
+      sr1: { condition: service_healthy }
+      sr2: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "26379", "-a", "sentinelpw", "--no-auth-warning", "sentinel", "master", "mymaster"]
+      interval: 1s
+      retries: 40
+  se2:
+    <<: *sentinel
+    hostname: se2
+  se3:
+    <<: *sentinel
+    hostname: se3
+  # SSH 隧道主机：经它访问 mysql、postgres、redis，以及 Cluster、Sentinel 的内网地址。
+  ssh: *sshd
+  # 跳板机：经它登录 ssh。
+  jump: *sshd

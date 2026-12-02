@@ -1,0 +1,706 @@
+import { Activity, ChartColumnBig, FileCode2, LayoutList, PencilRuler, Radio, ScrollText, SquareTerminal, Table2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import KeyTypeIcon from "../components/KeyTypeIcon";
+import { ObjectActionsProvider, isRoutine, type ObjTarget, type RoutineKind } from "../components/ObjectActions";
+import ObjectIcon from "../components/ObjectIcon";
+import ObjectTree, { type TreeTarget } from "../components/ObjectTree";
+import QuickOpen from "../components/QuickOpen";
+import TabBar, { type TabItem } from "../components/TabBar";
+import type { View } from "../components/TopBar";
+import { Confirm, cx } from "../components/ui";
+import { fileApi } from "../lib/api";
+import { useDb } from "../lib/db";
+import { fileName, qualified } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { hotkey, isHotkey, useKeymap, type CommandId } from "../lib/keys";
+import { bytesEq, bytesLabel, type Bytes } from "../lib/kv";
+import { useKv } from "../lib/kvStore";
+import { isRelation, objId, objLabel } from "../lib/objects";
+import { addRecentFile, removeRecentFile, type RecentFile } from "../lib/recent";
+import { useConns, useSettings, useToast } from "../lib/store";
+import type { ConnView, ObjectOp, ObjRef } from "../lib/types";
+import DataManage, { type DataPage } from "./DataManage";
+import KeyAnalysisTab from "./KeyAnalysisTab";
+import KeyTab from "./KeyTab";
+import KvConsole from "./KvConsole";
+import LuaTab, { type LuaDraft } from "./LuaTab";
+import ObjectsTab from "./ObjectsTab";
+import PubSubTab from "./PubSubTab";
+import QueryTab from "./QueryTab";
+import RoutineEditor from "./RoutineEditor";
+import ServerTab from "./ServerTab";
+import type { SettingsSection } from "./Settings";
+import TableDesigner from "./TableDesigner";
+import TableTab from "./TableTab";
+import ViewEditor from "./ViewEditor";
+
+type Tab =
+  /** run：打开后立即执行，不保存。 */
+  | { key: string; type: "query"; connId: string; database: string; n: number; sql?: string; path?: string; dirty?: boolean; run?: boolean }
+  /** filter：要应用的过滤条件，n 每次设置时递增。 */
+  | { key: string; type: "table"; connId: string; database: string; schema: string; table: string; filter?: { text: string; n: number } }
+  | { key: string; type: "objects"; connId: string; database: string; schema: string }
+  /** 表设计器，table 为空时是新建表。 */
+  | { key: string; type: "design"; connId: string; database: string; schema: string; table: string }
+  /** 视图编辑器，view 为空时是新建视图。 */
+  | { key: string; type: "view"; connId: string; database: string; schema: string; view: string }
+  /** 函数、存储过程编辑器，obj 为 null 时是新建。 */
+  | { key: string; type: "routine"; connId: string; database: string; schema: string; kind: RoutineKind; obj: ObjRef | null }
+  /** 服务器监控，database 总是空的。 */
+  | { key: string; type: "server"; connId: string; database: string }
+  /** 键值数据库的发布订阅和 MONITOR，database 总是空的。 */
+  | { key: string; type: "kvpubsub"; connId: string; database: string }
+  /** 键值数据库的 Lua 脚本，draft 是恢复的脚本和参数。 */
+  | { key: string; type: "kvlua"; connId: string; database: string; n: number; draft?: LuaDraft }
+  /** 键值数据库的大键分析，database 是打开时的数据库编号，页面里可以换。 */
+  | { key: string; type: "kvanalyze"; connId: string; database: string }
+  /** 键值数据库的命令行，database 是数据库编号。 */
+  | { key: string; type: "kvcli"; connId: string; database: string; n: number; text?: string; run?: boolean }
+  /** 键值数据库的一个键。 */
+  | { key: string; type: "kvkey"; connId: string; database: string; name: Bytes; keyType: string };
+
+let seq = 0;
+const newKey = () => `t${++seq}`;
+let filterSeq = 0;
+
+/** 上次打开的标签，启动时恢复。 */
+const STORE = "workbench.tabs";
+/** 太长的查询内容不保存。 */
+const MAX_DRAFT = 512 * 1024;
+
+type WithoutKey<T> = T extends unknown ? Omit<T, "key"> : never;
+type SavedTab =
+  | { type: "query"; connId: string; database: string; sql?: string; path?: string; dirty?: boolean }
+  | { type: "kvcli"; connId: string; database: string; text?: string }
+  | { type: "kvlua"; connId: string; database: string; draft?: LuaDraft }
+  | WithoutKey<Exclude<Tab, { type: "query" | "kvcli" | "kvlua" }>>;
+
+function loadSaved(): { tabs: SavedTab[]; active: number } | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(STORE) ?? "null");
+    return v && Array.isArray(v.tabs) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 主界面：左边对象树，右边查询和表数据标签。数据管理页也在这里显示，与对象树共用对象操作和向导。 */
+export default function Workbench({
+  view,
+  dataKind,
+  onView,
+  onSettings,
+}: {
+  view: View;
+  dataKind: DataPage;
+  onView: (v: View) => void;
+  onSettings: (section?: SettingsSection) => void;
+}) {
+  const visible = view === "main";
+  const { t } = useI18n();
+  /** 对象树里选中的位置，在数据管理页新建传输或同步时作为源。 */
+  const treeSel = useRef<TreeTarget | null>(null);
+  const { conns, loaded } = useConns();
+  const { settings } = useSettings();
+  const db = useDb();
+  const kv = useKv();
+  const toast = useToast();
+  const [tabs, setTabs] = useState<Tab[]>([]);
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [active, setActive] = useState<string | null>(null);
+  const [busy, setBusy] = useState<Record<string, boolean>>({});
+  /** 有未提交修改的表数据标签。 */
+  const [dirty, setDirty] = useState<Record<string, boolean>>({});
+  const [closing, setClosing] = useState<string[] | null>(null);
+  const queryNo = useRef(0);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  /** 查询标签当前的内容，保存标签时用。 */
+  const drafts = useRef<Record<string, string>>({});
+  /** 显示过的标签。恢复的标签第一次切换到时才挂载，避免启动时连接全部数据库。 */
+  const mounted = useRef(new Set<string>());
+  if (active) mounted.current.add(active);
+
+  const byId = new Map(conns.map((c) => [c.id, c]));
+
+  // 恢复上次的标签：连接列表和设置都加载后只做一次。之后标签有变化就保存。
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!loaded || !settings || restored.current) return;
+    restored.current = true;
+    if (!settings.editor.restoreTabs) return localStorage.removeItem(STORE);
+    const saved = loadSaved();
+    if (!saved) return;
+    const ids = new Set(conns.map((c) => c.id));
+    const list = saved.tabs
+      .filter((x) => ids.has(x.connId))
+      .map((x): Tab =>
+        x.type === "query" || x.type === "kvcli" || x.type === "kvlua" ? { ...x, key: newKey(), n: ++queryNo.current } : { ...x, key: newKey() },
+      );
+    for (const x of list) {
+      if (x.type === "query" && x.sql) drafts.current[x.key] = x.sql;
+      if (x.type === "kvcli" && x.text) drafts.current[x.key] = x.text;
+    }
+    if (!list.length) return;
+    setTabs((cur) => [...list, ...cur]);
+    setDirty((d) => ({ ...d, ...Object.fromEntries(list.filter((x) => x.type === "query" && x.dirty).map((x) => [x.key, true])) }));
+    setActive((a) => a ?? list[Math.min(Math.max(saved.active, 0), list.length - 1)].key);
+  }, [loaded, settings]);
+
+  const persist = () => {
+    if (!restored.current || !settings?.editor.restoreTabs) return;
+    const list = tabsRef.current.map(({ key, ...x }): SavedTab => {
+      if (x.type === "table") {
+        const { filter, ...rest } = x;
+        return rest;
+      }
+      if (x.type === "kvcli") {
+        const text = drafts.current[key] ?? x.text ?? "";
+        return { type: "kvcli", connId: x.connId, database: x.database, text: text.length <= MAX_DRAFT ? text : "" };
+      }
+      if (x.type === "kvlua") {
+        const raw = drafts.current[key];
+        const draft = raw === undefined ? x.draft : raw.length <= MAX_DRAFT ? (JSON.parse(raw) as LuaDraft) : undefined;
+        return { type: "kvlua", connId: x.connId, database: x.database, draft };
+      }
+      if (x.type !== "query") return x;
+      const sql = drafts.current[key] ?? x.sql ?? "";
+      return { type: "query", connId: x.connId, database: x.database, path: x.path, sql: sql.length <= MAX_DRAFT ? sql : "", dirty: dirtyRef.current[key] || undefined };
+    });
+    localStorage.setItem(STORE, JSON.stringify({ tabs: list, active: tabsRef.current.findIndex((x) => x.key === activeRef.current) }));
+  };
+  const persistRef = useRef(persist);
+  persistRef.current = persist;
+  useEffect(persist, [tabs, active, dirty]);
+  const draftTimer = useRef(0);
+  const setDraft = (key: string) => (sql: string) => {
+    drafts.current[key] = sql;
+    clearTimeout(draftTimer.current);
+    draftTimer.current = window.setTimeout(() => persistRef.current(), 800);
+  };
+  useEffect(() => {
+    const save = () => persistRef.current();
+    window.addEventListener("beforeunload", save);
+    return () => window.removeEventListener("beforeunload", save);
+  }, []);
+
+  const remove = (keys: string[]) => {
+    const gone = new Set(keys);
+    for (const k of keys) {
+      delete drafts.current[k];
+      mounted.current.delete(k);
+    }
+    const cur = tabsRef.current;
+    const left = cur.filter((x) => !gone.has(x.key));
+    setTabs(left);
+    setBusy((b) => Object.fromEntries(Object.entries(b).filter(([k]) => !gone.has(k))));
+    setDirty((b) => Object.fromEntries(Object.entries(b).filter(([k]) => !gone.has(k))));
+    setActive((a) => {
+      if (a && !gone.has(a)) return a;
+      // 关掉当前标签时切到右边一个，没有就左边一个。
+      const i = cur.findIndex((x) => x.key === a);
+      const next = cur.slice(i + 1).find((x) => !gone.has(x.key)) ?? [...cur.slice(0, Math.max(i, 0))].reverse().find((x) => !gone.has(x.key));
+      return next?.key ?? left[left.length - 1]?.key ?? null;
+    });
+  };
+
+  /** 有正在执行或有未提交修改的标签时先确认。 */
+  const close = (keys: string[]) => {
+    if (keys.some((k) => busy[k] || dirty[k])) setClosing(keys);
+    else remove(keys);
+  };
+
+  // 用户关闭连接时关掉它的标签；连接被删除时也一样。
+  useEffect(() => db.onClosed((id) => remove(tabsRef.current.filter((x) => x.connId === id).map((x) => x.key))), []);
+  useEffect(() => {
+    if (!loaded) return;
+    const ids = new Set(conns.map((c) => c.id));
+    const gone = tabsRef.current.filter((x) => !ids.has(x.connId)).map((x) => x.key);
+    if (gone.length) remove(gone);
+  }, [conns, loaded]);
+
+  const newConsole = (conn: ConnView, database: string, text?: string, run?: boolean) => {
+    const tab: Tab = { key: newKey(), type: "kvcli", connId: conn.id, database, n: ++queryNo.current, text, run };
+    if (text) drafts.current[tab.key] = text;
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  const newLua = (conn: ConnView, db: number) => {
+    const tab: Tab = { key: newKey(), type: "kvlua", connId: conn.id, database: String(db), n: ++queryNo.current };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  const openKey = (conn: ConnView, db: number, name: Bytes, keyType: string) => {
+    const database = String(db);
+    const hit = tabsRef.current.find((x) => x.type === "kvkey" && x.connId === conn.id && x.database === database && bytesEq(x.name, name));
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "kvkey", connId: conn.id, database, name, keyType };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  // 键被删除时关掉它的标签，改名时跟着改。
+  useEffect(
+    () =>
+      kv.onKeyEvent((e) => {
+        const mine = (x: Tab): x is Extract<Tab, { type: "kvkey" }> => x.type === "kvkey" && x.connId === e.connId && x.database === String(e.db);
+        if (e.type === "removed") {
+          const gone = tabsRef.current.filter((x) => mine(x) && e.keys.some((k) => bytesEq(k, x.name)));
+          if (gone.length) remove(gone.map((x) => x.key));
+        } else {
+          setTabs((l) => l.map((x) => (mine(x) && bytesEq(x.name, e.from) ? { ...x, name: e.to } : x)));
+        }
+      }),
+    [],
+  );
+
+  const newQuery = (conn: ConnView, database: string, sql?: string, path?: string, run?: boolean) => {
+    if (conn.caps.model === "keyValue") return newConsole(conn, database, sql, run);
+    const tab: Tab = { key: newKey(), type: "query", connId: conn.id, database, n: ++queryNo.current, sql, path, run };
+    if (path) addRecentFile({ path, connId: conn.id, database });
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  /** 快速打开最近的文件：已经在标签里打开时切换过去，否则重新读取。 */
+  const openRecent = async (conn: ConnView, f: RecentFile) => {
+    const hit = tabsRef.current.find((x) => x.type === "query" && x.path === f.path);
+    if (hit) return setActive(hit.key);
+    try {
+      const file = await fileApi.readSql(f.path);
+      newQuery(conn, f.database, file.content, file.path);
+    } catch (e) {
+      removeRecentFile(f.path);
+      toast.error(e);
+    }
+  };
+
+  /** 快速打开连接：打开后在当前数据库上新建查询。 */
+  const openConnQuery = async (conn: ConnView) => {
+    const info = await db.open(conn.id);
+    if (info) newQuery(conn, info.database);
+  };
+
+  /** 打开表数据标签，已经打开时切换过去；传了 filter 时应用这个过滤条件。 */
+  const openTable = (conn: ConnView, database: string, schema: string, table: string, filter?: string) => {
+    const req = filter === undefined ? undefined : { text: filter, n: ++filterSeq };
+    const hit = tabsRef.current.find(
+      (x) => x.type === "table" && x.connId === conn.id && x.database === database && x.schema === schema && x.table === table,
+    );
+    if (hit) {
+      if (req) setTabs((l) => l.map((x) => (x.key === hit.key && x.type === "table" ? { ...x, filter: req } : x)));
+      return setActive(hit.key);
+    }
+    const tab: Tab = { key: newKey(), type: "table", connId: conn.id, database, schema, table, filter: req };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  const openObjects = (conn: ConnView, database: string, schema: string) => {
+    const hit = tabsRef.current.find((x) => x.type === "objects" && x.connId === conn.id && x.database === database && x.schema === schema);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "objects", connId: conn.id, database, schema };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  const openServer = (conn: ConnView) => {
+    const hit = tabsRef.current.find((x) => x.type === "server" && x.connId === conn.id);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "server", connId: conn.id, database: "" };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  const openPubSub = (conn: ConnView) => {
+    const hit = tabsRef.current.find((x) => x.type === "kvpubsub" && x.connId === conn.id);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "kvpubsub", connId: conn.id, database: "" };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  const openAnalysis = (conn: ConnView, db: number) => {
+    const database = String(db);
+    const hit = tabsRef.current.find((x) => x.type === "kvanalyze" && x.connId === conn.id && x.database === database);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "kvanalyze", connId: conn.id, database };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
+  const openDesign = (conn: ConnView, database: string, schema: string, table: string) => {
+    const hit =
+      table &&
+      tabsRef.current.find((x) => x.type === "design" && x.connId === conn.id && x.database === database && x.schema === schema && x.table === table);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "design", connId: conn.id, database, schema, table };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+  const setDesignTable = (key: string, table: string) => setTabs((l) => l.map((x) => (x.key === key && x.type === "design" ? { ...x, table } : x)));
+
+  const openView = (conn: ConnView, database: string, schema: string, view: string) => {
+    const hit =
+      view && tabsRef.current.find((x) => x.type === "view" && x.connId === conn.id && x.database === database && x.schema === schema && x.view === view);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "view", connId: conn.id, database, schema, view };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+  const setViewName = (key: string, view: string) => setTabs((l) => l.map((x) => (x.key === key && x.type === "view" ? { ...x, view } : x)));
+
+  const openRoutine = (conn: ConnView, database: string, schema: string, kind: RoutineKind, obj: ObjRef | null) => {
+    const hit =
+      obj &&
+      tabsRef.current.find(
+        (x) => x.type === "routine" && x.connId === conn.id && x.database === database && x.schema === schema && x.obj && objId(x.obj) === objId(obj),
+      );
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "routine", connId: conn.id, database, schema, kind, obj };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+  const setRoutineObj = (key: string, obj: ObjRef) => setTabs((l) => l.map((x) => (x.key === key && x.type === "routine" ? { ...x, obj } : x)));
+
+  /** 删除或重命名了表、删除了数据库或模式后，关掉打开着的它们的表数据和对象列表标签。 */
+  const objectChanged = ({ conn, database, schema }: ObjTarget, op: ObjectOp | null) => {
+    if (!op) return;
+    const gone = tabsRef.current.filter((x) => {
+      if (x.connId !== conn.id || x.type === "query" || x.type === "server" || x.type === "kvcli" || x.type === "kvkey" || x.type === "kvpubsub" || x.type === "kvanalyze" || x.type === "kvlua") return false;
+      switch (op.type) {
+        case "dropDatabase":
+          return x.database === op.name;
+        case "dropSchema":
+          return x.database === database && x.schema === op.name;
+        case "drop":
+          if (x.database !== database || x.schema !== schema) return false;
+          if (x.type === "view") return op.obj.kind === "view" && x.view === op.obj.name;
+          if (x.type === "routine") return isRoutine(op.obj.kind) && !!x.obj && objId(x.obj) === objId(op.obj);
+          return (x.type === "table" || x.type === "design") && isRelation(op.obj.kind) && x.table === op.obj.name;
+        case "rename":
+          return x.type === "table" && x.database === database && x.schema === schema && x.table === op.name;
+        default:
+          return false;
+      }
+    });
+    if (gone.length) remove(gone.map((x) => x.key));
+  };
+
+  const activeTab = tabs.find((x) => x.key === active) ?? null;
+
+  // 主界面的快捷键。编辑器和表格已经处理过的按键、打开着对话框时不处理。
+  const km = useKeymap();
+  const keys = useRef({ activeTab, close, newQuery, byId, km, onSettings });
+  keys.current = { activeTab, close, newQuery, byId, km, onSettings };
+  useEffect(() => {
+    if (!visible) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+      const k = keys.current;
+      const hit = (id: CommandId) => isHotkey(e, k.km, id);
+      const cur = k.activeTab;
+      if (hit("quickOpen")) setQuickOpen(true);
+      else if (hit("openSettings")) k.onSettings();
+      else if (hit("closeTab") && cur) k.close([cur.key]);
+      else if (hit("newQuery") && cur) {
+        const c = k.byId.get(cur.connId);
+        if (!c) return;
+        k.newQuery(c, cur.database);
+      } else if ((hit("nextTab") || hit("prevTab")) && cur) {
+        const list = tabsRef.current;
+        const i = list.findIndex((x) => x.key === cur.key);
+        setActive(list[(i + (hit("nextTab") ? 1 : list.length - 1)) % list.length].key);
+      } else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [visible]);
+
+  const baseTitle = (x: Tab) => {
+    if (x.type === "table") return x.table;
+    if (x.type === "design") return x.table || t("design.newTable");
+    if (x.type === "view") return x.view || t("view.newView");
+    if (x.type === "routine") return x.obj ? objLabel(x.obj) : t(x.kind === "function" ? "routine.newFunction" : "routine.newProcedure");
+    if (x.type === "objects") {
+      const c = byId.get(x.connId);
+      return t("objects.title", { name: x.schema || (c?.caps.databases ? x.database : (c?.name ?? "")) });
+    }
+    if (x.type === "server") return t("server.title", { name: byId.get(x.connId)?.name ?? "" });
+    if (x.type === "kvcli") return t("kv.console.title", { n: x.n });
+    if (x.type === "kvlua") return t("kv.lua.title", { n: x.n });
+    if (x.type === "kvpubsub") return t("kv.pubsub.title", { name: byId.get(x.connId)?.name ?? "" });
+    if (x.type === "kvanalyze") return t("kv.analyze.tabTitle", { name: byId.get(x.connId)?.name ?? "" });
+    if (x.type === "kvkey") return bytesLabel(x.name);
+    return x.path ? fileName(x.path) : t("query.title", { n: x.n });
+  };
+  const title = (x: Tab) => (dirty[x.key] ? `${baseTitle(x)} *` : baseTitle(x));
+  const setPath = (key: string, path: string) => {
+    const tab = tabsRef.current.find((x) => x.key === key);
+    if (tab) addRecentFile({ path, connId: tab.connId, database: tab.database });
+    setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, path } : x)));
+  };
+  const items: TabItem[] = tabs.map((x) => {
+    const c = byId.get(x.connId);
+    const dbName = c?.caps.model === "keyValue" ? t("kv.dbName", { n: x.database }) : x.database;
+    const where = [c?.name, x.database && c?.caps.databases ? dbName : "", x.type === "objects" ? x.schema : ""].filter(Boolean).join(" · ");
+    return {
+      key: x.key,
+      title: title(x),
+      tooltip:
+        x.type === "table" && c ? `${where} · ${qualified(c.kind, x.database, x.schema, x.table)}` : `${x.type === "query" && x.path ? x.path : title(x)} · ${where}`,
+      icon:
+        x.type === "query" ? (
+          <FileCode2 size={13} className="shrink-0 text-muted" />
+        ) : x.type === "objects" ? (
+          <LayoutList size={13} className="shrink-0 text-muted" />
+        ) : x.type === "server" ? (
+          <Activity size={13} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+        ) : x.type === "design" ? (
+          <PencilRuler size={13} className="shrink-0 text-sky-600 dark:text-sky-400" />
+        ) : x.type === "view" ? (
+          <ObjectIcon kind="view" size={13} />
+        ) : x.type === "routine" ? (
+          <ObjectIcon kind={x.kind} size={13} />
+        ) : x.type === "kvcli" ? (
+          <SquareTerminal size={13} className="shrink-0 text-muted" />
+        ) : x.type === "kvpubsub" ? (
+          <Radio size={13} className="shrink-0 text-violet-600 dark:text-violet-400" />
+        ) : x.type === "kvlua" ? (
+          <ScrollText size={13} className="shrink-0 text-sky-600 dark:text-sky-400" />
+        ) : x.type === "kvanalyze" ? (
+          <ChartColumnBig size={13} className="shrink-0 text-amber-600 dark:text-amber-400" />
+        ) : x.type === "kvkey" ? (
+          <KeyTypeIcon type={x.keyType} size={13} />
+        ) : (
+          <Table2 size={13} className="shrink-0 text-sky-600 dark:text-sky-400" />
+        ),
+      busy: busy[x.key],
+      danger: c?.production,
+    };
+  });
+
+  const setTabBusy = (key: string) => (v: boolean) => setBusy((b) => (!!b[key] === v ? b : { ...b, [key]: v }));
+  const setTabDirty = (key: string) => (v: boolean) => setDirty((b) => (!!b[key] === v ? b : { ...b, [key]: v }));
+
+  return (
+    <ObjectActionsProvider
+      onOpenQuery={(c, d, sql, run) => newQuery(c, d, sql, undefined, run)}
+      onOpenDesign={openDesign}
+      onOpenView={openView}
+      onOpenRoutine={openRoutine}
+      onChanged={objectChanged}
+    >
+    <div className={cx("flex min-h-0 flex-1", !visible && "hidden")}>
+      <ObjectTree
+        onOpenTable={openTable}
+        onNewQuery={(c, d) => newQuery(c, d)}
+        onOpenObjects={openObjects}
+        onOpenServer={openServer}
+        onOpenPubSub={openPubSub}
+        onOpenAnalysis={openAnalysis}
+        onOpenLua={newLua}
+        onOpenKey={openKey}
+        onOpenConsole={(c, d, text) => newConsole(c, String(d), text)}
+        onSelect={(tg) => {
+          treeSel.current = tg;
+        }}
+      />
+      <main className="flex min-w-0 flex-1 flex-col">
+        {tabs.length > 0 && (
+          <TabBar
+            tabs={items}
+            active={active}
+            onSelect={setActive}
+            onClose={(k) => close([k])}
+            onReorder={(order) => setTabs((l) => order.map((k) => l.find((x) => x.key === k)!).filter(Boolean))}
+            menu={(k) => {
+              const i = tabs.findIndex((x) => x.key === k);
+              const tab = tabs[i];
+              const c = tab && byId.get(tab.connId);
+              return [
+                ...(c ? [{ label: t(c.caps.model === "keyValue" ? "kv.console.new" : "query.new"), onClick: () => newQuery(c, tab.database) }] : []),
+                { label: t("tab.close"), divider: !!c, onClick: () => close([k]) },
+                { label: t("tab.closeOthers"), disabled: tabs.length < 2, onClick: () => close(tabs.filter((x) => x.key !== k).map((x) => x.key)) },
+                { label: t("tab.closeRight"), disabled: i === tabs.length - 1, onClick: () => close(tabs.slice(i + 1).map((x) => x.key)) },
+                { label: t("tab.closeAll"), onClick: () => close(tabs.map((x) => x.key)) },
+              ];
+            }}
+          />
+        )}
+        <div className="relative min-h-0 flex-1">
+          {tabs.map((x) => {
+            const c = byId.get(x.connId);
+            if (!c || !mounted.current.has(x.key)) return null;
+            return (
+              <div key={x.key} className={cx("absolute inset-0 flex flex-col", x.key !== active && "invisible")}>
+                {x.type === "query" ? (
+                  <QueryTab
+                    conn={c}
+                    database={x.database}
+                    initialSql={x.sql}
+                    initialDirty={x.dirty}
+                    path={x.path}
+                    name={baseTitle(x)}
+                    active={visible && x.key === active}
+                    onBusy={setTabBusy(x.key)}
+                    onDirty={setTabDirty(x.key)}
+                    onDraft={setDraft(x.key)}
+                    onPath={(p) => setPath(x.key, p)}
+                    onOpenFile={(f) => newQuery(c, x.database, f.content, f.path)}
+                    autoRun={x.run}
+                    onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
+                  />
+                ) : x.type === "view" ? (
+                  <ViewEditor
+                    conn={c}
+                    database={x.database}
+                    schema={x.schema}
+                    view={x.view}
+                    onDirty={setTabDirty(x.key)}
+                    onSaved={(name) => setViewName(x.key, name)}
+                  />
+                ) : x.type === "routine" ? (
+                  <RoutineEditor
+                    conn={c}
+                    database={x.database}
+                    schema={x.schema}
+                    kind={x.kind}
+                    obj={x.obj}
+                    onDirty={setTabDirty(x.key)}
+                    onSaved={(obj) => setRoutineObj(x.key, obj)}
+                  />
+                ) : x.type === "kvcli" ? (
+                  <KvConsole
+                    conn={c}
+                    database={Number(x.database)}
+                    initialText={x.text}
+                    autoRun={x.run}
+                    active={visible && x.key === active}
+                    onBusy={setTabBusy(x.key)}
+                    onDirty={setTabDirty(x.key)}
+                    onDraft={setDraft(x.key)}
+                    onOpenPubSub={() => openPubSub(c)}
+                  />
+                ) : x.type === "kvpubsub" ? (
+                  <PubSubTab conn={c} />
+                ) : x.type === "kvlua" ? (
+                  <LuaTab
+                    conn={c}
+                    database={Number(x.database)}
+                    initial={x.draft}
+                    active={visible && x.key === active}
+                    onBusy={setTabBusy(x.key)}
+                    onDraft={(d) => setDraft(x.key)(JSON.stringify(d))}
+                  />
+                ) : x.type === "kvanalyze" ? (
+                  <KeyAnalysisTab conn={c} database={Number(x.database)} onOpenKey={(d, k, ty) => openKey(c, d, k, ty)} />
+                ) : x.type === "kvkey" ? (
+                  <KeyTab
+                    conn={c}
+                    db={Number(x.database)}
+                    name={x.name}
+                    keyType={x.keyType}
+                    onDirty={setTabDirty(x.key)}
+                    onType={(keyType) => setTabs((l) => l.map((y) => (y.key === x.key && y.type === "kvkey" ? { ...y, keyType } : y)))}
+                    onOpenConsole={(text) => newConsole(c, x.database, text)}
+                  />
+                ) : x.type === "server" ? (
+                  <ServerTab conn={c} active={visible && x.key === active} />
+                ) : x.type === "objects" ? (
+                  <ObjectsTab conn={c} database={x.database} schema={x.schema} onOpenTable={openTable} onNewQuery={(cn, d) => newQuery(cn, d)} />
+                ) : x.type === "design" ? (
+                  <TableDesigner
+                    conn={c}
+                    database={x.database}
+                    schema={x.schema}
+                    table={x.table}
+                    onDirty={setTabDirty(x.key)}
+                    onSaved={(name) => setDesignTable(x.key, name)}
+                  />
+                ) : (
+                  <TableTab
+                    conn={c}
+                    database={x.database}
+                    schema={x.schema}
+                    table={x.table}
+                    filterRequest={x.filter}
+                    onBusy={setTabBusy(x.key)}
+                    onDirty={setTabDirty(x.key)}
+                    onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
+                  />
+                )}
+              </div>
+            );
+          })}
+          {tabs.length === 0 && (
+            <div className="flex h-full flex-col items-center justify-center text-center">
+              <img src="/logo.svg" alt="" className="pointer-events-none size-14 opacity-80" />
+              <div className="mt-4 text-[15px] font-semibold">{t("workbench.welcome")}</div>
+              <div className="mt-1.5 max-w-sm text-xs leading-relaxed text-muted">{t("workbench.hint")}</div>
+              <div className="mt-5 grid grid-cols-[auto_auto] gap-x-6 gap-y-1.5 text-xs text-muted">
+                {(
+                  [
+                    ["run", "workbench.keyRun"],
+                    ["runAll", "workbench.keyRunAll"],
+                    ["newQuery", "workbench.keyNewQuery"],
+                    ["closeTab", "workbench.keyClose"],
+                    ["quickOpen", "workbench.keyQuickOpen"],
+                  ] as const
+                )
+                  .filter(([id]) => hotkey(km, id))
+                  .map(([id, label]) => (
+                    <div key={id} className="contents">
+                      <kbd className="justify-self-end rounded border border-line bg-surface px-1.5 font-mono text-[11px]">{hotkey(km, id)}</kbd>
+                      <span className="justify-self-start">{t(label)}</span>
+                    </div>
+                  ))}
+              </div>
+              <button type="button" className="mt-4 text-xs text-accent hover:underline" onClick={() => onSettings("keys")}>
+                {t("workbench.allKeys")}
+              </button>
+            </div>
+          )}
+        </div>
+      </main>
+
+      <QuickOpen
+        open={quickOpen}
+        onClose={() => setQuickOpen(false)}
+        onOpenConn={openConnQuery}
+        onOpenTable={(c, r) => openTable(c, r.database, r.schema, r.name)}
+        onOpenFile={openRecent}
+      />
+      <Confirm
+        open={!!closing}
+        title={t("tab.busyTitle")}
+        message={closing?.some((k) => busy[k]) ? t("tab.busyMessage") : t("tab.dirtyMessage")}
+        confirmText={t("tab.close")}
+        danger
+        onConfirm={() => closing && remove(closing)}
+        onClose={() => setClosing(null)}
+      />
+    </div>
+    {view === "data" && (
+      <main className="flex min-h-0 flex-1 flex-col">
+        <DataManage
+          kind={dataKind}
+          source={() => {
+            const tg = treeSel.current;
+            const c = tg && byId.get(tg.connId);
+            return c && tg && c.caps.model === "sql" ? { conn: c, database: tg.database, schema: tg.schema } : null;
+          }}
+          onBack={() => onView("main")}
+        />
+      </main>
+    )}
+    </ObjectActionsProvider>
+  );
+}

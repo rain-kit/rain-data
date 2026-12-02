@@ -1,0 +1,880 @@
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  CircleDot,
+  CircleSlash,
+  CircleX,
+  Download,
+  FolderOpen,
+  History as HistoryIcon,
+  ListTree,
+  ListVideo,
+  Loader2,
+  Play,
+  Save,
+  SaveAll,
+  Square,
+  Undo2,
+  WandSparkles,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { format } from "sql-formatter";
+import HistoryDialog from "../components/HistoryDialog";
+import PlanView from "../components/PlanView";
+import EditableResult from "../components/EditableResult";
+import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
+import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
+import ConnFlags from "../components/ConnFlags";
+import ExportDialog from "../components/ExportDialog";
+import { Button, Confirm, cx, IconButton, Select, Switch } from "../components/ui";
+import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
+import { cacheKey, useDb } from "../lib/db";
+import { formatDuration, quoteIdent } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { hotkey, useKeymap, withHotkey } from "../lib/keys";
+import { isRelation } from "../lib/objects";
+import { isCancelled, useTabSession } from "../lib/session";
+import { useSettings, useToast } from "../lib/store";
+import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent, SqlFile } from "../lib/types";
+
+const RESULTS: SizeSpec = { key: "query.results", initial: 0.45, min: 0.15, max: 0.85 };
+
+/** 一条语句的执行结果。 */
+interface StmtResult {
+  index: number;
+  start: number;
+  end: number;
+  sql: string;
+  columns: Column[] | null;
+  rows: Cell[][];
+  affected: number | null;
+  rowCount: number;
+  truncated: boolean;
+  elapsedMs: number | null;
+  error: ApiErrorBody | null;
+  /** 执行到一半被取消。 */
+  cancelled?: boolean;
+  /** 执行时的数据库。 */
+  database?: string;
+}
+
+interface Summary {
+  elapsedMs: number;
+  cancelled: boolean;
+}
+
+interface Props {
+  conn: ConnView;
+  database: string;
+  initialSql?: string;
+  /** 打开或保存过的 SQL 文件。 */
+  path?: string;
+  /** 另存为时建议的文件名。 */
+  name: string;
+  active: boolean;
+  onBusy: (busy: boolean) => void;
+  /** 恢复上次的标签时，文件有未保存的修改。 */
+  initialDirty?: boolean;
+  /** 文件有未保存的修改。 */
+  onDirty: (dirty: boolean) => void;
+  /** 编辑器内容变化，用于下次启动时恢复。 */
+  onDraft?: (sql: string) => void;
+  /** 保存到了新的文件。 */
+  onPath: (path: string) => void;
+  /** 当前编辑器有内容时，打开的文件放到新标签。 */
+  onOpenFile: (file: SqlFile) => void;
+  /** 打开后立即执行全部内容，如执行函数、存储过程。 */
+  autoRun?: boolean;
+  /** 打开表数据标签并按 filter 过滤（结果里的外键跳转）。 */
+  onOpenTable?: (database: string, schema: string, table: string, filter: string) => void;
+}
+
+const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite" } as const;
+
+/** 语句里引用的表名（FROM、JOIN、UPDATE、INTO 后面），去掉引号和库名前缀。 */
+function referencedTables(sql: string): string[] {
+  const out = new Set<string>();
+  const re = /\b(?:from|join|update|into)\s+((?:[`"[]?[\w$]+[`"\]]?\s*\.\s*)?[`"[]?[\w$]+[`"\]]?)/gi;
+  for (const m of sql.matchAll(re)) {
+    const last = m[1].split(".").pop()!.trim().replace(/^[`"[]|[`"\]]$/g, "");
+    out.add(last);
+  }
+  return [...out];
+}
+
+/** 预览用：去掉多余空白，最多 120 个字符。 */
+const preview = (sql: string) => {
+  const s = sql.replace(/\s+/g, " ").trim();
+  return s.length > 120 ? s.slice(0, 120) + "…" : s;
+};
+
+/** 会改变对象树的语句（跳过开头的注释）。 */
+const isDdl = (sql: string) => /^\s*(create|drop|alter|rename)\b/i.test(sql.replace(/^(\s*(--[^\n]*(\n|$)|#[^\n]*(\n|$)|\/\*[\s\S]*?\*\/))*/, ""));
+
+/** 出错位置标到所在的单词结尾。 */
+function wordEnd(doc: string, from: number) {
+  let to = from;
+  while (to < doc.length && /[\w$.`"]/.test(doc[to])) to++;
+  return Math.max(to, from + 1);
+}
+
+/** 查询标签：SQL 编辑器、执行、多个结果集。 */
+export default function QueryTab({
+  conn,
+  database: initialDatabase,
+  initialSql,
+  initialDirty,
+  path,
+  name,
+  active,
+  onBusy,
+  onDirty,
+  onDraft,
+  onPath,
+  onOpenFile,
+  autoRun,
+  onOpenTable,
+}: Props) {
+  const { t, tm } = useI18n();
+  const toast = useToast();
+  const km = useKeymap();
+  const { settings } = useSettings();
+  const db = useDb();
+  const session = useTabSession(conn.id, initialDatabase);
+  const editor = useRef<SqlEditorHandle>(null);
+  const doc = useRef(initialSql ?? "");
+  const [running, setRunning] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [results, setResults] = useState<StmtResult[]>([]);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [view, setView] = useState<"messages" | "plan" | number>("messages");
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [confirm, setConfirm] = useState<{ sql: string; base: number; writes: number; dangers: Danger[] } | null>(null);
+  const [height, setHeight, commitHeight] = useStoredSize(RESULTS);
+  const live = useRef<StmtResult[]>([]);
+  const frame = useRef(0);
+  const acks = useRef(0);
+  const sid = useRef<string | null>(null);
+
+  const info = db.states[conn.id]?.info;
+  const databases = info?.databases ?? [];
+  const database = session.database;
+
+  useEffect(() => {
+    onBusy(running);
+  }, [running]);
+
+  useEffect(() => {
+    db.open(conn.id);
+  }, [conn.id]);
+
+  // 补全用的表名：当前数据库（PostgreSQL 是 public 模式）下的表和视图。
+  const schema = conn.caps.schemas ? "public" : "";
+  const objectsDb = conn.caps.databases ? database : "main";
+  const objKey = cacheKey(conn.id, objectsDb, schema);
+  useEffect(() => {
+    if (info && objectsDb) db.loadObjects(conn.id, objectsDb, schema, false, true);
+  }, [!!info, objKey]);
+  const allObjects = db.objects[objKey];
+  const objects = useMemo(() => allObjects?.filter((o) => isRelation(o.kind)), [allObjects]);
+
+  // 列名补全：语句里引用到的表才去取列，结果按表名缓存。
+  const [columns, setColumns] = useState<Record<string, string[]>>({});
+  const [referenced, setReferenced] = useState<string[]>([]);
+  const fetching = useRef(new Set<string>());
+  useEffect(() => {
+    setColumns({});
+    fetching.current.clear();
+  }, [objKey]);
+  useEffect(() => {
+    if (!objects) return;
+    const known = new Map(objects.map((o) => [o.name.toLowerCase(), o.name]));
+    for (const r of referenced) {
+      const table = known.get(r.toLowerCase());
+      if (!table || columns[table] || fetching.current.has(table)) continue;
+      fetching.current.add(table);
+      dbApi
+        .columns(conn.id, objectsDb, schema, table)
+        .then((cols) => setColumns((c) => ({ ...c, [table]: cols.map((x) => x.name) })))
+        .catch(() => fetching.current.delete(table));
+    }
+  }, [referenced, objects]);
+  const tables = useMemo(() => Object.fromEntries((objects ?? []).map((o) => [o.name, columns[o.name] ?? []])), [objects, columns]);
+  // 只引用了一张表时，不带表名前缀也能补全它的列。
+  const defaultTable = useMemo(() => {
+    const hits = referenced.filter((r) => columns[r] || objects?.some((o) => o.name === r));
+    return hits.length === 1 ? (objects?.find((o) => o.name.toLowerCase() === hits[0].toLowerCase())?.name ?? undefined) : undefined;
+  }, [referenced, columns, objects]);
+
+  const [manual, setManual] = useState(false);
+  const [inTx, setInTx] = useState(false);
+
+  // 查询结果里未提交的修改：重新执行、切换结果或数据库前要确认放弃。
+  const [editPending, setEditPending] = useState(0);
+  const editPendingRef = useRef(0);
+  const onEditPending = useCallback((n: number) => {
+    editPendingRef.current = n;
+    setEditPending(n);
+  }, []);
+  const [discardThen, setDiscardThen] = useState<(() => void) | null>(null);
+  /** 放弃修改时换一个 key 重新挂载结果，清掉暂存的修改。 */
+  const [discardSeq, setDiscardSeq] = useState(0);
+  const guardEdits = useCallback((fn: () => void) => {
+    if (editPendingRef.current) setDiscardThen(() => fn);
+    else fn();
+  }, []);
+
+  const scanTimer = useRef(0);
+  /** 文件里的内容，null 表示不知道（恢复的标签上次有未保存的修改）。 */
+  const savedDoc = useRef<string | null>(initialDirty && path ? null : (initialSql ?? ""));
+  const [dirty, setDirty] = useState(!!(initialDirty && path));
+  // 没提交的事务在关闭标签时会回滚，和未保存的文件一样要确认。
+  useEffect(() => {
+    onDirty(dirty || inTx || editPending > 0);
+  }, [dirty, inTx, editPending]);
+  const onDocChange = (v: string) => {
+    doc.current = v;
+    onDraft?.(v);
+    setDirty(!!path && v !== savedDoc.current);
+    clearTimeout(scanTimer.current);
+    scanTimer.current = window.setTimeout(() => {
+      const next = referencedTables(v);
+      setReferenced((cur) => (cur.join("\n") === next.join("\n") ? cur : next));
+    }, 400);
+  };
+  useEffect(() => {
+    setReferenced(referencedTables(doc.current));
+    return () => clearTimeout(scanTimer.current);
+  }, []);
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [exportSql, setExportSql] = useState<string | null>(null);
+
+  const replaceDoc = (text: string) => {
+    const v = editor.current?.view();
+    if (!v) return;
+    v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: text } });
+  };
+
+  /** 格式化选中部分，没有选中时格式化全部。 */
+  const formatSql = () => {
+    const v = editor.current?.view();
+    if (!v) return;
+    const sel = v.state.selection.main;
+    const [from, to] = sel.empty ? [0, v.state.doc.length] : [sel.from, sel.to];
+    const text = v.state.sliceDoc(from, to);
+    if (!text.trim()) return;
+    try {
+      const out = format(text, { language: FORMAT_LANG[conn.kind], keywordCase: "upper", tabWidth: 2 });
+      v.dispatch({ changes: { from, to, insert: out }, selection: sel.empty ? undefined : { anchor: from, head: from + out.length } });
+    } catch (e) {
+      toast.error(t("query.formatFailed", { cause: e instanceof Error ? e.message.split("\n")[0] : String(e) }));
+    }
+    v.focus();
+  };
+
+  const save = async (saveAs = false) => {
+    try {
+      const content = doc.current;
+      const p = await fileApi.saveSql(saveAs ? null : (path ?? null), name, content);
+      if (!p) return;
+      savedDoc.current = content;
+      setDirty(false);
+      if (p !== path) onPath(p);
+      toast.success(t("query.saved"));
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  const openFile = async () => {
+    try {
+      const f = await fileApi.openSql();
+      if (!f) return;
+      if (doc.current.trim() || path) return onOpenFile(f);
+      savedDoc.current = f.content;
+      replaceDoc(f.content);
+      onPath(f.path);
+      setDirty(false);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  /** 历史里的语句插入到光标处，单独成行。 */
+  const insertSql = (sql: string) => {
+    const v = editor.current?.view();
+    if (!v) return;
+    const pos = v.state.selection.main.head;
+    const line = v.state.doc.lineAt(pos);
+    const before = line.text.trim() ? "\n" : "";
+    const text = before + sql.trim() + (sql.trim().endsWith(";") ? "" : ";") + "\n";
+    const at = line.text.trim() ? line.to : pos;
+    v.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, scrollIntoView: true });
+    v.focus();
+  };
+
+  useEffect(() => {
+    if (active) requestAnimationFrame(() => editor.current?.focus());
+  }, [active]);
+
+  /** 把累积的结果刷到界面上，再确认已处理的批次。 */
+  const flush = () => {
+    frame.current = 0;
+    setResults(live.current.map((r) => ({ ...r })));
+    const id = sid.current;
+    for (; acks.current > 0; acks.current--) if (id) tabApi.ack(id).catch(() => {});
+  };
+  const schedule = () => {
+    if (!frame.current) frame.current = requestAnimationFrame(flush);
+  };
+
+  const run = useCallback(
+    async (sql: string, base: number) => {
+      if (running || !sql.trim()) return;
+      editor.current?.markError(null);
+      live.current = [];
+      acks.current = 0;
+      setResults([]);
+      setSummary(null);
+      setPlan(null);
+      setView("messages");
+      setRunning(true);
+      let firstResult = true;
+      let failed = false;
+      const runDb = database;
+      const onEvent = (e: QueryEvent, finish: () => void) => {
+        const cur = live.current[live.current.length - 1];
+        switch (e.type) {
+          case "stmt":
+            live.current.push({
+              index: e.index,
+              start: e.start,
+              end: e.end,
+              sql: sql.slice(e.start - base, e.end - base),
+              columns: null,
+              rows: [],
+              affected: null,
+              rowCount: 0,
+              truncated: false,
+              elapsedMs: null,
+              error: null,
+              database: runDb,
+            });
+            editor.current?.markRunning({ from: e.start, to: e.end });
+            break;
+          case "columns":
+            if (cur) cur.columns = e.columns;
+            if (firstResult) {
+              firstResult = false;
+              setView(live.current.length - 1);
+            }
+            break;
+          case "rows":
+            if (cur) for (const r of e.rows) cur.rows.push(r);
+            acks.current++;
+            break;
+          case "done":
+            if (cur) Object.assign(cur, { affected: e.affected, rowCount: e.rows, truncated: e.truncated, elapsedMs: e.elapsedMs });
+            break;
+          case "error":
+            failed = true;
+            if (cur) cur.error = e.error;
+            else
+              live.current.push({
+                index: 0,
+                start: base,
+                end: base + sql.length,
+                sql,
+                columns: null,
+                rows: [],
+                affected: null,
+                rowCount: 0,
+                truncated: false,
+                elapsedMs: null,
+                error: e.error,
+              });
+            {
+              const at = e.error.position ?? cur?.start;
+              if (at !== undefined) editor.current?.markError({ from: at, to: e.error.position !== undefined ? wordEnd(doc.current, at) : (cur?.end ?? at + 1) });
+            }
+            break;
+          case "finished":
+            for (const r of live.current) if (r.elapsedMs === null && !r.error) r.cancelled = true;
+            cancelAnimationFrame(frame.current);
+            flush();
+            editor.current?.markRunning(null);
+            setSummary({ elapsedMs: e.elapsedMs, cancelled: e.cancelled });
+            setInTx(e.inTx);
+            if (e.database) session.setDatabase(e.database);
+            if (live.current.some((r) => !r.error && isDdl(r.sql))) db.reloadObjects(conn.id);
+            if (failed || e.cancelled) setView("messages");
+            finish();
+            return;
+        }
+        schedule();
+      };
+      try {
+        await session.call(
+          (id) =>
+            new Promise<void>((resolve, reject) => {
+              sid.current = id;
+              tabApi.run(id, sql, base, manual, (e) => onEvent(e, resolve)).catch(reject);
+            }),
+        );
+      } catch (e) {
+        editor.current?.markRunning(null);
+        if (!isCancelled(e)) {
+          live.current.push({
+            index: 0,
+            start: base,
+            end: base + sql.length,
+            sql,
+            columns: null,
+            rows: [],
+            affected: null,
+            rowCount: 0,
+            truncated: false,
+            elapsedMs: null,
+            error: e as ApiErrorBody,
+          });
+          flush();
+        }
+      } finally {
+        setRunning(false);
+        setCancelling(false);
+      }
+    },
+    [running, manual, session.call, database],
+  );
+
+  const endTx = async (commit: boolean) => {
+    if (running) return;
+    try {
+      if (session.currentId()) await session.call((id) => tabApi.endTx(id, commit));
+      setInTx(false);
+      toast.success(t(commit ? "query.committed" : "query.rolledBack"));
+    } catch (e) {
+      if (!isCancelled(e)) toast.error(e);
+    }
+    editor.current?.focus();
+  };
+
+  /** 有危险语句（不带 WHERE 的 UPDATE / DELETE、DROP、TRUNCATE），或生产连接上有写入语句时先确认。 */
+  const guardedRun = useCallback(
+    async (sql: string, base: number) => {
+      if (running || !sql.trim()) return;
+      try {
+        const stmts = await dbApi.split(conn.kind, sql);
+        const dangers = [...new Set(stmts.flatMap((s) => (s.danger ? [s.danger] : [])))];
+        const writes = conn.production ? stmts.filter((s) => !s.readOnly).length : 0;
+        if (dangers.length || writes) return setConfirm({ sql, base, writes, dangers });
+      } catch (e) {
+        return toast.error(e);
+      }
+      run(sql, base);
+    },
+    [run, running, conn.kind, conn.production],
+  );
+
+  /** 选中的内容，没有选中时是光标所在的语句。 */
+  const currentStmt = useCallback(async (): Promise<{ sql: string; base: number } | null> => {
+    const v = editor.current?.view();
+    if (!v) return null;
+    const sel = v.state.selection.main;
+    if (!sel.empty) return { sql: v.state.sliceDoc(sel.from, sel.to), base: sel.from };
+    const text = v.state.doc.toString();
+    if (!text.trim()) return null;
+    try {
+      const stmts = await dbApi.split(conn.kind, text);
+      const pos = sel.head;
+      const hit =
+        stmts.find((s) => s.start <= pos && pos <= s.end + 1) ?? [...stmts].reverse().find((s) => s.end < pos) ?? stmts[0];
+      return hit ? { sql: text.slice(hit.start, hit.end), base: hit.start } : null;
+    } catch (e) {
+      toast.error(e);
+      return null;
+    }
+  }, [conn.kind]);
+
+  const runCurrent = useCallback(async () => {
+    if (running) return;
+    const cur = await currentStmt();
+    if (cur) guardEdits(() => guardedRun(cur.sql, cur.base));
+  }, [guardedRun, running, currentStmt]);
+
+  /** 查看选中内容或光标所在语句的执行计划。 */
+  const explain = async () => {
+    if (running) return;
+    if (editPendingRef.current) {
+      guardEdits(explain);
+      return;
+    }
+    const cur = await currentStmt();
+    if (!cur || !cur.sql.trim()) return;
+    editor.current?.markError(null);
+    live.current = [];
+    setResults([]);
+    setSummary(null);
+    setPlan(null);
+    setRunning(true);
+    try {
+      const p = await session.call((id) => {
+        sid.current = id;
+        return tabApi.explain(id, cur.sql, cur.base);
+      });
+      setPlan(p);
+      setView("plan");
+    } catch (e) {
+      if (!isCancelled(e)) {
+        const err = e as ApiErrorBody;
+        live.current = [
+          {
+            index: 0,
+            start: cur.base,
+            end: cur.base + cur.sql.length,
+            sql: cur.sql,
+            columns: null,
+            rows: [],
+            affected: null,
+            rowCount: 0,
+            truncated: false,
+            elapsedMs: null,
+            error: err,
+          },
+        ];
+        setResults(live.current);
+        setView("messages");
+        if (err.position !== undefined) editor.current?.markError({ from: err.position, to: wordEnd(doc.current, err.position) });
+      }
+    } finally {
+      setRunning(false);
+      setCancelling(false);
+    }
+  };
+
+  useEffect(() => {
+    if (autoRun) requestAnimationFrame(() => runAll());
+  }, []);
+
+  const runAll = useCallback(() => {
+    const v = editor.current?.view();
+    if (v) guardEdits(() => guardedRun(v.state.doc.toString(), 0));
+  }, [guardedRun]);
+
+  const cancel = async () => {
+    const id = sid.current;
+    if (!id) return;
+    setCancelling(true);
+    await tabApi.cancel(id).catch(toast.error);
+  };
+
+  const changeDatabase = async (name: string) => {
+    if (editPendingRef.current) {
+      guardEdits(() => changeDatabase(name));
+      return;
+    }
+    try {
+      await session.switchDatabase(name);
+    } catch (e) {
+      if (!isCancelled(e)) toast.error(e);
+    }
+  };
+
+  const shown = typeof view === "number" ? results[view] : null;
+  // 复制为 INSERT / UPDATE 时用语句里的第一个表名，和导出 SQL 的默认表名一致。
+  const shownSql = shown?.sql;
+  const sqlTable = useMemo(
+    () => (shownSql === undefined ? undefined : { kind: conn.kind, name: quoteIdent(conn.kind, referencedTables(shownSql)[0] ?? "result"), key: [] }),
+    [conn.kind, shownSql],
+  );
+  const resultTabs = results.map((r, i) => ({ r, i })).filter(({ r }) => r.columns);
+  const maxRows = settings?.data.maxRows ?? 0;
+
+  const status = () => {
+    if (running)
+      return (
+        <span className="flex items-center gap-1.5">
+          <Loader2 size={12} className="animate-spin" />
+          {cancelling ? t("query.cancelling") : t("query.running")}
+        </span>
+      );
+    if (!summary) return null;
+    return (
+      <span>
+        {summary.cancelled ? t("query.cancelled") : t("query.finished")} · {formatDuration(summary.elapsedMs)}
+      </span>
+    );
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+        <Button size="sm" variant="primary" icon={<Play size={13} />} disabled={running} onClick={runCurrent} title={hotkey(km, "run")}>
+          {t("query.run")}
+        </Button>
+        <Button size="sm" icon={<ListVideo size={14} />} disabled={running} onClick={runAll} title={hotkey(km, "runAll")}>
+          {t("query.runAll")}
+        </Button>
+        <Button
+          size="sm"
+          variant={running ? "danger" : "secondary"}
+          icon={<Square size={11} className={running ? undefined : "text-red-500"} />}
+          disabled={!running || cancelling}
+          onClick={cancel}
+          title={hotkey(km, "stop")}
+        >
+          {t("query.stop")}
+        </Button>
+        <Button size="sm" icon={<ListTree size={14} />} disabled={running} onClick={explain} title={withHotkey(t("query.explainHint"), km, "explain")}>
+          {t("query.explain")}
+        </Button>
+        {conn.caps.databases && (
+          <div className="ml-2 w-52">
+            <Select
+              value={database}
+              disabled={running || inTx}
+              options={(databases.includes(database) || !database ? databases : [database, ...databases]).map((d) => ({ value: d, label: d }))}
+              onChange={changeDatabase}
+            />
+          </div>
+        )}
+        <span className="mx-1 h-4 w-px bg-line" />
+        <label
+          className="flex shrink-0 items-center gap-1.5 text-xs text-muted select-none"
+          title={inTx ? t("query.txOpenHint") : t("query.manualCommitHint")}
+        >
+          <Switch checked={manual} disabled={running || inTx} onChange={setManual} label={t("query.manualCommit")} />
+          {t("query.manualCommit")}
+        </label>
+        {(manual || inTx) && (
+          <>
+            <Button size="sm" icon={<Check size={13} />} disabled={running || !inTx} onClick={() => endTx(true)}>
+              {t("query.commit")}
+            </Button>
+            <Button size="sm" icon={<Undo2 size={13} />} disabled={running || !inTx} onClick={() => endTx(false)}>
+              {t("query.rollback")}
+            </Button>
+          </>
+        )}
+        <span className="mx-1 h-4 w-px bg-line" />
+        <IconButton label={withHotkey(t("query.format"), km, "format")} size="sm" onClick={formatSql}>
+          <WandSparkles size={14} />
+        </IconButton>
+        <IconButton label={t("history.title")} size="sm" onClick={() => setHistoryOpen(true)}>
+          <HistoryIcon size={15} />
+        </IconButton>
+        <IconButton label={t("query.openFile")} size="sm" onClick={openFile}>
+          <FolderOpen size={15} />
+        </IconButton>
+        <IconButton label={withHotkey(t("query.save"), km, "save")} size="sm" onClick={() => save()}>
+          <Save size={15} />
+        </IconButton>
+        <IconButton label={t("query.saveAs")} size="sm" onClick={() => save(true)}>
+          <SaveAll size={15} />
+        </IconButton>
+        <div className="ml-auto truncate text-xs text-muted">{status()}</div>
+        {inTx && (
+          <span className="flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400">
+            <CircleDot size={11} />
+            {t("query.inTx")}
+          </span>
+        )}
+        <ConnFlags conn={conn} />
+      </div>
+
+      <div className="relative min-h-0 flex-1">
+        <SqlEditor
+          ref={editor}
+          kind={conn.kind}
+          initial={doc.current}
+          tables={tables}
+          defaultTable={defaultTable}
+          fontSize={settings?.editor.fontSize ?? 13}
+          fontFamily={settings?.editor.fontFamily}
+          placeholder={
+            hotkey(km, "run") && hotkey(km, "runAll")
+              ? t("query.placeholder", { run: hotkey(km, "run"), runAll: hotkey(km, "runAll") })
+              : t("query.placeholderPlain")
+          }
+          onChange={onDocChange}
+          onRun={runCurrent}
+          onRunAll={runAll}
+          onSave={() => save()}
+          onFormat={formatSql}
+          onExplain={running ? undefined : explain}
+          onStop={running && !cancelling ? cancel : undefined}
+        />
+      </div>
+
+      <div className="relative flex shrink-0 flex-col border-t border-line" style={{ height: `${height * 100}%` }}>
+        <ResizeHandle spec={RESULTS} side="top" size={height} onChange={setHeight} onCommit={commitHeight} />
+        <div className="flex h-9 shrink-0 items-end gap-0.5 overflow-x-auto border-b border-line bg-subtle/50 px-2">
+          <ResultTab active={view === "messages"} onClick={() => view !== "messages" && guardEdits(() => setView("messages"))}>
+            {t("query.messages")}
+          </ResultTab>
+          {resultTabs.map(({ r, i }, n) => (
+            <ResultTab key={i} active={view === i} onClick={() => view !== i && guardEdits(() => setView(i))} title={preview(r.sql)}>
+              {t("query.result", { n: n + 1 })}
+              {r.truncated && <AlertTriangle size={12} className="text-amber-500" />}
+            </ResultTab>
+          ))}
+          {plan && (
+            <ResultTab active={view === "plan"} onClick={() => view !== "plan" && guardEdits(() => setView("plan"))} title={preview(plan.sql)}>
+              {t("query.explain")}
+            </ResultTab>
+          )}
+        </div>
+
+        {view === "plan" && plan ? (
+          <>
+            <PlanView plan={plan} />
+            <div className="flex h-7 shrink-0 items-center gap-3 border-t border-line px-3 text-xs text-muted">
+              <span className="ml-auto truncate font-mono" title={plan.sql}>
+                {preview(plan.sql)}
+              </span>
+            </div>
+          </>
+        ) : shown?.columns ? (
+          <EditableResult
+            key={`${view}:${discardSeq}`}
+            conn={conn}
+            session={session}
+            database={shown.database ?? database}
+            columns={shown.columns}
+            rows={shown.rows}
+            sqlTable={sqlTable}
+            manual={manual || inTx}
+            busy={running}
+            onRows={(rows) => setResults((rs) => rs.map((r, i) => (i === view ? { ...r, rows, rowCount: rows.length } : r)))}
+            onTx={setInTx}
+            onPending={onEditPending}
+            onOpenTable={onOpenTable}
+          >
+            <span>{t("query.rows", { n: shown.rows.length })}</span>
+            {shown.elapsedMs !== null && <span>{formatDuration(shown.elapsedMs)}</span>}
+            {shown.truncated && (
+              <span className="flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                <AlertTriangle size={12} />
+                {t("query.truncated", { n: maxRows })}
+              </span>
+            )}
+            <span className="ml-auto truncate font-mono" title={shown.sql}>
+              {preview(shown.sql)}
+            </span>
+            <button
+              className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-subtle hover:text-ink disabled:opacity-50"
+              disabled={running}
+              title={t("export.resultHint")}
+              onClick={() => setExportSql(shown.sql)}
+            >
+              <Download size={12} />
+              {t("export.title")}
+            </button>
+          </EditableResult>
+        ) : (
+          <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[12.5px] selectable">
+            {results.length === 0 && !running && <div className="pt-6 text-center font-sans text-xs text-muted">{t("query.noResult")}</div>}
+            {results.map((r, i) => (
+              <div key={i} className="flex gap-2 border-b border-line/60 py-1.5 last:border-0">
+                {r.error ? (
+                  <CircleX size={14} className="mt-0.5 shrink-0 text-red-500" />
+                ) : r.cancelled ? (
+                  <CircleSlash size={14} className="mt-0.5 shrink-0 text-amber-500" />
+                ) : r.elapsedMs === null ? (
+                  <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin text-muted" />
+                ) : (
+                  <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-emerald-500" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate" title={r.sql}>
+                    {preview(r.sql)}
+                  </div>
+                  <div className={cx("mt-0.5 font-sans text-xs", r.error ? "whitespace-pre-wrap text-red-600 dark:text-red-400" : "text-muted")}>
+                    {r.error
+                      ? r.error.i18n
+                        ? tm(r.error)
+                        : errorMessage(r.error)
+                      : r.cancelled
+                        ? t("query.cancelled")
+                        : r.elapsedMs === null
+                        ? t("query.running")
+                        : [
+                            r.columns ? t("query.rows", { n: r.rowCount }) : r.affected !== null ? t("query.affected", { n: r.affected }) : t("query.ok"),
+                            formatDuration(r.elapsedMs),
+                          ].join(" · ")}
+                  </div>
+                </div>
+              </div>
+            ))}
+            {summary?.cancelled && <div className="py-1.5 font-sans text-xs text-amber-600 dark:text-amber-400">{t("query.cancelledHint")}</div>}
+          </div>
+        )}
+      </div>
+      <HistoryDialog open={historyOpen} connId={conn.id} onClose={() => setHistoryOpen(false)} onPick={insertSql} />
+      <ExportDialog
+        open={exportSql !== null}
+        onClose={() => setExportSql(null)}
+        session={session}
+        name={referencedTables(exportSql ?? "")[0] ?? "result"}
+        source={{ sql: exportSql ?? "" }}
+      />
+      <Confirm
+        open={!!confirm}
+        title={t(confirm?.dangers.length ? "query.dangerTitle" : "conn.productionConfirmTitle")}
+        message={
+          <div className="flex flex-col gap-2">
+            {!!confirm?.dangers.length && (
+              <>
+                <span>{t("query.dangerMessage")}</span>
+                <ul className="list-disc pl-5 text-ink">
+                  {confirm.dangers.map((d) => (
+                    <li key={d}>{t(`query.danger.${d}`)}</li>
+                  ))}
+                </ul>
+              </>
+            )}
+            {!!confirm?.writes && <span>{t("conn.productionConfirmRun", { name: conn.name, n: confirm.writes })}</span>}
+            {!!confirm?.dangers.length && !confirm.writes && <span>{t("query.dangerConfirm")}</span>}
+          </div>
+        }
+        confirmText={t("query.run")}
+        danger
+        onConfirm={() => confirm && run(confirm.sql, confirm.base)}
+        onClose={() => {
+          setConfirm(null);
+          editor.current?.focus();
+        }}
+      />
+      <Confirm
+        open={!!discardThen}
+        title={t("table.discardTitle")}
+        message={t("table.discardMessage", { n: editPending })}
+        confirmText={t("table.discard")}
+        danger
+        onConfirm={() => {
+          editPendingRef.current = 0;
+          setDiscardSeq((s) => s + 1);
+          discardThen?.();
+        }}
+        onClose={() => setDiscardThen(null)}
+      />
+    </div>
+  );
+}
+
+function ResultTab({ active, onClick, title, children }: { active: boolean; onClick: () => void; title?: string; children: React.ReactNode }) {
+  return (
+    <button
+      title={title}
+      onClick={onClick}
+      className={cx(
+        "-mb-px flex h-8 shrink-0 items-center gap-1.5 rounded-t-md border border-b-0 px-3 text-xs",
+        active ? "border-line bg-surface font-medium text-ink" : "border-transparent text-muted hover:text-ink",
+      )}
+    >
+      {children}
+    </button>
+  );
+}

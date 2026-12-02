@@ -1,0 +1,526 @@
+import {
+  autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  closeCompletion,
+  completionKeymap,
+  startCompletion,
+  type CompletionContext,
+} from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, toggleComment } from "@codemirror/commands";
+import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQLite, type SQLDialect } from "@codemirror/lang-sql";
+import { bracketMatching, HighlightStyle, indentOnInput, LanguageSupport, StreamLanguage, syntaxHighlighting, type StringStream } from "@codemirror/language";
+import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
+import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
+import {
+  crosshairCursor,
+  Decoration,
+  drawSelection,
+  dropCursor,
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  keymap,
+  lineNumbers,
+  placeholder,
+  rectangularSelection,
+  type Command,
+  type DecorationSet,
+  type KeyBinding,
+} from "@codemirror/view";
+import { tags } from "@lezer/highlight";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { editorFont } from "../lib/fonts";
+import { MOD } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { hotkey, useKeymap, type CommandId, type Keymap } from "../lib/keys";
+import { redisCompletion, type RedisCompleter } from "../lib/redisComplete";
+import type { DbKind } from "../lib/types";
+import { ContextMenu, type MenuItem } from "./ui";
+
+const DIALECT: Record<DbKind, SQLDialect> = { mysql: MySQL, postgres: PostgreSQL, sqlite: SQLite, redis: SQLite };
+
+/** Redis 命令行：每行第一个词是命令名，引号里是字符串，# 开头的行是注释。 */
+const redisLanguage = StreamLanguage.define<{ first: boolean }>({
+  name: "redis",
+  startState: () => ({ first: true }),
+  token(stream, state) {
+    if (stream.sol()) state.first = true;
+    if (stream.eatSpace()) return null;
+    const ch = stream.peek();
+    if (state.first && ch === "#") {
+      stream.skipToEnd();
+      return "comment";
+    }
+    const first = state.first;
+    state.first = false;
+    if (ch === '"' || ch === "'") {
+      stream.next();
+      for (let c = stream.next(); c != null; c = stream.next()) {
+        if (c === "\\") stream.next();
+        else if (c === ch) break;
+      }
+      return "string";
+    }
+    stream.eatWhile(/[^\s"']/);
+    if (first) return "keyword";
+    return /^-?\d+(\.\d+)?$/.test(stream.current()) ? "number" : null;
+  },
+  languageData: { commentTokens: { line: "#" } },
+});
+
+const LUA_KEYWORDS = new Set(
+  "and break do else elseif end for function goto if in local not or repeat return then until while".split(" "),
+);
+const LUA_ATOMS = new Set(["true", "false", "nil"]);
+const LUA_GLOBALS = new Set(
+  "redis KEYS ARGV cjson cmsgpack bit struct string table math tonumber tostring type pairs ipairs unpack select next pcall error assert".split(" "),
+);
+
+type LuaState = { long: string | null; comment: boolean };
+
+/** 长括号 `[==[ ... ]==]` 里的内容，可以跨行。 */
+function luaLong(stream: StringStream, state: LuaState): string {
+  const style = state.comment ? "comment" : "string";
+  const end = `]${state.long}]`;
+  if (stream.skipTo(end)) {
+    stream.pos += end.length;
+    state.long = null;
+  } else stream.skipToEnd();
+  return style;
+}
+
+/** Redis 的 Lua 脚本：关键字、字符串（含长括号）、注释、数字，以及 redis、KEYS、ARGV 等全局名。 */
+const luaLanguage = StreamLanguage.define<LuaState>({
+  name: "lua",
+  startState: () => ({ long: null, comment: false }),
+  token(stream, state) {
+    if (state.long !== null) return luaLong(stream, state);
+    if (stream.eatSpace()) return null;
+    if (stream.match("--")) {
+      const m = stream.match(/^\[(=*)\[/) as RegExpMatchArray | null;
+      if (!m) {
+        stream.skipToEnd();
+        return "comment";
+      }
+      state.long = m[1];
+      state.comment = true;
+      return luaLong(stream, state);
+    }
+    const open = stream.match(/^\[(=*)\[/) as RegExpMatchArray | null;
+    if (open) {
+      state.long = open[1];
+      state.comment = false;
+      return luaLong(stream, state);
+    }
+    const ch = stream.peek();
+    if (ch === '"' || ch === "'") {
+      stream.next();
+      for (let c = stream.next(); c != null; c = stream.next()) {
+        if (c === "\\") stream.next();
+        else if (c === ch) break;
+      }
+      return "string";
+    }
+    if (stream.match(/^0x[\da-f]+/i) || stream.match(/^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i)) return "number";
+    if (stream.match(/^[A-Za-z_]\w*/)) {
+      const w = stream.current();
+      if (LUA_KEYWORDS.has(w)) return "keyword";
+      if (LUA_ATOMS.has(w)) return "bool";
+      if (LUA_GLOBALS.has(w)) return "typeName";
+      return null;
+    }
+    stream.next();
+    return /[{}()[\]]/.test(stream.current()) ? "bracket" : /[,;.]/.test(stream.current()) ? "punctuation" : "operator";
+  },
+  languageData: { commentTokens: { line: "--" } },
+});
+
+const LUA_COMPLETIONS = [
+  ...[...LUA_KEYWORDS, ...LUA_ATOMS].map((label) => ({ label, type: "keyword" })),
+  ...[
+    "redis.call",
+    "redis.pcall",
+    "redis.status_reply",
+    "redis.error_reply",
+    "redis.log",
+    "redis.LOG_DEBUG",
+    "redis.LOG_VERBOSE",
+    "redis.LOG_NOTICE",
+    "redis.LOG_WARNING",
+    "redis.sha1hex",
+    "redis.setresp",
+    "redis.set_repl",
+    "redis.replicate_commands",
+    "redis.breakpoint",
+    "cjson.encode",
+    "cjson.decode",
+    "cmsgpack.pack",
+    "cmsgpack.unpack",
+    "string.format",
+    "string.sub",
+    "string.len",
+    "string.find",
+    "string.match",
+    "string.gsub",
+    "string.rep",
+    "string.upper",
+    "string.lower",
+    "table.insert",
+    "table.remove",
+    "table.concat",
+    "table.sort",
+    "math.floor",
+    "math.ceil",
+    "math.max",
+    "math.min",
+    "math.abs",
+    "math.random",
+  ].map((label) => ({ label, type: "function" })),
+  ...[...LUA_GLOBALS].map((label) => ({ label, type: "variable" })),
+];
+
+function luaCompletion(ctx: CompletionContext) {
+  const w = ctx.matchBefore(/[\w.]+$/);
+  if (!w && !ctx.explicit) return null;
+  return { from: w ? w.from : ctx.pos, options: LUA_COMPLETIONS, validFor: /^[\w.]*$/ };
+}
+
+const highlight = HighlightStyle.define([
+  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: "var(--sql-keyword)", fontWeight: "500" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "var(--sql-type)" },
+  { tag: [tags.string, tags.special(tags.string)], color: "var(--sql-string)" },
+  { tag: [tags.number, tags.bool, tags.null], color: "var(--sql-number)" },
+  { tag: [tags.lineComment, tags.blockComment], color: "var(--sql-comment)", fontStyle: "italic" },
+  { tag: [tags.special(tags.name), tags.quote], color: "var(--sql-ident)" },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "var(--sql-punct)" },
+]);
+
+const theme = EditorView.theme({
+  "&": { height: "100%", backgroundColor: "var(--color-surface)", color: "var(--color-ink)" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-scroller": { lineHeight: "1.6" },
+  ".cm-content": { caretColor: "var(--color-accent)", padding: "6px 0" },
+  ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--color-accent)", borderLeftWidth: "2px" },
+  ".cm-gutters": { backgroundColor: "var(--color-surface)", color: "var(--color-muted)", border: "none", paddingLeft: "4px" },
+  ".cm-lineNumbers .cm-gutterElement": { minWidth: "28px", paddingRight: "10px", opacity: "0.7" },
+  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--color-subtle) 70%, transparent)" },
+  ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--color-ink)" },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
+    backgroundColor: "color-mix(in srgb, var(--color-accent) 22%, transparent) !important",
+  },
+  ".cm-selectionMatch": { backgroundColor: "color-mix(in srgb, var(--color-accent) 12%, transparent)" },
+  "&.cm-focused .cm-matchingBracket": { backgroundColor: "color-mix(in srgb, var(--color-accent) 18%, transparent)", outline: "none" },
+  ".cm-placeholder": { color: "var(--color-muted)", opacity: "0.6" },
+  ".cm-tooltip": {
+    backgroundColor: "var(--color-surface)",
+    border: "1px solid var(--color-line)",
+    borderRadius: "8px",
+    boxShadow: "0 8px 24px rgb(0 0 0 / 0.12)",
+    overflow: "hidden",
+  },
+  ".cm-tooltip.cm-tooltip-autocomplete > ul": { fontFamily: "inherit", maxHeight: "16em" },
+  ".cm-tooltip.cm-tooltip-autocomplete > ul > li": { padding: "2px 10px 2px 6px" },
+  ".cm-tooltip-autocomplete ul li[aria-selected]": { backgroundColor: "var(--color-accent)", color: "white" },
+  ".cm-completionDetail": { opacity: "0.6", fontStyle: "normal", marginLeft: "8px" },
+  ".cm-panels": { backgroundColor: "var(--color-subtle)", color: "var(--color-ink)", borderColor: "var(--color-line)" },
+  ".cm-panels input, .cm-panels button": { fontSize: "12px" },
+  ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, #f59e0b 30%, transparent)" },
+  ".cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, #f59e0b 55%, transparent)" },
+  ".cm-sql-error": { textDecoration: "underline wavy #ef4444", textUnderlineOffset: "3px", backgroundColor: "rgb(239 68 68 / 0.08)" },
+  ".cm-sql-running": { backgroundColor: "color-mix(in srgb, var(--color-accent) 7%, transparent)" },
+});
+
+const setMarks = StateEffect.define<{ error?: { from: number; to: number } | null; running?: { from: number; to: number } | null }>();
+
+/** 出错位置的波浪线和正在执行的语句底色，编辑文本时清除。 */
+const marks = StateField.define<{ error: DecorationSet; running: DecorationSet }>({
+  create: () => ({ error: Decoration.none, running: Decoration.none }),
+  update(value, tr) {
+    let { error, running } = value;
+    if (tr.docChanged) {
+      error = Decoration.none;
+      running = running.map(tr.changes);
+    }
+    for (const e of tr.effects) {
+      if (!e.is(setMarks)) continue;
+      const len = tr.state.doc.length;
+      const range = (r: { from: number; to: number }, cls: string) => {
+        const from = Math.min(r.from, len);
+        const to = Math.min(Math.max(r.to, from + 1), len);
+        return to > from ? Decoration.set([Decoration.mark({ class: cls }).range(from, to)]) : Decoration.none;
+      };
+      if (e.value.error !== undefined) error = e.value.error ? range(e.value.error, "cm-sql-error") : Decoration.none;
+      if (e.value.running !== undefined) running = e.value.running ? range(e.value.running, "cm-sql-running") : Decoration.none;
+    }
+    return { error, running };
+  },
+  provide: (f) => [EditorView.decorations.from(f, (v) => v.running), EditorView.decorations.from(f, (v) => v.error)],
+});
+
+/** 选中的文本转为大写或小写，没有选中时转换光标所在的单词。 */
+const changeCase = (upper: boolean) => (v: EditorView) => {
+  const { state } = v;
+  if (state.readOnly) return false;
+  const tr = state.changeByRange((r) => {
+    const target = r.empty ? (state.wordAt(r.head) ?? r) : r;
+    if (target.empty) return { range: r };
+    const text = state.sliceDoc(target.from, target.to);
+    const insert = upper ? text.toUpperCase() : text.toLowerCase();
+    const end = target.from + insert.length;
+    return {
+      changes: { from: target.from, to: target.to, insert },
+      range: r.empty ? EditorSelection.cursor(Math.min(r.head, end)) : EditorSelection.range(r.anchor < r.head ? target.from : end, r.anchor < r.head ? end : target.from),
+    };
+  });
+  v.dispatch(state.update(tr, { scrollIntoView: true, userEvent: "input" }));
+  return true;
+};
+
+/** 去掉 CodeMirror 自带的、已经改成可自定义的按键，改了快捷键后原来的按键不再生效。 */
+const without = (list: readonly KeyBinding[], ...runs: Command[]) => list.filter((b) => !b.run || !runs.includes(b.run));
+const builtinKeys = [
+  ...closeBracketsKeymap,
+  ...without(defaultKeymap, toggleComment),
+  ...without(searchKeymap, openSearchPanel),
+  ...historyKeymap,
+  ...without(completionKeymap, startCompletion),
+  indentWithTab,
+];
+
+export interface SqlEditorHandle {
+  view: () => EditorView | null;
+  focus: () => void;
+  /** 标出出错位置（UTF-16 偏移），null 清除。 */
+  markError: (at: { from: number; to: number } | null) => void;
+  markRunning: (at: { from: number; to: number } | null) => void;
+}
+
+interface Props {
+  kind: DbKind;
+  /** 编辑的内容：SQL（默认）、Redis 命令或 Lua 脚本。 */
+  language?: "sql" | "redis" | "lua";
+  initial: string;
+  /** 补全用的表名和它们的列。 */
+  tables: Record<string, string[]>;
+  defaultTable?: string;
+  fontSize: number;
+  fontFamily?: string;
+  placeholder?: string;
+  /** 只能查看和复制，创建后不能切换。 */
+  readOnly?: boolean;
+  onChange: (doc: string) => void;
+  onRun: () => void;
+  onRunAll: () => void;
+  onSave?: () => void;
+  onFormat?: () => void;
+  onExplain?: () => void;
+  onStop?: () => void;
+  /** Redis 命令行的补全数据。 */
+  redis?: RedisCompleter;
+  /** 光标移动或内容改变时，回报光标所在行光标之前的文本。 */
+  onCursor?: (before: string) => void;
+}
+
+/** SQL 编辑器：语法高亮、关键字和表名补全、Ctrl+Enter 执行。 */
+const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, ref) {
+  const host = useRef<HTMLDivElement>(null);
+  const view = useRef<EditorView | null>(null);
+  const latest = useRef(props);
+  latest.current = props;
+  const km = useKeymap();
+  const kmRef = useRef(km);
+  kmRef.current = km;
+  const lang = useRef(new Compartment());
+  const font = useRef(new Compartment());
+  const keys = useRef(new Compartment());
+
+  const langExt = (p: Props) => {
+    if (p.language === "redis")
+      return new LanguageSupport(redisLanguage, [redisLanguage.data.of({ autocomplete: redisCompletion(() => latest.current.redis) })]);
+    if (p.language === "lua") return new LanguageSupport(luaLanguage, [luaLanguage.data.of({ autocomplete: luaCompletion })]);
+    const dialect = DIALECT[p.kind];
+    const keywords = keywordCompletionSource(dialect, true);
+    return new LanguageSupport(dialect.language, [
+      dialect.language.data.of({ autocomplete: schemaCompletionSource({ dialect, schema: p.tables, defaultTable: p.defaultTable }) }),
+      // 点号后面只补全列名或表名，不出关键字。
+      dialect.language.data.of({ autocomplete: (ctx: CompletionContext) => (ctx.matchBefore(/\.\w*$/) ? null : keywords(ctx)) }),
+    ]);
+  };
+  const fontExt = (p: Props) =>
+    EditorView.theme({ "&": { fontSize: `${p.fontSize}px` }, ".cm-scroller": { fontFamily: editorFont(p.fontFamily ?? "") } });
+
+  /** 可自定义的快捷键。执行、保存、格式化总是拦下按键，没有对应功能的执行计划和停止交给外层处理。 */
+  const keysExt = (m: Keymap) => {
+    const call = (pick: (p: Props) => (() => void) | undefined, always: boolean) => (v: EditorView) => {
+      const fn = pick(latest.current);
+      if (!fn) return always;
+      closeCompletion(v);
+      fn();
+      return true;
+    };
+    const bind = (id: CommandId, run: Command, scope?: string): KeyBinding[] => m[id].map((key) => ({ key, run, scope }));
+    return Prec.highest(
+      keymap.of([
+        ...bind("run", call((p) => p.onRun, true)),
+        ...bind("runAll", call((p) => p.onRunAll, true)),
+        ...bind("explain", call((p) => p.onExplain, false)),
+        ...bind("stop", call((p) => p.onStop, false)),
+        ...bind("save", call((p) => p.onSave, true)),
+        ...bind("format", call((p) => p.onFormat, true)),
+        ...bind("toggleComment", toggleComment),
+        ...bind("upperCase", changeCase(true)),
+        ...bind("lowerCase", changeCase(false)),
+        ...bind("find", openSearchPanel, "editor search-panel"),
+        ...bind("complete", startCompletion),
+      ]),
+    );
+  };
+
+  useEffect(() => {
+    const p = latest.current;
+    const v = new EditorView({
+      parent: host.current!,
+      state: EditorState.create({
+        doc: p.initial,
+        extensions: [
+          keys.current.of(keysExt(kmRef.current)),
+          lineNumbers(),
+          highlightActiveLineGutter(),
+          highlightSpecialChars(),
+          history(),
+          drawSelection(),
+          dropCursor(),
+          EditorState.allowMultipleSelections.of(true),
+          indentOnInput(),
+          syntaxHighlighting(highlight),
+          bracketMatching(),
+          closeBrackets(),
+          autocompletion({ icons: false }),
+          rectangularSelection(),
+          crosshairCursor(),
+          highlightActiveLine(),
+          highlightSelectionMatches(),
+          keymap.of(builtinKeys),
+          placeholder(p.placeholder ?? ""),
+          EditorState.readOnly.of(!!p.readOnly),
+          theme,
+          marks,
+          lang.current.of(langExt(p)),
+          font.current.of(fontExt(p)),
+          EditorView.updateListener.of((u) => {
+            if (u.docChanged) latest.current.onChange(u.state.doc.toString());
+            if ((u.docChanged || u.selectionSet) && latest.current.onCursor) {
+              const head = u.state.selection.main.head;
+              const line = u.state.doc.lineAt(head);
+              latest.current.onCursor(line.text.slice(0, head - line.from));
+            }
+          }),
+        ],
+      }),
+    });
+    view.current = v;
+    return () => {
+      v.destroy();
+      view.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: lang.current.reconfigure(langExt(props)) });
+  }, [props.kind, props.tables, props.defaultTable]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: font.current.reconfigure(fontExt(props)) });
+  }, [props.fontSize, props.fontFamily]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: keys.current.reconfigure(keysExt(km)) });
+  }, [km]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      view: () => view.current,
+      focus: () => view.current?.focus(),
+      markError: (at) => {
+        const v = view.current;
+        if (!v) return;
+        v.dispatch({
+          effects: setMarks.of({ error: at }),
+          ...(at ? { selection: { anchor: Math.min(at.from, v.state.doc.length) }, scrollIntoView: true } : {}),
+        });
+      },
+      markRunning: (at) => view.current?.dispatch({ effects: setMarks.of({ running: at }) }),
+    }),
+    [],
+  );
+
+  const { t } = useI18n();
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+
+  const menuItems = (): MenuItem[] => {
+    const v = view.current;
+    if (!v) return [];
+    const editable = !props.readOnly;
+    const selected = () =>
+      v.state.selection.ranges
+        .filter((r) => !r.empty)
+        .map((r) => v.state.sliceDoc(r.from, r.to))
+        .join(v.state.lineBreak);
+    const hasSel = v.state.selection.ranges.some((r) => !r.empty);
+    const act = (f: () => void) => () => {
+      f();
+      v.focus();
+    };
+    return [
+      {
+        label: t("sqlEditor.cut"),
+        hint: `${MOD}+X`,
+        disabled: !editable || !hasSel,
+        onClick: act(() => {
+          writeText(selected()).catch(() => {});
+          v.dispatch(v.state.replaceSelection(""), { userEvent: "delete.cut" });
+        }),
+      },
+      { label: t("common.copy"), hint: `${MOD}+C`, disabled: !hasSel, onClick: act(() => writeText(selected()).catch(() => {})) },
+      {
+        label: t("sqlEditor.paste"),
+        hint: `${MOD}+V`,
+        disabled: !editable,
+        onClick: () => {
+          readText()
+            .then((s) => s && v.dispatch(v.state.replaceSelection(s), { userEvent: "input.paste", scrollIntoView: true }))
+            .catch(() => {})
+            .finally(() => v.focus());
+        },
+      },
+      { label: t("sqlEditor.selectAll"), hint: `${MOD}+A`, onClick: act(() => selectAll(v)) },
+      { label: t("sqlEditor.upperCase"), hint: hotkey(km, "upperCase"), divider: true, disabled: !editable, onClick: act(() => changeCase(true)(v)) },
+      { label: t("sqlEditor.lowerCase"), hint: hotkey(km, "lowerCase"), disabled: !editable, onClick: act(() => changeCase(false)(v)) },
+      { label: t("sqlEditor.toggleComment"), hint: hotkey(km, "toggleComment"), disabled: !editable, onClick: act(() => toggleComment(v)) },
+      ...(props.onFormat
+        ? [{ label: t("query.format"), hint: hotkey(km, "format"), disabled: !editable, onClick: act(() => latest.current.onFormat?.()) }]
+        : []),
+      { label: t("keys.cmd.find"), hint: hotkey(km, "find"), divider: true, onClick: act(() => openSearchPanel(v)) },
+    ];
+  };
+
+  return (
+    <>
+      <div
+        ref={host}
+        className="h-full min-h-0 overflow-hidden selectable"
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenuAt({ x: e.clientX, y: e.clientY });
+        }}
+      />
+      <ContextMenu at={menuAt} items={menuAt ? menuItems() : []} onClose={() => setMenuAt(null)} />
+    </>
+  );
+});
+
+export default SqlEditor;

@@ -1,0 +1,450 @@
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { tm } from "./i18n";
+import type {
+  ApiErrorBody,
+  ApplyResult,
+  BinFile,
+  CallReq,
+  Cell,
+  CellReq,
+  ColumnInfo,
+  DataCompareReq,
+  DataCompareResult,
+  DataExecReq,
+  DataRowsPage,
+  DataRunEvent,
+  DataRunResult,
+  DataScriptPreview,
+  DataSyncOp,
+  DataTableProgress,
+  ConnExportResult,
+  ConnImportResult,
+  ConnView,
+  DbKind,
+  DbObject,
+  DesignInfo,
+  DesignReq,
+  DumpProgress,
+  DumpReq,
+  DumpResult,
+  EditReq,
+  RowsReq,
+  KindInfo,
+  Grid,
+  ImportConnResult,
+  ImportPreview,
+  ImportProgress,
+  ImportReq,
+  ImportResult,
+  RunFileProgress,
+  RunFileReq,
+  RunFileResult,
+  SourceOptions,
+  Variable,
+  SlowEntry,
+  ExportFormat,
+  FontFamily,
+  ExportReq,
+  ExportResult,
+  HistoryEntry,
+  HostKeyPrompt,
+  Maintain,
+  MaintainResult,
+  ObjectKind,
+  ObjectReq,
+  ObjRef,
+  Plan,
+  Profile,
+  RunLog,
+  RoutineDef,
+  RoutineReq,
+  RoutineSaveResult,
+  RunResult,
+  SqlFile,
+  TableDef,
+  TableMap,
+  TableStat,
+  TableMeta,
+  TransferEvent,
+  TransferMapReq,
+  TransferReq,
+  TransferResult,
+  OpenInfo,
+  PageReq,
+  PageResult,
+  QueryEvent,
+  Relation,
+  SaveConnReq,
+  Settings,
+  SettingsInput,
+  Stmt,
+  TabInfo,
+  TestResult,
+  UpdateInfo,
+  ViewDef,
+  ViewReq,
+  SchemaCompareReq,
+  SchemaCompareResult,
+  SchemaReadProgress,
+  SchemaRunEvent,
+  SchemaRunReq,
+  SchemaRunResult,
+  SnapshotInfo,
+  SyncStep,
+  TransferEndpoint,
+} from "./types";
+
+/** 后端命令失败时返回 { code, i18n, params }，见 src-tauri/src/error.rs。 */
+export type ApiError = ApiErrorBody;
+
+/** 前端要区别处理的错误码，与 src-tauri/src/error.rs 一致。 */
+export const ErrorCode = {
+  connPasswordRequired: 100005,
+  dbConnectFailed: 300001,
+  sessionNotFound: 300002,
+  sessionBusy: 400003,
+  connFilePasswordWrong: 700006,
+  kvKeyExists: 900001,
+  kvKeyNotFound: 900002,
+  kvKeyChanged: 900003,
+  kvCommandUnsupported: 900005,
+  kvCancelled: 900006,
+} as const;
+
+export const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as ApiError).code : undefined);
+
+export function errorMessage(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e && typeof e === "object" && "i18n" in e) return tm(e as ApiError);
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+export const settingsApi = {
+  get: () => invoke<Settings>("settings_get"),
+  save: (input: SettingsInput) => invoke<Settings>("settings_save", { input }),
+  /** 本机安装的字体，按族名排序。 */
+  fonts: () => invoke<FontFamily[]>("font_list"),
+  /** 用系统浏览器打开 http / https 链接。 */
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
+};
+
+export const connApi = {
+  list: () => invoke<ConnView[]>("conn_list"),
+  get: (id: string) => invoke<ConnView>("conn_get", { id }),
+  /** 修改已有连接时，后端会关闭它已打开的会话。 */
+  save: (req: SaveConnReq) => invoke<ConnView>("conn_save", { req }),
+  duplicate: (id: string) => invoke<ConnView>("conn_duplicate", { id }),
+  remove: (id: string) => invoke<void>("conn_delete", { id }),
+  reorder: (ids: string[]) => invoke<void>("conn_reorder", { ids }),
+  /** 移到另一个分组（空字符串表示未分组），同时按 ids 调整顺序。 */
+  move: (id: string, group: string, ids: string[]) => invoke<void>("conn_move", { id, group, ids }),
+  /** 用编辑器里尚未保存的内容测试连接。 */
+  test: (req: SaveConnReq) => invoke<TestResult>("conn_test", { req }),
+  /** 各种数据库的能力和可选字符集。 */
+  kinds: () => invoke<KindInfo[]>("conn_kinds"),
+  /** 选择 SQLite 数据库文件，取消时返回 null。 */
+  pickSqliteFile: () => invoke<string | null>("pick_sqlite_file"),
+  /** 选择 SSH 私钥、证书或证书私钥文件，取消时返回 null。 */
+  pickKeyFile: (kind: "sshKey" | "cert" | "key") => invoke<string | null>("pick_key_file", { kind }),
+};
+
+export const hostKeyApi = {
+  /** 尚未回答的指纹确认请求。 */
+  pending: () => invoke<HostKeyPrompt[]>("hostkey_pending"),
+  answer: (requestId: string, accept: boolean) => invoke<void>("hostkey_answer", { requestId, accept }),
+};
+
+/** 打开的连接和对象树，见 src-tauri/src/service/pool.rs。 */
+export const dbApi = {
+  /** 不保存密码的连接第一次打开时要传 password，否则报 connPasswordRequired。 */
+  open: (id: string, password?: string) => invoke<OpenInfo>("db_open", { id, password: password ?? null }),
+  close: (id: string) => invoke<void>("db_close", { id }),
+  /** 页面加载时调用，关掉上一次页面留下的会话。 */
+  closeAll: () => invoke<void>("db_close_all"),
+  databases: (id: string) => invoke<string[]>("db_databases", { id }),
+  schemas: (id: string, database: string) => invoke<string[]>("db_schemas", { id, database }),
+  objects: (id: string, database: string, schema: string) => invoke<DbObject[]>("db_objects", { id, database, schema }),
+  /** 快速打开用的表和视图；databases 是 PostgreSQL 要读取的数据库，其他类型读取全部数据库。 */
+  relations: (id: string, databases: string[]) => invoke<Relation[]>("db_relations", { id, databases }),
+  columns: (id: string, database: string, schema: string, table: string) =>
+    invoke<ColumnInfo[]>("db_columns", { id, database, schema, table }),
+  /** 表的列和定位行用的键。 */
+  tableMeta: (id: string, database: string, schema: string, table: string) =>
+    invoke<TableMeta>("data_meta", { id, database, schema, table }),
+  /** 拆分语句，返回 UTF-16 偏移。 */
+  split: (kind: DbKind, sql: string) => invoke<Stmt[]>("sql_split", { kind, sql }),
+  /** 对象列表页：表和视图的行数、大小等。 */
+  tableStats: (id: string, database: string, schema: string) => invoke<TableStat[]>("db_table_stats", { id, database, schema }),
+  ddl: (id: string, database: string, schema: string, obj: ObjRef) => invoke<string>("db_ddl", { id, database, schema, obj }),
+};
+
+/** 对象管理，见 src-tauri/src/service/object.rs。 */
+export const objectApi = {
+  /** 要执行的语句，确认前预览。 */
+  sql: (id: string, req: ObjectReq) => invoke<string[]>("object_sql", { id, req }),
+  /** 在临时会话上执行，多条语句时放在一个事务里（MySQL 除外）。 */
+  run: (id: string, req: ObjectReq) => invoke<RunResult>("object_run", { id, req }),
+  maintain: (id: string, database: string, tables: string[], op: Maintain) =>
+    invoke<MaintainResult>("table_maintain", { id, database, tables, op }),
+};
+
+/** 表设计器，见 src-tauri/src/service/design.rs。 */
+export const designApi = {
+  load: (id: string, database: string, schema: string, table: string) => invoke<TableDef>("design_load", { id, database, schema, table }),
+  info: (id: string, database: string) => invoke<DesignInfo>("design_info", { id, database }),
+  /** 保存要执行的语句，没有修改时为空。 */
+  sql: (id: string, req: DesignReq) => invoke<string[]>("design_sql", { id, req }),
+  save: (id: string, req: DesignReq) => invoke<RunResult>("design_save", { id, req }),
+};
+
+/** 视图编辑，见 src-tauri/src/service/view.rs。 */
+export const viewApi = {
+  load: (id: string, database: string, schema: string, name: string) => invoke<ViewDef>("view_load", { id, database, schema, name }),
+  /** 保存要执行的语句，没有修改时为空。 */
+  sql: (id: string, req: ViewReq) => invoke<string[]>("view_sql", { id, req }),
+  save: (id: string, req: ViewReq) => invoke<RunResult>("view_save", { id, req }),
+};
+
+/** 函数和存储过程，见 src-tauri/src/service/routine.rs。 */
+export const routineApi = {
+  load: (id: string, database: string, schema: string, obj: ObjRef) => invoke<RoutineDef>("routine_load", { id, database, schema, obj }),
+  template: (id: string, database: string, schema: string, kind: ObjectKind) =>
+    invoke<string>("routine_template", { id, database, schema, kind }),
+  /** 出错时 position 是源码里的 UTF-16 偏移。 */
+  save: (id: string, req: RoutineReq) => invoke<RoutineSaveResult>("routine_save", { id, req }),
+  /** 填好参数的调用语句。 */
+  call: (id: string, req: CallReq) => invoke<string>("routine_call", { id, req }),
+};
+
+/** 查询标签和表数据标签各自独占的会话，见 src-tauri/src/service/query.rs。 */
+export const tabApi = {
+  open: (connId: string, database: string) => invoke<TabInfo>("tab_open", { connId, database }),
+  use: (id: string, database: string) => invoke<void>("tab_use", { id, database }),
+  close: (id: string) => invoke<void>("tab_close", { id }),
+  /**
+   * 执行 sql，结果从 onEvent 推出，finished 一定是最后一条。base 是 sql 在编辑器里的起始偏移。
+   * manual 为手动提交：没有事务时先开始事务。
+   * 每处理完一批 rows 要调用 ack，否则后端发出几批未确认的结果后会暂停。
+   */
+  run: (id: string, sql: string, base: number, manual: boolean, onEvent: (e: QueryEvent) => void) => {
+    const channel = new Channel<QueryEvent>();
+    channel.onmessage = onEvent;
+    return invoke<void>("query_run", { id, sql, base, manual, channel });
+  },
+  ack: (id: string) => invoke<void>("query_ack", { id }),
+  cancel: (id: string) => invoke<void>("query_cancel", { id }),
+  /** 提交（commit 为 true）或回滚会话上的事务。 */
+  endTx: (id: string, commit: boolean) => invoke<void>("tx_end", { id, commit }),
+  page: (id: string, req: PageReq) => invoke<PageResult>("data_page", { id, req }),
+  /** 执行一条查询，最多取 limit 行；出错时 position 是 sql 里的 UTF-16 偏移。 */
+  preview: (id: string, sql: string, limit: number) => invoke<PageResult>("query_preview", { id, sql, limit }),
+  /** 一条语句的执行计划，base 是 sql 在编辑器里的起始偏移。 */
+  explain: (id: string, sql: string, base: number) => invoke<Plan>("query_explain", { id, sql, base }),
+  count: (id: string, req: PageReq) => invoke<number>("data_count", { id, req }),
+  /** 预览暂存修改对应的语句，执行顺序为删除、修改、新增。 */
+  editSql: (id: string, req: EditReq) => invoke<string[]>("data_sql", { id, req }),
+  /** 在一个事务里提交，修改和删除没有正好影响一行时整体回滚。 */
+  apply: (id: string, req: EditReq, manual = false) => invoke<ApplyResult>("data_apply", { id, req, manual }),
+  /** 按键重新读取几行，找不到的行为 null。 */
+  rows: (id: string, req: RowsReq) => invoke<(Cell[] | null)[]>("data_rows", { id, req }),
+  /** 读取单元格，二进制值带开头 limit 字节的十六进制。 */
+  cell: (id: string, req: CellReq, limit: number) => invoke<Cell>("data_cell", { id, req, limit }),
+  /** 把单元格的完整内容保存到文件，name 是建议的文件名；返回保存的路径，取消时返回 null。 */
+  saveCell: (id: string, req: CellReq, name: string) => invoke<string | null>("data_cell_save", { id, req, name }),
+};
+
+/** 查询历史和 SQL 文件，见 src-tauri/src/commands/file.rs。 */
+export const fileApi = {
+  /** 最新的在前，connId 为空时返回全部连接的。 */
+  history: (connId: string, query: string, limit = 200) => invoke<HistoryEntry[]>("history_list", { connId, query, limit }),
+  clearHistory: (connId: string) => invoke<void>("history_clear", { connId }),
+  /** 选择并读取 SQL 文件，取消时返回 null。 */
+  openSql: () => invoke<SqlFile | null>("sql_file_open"),
+  readSql: (path: string) => invoke<SqlFile>("sql_file_read", { path }),
+  /** path 为空时先选择位置（name 是建议的文件名），返回保存的路径，取消时返回 null。 */
+  saveSql: (path: string | null, name: string, content: string) => invoke<string | null>("sql_file_save", { path, name, content }),
+  /** 选择位置保存文本，name 是建议的文件名；返回保存的路径，取消时返回 null。 */
+  saveText: (name: string, content: string) => invoke<string | null>("text_file_save", { name, content }),
+  /** 选择要载入到单元格的文件，取消时返回 null。 */
+  pickBinary: () => invoke<BinFile | null>("bin_file_pick"),
+  /** 选择导出位置，取消时返回 null。 */
+  exportPick: (name: string, format: ExportFormat) => invoke<string | null>("export_pick", { name, format }),
+  /** 在标签会话上导出，onProgress 收到已写入的行数；用 tabApi.cancel 停止。 */
+  exportRun: (id: string, req: ExportReq, onProgress: (rows: number) => void) => {
+    const channel = new Channel<number>();
+    channel.onmessage = onProgress;
+    return invoke<ExportResult>("export_run", { id, req, channel });
+  },
+};
+
+function channel<T>(fn: (p: T) => void) {
+  const c = new Channel<T>();
+  c.onmessage = fn;
+  return c;
+}
+
+/** 运行 SQL 文件、转储、导入向导：task 是前端生成的任务 ID，用 cancel(task) 停止。见 src-tauri/src/commands/transfer.rs。 */
+export const transferApi = {
+  newTask: () => crypto.randomUUID(),
+  cancel: (task: string) => invoke<void>("task_cancel", { task }),
+  pickRunFile: () => invoke<string | null>("run_file_pick"),
+  runFile: (task: string, req: RunFileReq, onProgress: (p: RunFileProgress) => void) =>
+    invoke<RunFileResult>("run_file", { task, req, channel: channel(onProgress) }),
+  pickDump: (name: string) => invoke<string | null>("dump_pick", { name }),
+  dump: (task: string, req: DumpReq, onProgress: (p: DumpProgress) => void) =>
+    invoke<DumpResult>("dump_run", { task, req, channel: channel(onProgress) }),
+  pickImport: () => invoke<string | null>("import_pick"),
+  preview: (path: string, source: SourceOptions, kind: DbKind) => invoke<ImportPreview>("import_preview", { path, source, kind }),
+  import: (task: string, req: ImportReq, onProgress: (p: ImportProgress) => void) =>
+    invoke<ImportResult>("import_run", { task, req, channel: channel(onProgress) }),
+};
+
+/** 数据传输，见 src-tauri/src/commands/sync.rs。 */
+export const syncApi = {
+  /** 表的字段映射：目标类型、是否精确对应、转换时会去掉的内容。 */
+  map: (req: TransferMapReq) => invoke<TableMap[]>("transfer_map", { req }),
+  run: (task: string, req: TransferReq, onEvent: (e: TransferEvent) => void) =>
+    invoke<TransferResult>("transfer_run", { task, req, channel: channel(onEvent) }),
+  /** 选择目标 SQL 文件的位置，取消时返回 null。 */
+  pickFile: (name: string) => invoke<string | null>("transfer_pick_file", { name }),
+  /** 保存日志文本，返回保存的路径，取消时返回 null。 */
+  saveLog: (name: string, content: string) => invoke<string | null>("transfer_log_save", { name, content }),
+};
+
+/** 结构同步：比较、生成脚本、执行，以及结构快照。见 src-tauri/src/commands/sync.rs。 */
+export const schemaSyncApi = {
+  compare: (task: string, req: SchemaCompareReq, onProgress: (p: SchemaReadProgress) => void) =>
+    invoke<SchemaCompareResult>("schema_compare", { task, req, channel: channel(onProgress) }),
+  /** 把选中对象的语句排好顺序拼成脚本，没有语句时返回空字符串。 */
+  script: (target: TransferEndpoint, steps: SyncStep[]) => invoke<string>("schema_script", { target, steps }),
+  run: (task: string, req: SchemaRunReq, onEvent: (e: SchemaRunEvent) => void) =>
+    invoke<SchemaRunResult>("schema_sync_run", { task, req, channel: channel(onEvent) }),
+  /** 选择快照的保存位置，取消时返回 null。 */
+  pickSnapshotSave: (name: string) => invoke<string | null>("schema_snapshot_pick_save", { name }),
+  /** 选择快照文件，取消时返回 null。 */
+  pickSnapshot: () => invoke<SnapshotInfo | null>("schema_snapshot_pick_open"),
+  snapshotInfo: (path: string) => invoke<SnapshotInfo>("schema_snapshot_info", { path }),
+  /** 读取结构保存为快照，停止时返回 null。 */
+  saveSnapshot: (task: string, req: TransferEndpoint & { path: string }, onProgress: (p: SchemaReadProgress) => void) =>
+    invoke<SnapshotInfo | null>("schema_snapshot_save", { task, req, channel: channel(onProgress) }),
+};
+
+/** 数据同步：比较、查看明细、生成脚本、执行。见 src-tauri/src/commands/sync.rs。 */
+export const dataSyncApi = {
+  /** task 同时作为比较结果的 ID。 */
+  compare: (task: string, req: DataCompareReq, onProgress: (p: DataTableProgress) => void) =>
+    invoke<DataCompareResult>("data_sync_compare", { task, req, channel: channel(onProgress) }),
+  rows: (id: string, table: number, op: DataSyncOp, offset: number, limit: number) =>
+    invoke<DataRowsPage>("data_sync_rows", { id, table, op, offset, limit }),
+  /** 预览语句，太长时只有开头部分。 */
+  script: (id: string, req: DataExecReq) => invoke<DataScriptPreview>("data_sync_script", { id, req }),
+  /** 选择脚本的保存位置，取消时返回 null。 */
+  pickScript: (name: string) => invoke<string | null>("data_sync_pick_script", { name }),
+  saveScript: (id: string, req: DataExecReq, path: string) => invoke<void>("data_sync_script_save", { id, req, path }),
+  run: (task: string, id: string, req: DataExecReq, onEvent: (e: DataRunEvent) => void) =>
+    invoke<DataRunResult>("data_sync_run", { task, id, req, channel: channel(onEvent) }),
+  /** 释放比较结果和它的临时文件。 */
+  close: (id: string) => invoke<void>("data_sync_close", { id }),
+};
+
+const profileListeners = new Set<() => void>();
+const profilesChanged = () => profileListeners.forEach((fn) => fn());
+
+const runLogListeners = new Set<() => void>();
+const runLogsChanged = () => runLogListeners.forEach((fn) => fn());
+
+/** 数据传输、结构同步、数据同步的运行记录，最多保留最近 100 条。 */
+export const runLogApi = {
+  list: () => invoke<RunLog[]>("run_log_list"),
+  get: (id: string) => invoke<RunLog>("run_log_get", { id }),
+  /** 追加一条。失败时调用方自己提示，不在这里吞掉。 */
+  add: (record: Omit<RunLog, "id">) => invoke<RunLog>("run_log_add", { record }).finally(runLogsChanged),
+  clear: () => invoke<void>("run_log_clear").finally(runLogsChanged),
+  onChanged: (fn: () => void) => {
+    runLogListeners.add(fn);
+    return () => {
+      runLogListeners.delete(fn);
+    };
+  },
+};
+
+/** 保存的配置。 */
+export const profileApi = {
+  list: <T,>(kind: Profile["kind"]) => invoke<Profile<T>[]>("profile_list", { kind }),
+  /** 三种工具的全部配置，按名称排序。 */
+  listAll: () => invoke<Profile[]>("profile_list", { kind: "" }),
+  /** id 为空时新建，返回保存后的配置。 */
+  save: <T,>(profile: Profile<T>) => invoke<Profile<T>>("profile_save", { profile }).finally(profilesChanged),
+  remove: (id: string) => invoke<void>("profile_delete", { id }).finally(profilesChanged),
+  /** 保存或删除配置后通知，返回取消订阅的函数。 */
+  onChanged: (fn: () => void) => {
+    profileListeners.add(fn);
+    return () => {
+      profileListeners.delete(fn);
+    };
+  },
+};
+
+/** 服务器监控，见 src-tauri/src/commands/db.rs。 */
+export const serverApi = {
+  processes: (id: string) => invoke<Grid>("server_processes", { id }),
+  /** queryOnly 时只中断正在执行的语句，连接保留。 */
+  kill: (id: string, pid: number, queryOnly: boolean) => invoke<void>("server_kill", { id, pid, queryOnly }),
+  variables: (id: string, status: boolean, global: boolean) => invoke<Variable[]>("server_variables", { id, status, global }),
+  /** 修改服务器变量（caps.variableEdit）。 */
+  setVariable: (id: string, name: string, value: string) => invoke<void>("server_set_variable", { id, name, value }),
+  /** 慢查询日志，最新的在前（caps.slowlog）。 */
+  slowlog: (id: string, count: number) => invoke<SlowEntry[]>("server_slowlog", { id, count }),
+  slowlogReset: (id: string) => invoke<void>("server_slowlog_reset", { id }),
+  /** 集群节点；不是集群时为 null。 */
+  clusterNodes: (id: string) => invoke<Grid | null>("server_cluster_nodes", { id }),
+};
+
+/** 导入导出连接，见 src-tauri/src/commands/conn.rs。 */
+export const connFileApi = {
+  /** 选择保存位置并导出，ids 为空时导出全部连接和设置；密码用 password 加密。取消时返回 null。 */
+  exportTo: (ids: string[], password: string) => invoke<ConnExportResult | null>("conn_export", { ids, password }),
+  /** 选择本应用导出的文件并检查格式，取消时返回 null。 */
+  pickImport: () => invoke<string | null>("conn_import_pick"),
+  /** 导入 pickImport 选好的文件，文件里带有设置时一并替换。 */
+  importFrom: (path: string, password: string) => invoke<ConnImportResult>("conn_import", { path, password }),
+  /** 选择 Navicat 导出的 .ncx 文件并导入，取消时返回 null。 */
+  importNavicat: () => invoke<ImportConnResult | null>("conn_import_navicat"),
+};
+
+export const updateApi = {
+  status: () => invoke<UpdateInfo>("update_status"),
+  check: () => invoke<UpdateInfo>("update_check"),
+  /** 下载并安装，成功后程序会重启，不会正常返回。 */
+  install: () => invoke<void>("update_install"),
+  openReleasePage: () => invoke<void>("open_release_page"),
+};
+
+/** 后端推送的事件，见 src-tauri/src/events.rs。 */
+export const events = {
+  onConnChanged: (fn: () => void) => sub<null>("conn:changed", () => fn()),
+  /** 导入的文件带有设置，已经替换。 */
+  onSettingsChanged: (fn: () => void) => sub<null>("settings:changed", () => fn()),
+  onUpdate: (fn: (u: UpdateInfo) => void) => sub<UpdateInfo>("update:status", fn),
+  onUpdateProgress: (fn: (p: { downloaded: number; total?: number }) => void) => sub("update:progress", fn),
+  onHostKey: (fn: (p: HostKeyPrompt) => void) => sub<HostKeyPrompt>("hostkey:prompt", fn),
+  /** 确认结束（已回答、超时或取消），载荷为请求 ID。 */
+  onHostKeyDone: (fn: (requestId: string) => void) => sub<string>("hostkey:done", fn),
+};
+
+/** 订阅事件，返回同步的取消函数，方便在 useEffect 中直接使用。 */
+function sub<T>(name: string, fn: (payload: T) => void): () => void {
+  if (!isTauri()) return () => {};
+  let un: UnlistenFn | undefined;
+  let cancelled = false;
+  listen<T>(name, (e) => fn(e.payload)).then((u) => {
+    if (cancelled) u();
+    else un = u;
+  });
+  return () => {
+    cancelled = true;
+    un?.();
+  };
+}

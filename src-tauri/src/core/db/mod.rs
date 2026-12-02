@@ -1,0 +1,1067 @@
+//! 数据库驱动抽象：每种数据库实现 [`Session`]，上层按 [`DbKind`] 的能力声明决定显示哪些功能。
+
+pub mod explain;
+pub mod mysql;
+pub mod postgres;
+pub mod sqlite;
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::core::forward::Forwarder;
+use crate::core::schema::{DesignInfo, ForeignKeyDef, RoutineDef, TableDef, ViewDef};
+
+/// 结果按批推送，每批的行数。
+pub const BATCH_ROWS: usize = 500;
+/// 二进制值只把开头这些字节转成十六进制给前端预览。
+pub const BIN_PREVIEW: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DbKind {
+    #[default]
+    Mysql,
+    Postgres,
+    Sqlite,
+    Redis,
+}
+
+impl DbKind {
+    pub const ALL: [DbKind; 4] = [DbKind::Mysql, DbKind::Postgres, DbKind::Sqlite, DbKind::Redis];
+
+    /// 连接可选的字符集，不支持选择时为空。
+    pub fn charsets(self) -> &'static [&'static str] {
+        match self {
+            DbKind::Mysql => mysql::CHARSETS,
+            _ => &[],
+        }
+    }
+}
+
+/// 数据模型：决定对象树、标签和右键菜单的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DataModel {
+    /// 关系型数据库，用 SQL 访问，实现 [`Session`]。
+    Sql,
+    /// 键值数据库（Redis），实现 [`crate::core::redis::KvSession`]。
+    KeyValue,
+}
+
+/// 驱动支持的能力，界面据此显示或隐藏功能。
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    pub model: DataModel,
+    /// 用户名可以不填（Redis 6.0 之前没有用户名，之后默认用户是 default）。
+    pub optional_user: bool,
+    /// SSL 有 prefer 模式：服务器支持时才加密。Redis 不协商加密，只能选择加密或不加密。
+    pub ssl_prefer: bool,
+    /// 数据库下面还有模式一层。
+    pub schemas: bool,
+    /// 一条连接只能访问一个数据库，切换数据库要重新连接。
+    pub database_per_session: bool,
+    /// 有多个数据库可选。
+    pub databases: bool,
+    /// 能取消正在执行的语句。
+    pub cancel: bool,
+    /// 有 TRUNCATE TABLE。
+    pub truncate: bool,
+    /// 表维护：分析、检查、优化、修复。
+    pub maintenance: bool,
+    /// 表和列可以有注释。
+    pub comments: bool,
+    /// 列和表可以指定字符集。
+    pub charset: bool,
+    /// 表选项：存储引擎、自增起始值。
+    pub table_options: bool,
+    /// 修改表时可以调整已有列的顺序。
+    pub column_order: bool,
+    /// 列可以设置 ON UPDATE。
+    pub on_update: bool,
+    /// 有函数和存储过程。
+    pub routines: bool,
+    /// 视图的 ALGORITHM、DEFINER、SQL SECURITY 选项。
+    pub view_options: bool,
+    /// 视图可以加 WITH CHECK OPTION。
+    pub check_option: bool,
+    /// 能查看进程列表、结束进程。
+    pub processes: bool,
+    /// 能查看服务器状态。
+    pub server_status: bool,
+    /// 变量和状态分会话和全局两种范围。
+    pub variable_scope: bool,
+    /// 能在服务器监控页修改变量（Redis 的 `CONFIG SET`）。
+    pub variable_edit: bool,
+    /// 有慢查询日志可以查看和清空（Redis 的 `SLOWLOG`）。
+    pub slowlog: bool,
+    /// 连接时可以设置会话的时区。
+    pub time_zone: bool,
+}
+
+impl DbKind {
+    pub fn default_port(self) -> u16 {
+        match self {
+            DbKind::Mysql => 3306,
+            DbKind::Postgres => 5432,
+            DbKind::Sqlite => 0,
+            DbKind::Redis => 6379,
+        }
+    }
+
+    /// 连接的是数据库文件，不需要主机、端口和用户。
+    pub fn is_file(self) -> bool {
+        self == DbKind::Sqlite
+    }
+
+    pub fn caps(self) -> Capabilities {
+        match self {
+            DbKind::Mysql => Capabilities {
+                model: DataModel::Sql,
+                optional_user: false,
+                ssl_prefer: true,
+                schemas: false,
+                database_per_session: false,
+                databases: true,
+                cancel: true,
+                truncate: true,
+                maintenance: true,
+                comments: true,
+                charset: true,
+                table_options: true,
+                column_order: true,
+                on_update: true,
+                routines: true,
+                view_options: true,
+                check_option: true,
+                processes: true,
+                server_status: true,
+                variable_scope: true,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: true,
+            },
+            DbKind::Postgres => Capabilities {
+                model: DataModel::Sql,
+                optional_user: false,
+                ssl_prefer: true,
+                schemas: true,
+                database_per_session: true,
+                databases: true,
+                cancel: true,
+                truncate: true,
+                maintenance: false,
+                comments: true,
+                charset: false,
+                table_options: false,
+                column_order: false,
+                on_update: false,
+                routines: true,
+                view_options: false,
+                check_option: true,
+                processes: true,
+                server_status: true,
+                variable_scope: false,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: true,
+            },
+            DbKind::Sqlite => Capabilities {
+                model: DataModel::Sql,
+                optional_user: false,
+                ssl_prefer: true,
+                schemas: false,
+                database_per_session: false,
+                databases: false,
+                cancel: true,
+                truncate: false,
+                maintenance: false,
+                comments: false,
+                charset: false,
+                table_options: false,
+                column_order: true,
+                on_update: false,
+                routines: false,
+                view_options: false,
+                check_option: false,
+                processes: false,
+                server_status: false,
+                variable_scope: false,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: false,
+            },
+            DbKind::Redis => Capabilities {
+                model: DataModel::KeyValue,
+                optional_user: true,
+                ssl_prefer: false,
+                schemas: false,
+                database_per_session: false,
+                databases: true,
+                cancel: true,
+                truncate: false,
+                maintenance: false,
+                comments: false,
+                charset: false,
+                table_options: false,
+                column_order: false,
+                on_update: false,
+                routines: false,
+                view_options: false,
+                check_option: false,
+                processes: true,
+                server_status: true,
+                variable_scope: false,
+                variable_edit: true,
+                slowlog: true,
+                time_zone: false,
+            },
+        }
+    }
+
+    pub fn is_sql(self) -> bool {
+        self.caps().model == DataModel::Sql
+    }
+
+    /// 给标识符加引号，内部的引号按 SQL 规则重复一次。
+    pub fn quote_ident(self, name: &str) -> String {
+        match self {
+            DbKind::Mysql => format!("`{}`", name.replace('`', "``")),
+            DbKind::Postgres | DbKind::Sqlite | DbKind::Redis => {
+                format!("\"{}\"", name.replace('"', "\"\""))
+            }
+        }
+    }
+
+    /// 表的完整名称：MySQL 是库名.表名，PostgreSQL 是模式名.表名，SQLite 是库名.表名（main 库省略）。
+    pub fn qualified(self, database: &str, schema: &str, table: &str) -> String {
+        let prefix = match self {
+            DbKind::Mysql => database,
+            DbKind::Postgres => schema,
+            DbKind::Sqlite if database == "main" => "",
+            DbKind::Sqlite | DbKind::Redis => database,
+        };
+        if prefix.is_empty() {
+            self.quote_ident(table)
+        } else {
+            format!("{}.{}", self.quote_ident(prefix), self.quote_ident(table))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SslMode {
+    /// 不加密。
+    Disable,
+    /// 服务器支持时加密，不校验证书。
+    #[default]
+    Prefer,
+    /// 必须加密，不校验证书。
+    Require,
+    /// 必须加密，校验证书由可信的 CA 签发。
+    VerifyCa,
+    /// 在 VerifyCa 的基础上校验证书里的主机名。
+    VerifyFull,
+}
+
+impl SslMode {
+    pub fn verify(self) -> bool {
+        matches!(self, SslMode::VerifyCa | SslMode::VerifyFull)
+    }
+}
+
+/// SSL/TLS 设置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SslConfig {
+    #[serde(default)]
+    pub mode: SslMode,
+    /// CA 证书（PEM），为空时用系统信任的根证书。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca_file: String,
+    /// 客户端证书：PKCS#12 文件（.p12 / .pfx），或和 key_file 配对的 PEM 证书（只有 PostgreSQL 支持）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cert_file: String,
+    /// 客户端私钥（PEM，PKCS#8 或 PKCS#1 RSA，不能加密）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_file: String,
+    /// PKCS#12 文件的密码。不写入 connections.json，由 secrets 保存。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+impl SslConfig {
+    pub fn is_default(&self) -> bool {
+        *self == SslConfig::default()
+    }
+
+    /// 客户端证书是 PKCS#12 文件。
+    pub fn pkcs12(&self) -> bool {
+        let f = self.cert_file.to_ascii_lowercase();
+        f.ends_with(".p12") || f.ends_with(".pfx")
+    }
+}
+
+/// 经 SSH 隧道或代理连接时，由上层准备本机转发端口。
+#[async_trait]
+pub trait Dialer: Send + Sync {
+    async fn dial(&self) -> Result<Arc<Forwarder>, crate::error::ApiError>;
+    /// 经同样的隧道或代理转发到另一个地址（Sentinel 返回的主节点、Cluster 的其他节点）。
+    fn retarget(&self, host: &str, port: u16) -> Arc<dyn Dialer>;
+}
+
+/// 经 Sentinel 找到 Redis 主节点：依次询问各个 Sentinel，用第一个回答的。
+#[derive(Clone, Default)]
+pub struct SentinelOptions {
+    pub master: String,
+    pub addrs: Vec<(String, u16)>,
+    pub user: String,
+    pub password: String,
+}
+
+/// 建立会话所需的参数，密码已经填好。
+#[derive(Clone)]
+pub struct ConnectOptions {
+    pub kind: DbKind,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    /// 连接后进入的数据库，为空时用服务器默认值（PostgreSQL 为 postgres）。
+    pub database: String,
+    /// SQLite 数据库文件。
+    pub file: PathBuf,
+    pub connect_timeout: Duration,
+    /// 以只读方式连接：数据库会拒绝写入。
+    pub read_only: bool,
+    /// MySQL 连接的字符集（SET NAMES），为空时用 utf8mb4；不是 UTF-8 时收发的文本按它转换。
+    pub charset: String,
+    /// 会话时区，为空时用服务器的设置。
+    pub time_zone: String,
+    /// 每个会话建立后执行的语句。
+    pub init_sql: String,
+    pub ssl: SslConfig,
+    /// 校验证书用的主机名。经转发端口连接时 host 是 127.0.0.1，这里是数据库的真实主机名；为空时用 host。
+    pub tls_host: String,
+    /// 不为空时先经它准备转发端口，再连接 127.0.0.1 上的转发端口。
+    pub dialer: Option<Arc<dyn Dialer>>,
+    /// 连接用的转发端口，会话存在期间保持。
+    pub forward: Option<Arc<Forwarder>>,
+    /// Redis 经 Sentinel 连接时不为空，host 和 port 不再使用。
+    pub sentinel: Option<Arc<SentinelOptions>>,
+    /// Redis Cluster 的种子节点（第一个是 host 和 port），不为空时按 Cluster 连接。
+    pub cluster: Option<Arc<Vec<(String, u16)>>>,
+}
+
+impl ConnectOptions {
+    pub fn tls_host(&self) -> &str {
+        if self.tls_host.is_empty() {
+            &self.host
+        } else {
+            &self.tls_host
+        }
+    }
+}
+
+impl fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("database", &self.database)
+            .field("file", &self.file)
+            .field("read_only", &self.read_only)
+            .field("charset", &self.charset)
+            .field("time_zone", &self.time_zone)
+            .field("ssl", &self.ssl.mode)
+            .field("tunnel", &self.dialer.is_some())
+            .field("sentinel", &self.sentinel.as_ref().map(|s| &s.master))
+            .field("cluster", &self.cluster.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 读取证书、私钥文件。
+pub(crate) fn read_pem(path: &str) -> DbResult<Vec<u8>> {
+    let p = crate::util::expand_home(path);
+    std::fs::read(&p).map_err(|e| DbError::new(format!("{}: {e}", p.display())))
+}
+
+/// 驱动返回的错误。message 是数据库返回的原文，界面直接显示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbError {
+    pub message: String,
+    /// 出错位置：语句内的字符偏移（按 Unicode 字符计，从 0 开始）。
+    pub position: Option<usize>,
+    /// 连接已经不可用，需要重新连接。
+    pub connection_lost: bool,
+}
+
+impl DbError {
+    pub fn new(message: impl Into<String>) -> Self {
+        DbError {
+            message: message.into(),
+            position: None,
+            connection_lost: false,
+        }
+    }
+
+    pub fn lost(message: impl Into<String>) -> Self {
+        DbError {
+            connection_lost: true,
+            ..DbError::new(message)
+        }
+    }
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DbError {}
+
+pub type DbResult<T> = Result<T, DbError>;
+
+/// 结果集里的一个值。数字和日期都用数据库返回的文本，不经过转换，避免丢精度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cell {
+    Null,
+    Text(String),
+    /// 二进制值：只带开头部分的十六进制和总长度。
+    Bin {
+        hex: String,
+        len: usize,
+    },
+}
+
+impl Cell {
+    pub fn bin(bytes: &[u8]) -> Cell {
+        Cell::bin_upto(bytes, BIN_PREVIEW)
+    }
+
+    /// 二进制值，十六进制只带开头 limit 个字节。
+    pub fn bin_upto(bytes: &[u8], limit: usize) -> Cell {
+        Cell::Bin {
+            hex: hex_upper(&bytes[..bytes.len().min(limit)]),
+            len: bytes.len(),
+        }
+    }
+
+    /// UTF-8 文本按文本处理，否则按二进制处理。
+    pub fn from_bytes(bytes: Vec<u8>) -> Cell {
+        Cell::from_bytes_upto(bytes, BIN_PREVIEW)
+    }
+
+    pub fn from_bytes_upto(bytes: Vec<u8>, limit: usize) -> Cell {
+        match String::from_utf8(bytes) {
+            Ok(s) => Cell::Text(s),
+            Err(e) => Cell::bin_upto(e.as_bytes(), limit),
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Cell::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// 大写十六进制。
+pub fn hex_upper(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 0xf) as usize] as char);
+    }
+    s
+}
+
+/// 解析十六进制（大小写都可以），长度为奇数或有其他字符时返回 None。
+pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.as_bytes();
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    s.chunks(2)
+        .map(|p| Some((digit(p[0])? << 4) | digit(p[1])?))
+        .collect()
+}
+
+/// 序列化为 null、字符串或 { hex, len }。
+impl Serialize for Cell {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Cell::Null => s.serialize_none(),
+            Cell::Text(t) => s.serialize_str(t),
+            Cell::Bin { hex, len } => {
+                let mut m = s.serialize_struct("Bin", 2)?;
+                m.serialize_field("hex", hex)?;
+                m.serialize_field("len", len)?;
+                m.end()
+            }
+        }
+    }
+}
+
+/// 结果集的列。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Column {
+    pub name: String,
+    /// 数据库的类型名，可能为空（拿不到类型时）。
+    pub type_name: String,
+    /// 数值类型，表格里右对齐。
+    pub numeric: bool,
+    /// 直接取自表的列时，它所在的表和原来的列名；表达式、常量等为空。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ColumnSource>,
+}
+
+/// 结果列来自的表和列。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnSource {
+    /// MySQL 是库名，SQLite 是附加的库名（main 等），PostgreSQL 为空（就是会话所在的数据库）。
+    pub database: String,
+    /// PostgreSQL 的模式名，其他数据库为空。
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+}
+
+/// 接收执行结果：每个结果集依次是 columns、若干次 rows、done；不返回行的语句只有 done。
+#[async_trait]
+pub trait ResultSink: Send {
+    /// 二进制值最多转换多少字节，导出时要完整的值。
+    fn binary_limit(&self) -> usize {
+        BIN_PREVIEW
+    }
+    /// 需要列的 source。PostgreSQL 要多查一次系统表才能拿到，只在需要时查。
+    fn wants_source(&self) -> bool {
+        false
+    }
+    async fn columns(&mut self, columns: Vec<Column>);
+    /// 返回 false 表示不再需要后面的行，驱动停止读取当前结果集。
+    async fn rows(&mut self, rows: Vec<Vec<Cell>>) -> bool;
+    /// affected 是不返回行的语句影响的行数。
+    async fn done(&mut self, affected: Option<u64>);
+}
+
+/// 在另一个任务里中断会话上正在执行的语句。
+#[async_trait]
+pub trait Canceller: Send + Sync {
+    async fn cancel(&self) -> DbResult<()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ObjectKind {
+    Table,
+    View,
+    MaterializedView,
+    Function,
+    Procedure,
+    Trigger,
+    Event,
+    Sequence,
+}
+
+impl ObjectKind {
+    /// 表、视图、物化视图：可以查询数据。
+    pub fn is_relation(self) -> bool {
+        matches!(
+            self,
+            ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView
+        )
+    }
+}
+
+/// 对象树里的一个对象。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbObject {
+    pub name: String,
+    pub kind: ObjectKind,
+    pub comment: String,
+    /// 触发器所属的表。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub table: String,
+    /// PostgreSQL 函数、存储过程的参数类型，用来区分同名的重载。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub args: String,
+}
+
+impl DbObject {
+    pub fn new(name: String, kind: ObjectKind, comment: String) -> Self {
+        DbObject {
+            name,
+            kind,
+            comment,
+            table: String::new(),
+            args: String::new(),
+        }
+    }
+}
+
+/// [`Session::relations`] 每次最多返回的个数。
+pub const MAX_RELATIONS: usize = 20_000;
+
+/// 快速打开里的一个表或视图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Relation {
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub kind: ObjectKind,
+}
+
+/// 指定一个对象：同一模式下按种类和名称区分，触发器还要所属的表，PostgreSQL 的例程还要参数类型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjRef {
+    pub kind: ObjectKind,
+    pub name: String,
+    #[serde(default)]
+    pub table: String,
+    #[serde(default)]
+    pub args: String,
+}
+
+/// 对象列表页的一行：表、视图的统计信息，数据库提供不了的项为空。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TableStat {
+    pub name: String,
+    pub kind: Option<ObjectKind>,
+    /// 估算的行数。
+    pub rows: Option<u64>,
+    pub data_size: Option<u64>,
+    pub index_size: Option<u64>,
+    pub engine: String,
+    pub collation: String,
+    pub auto_increment: Option<u64>,
+    pub created: String,
+    pub updated: String,
+    pub owner: String,
+    pub comment: String,
+}
+
+/// 表的一列。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColumnInfo {
+    pub name: String,
+    pub type_name: String,
+    pub nullable: bool,
+    pub default: Option<String>,
+    pub primary_key: bool,
+    pub auto_increment: bool,
+    /// 生成列：值由表达式计算，不能写入。
+    pub generated: bool,
+    pub comment: String,
+}
+
+/// 一个数据库会话（一条物理连接）。
+#[async_trait]
+pub trait Session: Send {
+    fn canceller(&self) -> Arc<dyn Canceller>;
+    /// 连接已经断开。
+    fn is_closed(&self) -> bool;
+    /// 执行一条语句，结果写入 sink；存储过程等可能产生多个结果集。
+    async fn execute(&mut self, sql: &str, sink: &mut dyn ResultSink) -> DbResult<()>;
+    /// 保活：和服务器交互一次，不改变会话状态。
+    async fn ping(&mut self) -> DbResult<()> {
+        self.execute("SELECT 1", &mut Collect::with_limit(1)).await
+    }
+    /// 切换当前数据库。PostgreSQL 不支持，由上层重新连接。
+    async fn use_database(&mut self, database: &str) -> DbResult<()>;
+    async fn current_database(&mut self) -> DbResult<String>;
+    async fn server_version(&mut self) -> DbResult<String>;
+    async fn databases(&mut self) -> DbResult<Vec<String>>;
+    /// 当前数据库下的模式，没有模式的数据库返回空列表。
+    async fn schemas(&mut self) -> DbResult<Vec<String>>;
+    /// 数据库（或模式）下的全部对象：表、视图、例程、触发器等，各类按名称排序。
+    async fn objects(&mut self, database: &str, schema: &str) -> DbResult<Vec<DbObject>>;
+    /// 快速打开用的表、视图和物化视图，最多 [`MAX_RELATIONS`] 个，按名称排序：MySQL、SQLite 是全部数据库，
+    /// PostgreSQL 是当前数据库的全部模式（不含系统模式，database 为空）。
+    async fn relations(&mut self) -> DbResult<Vec<Relation>>;
+    /// 表和视图的统计信息，对象列表页用。
+    async fn table_stats(&mut self, database: &str, schema: &str) -> DbResult<Vec<TableStat>>;
+    /// 对象的定义（可以直接执行的 SQL），对象不存在或没有权限查看时返回 None。
+    async fn ddl(&mut self, database: &str, schema: &str, obj: &ObjRef)
+    -> DbResult<Option<String>>;
+    async fn columns(
+        &mut self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> DbResult<Vec<ColumnInfo>>;
+    /// 主键以外的唯一索引，每个是按顺序排列的列名；不含表达式索引和部分索引。
+    async fn unique_keys(
+        &mut self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> DbResult<Vec<Vec<String>>>;
+    /// 表设计器用的表结构，表不存在时返回 None。
+    async fn table_def(
+        &mut self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> DbResult<Option<TableDef>>;
+    /// 一次读出多张表的结构（结构比较用），按 tables 的顺序，不存在的表跳过。默认逐张调用 table_def。
+    async fn table_defs(
+        &mut self,
+        database: &str,
+        schema: &str,
+        tables: &[String],
+    ) -> DbResult<Vec<TableDef>> {
+        let mut out = Vec::with_capacity(tables.len());
+        for t in tables {
+            if let Some(def) = self.table_def(database, schema, t).await? {
+                out.push(def);
+            }
+        }
+        Ok(out)
+    }
+    /// 一次读出多个对象的定义，和 objs 一一对应，读不到的为 None。默认逐个调用 ddl。
+    async fn ddls(
+        &mut self,
+        database: &str,
+        schema: &str,
+        objs: &[ObjRef],
+    ) -> DbResult<Vec<Option<String>>> {
+        let mut out = Vec::with_capacity(objs.len());
+        for o in objs {
+            out.push(self.ddl(database, schema, o).await?);
+        }
+        Ok(out)
+    }
+    /// 表的外键，按名称排序（SQLite 按声明顺序）；视图和不存在的表返回空列表。
+    async fn foreign_keys(
+        &mut self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> DbResult<Vec<ForeignKeyDef>>;
+    /// 表设计器的选项：类型、存储引擎、字符集、排序规则等。
+    async fn design_info(&mut self) -> DbResult<DesignInfo>;
+    /// 视图编辑器用的视图定义，视图不存在时返回 None。
+    async fn view_def(&mut self, database: &str, schema: &str, view: &str) -> DbResult<Option<ViewDef>>;
+    /// 函数或存储过程的源码和参数，不存在、没有权限查看或数据库没有例程时返回 None。
+    async fn routine_def(
+        &mut self,
+        database: &str,
+        schema: &str,
+        obj: &ObjRef,
+    ) -> DbResult<Option<RoutineDef>>;
+    /// 服务器上的连接和正在执行的语句，第一列是进程 ID。没有进程列表的数据库返回空表。
+    async fn processes(&mut self) -> DbResult<Grid> {
+        Ok(Grid::default())
+    }
+    /// 结束进程；query_only 时只中断正在执行的语句，连接保留。
+    async fn kill(&mut self, _id: u64, _query_only: bool) -> DbResult<()> {
+        Err(DbError::new("unsupported"))
+    }
+    /// 服务器变量（status 为 true 时是状态值），global 选择全局还是当前会话的值。
+    async fn variables(&mut self, status: bool, global: bool) -> DbResult<Vec<Variable>>;
+    async fn close(self: Box<Self>);
+}
+
+/// 列名和文本值组成的表格，列由数据库决定。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Grid {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+/// 一个服务器变量或状态值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Variable {
+    pub name: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// 所在的分组（Redis `INFO` 的节名），没有分组时为空。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
+}
+
+/// 执行并把第一个结果集的列名和值转成文本表格。
+pub async fn query_grid(s: &mut dyn Session, sql: &str) -> DbResult<Grid> {
+    let mut c = Collect::default();
+    s.execute(sql, &mut c).await?;
+    Ok(Grid {
+        columns: c.columns.into_iter().map(|c| c.name).collect(),
+        rows: c
+            .rows
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|v| match v {
+                        Cell::Null => None,
+                        Cell::Text(t) => Some(t),
+                        Cell::Bin { hex, .. } => Some(hex),
+                    })
+                    .collect()
+            })
+            .collect(),
+    })
+}
+
+/// 两列（名称、值）的查询结果转成变量列表，有第三列时作为说明。
+pub async fn query_variables(s: &mut dyn Session, sql: &str) -> DbResult<Vec<Variable>> {
+    Ok(query_strings(s, sql)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let mut it = r.into_iter();
+            let mut next = || it.next().flatten().unwrap_or_default();
+            Variable {
+                name: next(),
+                value: next(),
+                description: next(),
+                group: String::new(),
+            }
+        })
+        .collect())
+}
+
+/// 数据库返回的数字文本，空或不是非负整数时为 None。
+pub(crate) fn parse_u64(v: Option<String>) -> Option<u64> {
+    v?.trim().parse().ok()
+}
+
+/// 去掉结尾的空白和分号，再加上一个分号。
+pub(crate) fn terminate(sql: &str) -> String {
+    format!("{};", sql.trim_end().trim_end_matches(';').trim_end())
+}
+
+/// 把 (索引名, 列名) 按出现顺序分组。
+pub(crate) fn group_keys(pairs: impl IntoIterator<Item = (String, String)>) -> Vec<Vec<String>> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (index, column) in pairs {
+        match out.last_mut() {
+            Some((name, cols)) if *name == index => cols.push(column),
+            _ => out.push((index, vec![column])),
+        }
+    }
+    out.into_iter().map(|(_, cols)| cols).collect()
+}
+
+/// 建立会话。不处理超时，由调用方用 connect_timeout 限制。
+pub async fn connect(opts: &ConnectOptions) -> DbResult<Box<dyn Session>> {
+    Ok(match opts.kind {
+        DbKind::Mysql => Box::new(mysql::MysqlSession::connect(opts).await?),
+        DbKind::Postgres => Box::new(postgres::PgSession::connect(opts).await?),
+        DbKind::Sqlite => Box::new(sqlite::SqliteSession::open(opts).await?),
+        DbKind::Redis => return Err(DbError::new("Redis does not support SQL sessions")),
+    })
+}
+
+/// 会话建立后执行的语句：设置时区，再执行初始化 SQL。
+pub fn init_statements(opts: &ConnectOptions) -> Vec<String> {
+    let mut out = Vec::new();
+    let tz = opts.time_zone.trim();
+    if !tz.is_empty() && opts.kind.caps().time_zone {
+        let lit = crate::core::sql::dml::text_literal(opts.kind, tz, true);
+        out.push(match opts.kind {
+            DbKind::Postgres => format!("SET TIME ZONE {lit}"),
+            _ => format!("SET time_zone = {lit}"),
+        });
+    }
+    let sql = &opts.init_sql;
+    out.extend(
+        crate::core::sql::split::split(sql, opts.kind)
+            .iter()
+            .map(|s| s.text(sql).trim().to_string())
+            .filter(|s| !s.is_empty()),
+    );
+    out
+}
+
+/// 执行 [`init_statements`]，出错时返回出错的语句和错误。
+pub async fn init_session(s: &mut dyn Session, opts: &ConnectOptions) -> Result<(), (String, DbError)> {
+    for sql in init_statements(opts) {
+        if let Err(e) = s.execute(&sql, &mut Collect::with_limit(1)).await {
+            return Err((sql, e));
+        }
+    }
+    Ok(())
+}
+
+/// 收集第一个结果集，最多 limit 行；用于元数据查询和表数据分页。
+#[derive(Default)]
+pub struct Collect {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Cell>>,
+    pub affected: Option<u64>,
+    pub limit: Option<usize>,
+    /// 二进制值最多转换的字节数，为空时用 BIN_PREVIEW。
+    pub binary: Option<usize>,
+    sets: usize,
+}
+
+impl Collect {
+    pub fn with_limit(limit: usize) -> Self {
+        Collect {
+            limit: Some(limit),
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait]
+impl ResultSink for Collect {
+    fn binary_limit(&self) -> usize {
+        self.binary.unwrap_or(BIN_PREVIEW)
+    }
+
+    async fn columns(&mut self, columns: Vec<Column>) {
+        self.sets += 1;
+        if self.sets == 1 {
+            self.columns = columns;
+        }
+    }
+
+    async fn rows(&mut self, rows: Vec<Vec<Cell>>) -> bool {
+        if self.sets != 1 {
+            return false;
+        }
+        self.rows.extend(rows);
+        match self.limit {
+            Some(n) if self.rows.len() >= n => {
+                self.rows.truncate(n);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    async fn done(&mut self, affected: Option<u64>) {
+        if self.affected.is_none() {
+            self.affected = affected;
+        }
+    }
+}
+
+/// 执行并收集第一个结果集的全部行，每个值转成可选字符串。
+pub async fn query_strings(s: &mut dyn Session, sql: &str) -> DbResult<Vec<Vec<Option<String>>>> {
+    let mut c = Collect::default();
+    s.execute(sql, &mut c).await?;
+    Ok(c.rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|v| match v {
+                    Cell::Null => None,
+                    Cell::Text(t) => Some(t),
+                    Cell::Bin { hex, .. } => Some(hex),
+                })
+                .collect()
+        })
+        .collect())
+}
+
+/// 单个值的查询结果，例如 SELECT VERSION()。
+pub async fn query_scalar(s: &mut dyn Session, sql: &str) -> DbResult<String> {
+    Ok(query_strings(s, sql)
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next().flatten())
+        .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_statements_per_kind() {
+        let mut o = ConnectOptions {
+            kind: DbKind::Postgres,
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+            database: String::new(),
+            file: PathBuf::new(),
+            connect_timeout: Duration::from_secs(1),
+            read_only: false,
+            charset: String::new(),
+            time_zone: "UTC".into(),
+            init_sql: "SET a = 1;\n\n-- x\nSET b = ';';".into(),
+            ssl: Default::default(),
+            tls_host: String::new(),
+            dialer: None,
+            forward: None,
+            sentinel: None,
+            cluster: None,
+        };
+        assert_eq!(
+            init_statements(&o),
+            ["SET TIME ZONE 'UTC'", "SET a = 1", "SET b = ';'"]
+        );
+        o.kind = DbKind::Mysql;
+        o.init_sql.clear();
+        assert_eq!(init_statements(&o), ["SET time_zone = 'UTC'"]);
+        o.kind = DbKind::Sqlite;
+        assert!(init_statements(&o).is_empty());
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(DbKind::Mysql.quote_ident("a`b"), "`a``b`");
+        assert_eq!(DbKind::Postgres.quote_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(DbKind::Mysql.qualified("db", "", "t"), "`db`.`t`");
+        assert_eq!(
+            DbKind::Postgres.qualified("db", "public", "t"),
+            "\"public\".\"t\""
+        );
+        assert_eq!(DbKind::Sqlite.qualified("main", "", "t"), "\"t\"");
+        assert_eq!(DbKind::Sqlite.qualified("aux", "", "t"), "\"aux\".\"t\"");
+    }
+
+    #[test]
+    fn cell_serialization() {
+        assert_eq!(
+            serde_json::to_value(Cell::Null).unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(serde_json::to_value(Cell::Text("1".into())).unwrap(), "1");
+        assert_eq!(
+            serde_json::to_value(Cell::bin(&[0xde, 0xad])).unwrap(),
+            serde_json::json!({ "hex": "DEAD", "len": 2 })
+        );
+        assert!(matches!(
+            Cell::from_bytes(vec![0xff, 0xfe]),
+            Cell::Bin { len: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        assert_eq!(hex_upper(&[0x00, 0x0f, 0xab]), "000FAB");
+        assert_eq!(parse_hex("000fAB"), Some(vec![0x00, 0x0f, 0xab]));
+        assert_eq!(parse_hex(""), Some(vec![]));
+        assert_eq!(parse_hex("abc"), None);
+        assert_eq!(parse_hex("zz"), None);
+    }
+}
