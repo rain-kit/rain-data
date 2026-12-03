@@ -360,7 +360,7 @@ impl Gen<'_> {
         if !t.row_format.is_empty() {
             s.push_str(&format!(" ROW_FORMAT={}", t.row_format));
         }
-        if let Some(n) = t.key_block_size {
+        if let Some(n) = positive_key_block(t.key_block_size) {
             s.push_str(&format!(" KEY_BLOCK_SIZE={n}"));
         }
         if !t.partition_by.trim().is_empty() {
@@ -724,6 +724,11 @@ fn renamed(old: &TableDef, new: &TableDef) -> TableDef {
     t
 }
 
+/// `KEY_BLOCK_SIZE=0` 和没写是一回事，MySQL 也不会把它留在表选项里。
+pub(crate) fn positive_key_block(v: Option<u32>) -> Option<u32> {
+    v.filter(|n| *n > 0)
+}
+
 fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
     let old = &renamed(old, new);
     let mut out = Vec::new();
@@ -801,11 +806,11 @@ fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
     if new.comment != old.comment {
         clauses.push(format!("COMMENT={}", literal(DbKind::Mysql, &new.comment)));
     }
-    if new.row_format != old.row_format {
+    if !new.row_format.eq_ignore_ascii_case(&old.row_format) {
         clauses.push(format!("ROW_FORMAT={}", if new.row_format.is_empty() { "DEFAULT" } else { &new.row_format }));
     }
-    if new.key_block_size != old.key_block_size {
-        clauses.push(format!("KEY_BLOCK_SIZE={}", new.key_block_size.unwrap_or(0)));
+    if positive_key_block(new.key_block_size) != positive_key_block(old.key_block_size) {
+        clauses.push(format!("KEY_BLOCK_SIZE={}", positive_key_block(new.key_block_size).unwrap_or(0)));
     }
     if !clauses.is_empty() {
         out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
@@ -1319,6 +1324,13 @@ mod tests {
             alter_table(scope(DbKind::Mysql), &new, &old, &[]).unwrap(),
             vec!["ALTER TABLE `shop`.`t`\n  ROW_FORMAT=DEFAULT,\n  KEY_BLOCK_SIZE=0", "ALTER TABLE `shop`.`t` REMOVE PARTITIONING"]
         );
+        // 大小写不同、KEY_BLOCK_SIZE=0 和没写，都不是修改。
+        let mut dynamic = old.clone();
+        dynamic.row_format = "dynamic".into();
+        dynamic.key_block_size = Some(0);
+        let mut upper = old.clone();
+        upper.row_format = "DYNAMIC".into();
+        assert!(alter_table(scope(DbKind::Mysql), &dynamic, &upper, &[]).unwrap().is_empty());
     }
 
     #[test]

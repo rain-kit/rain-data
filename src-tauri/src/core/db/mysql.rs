@@ -970,7 +970,7 @@ impl Session for MysqlSession {
             .rows(
                 &format!(
                     "SELECT t.TABLE_NAME, t.ENGINE, t.TABLE_COLLATION, t.AUTO_INCREMENT, t.TABLE_COMMENT, c.CHARACTER_SET_NAME, \
-                     t.CREATE_OPTIONS \
+                     t.ROW_FORMAT, t.CREATE_OPTIONS \
                      FROM information_schema.TABLES t LEFT JOIN information_schema.COLLATION_CHARACTER_SET_APPLICABILITY c \
                      ON c.COLLATION_NAME = t.TABLE_COLLATION \
                      WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME IN ({names}) AND t.TABLE_TYPE = 'BASE TABLE'"
@@ -992,17 +992,24 @@ impl Session for MysqlSession {
                 charset: next().unwrap_or_default(),
                 ..Default::default()
             };
+            // ROW_FORMAT 列是实际在用的格式（Dynamic、Compact…）。CREATE_OPTIONS 里的
+            // row_format 只在建表时写明了才有：InnoDB 默认就是 DYNAMIC 时，两张表
+            // SHOW CREATE 都是 ROW_FORMAT=DYNAMIC，但只有显式写过的那张选项里带它。
+            // 按选项比较会每次都显示要改，而且 ALTER 成 DYNAMIC 之后等于默认值，下次读出来还是没有。
+            let actual_rf = next().unwrap_or_default();
+            let mut explicit_rf = String::new();
             for opt in next().unwrap_or_default().split_whitespace() {
                 let (k, v) = opt.split_once('=').unwrap_or((opt, ""));
                 if k.eq_ignore_ascii_case("row_format") {
-                    t.row_format = v.to_ascii_uppercase();
+                    explicit_rf = v.to_string();
                 } else if k.eq_ignore_ascii_case("key_block_size") {
-                    t.key_block_size = v.parse().ok();
+                    t.key_block_size = v.parse::<u32>().ok().filter(|n| *n > 0);
                 } else if k.eq_ignore_ascii_case("partitioned") {
                     // 分区定义 information_schema 里拼不全，下面从 SHOW CREATE TABLE 里取。
                     t.partition_by = "?".into();
                 }
             }
+            t.row_format = mysql_row_format(&actual_rf, &explicit_rf);
             defs.push(t);
         }
         if defs.is_empty() {
@@ -1321,6 +1328,20 @@ const MYSQL_TYPES: &[&str] = &[
     "timestamp", "year", "json", "geometry", "point", "linestring", "polygon",
 ];
 
+/// 实际行格式优先。列是空或 DEFAULT 时才用 CREATE_OPTIONS 里写明的值。
+fn mysql_row_format(actual: &str, explicit: &str) -> String {
+    let actual = actual.trim();
+    if !actual.is_empty() && !actual.eq_ignore_ascii_case("DEFAULT") {
+        return actual.to_ascii_uppercase();
+    }
+    let explicit = explicit.trim();
+    if explicit.is_empty() {
+        String::new()
+    } else {
+        explicit.to_ascii_uppercase()
+    }
+}
+
 /// information_schema 里表达式中的引号写成 `\'`。
 fn unescape(s: &str) -> String {
     s.replace("\\'", "'")
@@ -1365,5 +1386,15 @@ mod tests {
         let mariadb = "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB\n PARTITION BY HASH (`id`)\nPARTITIONS 4;";
         assert_eq!(partition_clause(mariadb), "HASH (`id`)\nPARTITIONS 4");
         assert_eq!(partition_clause("CREATE TABLE `t` (`id` int) ENGINE=InnoDB;"), "");
+    }
+
+    #[test]
+    fn row_format_uses_actual() {
+        assert_eq!(mysql_row_format("Dynamic", ""), "DYNAMIC");
+        assert_eq!(mysql_row_format("Dynamic", "DYNAMIC"), "DYNAMIC");
+        assert_eq!(mysql_row_format("", "DYNAMIC"), "DYNAMIC");
+        assert_eq!(mysql_row_format("Compact", "DYNAMIC"), "COMPACT");
+        assert_eq!(mysql_row_format("DEFAULT", "COMPRESSED"), "COMPRESSED");
+        assert_eq!(mysql_row_format("", ""), "");
     }
 }

@@ -23,8 +23,10 @@ pub struct TableDef {
     pub comment: String,
     /// SQLite 写在右括号后面的 WITHOUT ROWID、STRICT，重建表时原样保留。
     pub options: String,
-    /// MySQL 建表时写明的 ROW_FORMAT、KEY_BLOCK_SIZE，没写时为空。
+    /// MySQL 实际使用的行格式，如 `DYNAMIC`。没读到时为空。
+    /// 不看建表语句里有没有写 `ROW_FORMAT`：默认格式下写没写，实际格式都一样。
     pub row_format: String,
+    /// MySQL 的 `KEY_BLOCK_SIZE`。没写或为 0 时为空。
     pub key_block_size: Option<u32>,
     /// PARTITION BY 后面的部分：MySQL 是分区方式和各分区的定义原文，PostgreSQL 是分区键，如 `RANGE (created_at)`。
     pub partition_by: String,

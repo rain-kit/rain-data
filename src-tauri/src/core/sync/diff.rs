@@ -1485,7 +1485,9 @@ impl Ctx<'_> {
                 Vec::new(),
             ));
         }
-        if old.row_format != merged.row_format || old.key_block_size != merged.key_block_size {
+        if !old.row_format.eq_ignore_ascii_case(&merged.row_format)
+            || design::positive_key_block(old.key_block_size) != design::positive_key_block(merged.key_block_size)
+        {
             let s_rf = row_format_text(&merged.row_format, merged.key_block_size);
             let t_rf = row_format_text(&old.row_format, old.key_block_size);
             items.push(opt_item("opt:rowFormat", "ROW_FORMAT", prop_status(&t_rf, &s_rf), s_rf, t_rf, Vec::new()));
@@ -2214,8 +2216,12 @@ impl Ctx<'_> {
         if !o.table_options || new.row_format.eq_ignore_ascii_case(&t.row_format) {
             new.row_format = t.row_format.clone();
         }
+        if !o.table_options || design::positive_key_block(new.key_block_size) == design::positive_key_block(t.key_block_size) {
+            new.key_block_size = design::positive_key_block(t.key_block_size);
+        } else {
+            new.key_block_size = design::positive_key_block(new.key_block_size);
+        }
         if !o.table_options {
-            new.key_block_size = t.key_block_size;
             new.unlogged = t.unlogged;
             new.tablespace = t.tablespace.clone();
             new.storage = t.storage.clone();
@@ -2862,7 +2868,7 @@ fn row_format_text(row_format: &str, key_block_size: Option<u32>) -> String {
     if !row_format.is_empty() {
         parts.push(format!("ROW_FORMAT={row_format}"));
     }
-    if let Some(n) = key_block_size {
+    if let Some(n) = design::positive_key_block(key_block_size) {
         parts.push(format!("KEY_BLOCK_SIZE={n}"));
     }
     parts.join(" ")
@@ -3171,6 +3177,35 @@ mod tests {
         let d = run(DbKind::Mysql, &def, &tgt, &CompareOptions::default());
         assert!(d.iter().all(|x| x.status == DiffStatus::Same), "{d:#?}");
         assert!(script(DbKind::Mysql, "shop2", "", &all_steps(&d)).is_empty());
+    }
+
+    #[test]
+    fn mysql_row_format_case_and_zero_block_are_same() {
+        let mut src = table("t", &[("id", "int")]);
+        src.row_format = "DYNAMIC".into();
+        let mut tgt = src.clone();
+        tgt.row_format = "Dynamic".into();
+        tgt.key_block_size = Some(0);
+        let src_def = SchemaDef { tables: vec![src], objects: Vec::new() };
+        let tgt_def = SchemaDef { tables: vec![tgt], objects: Vec::new() };
+        let d = run(DbKind::Mysql, &src_def, &tgt_def, &CompareOptions::default());
+        assert_eq!(find(&d, "t").status, DiffStatus::Same, "{d:#?}");
+        assert!(script(DbKind::Mysql, "shop2", "", &all_steps(&d)).is_empty());
+
+        let mut compact = table("t", &[("id", "int")]);
+        compact.row_format = "COMPACT".into();
+        let d = run(
+            DbKind::Mysql,
+            &src_def,
+            &SchemaDef { tables: vec![compact], objects: Vec::new() },
+            &CompareOptions::default(),
+        );
+        let t = find(&d, "t");
+        assert_eq!(t.status, DiffStatus::Alter);
+        assert!(t.items.iter().any(|i| i.id == "opt:rowFormat" && i.source_def == "ROW_FORMAT=DYNAMIC" && i.target_def == "ROW_FORMAT=COMPACT"));
+        let sql = script(DbKind::Mysql, "shop2", "", &all_steps(&d));
+        assert!(sql.contains("ROW_FORMAT=DYNAMIC"), "{sql}");
+        assert!(!sql.contains("KEY_BLOCK_SIZE"), "{sql}");
     }
 
     #[test]
