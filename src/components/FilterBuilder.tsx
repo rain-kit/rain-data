@@ -1,6 +1,6 @@
-import { Brackets, Plus, X } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import { FILTER_OPS, NO_VALUE_OPS, type Condition, type FilterNode, type FilterOp, type Join } from "../lib/filter";
+import { Brackets, CalendarDays, Clock, Plus, X } from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
+import { dateKind, FILTER_OPS, NO_VALUE_OPS, type Condition, type DateKind, type FilterNode, type FilterOp, type Join } from "../lib/filter";
 import { useI18n } from "../lib/i18n";
 import type { Column } from "../lib/types";
 import { Button, ContextMenu, IconButton, Input, Select, type MenuItem } from "./ui";
@@ -20,6 +20,52 @@ const OP_SQL = {
   notNull: "IS NOT NULL",
 } satisfies Partial<Record<FilterOp, string>>;
 const isSqlOp = (op: FilterOp): op is keyof typeof OP_SQL => op in OP_SQL;
+
+/** 日期时间列上可以用选择器填值的运算符。 */
+const DATE_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between"];
+const DATE_FORMAT: Record<DateKind, string> = { date: "YYYY-MM-DD", datetime: "YYYY-MM-DD HH:MM:SS", time: "HH:MM:SS" };
+
+/** 把选择器的值换成 SQL 里的写法；datetime 列只选日期，补上零点或当天最后一秒。 */
+function pickedValue(kind: DateKind, v: string, endOfDay: boolean): string {
+  if (kind === "date") return v;
+  if (kind === "time") return v.length === 5 ? `${v}:00` : v;
+  return `${v} ${endOfDay ? "23:59:59" : "00:00:00"}`;
+}
+
+/** 日历按钮：打开系统的日期或时间选择器。 */
+function DatePick({ kind, label, onPick }: { kind: DateKind; label: string; onPick: (v: string) => void }) {
+  const ref = useRef<HTMLInputElement>(null);
+  const open = () => {
+    const el = ref.current;
+    if (!el) return;
+    try {
+      el.showPicker();
+    } catch {
+      el.focus();
+    }
+  };
+  return (
+    <span className="relative flex">
+      <IconButton label={label} size="sm" className="size-6" onClick={open}>
+        {kind === "time" ? <Clock size={13} /> : <CalendarDays size={13} />}
+      </IconButton>
+      <input
+        ref={ref}
+        type={kind === "time" ? "time" : "date"}
+        step={kind === "time" ? 1 : undefined}
+        tabIndex={-1}
+        aria-hidden
+        className="pointer-events-none absolute inset-0 opacity-0"
+        onChange={(e) => {
+          const v = e.target.value;
+          // 清空后再选同一天也会触发 change。
+          e.target.value = "";
+          if (v) onPick(v);
+        }}
+      />
+    </span>
+  );
+}
 
 let seq = 0;
 export const newCond = (column = "", join: Join = "and"): FilterNode => ({ id: ++seq, type: "cond", join, column, op: "eq", value: "", value2: "" });
@@ -98,29 +144,36 @@ export default function FilterBuilder({ columns, nodes, onChange, onApply }: Pro
       </Button>
     );
 
+  const typeOf = (column: string) => columns.find((c) => c.name === column)?.typeName ?? "";
+  /** 日期时间列比较大小时值旁边显示选择器；second 是 BETWEEN 的上限。 */
+  const valueInput = (n: FilterNode & { type: "cond" }, second: boolean) => {
+    const kind = DATE_OPS.includes(n.op) ? dateKind(typeOf(n.column)) : null;
+    const set = (v: string) => update(n.id, second ? { value2: v } : { value: v });
+    // 只选了日期时，作为上限的一端取当天最后一秒，其余取当天零点。
+    const endOfDay = second || n.op === "le" || n.op === "gt";
+    return (
+      <Input
+        mono
+        value={second ? n.value2 : n.value}
+        placeholder={kind ? DATE_FORMAT[kind] : n.op === "in" || n.op === "notIn" ? t("filter.listPlaceholder") : t("filter.value")}
+        onChange={(e) => set(e.target.value)}
+        onKeyDown={onKey}
+        suffix={kind && <DatePick kind={kind} label={t(kind === "time" ? "filter.pickTime" : "filter.pickDate")} onPick={(v) => set(pickedValue(kind, v, endOfDay))} />}
+      />
+    );
+  };
+
   const condRow = (n: FilterNode & { type: "cond" }) => {
     const noValue = NO_VALUE_OPS.includes(n.op);
     return (
       <>
         <Select className="w-52 shrink-0" value={n.column} options={colOptions} onChange={(column) => update(n.id, { column })} />
         <Select<FilterOp> className="w-36 shrink-0" value={n.op} options={opOptions} onChange={(op) => update(n.id, { op })} />
-        {!noValue && (
-          <div className="min-w-0 flex-1">
-            <Input
-              mono
-              value={n.value}
-              placeholder={n.op === "in" || n.op === "notIn" ? t("filter.listPlaceholder") : t("filter.value")}
-              onChange={(e) => update(n.id, { value: e.target.value })}
-              onKeyDown={onKey}
-            />
-          </div>
-        )}
+        {!noValue && <div className="min-w-0 flex-1">{valueInput(n, false)}</div>}
         {n.op === "between" && (
           <>
             <span className="font-mono text-xs text-muted">AND</span>
-            <div className="min-w-0 flex-1">
-              <Input mono value={n.value2} placeholder={t("filter.value")} onChange={(e) => update(n.id, { value2: e.target.value })} onKeyDown={onKey} />
-            </div>
+            <div className="min-w-0 flex-1">{valueInput(n, true)}</div>
           </>
         )}
         {noValue && <span className="flex-1" />}

@@ -3,20 +3,18 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Code2,
+  ChevronsLeft,
   Copy,
   Download,
   ExternalLink,
   FileCode2,
   Filter,
-  Hash,
   Link2,
   ListChecks,
   Loader2,
   Lock,
   Minus,
   Plus,
-  RefreshCw,
   Rows3,
   SquareStack,
   Undo2,
@@ -73,9 +71,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [data, setData] = useState<PageResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [total, setTotal] = useState<number | null>(null);
-  const [counting, setCounting] = useState(false);
-  const [showSql, setShowSql] = useState(false);
   const [meta, setMeta] = useState<TableMeta | null>(null);
   const [metaError, setMetaError] = useState<string | null>(null);
   const [edits, setEdits] = useState<Map<number, Map<number, EditValue>>>(new Map());
@@ -145,8 +140,8 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const dirty = dirtyCount > 0;
 
   useEffect(() => {
-    onBusy(loading || counting || saving);
-  }, [loading, counting, saving]);
+    onBusy(loading || saving);
+  }, [loading, saving]);
   useEffect(() => {
     onDirty(dirty);
   }, [dirty]);
@@ -157,21 +152,9 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     else fn();
   };
 
-  const count = async () => {
-    setCounting(true);
-    try {
-      setTotal(await session.call((id) => tabApi.count(id, req())));
-    } catch (e) {
-      if (!isCancelled(e)) toast.error(e);
-    } finally {
-      setCounting(false);
-    }
-  };
-
   const apply = (text = filter) =>
     guard(() => {
       const f = text.trim();
-      setTotal(null);
       setPage(0);
       if (f === applied) load(0);
       else setApplied(f);
@@ -432,6 +415,14 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   };
 
   const from = page * pageSize;
+  const [pageInput, setPageInput] = useState("1");
+  useEffect(() => setPageInput(String(page + 1)), [page]);
+  const goto = (p: number) => guard(() => setPage(p));
+  const jump = () => {
+    const p = Number.parseInt(pageInput, 10) - 1;
+    if (p >= 0 && p !== page) goto(p);
+    else setPageInput(String(page + 1));
+  };
 
   // 默认的一行固定 id，还没改动时每次渲染重新生成也不会让输入框重建。
   const nodes = builder ?? (columns.length ? [{ ...newCond(columns[0].name), id: 0 }] : []);
@@ -445,7 +436,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     guard(() => {
       setFilter("");
       setBuilder(null);
-      setTotal(null);
       setPage(0);
       setApplied("");
     });
@@ -454,12 +444,19 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     <div ref={box} className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>
       <div className="flex shrink-0 items-start gap-2 border-b border-line px-3 py-1.25">
         <div className="flex h-8.5 shrink-0 items-center">
-          <Filter size={14} className="text-muted" />
+          <Button
+            size="sm"
+            variant="ghost"
+            title={t(sqlMode ? "filter.builder" : "filter.sql")}
+            className="w-14 px-0 font-mono"
+            onClick={() => setSqlMode((v) => !v)}
+          >
+            {sqlMode ? <span className="text-accent">WHERE</span> : <Filter size={14} className="text-muted" />}
+          </Button>
         </div>
         <div className="min-w-0 flex-1">
           {sqlMode ? (
-            <div className="flex h-8.5 items-center gap-2">
-              <span className="shrink-0 font-mono text-xs text-muted">WHERE</span>
+            <div className="flex h-8.5 items-center">
               <div className="min-w-0 flex-1">
                 <Input
                   mono
@@ -489,22 +486,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
               <X size={14} />
             </IconButton>
           )}
-          <Button
-            size="sm"
-            variant="ghost"
-            title={t("filter.sql")}
-            aria-pressed={sqlMode}
-            className="px-1.5 font-mono"
-            onClick={() => setSqlMode((v) => !v)}
-          >
-            <span className={sqlMode ? "text-accent" : "text-muted"}>WHERE</span>
-          </Button>
-          <IconButton label={t("common.refresh")} size="sm" onClick={() => guard(() => (loadMeta(), load()))} disabled={loading}>
-            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
-          </IconButton>
-          <IconButton label={t("table.showSql")} size="sm" onClick={() => setShowSql((v) => !v)}>
-            <Code2 size={15} className={showSql ? "text-accent" : undefined} />
-          </IconButton>
           <IconButton label={t("export.title")} size="sm" onClick={() => setExporting(true)}>
             <Download size={15} />
           </IconButton>
@@ -554,17 +535,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           <SquareStack size={14} className={form !== null ? "text-accent" : undefined} />
         </IconButton>
       </div>
-
-      {showSql && data && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-subtle/50 px-3 py-1.5">
-          <code className="min-w-0 flex-1 truncate font-mono text-xs selectable" title={data.sql}>
-            {data.sql}
-          </code>
-          <IconButton label={t("common.copy")} size="sm" onClick={() => copy(data.sql)}>
-            <Copy size={13} />
-          </IconButton>
-        </div>
-      )}
 
       {error ? (
         <div className="m-3 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-[13px] whitespace-pre-wrap text-red-600 selectable dark:text-red-400">
@@ -621,23 +591,39 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         </div>
       )}
 
-      <div className="flex h-9 shrink-0 items-center gap-2 border-t border-line px-3 text-xs text-muted">
-        <IconButton label={t("table.prevPage")} size="sm" disabled={page === 0 || loading} onClick={() => guard(() => setPage((p) => p - 1))}>
+      <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line pr-3 pl-1.5 text-xs text-muted">
+        <div className="flex w-1/2 min-w-0 items-center gap-1">
+          {data && (
+            <IconButton label={t("table.copySql")} size="sm" className="shrink-0" onClick={() => copy(data.sql)}>
+              <Copy size={13} />
+            </IconButton>
+          )}
+          <code className="min-w-0 truncate font-mono selectable" title={data?.sql}>
+            {data?.sql}
+          </code>
+        </div>
+        <span className="flex-1" />
+        {data && <span className="ml-3 shrink-0 tabular-nums">{t("table.pageInfo", { n, page: page + 1 })}</span>}
+        {data && <span className="mr-2 ml-3 shrink-0 tabular-nums">{formatDuration(data.elapsedMs)}</span>}
+        <IconButton label={t("table.firstPage")} size="sm" disabled={page === 0 || loading} onClick={() => goto(0)}>
+          <ChevronsLeft size={15} />
+        </IconButton>
+        <IconButton label={t("table.prevPage")} size="sm" disabled={page === 0 || loading} onClick={() => goto(page - 1)}>
           <ChevronLeft size={15} />
         </IconButton>
-        <span className="tabular-nums">{n ? t("table.range", { from: from + 1, to: from + n }) : t("table.noRows")}</span>
-        <IconButton label={t("table.nextPage")} size="sm" disabled={!data?.hasMore || loading} onClick={() => guard(() => setPage((p) => p + 1))}>
+        <input
+          aria-label={t("table.pageNumber")}
+          title={t("table.pageNumber")}
+          inputMode="numeric"
+          className="h-6 w-12 rounded-md border border-line bg-surface text-center text-ink tabular-nums outline-none focus:border-accent"
+          value={pageInput}
+          onChange={(e) => setPageInput(e.target.value.replace(/\D/g, ""))}
+          onKeyDown={(e) => e.key === "Enter" && jump()}
+          onBlur={() => setPageInput(String(page + 1))}
+        />
+        <IconButton label={t("table.nextPage")} size="sm" disabled={!data?.hasMore || loading} onClick={() => goto(page + 1)}>
           <ChevronRight size={15} />
         </IconButton>
-        <span className="mx-1 h-3.5 w-px bg-line" />
-        {total !== null ? (
-          <span className="tabular-nums">{t("table.total", { n: total })}</span>
-        ) : (
-          <Button size="sm" variant="ghost" icon={counting ? <Loader2 size={12} className="animate-spin" /> : <Hash size={12} />} disabled={counting} onClick={count}>
-            {t("table.count")}
-          </Button>
-        )}
-        {data && <span className="ml-auto">{formatDuration(data.elapsedMs)}</span>}
       </div>
 
       <Dialog

@@ -100,6 +100,17 @@ export function conditionSql(kind: DbKind, cond: Condition, numeric: boolean): s
   }
 }
 
+export type DateKind = "date" | "datetime" | "time";
+
+/** 按列的类型名判断日期时间类型；MySQL、PostgreSQL 是驱动给出的类型，SQLite 是建表时声明的类型。 */
+export function dateKind(typeName: string): DateKind | null {
+  const t = typeName.trim().toLowerCase();
+  if (/^(datetime|timestamp|smalldatetime)/.test(t)) return "datetime";
+  if (/^date\b/.test(t)) return "date";
+  if (/^time(tz)?\b/.test(t)) return "time";
+  return null;
+}
+
 /** 选了列，并且填好了运算符需要的值。 */
 export const isComplete = (c: Condition) =>
   !!c.column && (NO_VALUE_OPS.includes(c.op) || (c.value !== "" && (c.op !== "between" || c.value2 !== "")));
