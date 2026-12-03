@@ -486,6 +486,8 @@ const zhCN = {
   "query.save": "保存",
   "query.saveAs": "另存为",
   "query.saved": "已保存",
+  "query.connection": "连接",
+  "query.database": "数据库",
   "query.manualCommit": "手动提交",
   "query.manualCommitHint": "执行语句前自动开始事务，修改要手动提交或回滚",
   "query.txOpenHint": "先提交或回滚当前事务",

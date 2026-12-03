@@ -26,6 +26,7 @@ import EditableResult from "../components/EditableResult";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
 import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
 import ConnFlags from "../components/ConnFlags";
+import KindIcon from "../components/KindIcon";
 import ExportDialog from "../components/ExportDialog";
 import { Button, Confirm, cx, IconButton, Select, Switch } from "../components/ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
@@ -35,7 +36,7 @@ import { useI18n } from "../lib/i18n";
 import { hotkey, useKeymap, withHotkey } from "../lib/keys";
 import { isRelation } from "../lib/objects";
 import { isCancelled, useTabSession } from "../lib/session";
-import { useSettings, useToast } from "../lib/store";
+import { useConns, useSettings, useToast } from "../lib/store";
 import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent, SqlFile } from "../lib/types";
 
 const RESULTS: SizeSpec = { key: "query.results", initial: 0.45, min: 0.15, max: 0.85 };
@@ -88,6 +89,10 @@ interface Props {
   autoRun?: boolean;
   /** 打开表数据标签并按 filter 过滤（结果里的外键跳转）。 */
   onOpenTable?: (database: string, schema: string, table: string, filter: string) => void;
+  /** 在工具栏换了连接，database 是新连接的默认数据库。 */
+  onConn: (connId: string, database: string) => void;
+  /** 当前数据库变化，用于标签提示和下次启动时恢复。 */
+  onDatabase: (database: string) => void;
 }
 
 const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite" } as const;
@@ -135,11 +140,14 @@ export default function QueryTab({
   onOpenFile,
   autoRun,
   onOpenTable,
+  onConn,
+  onDatabase,
 }: Props) {
   const { t, tm } = useI18n();
   const toast = useToast();
   const km = useKeymap();
   const { settings } = useSettings();
+  const { conns } = useConns();
   const db = useDb();
   const session = useTabSession(conn.id, initialDatabase);
   const editor = useRef<SqlEditorHandle>(null);
@@ -168,6 +176,10 @@ export default function QueryTab({
   useEffect(() => {
     db.open(conn.id);
   }, [conn.id]);
+
+  useEffect(() => {
+    if (database) onDatabase(database);
+  }, [database]);
 
   // 补全用的表名：当前数据库（PostgreSQL 是 public 模式）下的表和视图。
   const schema = conn.caps.schemas ? "public" : "";
@@ -224,6 +236,20 @@ export default function QueryTab({
     if (editPendingRef.current) setDiscardThen(() => fn);
     else fn();
   }, []);
+
+  // 换了连接：上一个连接的结果、执行计划和出错标记都不再适用。
+  const shownConn = useRef(conn.id);
+  useEffect(() => {
+    if (shownConn.current === conn.id) return;
+    shownConn.current = conn.id;
+    live.current = [];
+    setResults([]);
+    setSummary(null);
+    setPlan(null);
+    setView("messages");
+    onEditPending(0);
+    editor.current?.markError(null);
+  }, [conn.id]);
 
   const scanTimer = useRef(0);
   /** 文件里的内容，null 表示不知道（恢复的标签上次有未保存的修改）。 */
@@ -582,6 +608,26 @@ export default function QueryTab({
     }
   };
 
+  /** 换到另一个连接的默认数据库，编辑器内容保留。没打开的连接先打开，取消输入密码时不换。 */
+  const changeConn = async (id: string) => {
+    if (id === conn.id) return;
+    if (editPendingRef.current) {
+      guardEdits(() => changeConn(id));
+      return;
+    }
+    const opened = await db.open(id);
+    if (opened) onConn(id, opened.database);
+  };
+
+  const connOptions = useMemo(
+    () =>
+      conns
+        .filter((c) => c.caps.model === "sql" || c.id === conn.id)
+        .map((c) => ({ value: c.id, label: c.name, icon: <KindIcon kind={c.kind} size={14} /> })),
+    [conns, conn.id],
+  );
+  const dbOptions = (databases.includes(database) || !database ? databases : [database, ...databases]).map((d) => ({ value: d, label: d }));
+
   const shown = typeof view === "number" ? results[view] : null;
   // 复制为 INSERT / UPDATE 时用语句里的第一个表名，和导出 SQL 的默认表名一致。
   const shownSql = shown?.sql;
@@ -611,6 +657,13 @@ export default function QueryTab({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+        <div className="w-44 min-w-28 shrink" title={t("query.connection")}>
+          <Select size="sm" value={conn.id} disabled={running || inTx} options={connOptions} onChange={changeConn} />
+        </div>
+        <div className="w-44 min-w-28 shrink" title={t("query.database")}>
+          <Select size="sm" value={database} disabled={running || inTx || !conn.caps.databases} options={dbOptions} onChange={changeDatabase} />
+        </div>
+        <span className="mx-1 h-4 w-px bg-line" />
         <Button size="sm" variant="primary" icon={<Play size={13} />} disabled={running} onClick={runCurrent} title={hotkey(km, "run")}>
           {t("query.run")}
         </Button>
@@ -630,16 +683,6 @@ export default function QueryTab({
         <Button size="sm" icon={<ListTree size={14} />} disabled={running} onClick={explain} title={withHotkey(t("query.explainHint"), km, "explain")}>
           {t("query.explain")}
         </Button>
-        {conn.caps.databases && (
-          <div className="ml-2 w-52">
-            <Select
-              value={database}
-              disabled={running || inTx}
-              options={(databases.includes(database) || !database ? databases : [database, ...databases]).map((d) => ({ value: d, label: d }))}
-              onChange={changeDatabase}
-            />
-          </div>
-        )}
         <span className="mx-1 h-4 w-px bg-line" />
         <label
           className="flex shrink-0 items-center gap-1.5 text-xs text-muted select-none"

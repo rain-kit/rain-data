@@ -487,6 +487,8 @@ const zhTW: Messages = {
   "query.save": "儲存",
   "query.saveAs": "另存新檔",
   "query.saved": "已儲存",
+  "query.connection": "連線",
+  "query.database": "資料庫",
   "query.manualCommit": "手動提交",
   "query.manualCommitHint": "執行陳述式前自動開始交易，修改要手動提交或復原",
   "query.txOpenHint": "請先提交或復原目前的交易",

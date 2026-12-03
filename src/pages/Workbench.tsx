@@ -489,6 +489,13 @@ export default function Workbench({
     if (tab) addRecentFile({ path, connId: tab.connId, database: tab.database });
     setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, path } : x)));
   };
+  /** 查询标签换了连接或数据库。 */
+  const setQueryTarget = (key: string, connId: string, database: string) => {
+    const tab = tabsRef.current.find((x) => x.key === key);
+    if (tab?.type !== "query" || (tab.connId === connId && tab.database === database)) return;
+    if (tab.path && tab.connId !== connId) addRecentFile({ path: tab.path, connId, database });
+    setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, connId, database } : x)));
+  };
   const items: TabItem[] = tabs.map((x) => {
     const c = byId.get(x.connId);
     const dbName = c?.caps.model === "keyValue" ? t("kv.dbName", { n: x.database }) : x.database;
@@ -600,6 +607,8 @@ export default function Workbench({
                     onOpenFile={(f) => newQuery(c, x.database, f.content, f.path)}
                     autoRun={x.run}
                     onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
+                    onConn={(id, d) => setQueryTarget(x.key, id, d)}
+                    onDatabase={(d) => setQueryTarget(x.key, x.connId, d)}
                   />
                 ) : x.type === "view" ? (
                   <ViewEditor

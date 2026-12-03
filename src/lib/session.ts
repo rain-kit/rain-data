@@ -10,17 +10,32 @@ export const isCancelled = (e: unknown) => e instanceof Cancelled;
 /**
  * 标签独占的会话：第一次使用时打开连接（必要时询问密码）并新建会话，卸载时关闭。
  * 连接被关闭或修改后会话会失效，call 遇到“会话不存在”时重新建立再试一次。
+ * connId 变化（查询标签换了连接）时关闭旧会话，数据库换成 initialDatabase，下次使用时在新连接上建立。
  */
 export function useTabSession(connId: string, initialDatabase: string) {
   const db = useDb();
   const id = useRef<string | null>(null);
   const opening = useRef<Promise<string> | null>(null);
   const disposed = useRef(false);
-  const [database, setDatabase] = useState(initialDatabase);
+  const [current, setCurrent] = useState({ connId, database: initialDatabase });
+  if (current.connId !== connId) setCurrent({ connId, database: initialDatabase });
+  const database = current.connId === connId ? current.database : initialDatabase;
   const databaseRef = useRef(database);
   databaseRef.current = database;
   const dbRef = useRef(db);
   dbRef.current = db;
+  /** 会话所在的连接。 */
+  const connRef = useRef(connId);
+  const setDatabase = useCallback((name: string) => setCurrent({ connId: connRef.current, database: name }), []);
+
+  useEffect(() => {
+    if (connRef.current === connId) return;
+    connRef.current = connId;
+    const sid = id.current;
+    id.current = null;
+    opening.current = null;
+    if (sid) tabApi.close(sid).catch(() => {});
+  }, [connId]);
 
   const ensure = useCallback(async (): Promise<string> => {
     if (id.current) return id.current;
@@ -38,7 +53,7 @@ export function useTabSession(connId: string, initialDatabase: string) {
           dbRef.current.forget(connId);
           continue;
         }
-        if (disposed.current) {
+        if (disposed.current || connRef.current !== connId) {
           tabApi.close(tab.id).catch(() => {});
           throw new Cancelled();
         }
@@ -51,7 +66,7 @@ export function useTabSession(connId: string, initialDatabase: string) {
     try {
       return await task;
     } finally {
-      opening.current = null;
+      if (opening.current === task) opening.current = null;
     }
   }, [connId]);
 

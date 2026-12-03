@@ -496,6 +496,8 @@ const en: Messages = {
   "query.save": "Save",
   "query.saveAs": "Save as",
   "query.saved": "Saved",
+  "query.connection": "Connection",
+  "query.database": "Database",
   "query.manualCommit": "Manual commit",
   "query.manualCommitHint": "Start a transaction before running statements; commit or roll back manually",
   "query.txOpenHint": "Commit or roll back the current transaction first",
