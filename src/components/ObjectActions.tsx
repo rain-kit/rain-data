@@ -71,7 +71,7 @@ type Action =
   /** objects 为空时转储整个数据库或模式。 */
   | { type: "dump"; target: ObjTarget; objects?: ObjRef[] }
   | { type: "import"; target: ObjTarget; table?: string }
-  /** 数据传输和同步：target 为空时源和目标都由用户选择；objects 为空时全选；profile 是打开后载入的配置。direct 时跳过选择步骤。 */
+  /** target 是预选的源，为空时源由用户选择。数据传输还会据此预选目标；结构同步和数据同步的目标连接始终由用户选择。objects 为空时全选；profile 是打开后载入的配置。direct 时跳过选择步骤。 */
   | { type: "dataTransfer"; target: ObjTarget | null; objects?: ObjRef[]; profile?: Profile<TransferReq>; direct?: boolean }
   | { type: "schemaSync"; target: ObjTarget | null; profile?: Profile<SchemaSyncConfig>; direct?: boolean }
   | { type: "dataSync"; target: ObjTarget | null; profile?: Profile<DataSyncConfig>; direct?: boolean };

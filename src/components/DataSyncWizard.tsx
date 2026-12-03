@@ -47,7 +47,7 @@ import type {
 import type { ObjTarget } from "./ObjectActions";
 import SqlEditor from "./SqlEditor";
 import { ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
-import { defaultTarget, EndPicker, endpointOf, endpointText, keepConn } from "./TransferWizard";
+import { EndPicker, endpointOf, endpointText, keepConn } from "./TransferWizard";
 import { Button, Confirm, cx, Dialog, Field, IconButton, Input, Menu, Segmented, Select, SwitchRow } from "./ui";
 
 const OPS: DataSyncOp[] = ["insert", "update", "delete"];
@@ -107,7 +107,7 @@ export function DataSyncWizard({
   onClose,
   onDone,
 }: {
-  /** 预选的源，为空时源和目标都由用户选择。 */
+  /** 预选的源。目标连接不预选，由用户选择。 */
   target: ObjTarget | null;
   /** 打开后载入的配置。 */
   profile?: Profile<DataSyncConfig>;
@@ -128,7 +128,7 @@ export function DataSyncWizard({
 
   const [step, setStep] = useState(0);
   const [source, setSource] = useState<TransferEndpoint>(() => endpointOf(initial));
-  const [target, setTarget] = useState<TransferEndpoint>(() => defaultTarget(initial, conns));
+  const [target, setTarget] = useState<TransferEndpoint>(() => endpointOf(null));
   const [srcTables, setSrcTables] = useState<string[] | null>(null);
   const [dstTables, setDstTables] = useState<string[] | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
@@ -575,12 +575,12 @@ export function DataSyncWizard({
         <div className="grid grid-cols-[1fr_auto_1fr] gap-4">
           <section className="flex flex-col gap-3">
             <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.source")}</div>
-            <EndPicker value={source} conns={conns} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
+            <EndPicker value={source} conns={conns} peer={target} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
           </section>
           <ArrowRight size={16} className="mt-9 text-muted" />
           <section className="flex flex-col gap-3">
             <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.target")}</div>
-            <EndPicker value={target} conns={dstConns} onChange={(p) => setTarget((s) => ({ ...s, ...p }))} />
+            <EndPicker value={target} conns={dstConns} peer={source} follow onChange={(p) => setTarget((s) => ({ ...s, ...p }))} />
           </section>
         </div>
         {kindMismatch && <div className="text-xs text-red-600 dark:text-red-400">{t("err.dataSyncKindMismatch")}</div>}

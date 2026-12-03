@@ -45,7 +45,7 @@ import type { ObjTarget } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import SqlEditor from "./SqlEditor";
 import { FilePicker, ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
-import { defaultTarget, EndPicker, endpointOf, endpointText, keepConn } from "./TransferWizard";
+import { EndPicker, endpointOf, endpointText, keepConn } from "./TransferWizard";
 import { Button, Confirm, cx, Dialog, Field, Input, Menu, Segmented, SwitchRow } from "./ui";
 
 /** 与后端 CompareOptions 的默认值一致。 */
@@ -164,7 +164,7 @@ export function SchemaSyncWizard({
   onClose,
   onDone,
 }: {
-  /** 预选的源，为空时源和目标都由用户选择。 */
+  /** 预选的源。目标连接不预选，由用户选择。 */
   target: ObjTarget | null;
   /** 打开后载入的配置。 */
   profile?: Profile<SchemaSyncConfig>;
@@ -187,7 +187,7 @@ export function SchemaSyncWizard({
   const [srcMode, setSrcMode] = useState<"db" | "snapshot">("db");
   const [source, setSource] = useState<TransferEndpoint>(() => endpointOf(initial));
   const [snapshot, setSnapshot] = useState<SnapshotInfo | null>(null);
-  const [target, setTarget] = useState<TransferEndpoint>(() => defaultTarget(initial, conns));
+  const [target, setTarget] = useState<TransferEndpoint>(() => endpointOf(null));
   const [options, setOptions] = useState<SchemaCompareOptions>(DEFAULT_OPTIONS);
   const [kinds, setKinds] = useState<ObjectKind[]>(OBJECT_KINDS);
   const [progress, setProgress] = useState<SchemaReadProgress | null>(null);
@@ -535,7 +535,7 @@ export function SchemaSyncWizard({
             </div>
             {srcMode === "db" ? (
               <>
-                <EndPicker value={source} conns={conns} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
+                <EndPicker value={source} conns={conns} peer={target} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
                 <div>
                   <Button size="sm" icon={<Camera size={13} />} disabled={!srcReady || busy} onClick={saveSnapshot}>
                     {t("sync.saveSnapshot")}
@@ -562,7 +562,13 @@ export function SchemaSyncWizard({
           <ArrowRight size={16} className="mt-9 text-muted" />
           <section className="flex flex-col gap-3">
             <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.target")}</div>
-            <EndPicker value={target} conns={dstConns} onChange={(p) => setTarget((s) => ({ ...s, ...p }))} />
+            <EndPicker
+              value={target}
+              conns={dstConns}
+              peer={srcMode === "db" ? source : { connId: "", database: snapshot?.database ?? "", schema: snapshot?.schema ?? "" }}
+              follow
+              onChange={(p) => setTarget((s) => ({ ...s, ...p }))}
+            />
           </section>
         </div>
         {kindMismatch && <div className="text-xs text-red-600 dark:text-red-400">{t("err.syncKindMismatch")}</div>}

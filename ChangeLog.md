@@ -8,6 +8,8 @@
 
 ## v0.1.2
 
+- 结构同步和数据同步不再自动选中目标连接，需要自己选择。
+- 结构同步和数据同步中，目标数据库列表会把源当前选中的库标为“同名”，源还没选数据库时不显示这个标记；目标还没选数据库、且不是同一个连接时，会默认选中这个同名库。
 - “从其他客户端导入”新增 DBeaver 和 Another Redis Desktop Manager：DBeaver 选择工作区 `.dbeaver` 目录里的 `data-sources.json`，导入 MySQL、PostgreSQL、SQLite 连接以及文件夹分组、SSH 隧道、SSL、SOCKS 代理、生产环境和只读标记，同目录保存的用户名和密码一起导入；Another Redis Desktop Manager 选择设置里导出的 `.ano` 文件，导入 Redis 连接，包括 Sentinel、Cluster、SSH 隧道、TLS、键名分隔符和只读标记。
 
 ## v0.1.1

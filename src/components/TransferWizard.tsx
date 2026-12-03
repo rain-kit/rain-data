@@ -88,13 +88,6 @@ const withValue = (list: string[], v: string) => (v && !list.includes(v) ? [v, .
 /** 预选的连接、数据库和模式，没有时为空，由用户选择。 */
 export const endpointOf = (t: ObjTarget | null): TransferEndpoint => (t ? { connId: t.conn.id, database: t.database, schema: t.schema } : { connId: "", database: "", schema: "" });
 
-/** 结构同步、数据同步的目标：默认选另一个同类型、可写的连接，没有时用源本身；没有预选的源时留空。 */
-export function defaultTarget(initial: ObjTarget | null, conns: ConnView[]): TransferEndpoint {
-  if (!initial) return endpointOf(null);
-  const other = conns.find((c) => c.id !== initial.conn.id && c.kind === initial.conn.kind && !c.readOnly);
-  return other ? { connId: other.id, database: "", schema: "" } : { connId: initial.conn.id, database: initial.database, schema: "" };
-}
-
 /** 载入配置时连接已被删除的一端清空，让用户重新选择。 */
 export function keepConn<T extends TransferEndpoint>(e: T, conns: ConnView[]): T {
   return !e.connId || conns.some((c) => c.id === e.connId) ? e : { ...e, connId: "", database: "", schema: "" };
@@ -120,14 +113,42 @@ function transferProgress(running: boolean, rows: RunRow[] | null): number | nul
   return finished / rows.length;
 }
 
+/** 数据库下拉：还没选时给出空项。源已选的库在目标里标成同名，并排在前面。 */
+function databaseOptions(databases: string[], current: string, sameName: string, idleLabel: string, sameLabel: string) {
+  const names = withValue(databases, current);
+  const ordered = sameName ? [...names.filter((name) => name === sameName), ...names.filter((name) => name !== sameName)] : names;
+  return [
+    ...(current ? [] : [{ value: "", label: idleLabel }]),
+    ...ordered.map((name) => ({ value: name, label: name, sub: name === sameName ? sameLabel : undefined })),
+  ];
+}
+
 /** 选择连接、数据库和模式。连接没有数据库一层时数据库固定为 main。 */
-export function EndPicker({ value, conns, onChange }: { value: TransferEndpoint; conns: ConnView[]; onChange: (patch: Partial<TransferEndpoint>) => void }) {
+export function EndPicker({
+  value,
+  conns,
+  onChange,
+  peer,
+  follow = false,
+}: {
+  value: TransferEndpoint;
+  conns: ConnView[];
+  onChange: (patch: Partial<TransferEndpoint>) => void;
+  /** 另一端。传入后不再套用数据传输的默认数据库。数据传输不传。 */
+  peer?: TransferEndpoint;
+  /** 目标端：源已选数据库时标出同名；还没选、且不是同一个连接时默认选中。源还没选则不标记。 */
+  follow?: boolean;
+}) {
   const { t } = useI18n();
   const toast = useToast();
   const db = useDb();
   const conn = conns.find((c) => c.id === value.connId);
+  const opened = conn ? db.states[conn.id]?.status === "open" : false;
   const databases = (conn && db.states[conn.id]?.info?.databases) ?? [];
   const [schemas, setSchemas] = useState<string[]>([]);
+  const databaseRef = useRef(value.database);
+  databaseRef.current = value.database;
+  const sameName = follow && peer?.database && databases.includes(peer.database) ? peer.database : "";
 
   useEffect(() => {
     if (!conn) return;
@@ -135,16 +156,25 @@ export function EndPicker({ value, conns, onChange }: { value: TransferEndpoint;
     db.open(conn.id).then((info) => {
       if (stale || !info) return;
       if (!conn.caps.databases) {
-        if (value.database !== "main") onChange({ database: "main", schema: "" });
-      } else if (!value.database) {
-        const preferred = conn.database && info.databases.includes(conn.database) ? conn.database : info.database;
-        onChange({ database: preferred || info.databases[0] || "", schema: "" });
+        if (databaseRef.current !== "main") onChange({ database: "main", schema: "" });
+        return;
       }
+      if (!peer) {
+        if (!databaseRef.current) {
+          const preferred = conn.database && info.databases.includes(conn.database) ? conn.database : info.database;
+          const database = preferred || info.databases[0] || "";
+          if (database) onChange({ database, schema: "" });
+        }
+        return;
+      }
+      // 只跟随源已选的库。源没选、这一端已经选了，或两边是同一个连接时，不自动选。
+      if (!follow || !peer.database || peer.connId === conn.id || databaseRef.current) return;
+      if (info.databases.includes(peer.database)) onChange({ database: peer.database, schema: "" });
     });
     return () => {
       stale = true;
     };
-  }, [conn?.id]);
+  }, [conn?.id, peer?.connId, peer?.database, peer !== undefined, follow]);
 
   useEffect(() => {
     if (!conn?.caps.schemas || !value.database) return setSchemas([]);
@@ -178,12 +208,12 @@ export function EndPicker({ value, conns, onChange }: { value: TransferEndpoint;
         <Field label={t("transfer.database")}>
           <Select
             value={value.database}
-            options={withValue(databases, value.database).map((d) => ({ value: d, label: d }))}
+            options={databaseOptions(databases, value.database, sameName, opened && !databases.length ? t("transfer.noDb") : t("transfer.pickDb"), t("transfer.sameDb"))}
             onChange={(database) => onChange({ database, schema: "" })}
           />
         </Field>
       )}
-      {conn?.caps.schemas && (
+      {conn?.caps.schemas && (!conn.caps.databases || value.database) && (
         <Field label={t("transfer.schema")}>
           <Select value={value.schema} options={withValue(schemas, value.schema).map((s) => ({ value: s, label: s }))} onChange={(schema) => onChange({ schema })} />
         </Field>
