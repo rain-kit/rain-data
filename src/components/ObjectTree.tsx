@@ -742,7 +742,7 @@ export default function ObjectTree({
               },
             ]
           : []),
-        ...grouped(actions.transferMenu(target, !c.caps.schemas)),
+        ...grouped(actions.transferMenu(target, !c.caps.schemas, false)),
         createDatabase,
         {
           label: t("obj.dropDatabase"),

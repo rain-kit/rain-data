@@ -109,8 +109,8 @@ interface Ctx {
   onChanged: (fn: ChangeListener) => () => void;
   /** 对象的右键菜单，onOpenTable 为空时不显示打开表。 */
   objectMenu: (target: ObjTarget, obj: ObjRef, onOpenTable?: () => void) => MenuItem[];
-  /** 运行 SQL 文件、转储、导入向导、数据传输。full 为假时只有运行 SQL 文件，用于连接和下面还有模式的数据库。 */
-  transferMenu: (target: ObjTarget, full: boolean) => MenuItem[];
+  /** 运行 SQL 文件、转储、导入向导。full 为假时只有运行 SQL 文件，用于连接和下面还有模式的数据库。sync 为假时不含数据传输、结构同步和数据同步。 */
+  transferMenu: (target: ObjTarget, full: boolean, sync?: boolean) => MenuItem[];
 }
 
 const ObjectActionsContext = createContext<Ctx>(null!);
@@ -252,17 +252,21 @@ export function ObjectActionsProvider({
     [copyDdl, openDesign, openView, openRoutine, callRoutine, open],
   );
 
-  const transferMenu = useCallback((target: ObjTarget, full: boolean): MenuItem[] => {
+  const transferMenu = useCallback((target: ObjTarget, full: boolean, sync = true): MenuItem[] => {
     const ro = !!target.conn.readOnly;
     const items: MenuItem[] = [{ label: t("transfer.runFile"), icon: <FilePlay size={14} />, disabled: ro, onClick: () => setAction({ type: "runFile", target }) }];
-    if (full)
+    if (full) {
       items.push(
         { label: t("transfer.import"), icon: <FileDown size={14} />, disabled: ro, onClick: () => setAction({ type: "import", target }) },
         { label: t("transfer.dump"), icon: <FileUp size={14} />, onClick: () => setAction({ type: "dump", target }) },
-        { label: t("transfer.dataTransfer"), icon: <ArrowRightLeft size={14} />, onClick: () => open({ type: "dataTransfer", target }) },
-        { label: t("sync.title"), icon: <GitCompareArrows size={14} />, onClick: () => open({ type: "schemaSync", target }) },
-        { label: t("dataSync.title"), icon: <DatabaseZap size={14} />, onClick: () => open({ type: "dataSync", target }) },
       );
+      if (sync)
+        items.push(
+          { label: t("transfer.dataTransfer"), icon: <ArrowRightLeft size={14} />, onClick: () => open({ type: "dataTransfer", target }) },
+          { label: t("sync.title"), icon: <GitCompareArrows size={14} />, onClick: () => open({ type: "schemaSync", target }) },
+          { label: t("dataSync.title"), icon: <DatabaseZap size={14} />, onClick: () => open({ type: "dataSync", target }) },
+        );
+    }
     return items;
   }, [open]);
 
