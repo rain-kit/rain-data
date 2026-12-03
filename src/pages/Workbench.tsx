@@ -40,7 +40,8 @@ type Tab =
   | { key: string; type: "query"; connId: string; database: string; n: number; sql?: string; path?: string; dirty?: boolean; run?: boolean }
   /** filter：要应用的过滤条件，n 每次设置时递增。 */
   | { key: string; type: "table"; connId: string; database: string; schema: string; table: string; filter?: { text: string; n: number } }
-  | { key: string; type: "objects"; connId: string; database: string; schema: string }
+  /** focus：要选中的表或视图，n 每次设置时递增。 */
+  | { key: string; type: "objects"; connId: string; database: string; schema: string; focus?: { name: string; n: number } }
   /** 表设计器，table 为空时是新建表。 */
   | { key: string; type: "design"; connId: string; database: string; schema: string; table: string }
   /** 视图编辑器，view 为空时是新建视图。 */
@@ -63,6 +64,7 @@ type Tab =
 let seq = 0;
 const newKey = () => `t${++seq}`;
 let filterSeq = 0;
+let focusSeq = 0;
 
 /** 上次打开的标签，启动时恢复。 */
 const STORE = "workbench.tabs";
@@ -120,6 +122,8 @@ export default function Workbench({
   const [closing, setClosing] = useState<string[] | null>(null);
   /** 信息面板显示的内容：最近在对象树、对象列表里选中的，或切换到的标签里的表、数据库。 */
   const [info, setInfo] = useState<InfoTarget | null>(null);
+  /** 下一次切换标签时信息面板保持不变。 */
+  const keepInfo = useRef(false);
   const queryNo = useRef(0);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -164,6 +168,10 @@ export default function Workbench({
     const list = tabsRef.current.map(({ key, ...x }): SavedTab => {
       if (x.type === "table") {
         const { filter, ...rest } = x;
+        return rest;
+      }
+      if (x.type === "objects") {
+        const { focus, ...rest } = x;
         return rest;
       }
       if (x.type === "kvcli") {
@@ -310,12 +318,19 @@ export default function Workbench({
     setActive(tab.key);
   };
 
-  const openObjects = (conn: ConnView, database: string, schema: string) => {
-    const hit = tabsRef.current.find((x) => x.type === "objects" && x.connId === conn.id && x.database === database && x.schema === schema);
-    if (hit) return setActive(hit.key);
-    const tab: Tab = { key: newKey(), type: "objects", connId: conn.id, database, schema };
-    setTabs((l) => [...l, tab]);
-    setActive(tab.key);
+  /** 打开对象列表。和 Navicat 一样只用一个对象列表标签，打开别的数据库时换成那个数据库；name 是要选中的表。 */
+  const openObjects = (conn: ConnView, database: string, schema: string, name?: string) => {
+    const cur = tabsRef.current;
+    const focus = name === undefined ? undefined : { name, n: ++focusSeq };
+    const same = cur.find((x) => x.type === "objects" && x.connId === conn.id && x.database === database && x.schema === schema);
+    const hit = same ?? cur.find((x) => x.type === "objects" && x.key === activeRef.current) ?? cur.find((x) => x.type === "objects");
+    const key = hit?.key ?? newKey();
+    if (hit) {
+      if (!same || focus) setTabs((l) => l.map((x) => (x.key === key && x.type === "objects" ? { ...x, connId: conn.id, database, schema, focus } : x)));
+    } else setTabs((l) => [...l, { key, type: "objects", connId: conn.id, database, schema, focus }]);
+    // 对象树已经让信息面板显示点到的对象，切换标签时不再换成数据库。
+    if (activeRef.current !== key) keepInfo.current = true;
+    setActive(key);
   };
 
   const openServer = (conn: ConnView) => {
@@ -406,6 +421,10 @@ export default function Workbench({
   // 切换到表、对象列表、设计器和编辑器标签时，信息面板跟着显示它们的表或数据库。
   useEffect(() => {
     const x = activeTab;
+    if (keepInfo.current) {
+      keepInfo.current = false;
+      return;
+    }
     if (!x) return;
     const at = { connId: x.connId, database: x.database, schema: "schema" in x ? x.schema : "" };
     const object = (obj: ObjRef): InfoTarget => ({ type: "object", ...at, obj });
@@ -643,6 +662,7 @@ export default function Workbench({
                     conn={c}
                     database={x.database}
                     schema={x.schema}
+                    focus={x.focus}
                     onOpenTable={openTable}
                     onNewQuery={(cn, d) => newQuery(cn, d)}
                     onFocus={setInfo}

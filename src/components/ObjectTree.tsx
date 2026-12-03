@@ -70,7 +70,8 @@ export interface TreeTarget {
 interface Props {
   onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
   onNewQuery: (conn: ConnView, database: string) => void;
-  onOpenObjects: (conn: ConnView, database: string, schema: string) => void;
+  /** name：在对象列表里选中这张表或视图。 */
+  onOpenObjects: (conn: ConnView, database: string, schema: string, name?: string) => void;
   onOpenServer: (conn: ConnView) => void;
   /** 打开键值数据库的发布订阅页。 */
   onOpenPubSub: (conn: ConnView) => void;
@@ -474,6 +475,21 @@ export default function ObjectTree({
   const select = (row: Row) => {
     setSelected(row.id);
     onFocus(infoTarget(row));
+  };
+  /** 单击数据库、模式、表和视图分类或表、视图时，像 Navicat 一样在中间的对象列表里显示所在数据库的全部表。 */
+  const browse = (row: Row) => {
+    if (row.type === "group" || row.type === "loading" || row.type === "empty" || isKv(row.conn)) return;
+    const c = row.conn;
+    if (row.type === "conn") {
+      if (!c.caps.databases && db.states[c.id]?.status === "open") onOpenObjects(c, "main", "");
+    } else if (row.type === "db") {
+      if (!c.caps.schemas) onOpenObjects(c, row.database, "");
+    } else if (row.type === "schema") onOpenObjects(c, row.database, row.schema);
+    else if (row.type === "cat") {
+      if (isRelation(row.kind)) onOpenObjects(c, row.database, row.schema);
+    } else if (row.type === "obj") {
+      if (isRelation(row.obj.kind)) onOpenObjects(c, row.database, row.schema, row.obj.name);
+    }
   };
 
   const newQuery = (row: Row | null) => {
@@ -1056,7 +1072,11 @@ export default function ObjectTree({
               data-row={row.id}
               title={row.type === "conn" ? connAddress(row.conn) : undefined}
               onPointerDown={(e) => startDrag(row, e)}
-              onMouseDown={(e) => e.button === 0 && select(row)}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                select(row);
+                browse(row);
+              }}
               onDoubleClick={() => {
                 if (row.type === "obj") {
                   if (isRelation(row.obj.kind)) onOpenTable(row.conn, row.database, row.schema, row.obj.name);

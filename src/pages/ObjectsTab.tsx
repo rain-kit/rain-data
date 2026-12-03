@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, FileCode2, Grid2x2Plus, LayoutGrid, List, Loader2, RefreshCw, Search } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { InfoTarget } from "../components/InfoPanel";
 import ObjectIcon from "../components/ObjectIcon";
 import { useObjectActions, type ObjTarget } from "../components/ObjectActions";
@@ -14,6 +14,8 @@ interface Props {
   conn: ConnView;
   database: string;
   schema: string;
+  /** 要选中并滚动到的表或视图，n 变化时生效。 */
+  focus?: { name: string; n: number };
   onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
   onNewQuery: (conn: ConnView, database: string) => void;
   /** 选中对象或点击空白处后调用，信息面板显示这个对象或数据库。 */
@@ -40,7 +42,7 @@ const VIEW_KEY = "objects.view";
 const hasValue = (v: unknown) => v !== null && v !== undefined && v !== "";
 
 /** 对象列表：一个数据库（模式）下的表和视图，带行数、大小等信息。 */
-export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQuery, onFocus }: Props) {
+export default function ObjectsTab({ conn, database, schema, focus, onOpenTable, onNewQuery, onFocus }: Props) {
   const { t } = useI18n();
   const actions = useObjectActions();
   const [list, setList] = useState<TableStat[] | null>(null);
@@ -52,22 +54,50 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
   const [selected, setSelected] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
   const target: ObjTarget = { conn, database, schema };
+  const loadSeq = useRef(0);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  /** 已经滚动过去的 focus.n。 */
+  const scrolled = useRef(0);
 
   const load = async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      setList(await dbApi.tableStats(conn.id, database, schema));
+      const stats = await dbApi.tableStats(conn.id, database, schema);
+      if (seq !== loadSeq.current) return;
+      setList(stats);
       setError(null);
     } catch (e) {
-      setError(errorMessage(e));
+      if (seq === loadSeq.current) setError(errorMessage(e));
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
 
+  // 换了数据库时清掉上一个数据库的列表和选中。
+  const where = useRef("");
   useEffect(() => {
+    const key = [conn.id, database, schema].join("\u0000");
+    if (where.current && where.current !== key) {
+      setList(null);
+      setError(null);
+      setSelected(null);
+    }
+    where.current = key;
     load();
   }, [conn.id, database, schema]);
+
+  useEffect(() => {
+    if (!focus) return;
+    setSelected(focus.name);
+    setQ((cur) => (cur.trim() && !focus.name.toLowerCase().includes(cur.trim().toLowerCase()) ? "" : cur));
+  }, [focus?.n]);
+
+  useEffect(() => {
+    if (!focus || scrolled.current === focus.n || !list?.some((s) => s.name === focus.name)) return;
+    scrolled.current = focus.n;
+    bodyRef.current?.querySelector(`[data-name="${CSS.escape(focus.name)}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [focus?.n, list, view]);
 
   useEffect(
     () =>
@@ -161,7 +191,7 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
         />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto" onContextMenu={blankMenu} onMouseDown={(e) => e.target === e.currentTarget && select(null)}>
+      <div ref={bodyRef} className="min-h-0 flex-1 overflow-auto" onContextMenu={blankMenu} onMouseDown={(e) => e.target === e.currentTarget && select(null)}>
         {error ? (
           <div className="px-4 py-6 text-sm text-red-600 dark:text-red-400">{error}</div>
         ) : !list ? (
@@ -176,6 +206,7 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
             {rows.map((s) => (
               <div
                 key={s.name}
+                data-name={s.name}
                 title={s.comment || undefined}
                 onMouseDown={() => select(s)}
                 onDoubleClick={() => open(s)}
@@ -199,10 +230,11 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
               {rows.map((s) => (
                 <tr
                   key={s.name}
+                  data-name={s.name}
                   onMouseDown={() => select(s)}
                   onDoubleClick={() => open(s)}
                   onContextMenu={(e) => itemMenu(s, e)}
-                  className={cx("select-none", selected === s.name ? "bg-accent/10" : "hover:bg-subtle")}
+                  className={cx("scroll-mt-8 select-none", selected === s.name ? "bg-accent/10" : "hover:bg-subtle")}
                 >
                   <td className="border-b border-line/60 px-3 py-1">
                     <span className="flex items-center gap-1.5">
