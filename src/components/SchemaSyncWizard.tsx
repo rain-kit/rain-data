@@ -33,7 +33,7 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { errorMessage, fileApi, profileApi, runLogApi, schemaSyncApi, transferApi } from "../lib/api";
 import { useDb } from "../lib/db";
 import { fileName, fileStamp, formatDateTime, formatDuration, formatNumber, KIND_LABEL } from "../lib/format";
@@ -57,6 +57,7 @@ import type {
   SchemaRunResult,
   SchemaSyncConfig,
   SnapshotInfo,
+  TableItemChange,
   TableItemDiff,
   TableItemKind,
   TransferEndpoint,
@@ -85,25 +86,33 @@ const DEFAULT_OPTIONS: SchemaCompareOptions = {
 
 const TABLE_ITEM_KINDS: TableItemKind[] = ["column", "primaryKey", "index", "foreignKey", "check", "option"];
 
-const STATUS_COLOR: Record<DiffStatus, string> = {
-  create: "text-emerald-600 dark:text-emerald-400",
-  alter: "text-amber-600 dark:text-amber-400",
-  drop: "text-red-600 dark:text-red-400",
-  same: "text-muted",
-};
+const FIELD_LABEL_KEY = {
+  name: "sync.field.name",
+  type: "sync.field.type",
+  nullable: "sync.field.nullable",
+  default: "sync.field.default",
+  autoIncrement: "sync.field.autoIncrement",
+  generated: "sync.field.generated",
+  onUpdate: "sync.field.onUpdate",
+  charset: "sync.field.charset",
+  collation: "sync.field.collation",
+  comment: "sync.field.comment",
+  position: "sync.field.position",
+  columns: "sync.field.columns",
+  unique: "sync.field.unique",
+  method: "sync.field.method",
+  ref: "sync.field.ref",
+  onDelete: "sync.field.onDelete",
+  onUpdateRule: "sync.field.onUpdateRule",
+  expr: "sync.field.expr",
+  value: "sync.field.value",
+} as const;
 
 const STATUS_BADGE: Record<DiffStatus, string> = {
   create: "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400",
   alter: "bg-amber-500/12 text-amber-600 dark:text-amber-400",
   drop: "bg-red-500/12 text-red-600 dark:text-red-400",
   same: "bg-subtle text-muted",
-};
-
-const STATUS_MARK: Record<DiffStatus, string> = {
-  create: "+",
-  alter: "~",
-  drop: "−",
-  same: "=",
 };
 
 const ITEM_ICON: Record<TableItemKind, ReactNode> = {
@@ -115,7 +124,13 @@ const ITEM_ICON: Record<TableItemKind, ReactNode> = {
   option: <SlidersHorizontal size={12} className="shrink-0" />,
 };
 
+/** 对比表统一四列栅格：源（同步后） | 同步操作 | 目标（当前） | 改动内容 */
+const CMP_GRID = "grid grid-cols-[minmax(0,1fr)_8.5rem_minmax(0,1fr)_minmax(15.5rem,1.15fr)] items-center";
+
+const DEFAULT_BOTTOM_HEIGHT = 216;
+
 type StatusFilter = "diff" | DiffStatus;
+type InspectorTab = "ddl" | "changes" | "sql";
 
 const diffId = (d: ObjectDiff) => objId(d);
 /** 有语句或有可勾选表细项的对象才能参与同步。 */
@@ -212,15 +227,62 @@ function buildSelections(list: ObjectDiff[], checked: Set<string>, picked: Recor
     });
 }
 
+interface TokenSeg {
+  text: string;
+  diff: boolean;
+}
+
+function pushSeg(out: TokenSeg[], text: string, diff: boolean) {
+  if (!text) return;
+  const actual = /^\s+$/.test(text) ? false : diff;
+  const last = out.at(-1);
+  if (last && last.diff === actual) last.text += text;
+  else out.push({ text, diff: actual });
+}
+
+/** 同一对修改行内的词级对比，标出具体变了哪个词或参数。 */
+function diffLineTokens(left: string, right: string): [TokenSeg[], TokenSeg[]] {
+  const tok = (s: string) => s.match(/\s+|[`"'(),;.]|[^\s`"'(),;.]+/g) ?? [];
+  const a = tok(left);
+  const b = tok(right);
+  if (a.length * b.length > 10_000) {
+    return [[{ text: left, diff: false }], [{ text: right, diff: false }]];
+  }
+  const n = a.length;
+  const m = b.length;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const outL: TokenSeg[] = [];
+  const outR: TokenSeg[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[i] === b[j]) {
+      pushSeg(outL, a[i++], false);
+      pushSeg(outR, b[j++], false);
+    } else if (j >= m || (i < n && dp[i + 1][j] >= dp[i][j + 1])) {
+      pushSeg(outL, a[i++], true);
+    } else {
+      pushSeg(outR, b[j++], true);
+    }
+  }
+  return [outL, outR];
+}
+
 interface DiffRow {
   left: string | null;
   right: string | null;
   leftNo: number | null;
   rightNo: number | null;
   changed: boolean;
+  tokens?: [TokenSeg[], TokenSeg[]];
 }
 
-/** 按行比较两段定义，左右对齐并附带各自真实行号；空白差异不算不同。 */
+/** 按行比较两段定义，左右对齐、附带行号，并对配对的修改行做词级差异切分。 */
 function lineDiff(source: string, target: string): DiffRow[] {
   const a = source ? source.split("\n") : [];
   const b = target ? target.split("\n") : [];
@@ -266,17 +328,67 @@ function lineDiff(source: string, target: string): DiffRow[] {
     leftNo: r.left !== null ? ++ln : null,
     rightNo: r.right !== null ? ++rn : null,
     changed: r.changed,
+    tokens: r.changed && r.left !== null && r.right !== null ? diffLineTokens(r.left, r.right) : undefined,
   }));
 }
 
-/** 两侧 DDL 并排对比：双栏同步滚动、带行号和增删标记，长行横向滚动不折断标识符。 */
-function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) => void }) {
+/** 粗略统计非表对象的增删行数，用于“改动内容”列摘要。 */
+function countLineChanges(source: string, target: string): { add: number; del: number } {
+  const rows = lineDiff(source, target);
+  let add = 0;
+  let del = 0;
+  for (const r of rows) {
+    if (!r.changed) continue;
+    if (r.left !== null) add++;
+    if (r.right !== null) del++;
+  }
+  return { add, del };
+}
+
+/** 两侧 DDL 并排对比：双栏同步滚动、行号、行内词级差异高亮，点击细项自动定位到对应定义行。 */
+function DdlCompare({
+  diff,
+  focusItem,
+  onCopy,
+}: {
+  diff: ObjectDiff;
+  focusItem: TableItemDiff | null;
+  onCopy: (sql: string) => void;
+}) {
   const { t } = useI18n();
   const rows = useMemo(() => lineDiff(diff.sourceDdl, diff.targetDdl), [diff.sourceDdl, diff.targetDdl]);
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
 
+  const matchedRowIdx = useMemo(() => {
+    if (!focusItem) return -1;
+    const keys = [focusItem.sourceName, focusItem.targetName, focusItem.name]
+      .map((s) => s.trim())
+      .filter((s) => s && s !== "PRIMARY KEY");
+    if (!keys.length) {
+      if (focusItem.kind === "primaryKey") {
+        return rows.findIndex((r) => /primary\s+key/i.test(`${r.left ?? ""} ${r.right ?? ""}`));
+      }
+      return -1;
+    }
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    for (const k of keys) {
+      const re = new RegExp(`([\`"']|\\b)${esc(k)}([\`"']|\\b)`, "i");
+      const hit = rows.findIndex((r) => r.changed && re.test(`${r.left ?? ""}\n${r.right ?? ""}`));
+      if (hit >= 0) return hit;
+      const anyHit = rows.findIndex((r) => re.test(`${r.left ?? ""}\n${r.right ?? ""}`));
+      if (anyHit >= 0) return anyHit;
+    }
+    return -1;
+  }, [rows, focusItem]);
+
   useEffect(() => {
+    if (matchedRowIdx >= 0) {
+      const top = Math.max(0, matchedRowIdx * 20 - 48);
+      if (leftRef.current) leftRef.current.scrollTop = top;
+      if (rightRef.current) rightRef.current.scrollTop = top;
+      return;
+    }
     if (leftRef.current) {
       leftRef.current.scrollTop = 0;
       leftRef.current.scrollLeft = 0;
@@ -285,7 +397,7 @@ function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) 
       rightRef.current.scrollTop = 0;
       rightRef.current.scrollLeft = 0;
     }
-  }, [diff]);
+  }, [diff, matchedRowIdx]);
 
   const syncScroll = (from: HTMLDivElement | null, to: HTMLDivElement | null) => {
     if (!from || !to) return;
@@ -306,17 +418,18 @@ function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) 
         {rows.map((r, i) => {
           const text = side === "left" ? r.left : r.right;
           const no = side === "left" ? r.leftNo : r.rightNo;
+          const segs = r.tokens ? (side === "left" ? r.tokens[0] : r.tokens[1]) : null;
           const tint =
             text === null
               ? "bg-subtle/55"
               : r.changed
                 ? side === "left"
-                  ? "bg-emerald-500/12"
-                  : "bg-red-500/12"
+                  ? "bg-emerald-500/10"
+                  : "bg-red-500/10"
                 : "";
           const mark = text === null || !r.changed ? "" : side === "left" ? "+" : "−";
           return (
-            <div key={i} className={cx("flex h-5 items-center", tint)}>
+            <div key={i} className={cx("flex h-5 items-center", tint, i === matchedRowIdx && "ring-1 ring-inset ring-accent/60")}>
               <span className="w-9 shrink-0 pr-2 text-right text-[11px] text-muted/65 tabular-nums select-none">{no ?? ""}</span>
               <span
                 className={cx(
@@ -326,7 +439,27 @@ function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) 
               >
                 {mark}
               </span>
-              <span className="pr-4 whitespace-pre select-text">{text ?? ""}</span>
+              <span className="pr-4 whitespace-pre select-text">
+                {segs
+                  ? segs.map((sg, k) =>
+                      sg.diff ? (
+                        <span
+                          key={k}
+                          className={cx(
+                            "rounded-xs font-semibold",
+                            side === "left"
+                              ? "bg-emerald-500/30 text-emerald-900 dark:text-emerald-200"
+                              : "bg-red-500/30 text-red-900 dark:text-red-200",
+                          )}
+                        >
+                          {sg.text}
+                        </span>
+                      ) : (
+                        <span key={k}>{sg.text}</span>
+                      ),
+                    )
+                  : (text ?? "")}
+              </span>
             </div>
           );
         })}
@@ -336,8 +469,8 @@ function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) 
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="grid shrink-0 grid-cols-2 border-b border-line bg-subtle/45 text-xs">
-        <div className="flex h-7.5 items-center justify-between gap-2 px-3">
+      <div className="grid shrink-0 grid-cols-2 border-b border-line bg-subtle/40 text-xs">
+        <div className="flex h-7 items-center justify-between gap-2 px-3">
           <div className="flex items-center gap-2 font-medium text-muted">
             <span>{t("sync.sourceDdl")}</span>
             {added > 0 && <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">+{added}</span>}
@@ -348,7 +481,7 @@ function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) 
             </IconButton>
           )}
         </div>
-        <div className="flex h-7.5 items-center justify-between gap-2 border-l border-line px-3">
+        <div className="flex h-7 items-center justify-between gap-2 border-l border-line px-3">
           <div className="flex items-center gap-2 font-medium text-muted">
             <span>{t("sync.targetDdl")}</span>
             {removed > 0 && <span className="font-mono text-[11px] text-red-600 dark:text-red-400">−{removed}</span>}
@@ -364,11 +497,7 @@ function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) 
         <div ref={leftRef} onScroll={() => syncScroll(leftRef.current, rightRef.current)} className="min-h-0 overflow-auto">
           {renderSide("left")}
         </div>
-        <div
-          ref={rightRef}
-          onScroll={() => syncScroll(rightRef.current, leftRef.current)}
-          className="min-h-0 overflow-auto border-l border-line"
-        >
+        <div ref={rightRef} onScroll={() => syncScroll(rightRef.current, leftRef.current)} className="min-h-0 overflow-auto border-l border-line">
           {renderSide("right")}
         </div>
       </div>
@@ -376,192 +505,135 @@ function DdlCompare({ diff, onCopy }: { diff: ObjectDiff; onCopy: (sql: string) 
   );
 }
 
-/** 表内细项对比与单独勾选视图（字段、主键、索引、外键、约束、表属性）。 */
-function TableItemsCompare({
+/** 底部“改动详情”页：逐项列出目标当前值 → 源同步后值，以及风险提示。 */
+function ChangeDetailsPanel({
   diff,
-  pickedSet,
-  highlightItemId,
-  onToggleItems,
+  focusItem,
+  error,
+  losses,
+  notes,
 }: {
   diff: ObjectDiff;
-  pickedSet: Set<string>;
-  highlightItemId: string;
-  onToggleItems: (ids: string[], on: boolean) => void;
+  focusItem: TableItemDiff | null;
+  error: I18nMsg | null;
+  losses: I18nMsg[];
+  notes: I18nMsg[];
 }) {
   const { t, tm } = useI18n();
-  const [kindFilter, setKindFilter] = useState<"all" | TableItemKind>("all");
-
-  const presentKinds = useMemo(
-    () => TABLE_ITEM_KINDS.filter((k) => diff.items.some((it) => it.kind === k)),
-    [diff.items],
-  );
-
-  useEffect(() => {
-    if (kindFilter !== "all" && !presentKinds.includes(kindFilter)) setKindFilter("all");
-  }, [diff, kindFilter, presentKinds]);
-
-  const visibleItems = useMemo(
-    () => (kindFilter === "all" ? diff.items : diff.items.filter((it) => it.kind === kindFilter)),
-    [diff.items, kindFilter],
-  );
-
-  const visibleIds = useMemo(() => visibleItems.map((it) => it.id), [visibleItems]);
-  const visiblePickedCount = visibleItems.filter((it) => pickedSet.has(it.id)).length;
+  const fieldLabel = (f: string) => {
+    const k = FIELD_LABEL_KEY[f as keyof typeof FIELD_LABEL_KEY];
+    return k ? t(k) : f;
+  };
+  const items = focusItem ? [focusItem] : diff.items;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {presentKinds.length > 1 && (
-        <div className="flex shrink-0 flex-wrap items-center gap-1 border-b border-line bg-subtle/25 px-3 py-1.5">
-          <button
-            type="button"
-            onClick={() => setKindFilter("all")}
-            className={cx(
-              "inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs transition-colors",
-              kindFilter === "all" ? "bg-accent/12 font-medium text-accent" : "text-muted hover:bg-subtle hover:text-ink",
-            )}
-          >
-            <span>{t("sync.itemAll")}</span>
-            <span className="text-[11px] opacity-75 tabular-nums">{diff.items.length}</span>
-          </button>
-          {presentKinds.map((k) => {
-            const group = diff.items.filter((it) => it.kind === k);
-            const onCount = group.filter((it) => pickedSet.has(it.id)).length;
-            return (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setKindFilter(k)}
-                className={cx(
-                  "inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs transition-colors",
-                  kindFilter === k ? "bg-accent/12 font-medium text-accent" : "text-muted hover:bg-subtle hover:text-ink",
-                )}
-              >
-                {ITEM_ICON[k]}
-                <span>{t(`sync.item.${k}`)}</span>
-                <span className="text-[11px] opacity-75 tabular-nums">
-                  {onCount}/{group.length}
-                </span>
-              </button>
-            );
-          })}
+    <div className="flex min-h-0 flex-1 flex-col overflow-auto">
+      {(error || losses.length > 0 || notes.length > 0) && (
+        <div className="flex shrink-0 flex-col gap-1 border-b border-line bg-subtle/20 px-3 py-2 text-xs">
+          {error && (
+            <div className="flex items-start gap-1.5 text-red-600 dark:text-red-400">
+              <CircleX size={12} className="mt-0.5 shrink-0" />
+              <span className="select-text">{tm(error)}</span>
+            </div>
+          )}
+          {losses.map((m, i) => (
+            <div key={`l${i}`} className="flex items-start gap-1.5 text-red-600 dark:text-red-400">
+              <TriangleAlert size={12} className="mt-0.5 shrink-0" />
+              <span className="select-text">{tm(m)}</span>
+            </div>
+          ))}
+          {notes.map((m, i) => (
+            <div key={`n${i}`} className="flex items-start gap-1.5 text-muted">
+              <Info size={12} className="mt-0.5 shrink-0" />
+              <span className="select-text">{tm(m)}</span>
+            </div>
+          ))}
         </div>
       )}
-      <div className="min-h-0 flex-1 overflow-auto">
+
+      {items.length > 0 ? (
         <table className="w-full border-collapse text-left text-xs">
           <thead className="sticky top-0 z-10 border-b border-line bg-subtle text-[11px] font-medium text-muted">
             <tr>
-              <th className="w-8 px-2.5 py-1.5 text-center">
-                <input
-                  type="checkbox"
-                  className="accent-[var(--color-accent)]"
-                  disabled={!selectable(diff) || !visibleIds.length}
-                  checked={visibleIds.length > 0 && visiblePickedCount === visibleIds.length}
-                  ref={(el) => {
-                    if (el) el.indeterminate = visiblePickedCount > 0 && visiblePickedCount < visibleIds.length;
-                  }}
-                  onChange={() => onToggleItems(visibleIds, visiblePickedCount < visibleIds.length)}
-                />
-              </th>
-              <th className="w-24 px-2 py-1.5 whitespace-nowrap">{t("sync.colKind")}</th>
-              <th className="w-16 px-2 py-1.5 whitespace-nowrap">{t("sync.colAction")}</th>
-              <th className="w-36 px-2 py-1.5 whitespace-nowrap">{t("sync.colName")}</th>
-              <th className="px-2.5 py-1.5">{t("sync.sourceDdl")}</th>
-              <th className="border-l border-line px-2.5 py-1.5">{t("sync.targetDdl")}</th>
+              <th className="w-24 px-3 py-1.5 whitespace-nowrap">{t("sync.colKind")}</th>
+              <th className="w-36 px-2.5 py-1.5 whitespace-nowrap">{t("sync.colName")}</th>
+              <th className="w-24 px-2.5 py-1.5 whitespace-nowrap">{t("sync.colProperty")}</th>
+              <th className="px-3 py-1.5">{t("sync.sourceDdl")}</th>
+              <th className="border-l border-line px-3 py-1.5">{t("sync.targetDdl")}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line/60">
-            {visibleItems.map((it: TableItemDiff) => {
-              const on = pickedSet.has(it.id);
-              const active = highlightItemId === it.id;
-              return (
-                <tr
-                  key={it.id}
-                  onClick={() => selectable(diff) && onToggleItems([it.id], !on)}
-                  className={cx(
-                    "cursor-pointer align-top transition-colors hover:bg-subtle/60",
-                    active && "bg-accent/8",
-                    !on && "opacity-60",
-                  )}
-                >
-                  <td className="px-2.5 py-2 text-center" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      className="accent-[var(--color-accent)]"
-                      disabled={!selectable(diff)}
-                      checked={on}
-                      onChange={() => onToggleItems([it.id], !on)}
-                    />
-                  </td>
-                  <td className="px-2 py-2 whitespace-nowrap text-muted">
+            {items.flatMap((it) => {
+              if (it.status === "alter" && it.changes.length > 0) {
+                return it.changes.map((c, idx) => (
+                  <tr key={`${it.id}:${c.field}:${idx}`} className="align-top hover:bg-subtle/45">
+                    {idx === 0 && (
+                      <>
+                        <td rowSpan={it.changes.length} className="px-3 py-1.5 whitespace-nowrap text-muted">
+                          <span className="inline-flex items-center gap-1.5">
+                            {ITEM_ICON[it.kind]}
+                            <span>{t(`sync.item.${it.kind}`)}</span>
+                          </span>
+                        </td>
+                        <td rowSpan={it.changes.length} className="px-2.5 py-1.5 font-mono font-medium select-text">
+                          {it.name}
+                        </td>
+                      </>
+                    )}
+                    <td className="px-2.5 py-1.5 whitespace-nowrap text-muted">{fieldLabel(c.field)}</td>
+                    <td className="px-3 py-1.5 font-mono text-emerald-700 select-text dark:text-emerald-300">
+                      {c.source || <span className="font-sans text-muted/70">{t("sync.emptyVal")}</span>}
+                    </td>
+                    <td className="border-l border-line px-3 py-1.5 font-mono text-red-700 select-text dark:text-red-300">
+                      {c.target || <span className="font-sans text-muted/70">{t("sync.emptyVal")}</span>}
+                    </td>
+                  </tr>
+                ));
+              }
+              return [
+                <tr key={it.id} className="align-top hover:bg-subtle/45">
+                  <td className="px-3 py-1.5 whitespace-nowrap text-muted">
                     <span className="inline-flex items-center gap-1.5">
                       {ITEM_ICON[it.kind]}
                       <span>{t(`sync.item.${it.kind}`)}</span>
                     </span>
                   </td>
-                  <td className="px-2 py-2 whitespace-nowrap">
-                    <span className={cx("inline-flex rounded px-1.5 py-0.5 text-[11px] font-medium", STATUS_BADGE[it.status])}>
+                  <td className="px-2.5 py-1.5 font-mono font-medium select-text">{it.name}</td>
+                  <td className="px-2.5 py-1.5 whitespace-nowrap">
+                    <span className={cx("rounded px-1.5 py-0.5 text-[11px] font-medium", STATUS_BADGE[it.status])}>
                       {t(`sync.action.${it.status}`)}
                     </span>
                   </td>
-                  <td className="max-w-[11rem] px-2 py-2">
-                    <div className="flex items-center gap-1">
-                      <span className="truncate font-mono font-medium select-text" title={it.name || undefined}>
-                        {it.name || t(`sync.item.${it.kind}`)}
-                      </span>
-                      {it.dataLoss && (
-                        <span title={tm(it.dataLoss)} className="shrink-0 text-red-500">
-                          <TriangleAlert size={12} />
-                        </span>
-                      )}
-                    </div>
+                  <td className="px-3 py-1.5 font-mono text-emerald-700 select-text dark:text-emerald-300">
+                    {it.sourceDef || <span className="font-sans text-muted/70">{t("sync.none")}</span>}
                   </td>
-                  <td className="max-w-0 px-2.5 py-2 select-text" onClick={(e) => e.stopPropagation()}>
-                    {it.sourceDef ? (
-                      <div
-                        className={cx(
-                          "overflow-x-auto font-mono text-[11.5px] leading-4.5 whitespace-pre",
-                          it.status === "create"
-                            ? "text-emerald-700 dark:text-emerald-300"
-                            : "text-ink",
-                        )}
-                      >
-                        {it.sourceDef}
-                      </div>
-                    ) : (
-                      <span className="text-muted/60">—</span>
-                    )}
-                    {it.dataLoss && on && (
-                      <div className="mt-1 flex items-center gap-1 text-[11px] text-red-600 dark:text-red-400">
-                        <TriangleAlert size={11} className="shrink-0" />
-                        <span>{tm(it.dataLoss)}</span>
-                      </div>
-                    )}
+                  <td className="border-l border-line px-3 py-1.5 font-mono text-red-700 select-text dark:text-red-300">
+                    {it.targetDef || <span className="font-sans text-muted/70">{t("sync.none")}</span>}
                   </td>
-                  <td className="max-w-0 border-l border-line px-2.5 py-2 select-text" onClick={(e) => e.stopPropagation()}>
-                    {it.targetDef ? (
-                      <div
-                        className={cx(
-                          "overflow-x-auto font-mono text-[11.5px] leading-4.5 whitespace-pre",
-                          it.status === "drop" ? "text-red-700 dark:text-red-300" : "text-muted",
-                        )}
-                      >
-                        {it.targetDef}
-                      </div>
-                    ) : (
-                      <span className="text-muted/60">—</span>
-                    )}
-                  </td>
-                </tr>
-              );
+                </tr>,
+              ];
             })}
           </tbody>
         </table>
-      </div>
+      ) : (
+        <div className="px-3 py-3 text-xs text-muted">
+          {diff.status === "same"
+            ? t("sync.chg.sameObj")
+            : diff.status === "create"
+              ? t("sync.chg.createObj", { kind: t(`obj.kind.${diff.kind}`) })
+              : diff.status === "drop"
+                ? t("sync.chg.dropObj", { kind: t(`obj.kind.${diff.kind}`) })
+                : (() => {
+                    const { add, del } = countLineChanges(diff.sourceDdl, diff.targetDdl);
+                    return t("sync.chg.alterObj", { kind: t(`obj.kind.${diff.kind}`), add, del });
+                  })()}
+        </div>
+      )}
     </div>
   );
 }
 
-/** 结构同步向导：选择源（连接或结构快照）和目标，比较并按对象或表内字段/索引等细项勾选，生成部署脚本后执行并自动复查。 */
+/** 结构同步向导：参考 Navicat 对比视图（源是什么 | 操作勾选 | 目标是什么 | 改动了什么 + 底部 DDL 行内差异对比与实时 SQL 预览）。 */
 export function SchemaSyncWizard({
   target: initial,
   profile: initialProfile,
@@ -612,8 +684,8 @@ export function SchemaSyncWizard({
   const [search, setSearch] = useState("");
   const [focus, setFocus] = useState("");
   const [highlightItemId, setHighlightItemId] = useState("");
-  const [detailTab, setDetailTab] = useState<"items" | "ddl">("items");
-  const [previewOpen, setPreviewOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("ddl");
+  const [bottomHeight, setBottomHeight] = useState(DEFAULT_BOTTOM_HEIGHT);
   const [focusPlan, setFocusPlan] = useState<SchemaPlanResult | null>(null);
   const [script, setScript] = useState("");
   const [initialScript, setInitialScript] = useState("");
@@ -668,8 +740,25 @@ export function SchemaSyncWizard({
   const selectableDiffs = useMemo(() => diffs.filter(selectable), [diffs]);
   const selected = useMemo(() => diffs.filter((d) => checked.has(diffId(d)) && selectable(d)), [diffs, checked]);
   const focused = diffs.find((d) => diffId(d) === focus);
+  const focusedItem = useMemo(
+    () => (focused && highlightItemId ? (focused.items.find((it) => it.id === highlightItemId) ?? null) : null),
+    [focused, highlightItemId],
+  );
   const count = (s: DiffStatus) => diffs.filter((d) => d.status === s).length;
   const diffTotal = diffs.filter((d) => d.status !== "same").length;
+
+  const fieldLabel = (f: string) => {
+    const k = FIELD_LABEL_KEY[f as keyof typeof FIELD_LABEL_KEY];
+    return k ? t(k) : f;
+  };
+
+  const itemMatchesQuery = (it: TableItemDiff, q: string) =>
+    it.name.toLowerCase().includes(q) ||
+    it.sourceName.toLowerCase().includes(q) ||
+    it.targetName.toLowerCase().includes(q) ||
+    it.sourceDef.toLowerCase().includes(q) ||
+    it.targetDef.toLowerCase().includes(q) ||
+    it.changes.some((c) => c.source.toLowerCase().includes(q) || c.target.toLowerCase().includes(q));
 
   const filteredDiffs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -679,12 +768,7 @@ export function SchemaSyncWizard({
       if (d.name.toLowerCase().includes(q) || objLabel(d).toLowerCase().includes(q) || d.table.toLowerCase().includes(q)) {
         return true;
       }
-      return d.items.some(
-        (it) =>
-          it.name.toLowerCase().includes(q) ||
-          it.sourceDef.toLowerCase().includes(q) ||
-          it.targetDef.toLowerCase().includes(q),
-      );
+      return d.items.some((it) => itemMatchesQuery(it, q));
     });
   }, [diffs, statusFilter, search]);
 
@@ -697,7 +781,7 @@ export function SchemaSyncWizard({
     runEnd.current?.scrollIntoView({ block: "nearest" });
   }, [runRows.length]);
 
-  /** 当前聚焦对象在右侧底部的实时 SQL 与风险预览（精确反映表内细项勾选状态）。 */
+  /** 当前聚焦对象在底部的实时 SQL 与风险预览（精确反映表内细项勾选状态）。 */
   const focusChecked = focused ? checked.has(diffId(focused)) : false;
   const focusSubKey = focused ? (pickedItems[diffId(focused)] ?? []).join("\0") : "";
   useEffect(() => {
@@ -736,6 +820,22 @@ export function SchemaSyncWizard({
       cancelled = true;
     };
   }, [step, resultId, focused, focusChecked, focusSubKey]);
+
+  const startResizeBottom = (e: ReactMouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = bottomHeight;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(136, Math.min(380, startH - (ev.clientY - startY)));
+      setBottomHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const copyText = async (text: string) => {
     if (!text) return;
@@ -863,11 +963,7 @@ export function SchemaSyncWizard({
       }
     } else {
       const dropKinds: TableItemKind[] =
-        mode === "uncheckIndexes"
-          ? ["index"]
-          : mode === "uncheckForeignKeys"
-            ? ["foreignKey"]
-            : ["check", "option"];
+        mode === "uncheckIndexes" ? ["index"] : mode === "uncheckForeignKeys" ? ["foreignKey"] : ["check", "option"];
       for (const d of selectableDiffs) {
         const id = diffId(d);
         if (!d.items.length || !nextChecked.has(id)) continue;
@@ -910,16 +1006,11 @@ export function SchemaSyncWizard({
       setPickedItems({});
       setHighlightItemId("");
       const alterTables = r.diffs.filter((d) => d.status === "alter" && d.items.length > 0);
-      setExpandedTables(new Set(alterTables.length <= 8 ? alterTables.map(diffId) : alterTables.slice(0, 3).map(diffId)));
+      setExpandedTables(new Set(alterTables.length <= 12 ? alterTables.map(diffId) : alterTables.slice(0, 5).map(diffId)));
       const hasAnyDiff = r.diffs.some((d) => d.status !== "same");
       setStatusFilter(hasAnyDiff ? "diff" : "same");
       const first = r.diffs.find((d) => d.status !== "same") ?? r.diffs[0];
-      setFocus((f) => {
-        const nextFocus = r.diffs.some((d) => diffId(d) === f) ? f : first ? diffId(first) : "";
-        const nextObj = r.diffs.find((d) => diffId(d) === nextFocus);
-        if (nextObj) setDetailTab(nextObj.items.length > 0 ? "items" : "ddl");
-        return nextFocus;
-      });
+      setFocus((f) => (r.diffs.some((d) => diffId(d) === f) ? f : first ? diffId(first) : ""));
       return r;
     } catch (e) {
       toast.error(e);
@@ -1174,6 +1265,113 @@ export function SchemaSyncWizard({
     }
   };
 
+  /** 对象行第 4 列“改动了什么”摘要。 */
+  const renderObjectChanges = (d: ObjectDiff): ReactNode => {
+    if (d.status === "same") {
+      return <span className="text-muted">{t("sync.chg.sameObj")}</span>;
+    }
+    if (d.status === "alter" && d.items.length > 0) {
+      const badges: { key: string; cls: string; text: string }[] = [];
+      for (const ik of TABLE_ITEM_KINDS) {
+        const group = d.items.filter((it) => it.kind === ik);
+        if (!group.length) continue;
+        const label = t(`sync.item.${ik}`);
+        const cAdd = group.filter((it) => it.status === "create").length;
+        const cMod = group.filter((it) => it.status === "alter").length;
+        const cDel = group.filter((it) => it.status === "drop").length;
+        if (cAdd > 0) badges.push({ key: `${ik}+`, cls: STATUS_BADGE.create, text: `+${cAdd} ${label}` });
+        if (cMod > 0) badges.push({ key: `${ik}~`, cls: STATUS_BADGE.alter, text: `~${cMod} ${label}` });
+        if (cDel > 0) badges.push({ key: `${ik}-`, cls: STATUS_BADGE.drop, text: `−${cDel} ${label}` });
+      }
+      return (
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {badges.map((b) => (
+            <span key={b.key} className={cx("rounded px-1.5 py-0.5 text-[10.5px] leading-3.5 font-medium whitespace-nowrap", b.cls)}>
+              {b.text}
+            </span>
+          ))}
+          {d.error && (
+            <span title={tm(d.error)} className="shrink-0 text-red-600 dark:text-red-400">
+              <CircleX size={12} />
+            </span>
+          )}
+          {d.dataLoss.length > 0 && (
+            <span title={d.dataLoss.map(tm).join("\n")} className="shrink-0 text-red-500">
+              <TriangleAlert size={12} />
+            </span>
+          )}
+        </div>
+      );
+    }
+    if (d.status === "create" && d.items.length > 0) {
+      const parts = TABLE_ITEM_KINDS.map((ik) => {
+        const n = d.items.filter((it) => it.kind === ik).length;
+        return n > 0 ? `${n} ${t(`sync.item.${ik}`)}` : "";
+      }).filter(Boolean);
+      return (
+        <span className="truncate text-emerald-700 dark:text-emerald-300">
+          {t("sync.chg.createObj", { kind: t(`obj.kind.${d.kind}`) })}
+          {parts.length > 0 && <span className="ml-1 text-muted">({parts.join(" · ")})</span>}
+        </span>
+      );
+    }
+    if (d.status === "create") {
+      return <span className="truncate text-emerald-700 dark:text-emerald-300">{t("sync.chg.createObj", { kind: t(`obj.kind.${d.kind}`) })}</span>;
+    }
+    if (d.status === "drop") {
+      return (
+        <div className="flex min-w-0 items-center gap-1 text-red-600 dark:text-red-400">
+          {d.dataLoss.length > 0 && <TriangleAlert size={12} className="shrink-0" />}
+          <span className="truncate">
+            {d.dataLoss.length > 0 ? tm(d.dataLoss[0]) : t("sync.chg.dropObj", { kind: t(`obj.kind.${d.kind}`) })}
+          </span>
+        </div>
+      );
+    }
+    const { add, del } = countLineChanges(d.sourceDdl, d.targetDdl);
+    return <span className="truncate text-amber-700 dark:text-amber-300">{t("sync.chg.alterObj", { kind: t(`obj.kind.${d.kind}`), add, del })}</span>;
+  };
+
+  /** 表内细项第 4 列“改动了什么”（属性原值 → 新值）。 */
+  const renderItemChanges = (it: TableItemDiff): ReactNode => {
+    if (it.status === "create") {
+      return <span className="text-emerald-700 dark:text-emerald-300">{t("sync.chg.addItem", { kind: t(`sync.item.${it.kind}`) })}</span>;
+    }
+    if (it.status === "drop") {
+      return (
+        <div className="flex min-w-0 items-center gap-1 text-red-600 dark:text-red-400">
+          {it.dataLoss && <TriangleAlert size={11} className="shrink-0" />}
+          <span className="truncate" title={it.dataLoss ? tm(it.dataLoss) : undefined}>
+            {it.dataLoss ? tm(it.dataLoss) : t("sync.chg.dropItem", { kind: t(`sync.item.${it.kind}`) })}
+          </span>
+        </div>
+      );
+    }
+    return (
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+        {it.changes.map((c: TableItemChange, i: number) => (
+          <span
+            key={`${c.field}:${i}`}
+            className="inline-flex max-w-full items-center gap-1 text-[11px]"
+            title={`${fieldLabel(c.field)}: ${c.target || t("sync.emptyVal")} → ${c.source || t("sync.emptyVal")}`}
+          >
+            <span className="shrink-0 rounded bg-subtle px-1 text-[10px] font-medium text-muted">{fieldLabel(c.field)}</span>
+            <span className="max-w-28 truncate font-mono text-red-600/90 dark:text-red-400">{c.target || t("sync.emptyVal")}</span>
+            <span className="shrink-0 text-muted">→</span>
+            <span className="max-w-32 truncate font-mono font-medium text-emerald-700 dark:text-emerald-300">
+              {c.source || t("sync.emptyVal")}
+            </span>
+          </span>
+        ))}
+        {it.dataLoss && (
+          <span title={tm(it.dataLoss)} className="shrink-0 text-red-500">
+            <TriangleAlert size={11} />
+          </span>
+        )}
+      </div>
+    );
+  };
+
   const setOpt = <K extends keyof SchemaCompareOptions>(k: K, v: SchemaCompareOptions[K]) => setOptions((o) => ({ ...o, [k]: v }));
   const caps = dstConn?.caps;
   const progressText =
@@ -1194,13 +1392,7 @@ export function SchemaSyncWizard({
               <span className="text-sm font-medium">{t("transfer.source")}</span>
               <div className="flex items-center gap-1.5">
                 {srcMode === "db" && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon={<Camera size={13} />}
-                    disabled={!srcReady || busy}
-                    onClick={saveSnapshot}
-                  >
+                  <Button size="sm" variant="ghost" icon={<Camera size={13} />} disabled={!srcReady || busy} onClick={saveSnapshot}>
                     {t("sync.saveSnapshot")}
                   </Button>
                 )}
@@ -1347,15 +1539,14 @@ export function SchemaSyncWizard({
       { key: "same", label: t("sync.status.same"), count: count("same"), dot: "bg-muted" },
     ];
 
-    const focusedHasItems = !!focused && focused.items.length > 0;
-    const activeDetailTab = focusedHasItems ? detailTab : "ddl";
-    const focusedPickedSet = focused ? getPickedSet(focused, checked.has(diffId(focused)), pickedItems) : new Set<string>();
     const activeError: I18nMsg | null = focusPlan ? focusPlan.error : (focused?.error ?? null);
     const activeLosses: I18nMsg[] = focusPlan ? focusPlan.dataLoss : (focused?.dataLoss ?? []);
     const activeNotes: I18nMsg[] = focusPlan ? focusPlan.notes : (focused?.notes ?? []);
+    const effectiveTab: InspectorTab = focused?.status === "same" && inspectorTab === "sql" ? "ddl" : inspectorTab;
 
     body = (
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-2.5">
+        {/* 顶部筛选与批量操作栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1">
             {filterPills
@@ -1380,9 +1571,18 @@ export function SchemaSyncWizard({
                   </button>
                 );
               })}
+            <span className="ml-1.5 text-xs text-muted tabular-nums">
+              {diffs.every((d) => d.status === "same")
+                ? t("sync.allSame")
+                : t("sync.selectedSummary", {
+                    n: selected.length,
+                    total: selectableDiffs.length,
+                    time: formatDuration(result?.elapsedMs ?? 0),
+                  })}
+            </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <div className="relative w-52">
               <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted" />
               <input
@@ -1402,6 +1602,24 @@ export function SchemaSyncWizard({
                 </button>
               )}
             </div>
+            {expandableVisible.length > 0 && (
+              <IconButton
+                label={t(allExpanded ? "sync.collapseTables" : "sync.expandTables")}
+                size="sm"
+                onClick={() =>
+                  setExpandedTables((prev) => {
+                    const next = new Set(prev);
+                    for (const d of expandableVisible) {
+                      if (allExpanded) next.delete(diffId(d));
+                      else next.add(diffId(d));
+                    }
+                    return next;
+                  })
+                }
+              >
+                {allExpanded ? <ChevronsDownUp size={14} /> : <ChevronsUpDown size={14} />}
+              </IconButton>
+            )}
             <Menu
               trigger={(open) => (
                 <Button size="sm" icon={<ListChecks size={13} />} onClick={open}>
@@ -1424,53 +1642,36 @@ export function SchemaSyncWizard({
           </div>
         </div>
 
-        <div className="grid h-[min(34rem,calc(100vh-15.5rem))] min-h-[24rem] grid-cols-[22.5rem_1fr] gap-3.5">
-          {/* 左侧：按对象类型分组 + 表内细项树 */}
-          <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
-            <div className="flex h-8.5 shrink-0 items-center gap-2 border-b border-line bg-subtle/40 px-2.5 text-xs">
-              <input
-                type="checkbox"
-                className="accent-[var(--color-accent)]"
-                disabled={!visibleSelectable.length}
-                checked={visibleSelectable.length > 0 && visibleAllCount === visibleSelectable.length}
-                ref={(el) => {
-                  if (el) el.indeterminate = visibleAnyCount > 0 && visibleAllCount < visibleSelectable.length;
-                }}
-                onChange={() => toggleObjectList(visibleSelectable, visibleAllCount < visibleSelectable.length)}
-              />
-              <span className="min-w-0 flex-1 truncate text-muted tabular-nums">
-                {diffs.every((d) => d.status === "same")
-                  ? t("sync.allSame")
-                  : t("sync.selectedSummary", {
-                      n: selected.length,
-                      total: selectableDiffs.length,
-                      time: formatDuration(result?.elapsedMs ?? 0),
-                    })}
-              </span>
-              {expandableVisible.length > 0 && (
-                <IconButton
-                  label={t(allExpanded ? "sync.collapseTables" : "sync.expandTables")}
-                  size="sm"
-                  className="!size-6"
-                  onClick={() =>
-                    setExpandedTables((prev) => {
-                      const next = new Set(prev);
-                      for (const d of expandableVisible) {
-                        if (allExpanded) next.delete(diffId(d));
-                        else next.add(diffId(d));
-                      }
-                      return next;
-                    })
-                  }
-                >
-                  {allExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
-                </IconButton>
-              )}
+        {/* Navicat 风格上下分栏工作台：上方四列对比树表（源 | 操作 | 目标 | 改动内容），下方 DDL 行内对比 / 改动详情 / 实时 SQL 预览 */}
+        <div className="flex h-[min(36rem,calc(100vh-14.5rem))] min-h-[26rem] flex-col">
+          {/* 上半部分：源 ↔ 目标 ↔ 改动内容 对比树表 */}
+          <div className="flex min-h-[10rem] flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface">
+            <div className={cx(CMP_GRID, "h-8 shrink-0 border-b border-line bg-subtle/55 text-[11.5px] font-medium text-muted select-none")}>
+              <div className="flex min-w-0 items-center gap-2 px-3">
+                <input
+                  type="checkbox"
+                  className="accent-[var(--color-accent)]"
+                  disabled={!visibleSelectable.length}
+                  checked={visibleSelectable.length > 0 && visibleAllCount === visibleSelectable.length}
+                  ref={(el) => {
+                    if (el) el.indeterminate = visibleAnyCount > 0 && visibleAllCount < visibleSelectable.length;
+                  }}
+                  onChange={() => toggleObjectList(visibleSelectable, visibleAllCount < visibleSelectable.length)}
+                />
+                <span className="shrink-0 text-ink">{t("sync.sourceDdl")}</span>
+                {sourceLabel && <span className="truncate font-mono text-[11px] font-normal text-muted">{sourceLabel}</span>}
+              </div>
+              <div className="border-x border-line px-2 text-center">{t("sync.colAction")}</div>
+              <div className="flex min-w-0 items-center gap-2 px-3">
+                <span className="shrink-0 text-ink">{t("sync.targetDdl")}</span>
+                {targetLabel && <span className="truncate font-mono text-[11px] font-normal text-muted">{targetLabel}</span>}
+              </div>
+              <div className="border-l border-line px-3">{t("sync.colChanges")}</div>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto py-1 select-none">
+            <div className="min-h-0 flex-1 overflow-y-auto select-none">
               {!filteredDiffs.length ? (
-                <div className="px-3 py-6 text-center text-xs text-muted">
+                <div className="px-3 py-8 text-center text-xs text-muted">
                   {diffs.every((d) => d.status === "same") && !search ? t("sync.allSame") : t("sync.noMatch")}
                 </div>
               ) : (
@@ -1481,8 +1682,9 @@ export function SchemaSyncWizard({
                   const groupAny = groupSel.filter((d) => objectCheckState(d, checked, pickedItems) !== "none").length;
                   const kindOpen = !collapsedKinds.has(k);
                   return (
-                    <div key={k} className="mb-0.5">
-                      <div className="flex h-7 items-center gap-1.5 px-2 text-xs font-medium">
+                    <div key={k}>
+                      {/* 对象类型分组行 */}
+                      <div className="flex h-7 items-center gap-1.5 border-b border-line/50 bg-subtle/25 px-3 text-xs font-medium">
                         <button
                           type="button"
                           className="text-muted hover:text-ink"
@@ -1507,101 +1709,134 @@ export function SchemaSyncWizard({
                           onChange={() => toggleObjectList(groupSel, groupAll < groupSel.length)}
                         />
                         <ObjectIcon kind={k} />
-                        <span className="min-w-0 flex-1 truncate">{t(`obj.kind.${k}`)}</span>
-                        <span className="text-[11px] font-normal text-muted tabular-nums">{group.length}</span>
+                        <span>{t(`obj.kind.${k}`)}</span>
+                        <span className="text-[11px] font-normal text-muted tabular-nums">({group.length})</span>
                       </div>
 
+                      {/* 各对象对比行 */}
                       {kindOpen &&
                         group.map((d) => {
                           const id = diffId(d);
                           const hasItems = d.items.length > 0;
                           const q = search.trim().toLowerCase();
-                          const matchedSubItems =
-                            hasItems && q
-                              ? d.items.some(
-                                  (it) =>
-                                    it.name.toLowerCase().includes(q) ||
-                                    it.sourceDef.toLowerCase().includes(q) ||
-                                    it.targetDef.toLowerCase().includes(q),
-                                )
-                              : false;
+                          const matchedSubItems = hasItems && q ? d.items.some((it) => itemMatchesQuery(it, q)) : false;
                           const tableOpen = hasItems && (expandedTables.has(id) || matchedSubItems);
                           const state = objectCheckState(d, checked, pickedItems);
                           const pickedSet = getPickedSet(d, checked.has(id), pickedItems);
+                          const isFocusedObj = focus === id && !highlightItemId;
+
                           return (
-                            <div key={id}>
+                            <div key={id} className="border-b border-line/45">
                               <div
-                                className={cx(
-                                  "flex h-7 cursor-pointer items-center gap-1.5 pr-2 pl-5 text-xs hover:bg-subtle",
-                                  focus === id && !highlightItemId && "bg-accent/10",
-                                )}
                                 onClick={() => {
                                   setFocus(id);
                                   setHighlightItemId("");
-                                  if (d.items.length > 0 && d.status === "alter") setDetailTab("items");
                                 }}
-                              >
-                                {hasItems ? (
-                                  <button
-                                    type="button"
-                                    className="flex size-4 shrink-0 items-center justify-center rounded text-muted hover:bg-subtle hover:text-ink"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setExpandedTables((prev) => {
-                                        const next = new Set(prev);
-                                        if (!next.delete(id)) next.add(id);
-                                        return next;
-                                      });
-                                    }}
-                                  >
-                                    {tableOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                                  </button>
-                                ) : (
-                                  <span className="size-4 shrink-0" />
+                                onDoubleClick={() => {
+                                  if (hasItems) {
+                                    setExpandedTables((prev) => {
+                                      const next = new Set(prev);
+                                      if (!next.delete(id)) next.add(id);
+                                      return next;
+                                    });
+                                  }
+                                }}
+                                className={cx(
+                                  CMP_GRID,
+                                  "min-h-7.5 cursor-pointer py-1 text-xs transition-colors hover:bg-subtle/60",
+                                  isFocusedObj && "bg-accent/10",
+                                  selectable(d) && state === "none" && "opacity-65",
                                 )}
-                                <input
-                                  type="checkbox"
-                                  className="accent-[var(--color-accent)]"
-                                  disabled={!selectable(d)}
-                                  checked={state === "all"}
-                                  ref={(el) => {
-                                    if (el) el.indeterminate = state === "some";
-                                  }}
+                              >
+                                {/* 第 1 列：源是什么 */}
+                                <div className="flex min-w-0 items-center gap-1.5 pr-2.5 pl-4">
+                                  {hasItems ? (
+                                    <button
+                                      type="button"
+                                      className="flex size-4 shrink-0 items-center justify-center rounded text-muted hover:bg-subtle hover:text-ink"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setExpandedTables((prev) => {
+                                          const next = new Set(prev);
+                                          if (!next.delete(id)) next.add(id);
+                                          return next;
+                                        });
+                                      }}
+                                    >
+                                      {tableOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                                    </button>
+                                  ) : (
+                                    <span className="size-4 shrink-0" />
+                                  )}
+                                  {d.status !== "drop" ? (
+                                    <>
+                                      <ObjectIcon kind={d.kind} />
+                                      <span className="truncate font-mono font-medium select-text" title={objLabel(d)}>
+                                        {objLabel(d)}
+                                      </span>
+                                      {d.table && <span className="truncate text-[11px] text-muted">({d.table})</span>}
+                                    </>
+                                  ) : (
+                                    <span className="text-muted/65">{t("sync.none")}</span>
+                                  )}
+                                </div>
+
+                                {/* 第 2 列：勾选与同步动作 */}
+                                <div
+                                  className="flex items-center justify-center gap-1.5 border-x border-line/50 px-2"
                                   onClick={(e) => e.stopPropagation()}
-                                  onChange={() => toggleObjectList([d], state !== "all")}
-                                />
-                                <span className={cx("w-3 shrink-0 text-center font-mono text-[11px] font-bold", STATUS_COLOR[d.status])}>
-                                  {STATUS_MARK[d.status]}
-                                </span>
-                                <span className="min-w-0 flex-1 truncate font-mono text-xs" title={objLabel(d)}>
-                                  {objLabel(d)}
-                                </span>
-                                {d.table && <span className="max-w-20 truncate text-[11px] text-muted">{d.table}</span>}
-                                {hasItems && d.status !== "same" && (
+                                >
+                                  <input
+                                    type="checkbox"
+                                    className="accent-[var(--color-accent)]"
+                                    disabled={!selectable(d)}
+                                    checked={state === "all"}
+                                    ref={(el) => {
+                                      if (el) el.indeterminate = state === "some";
+                                    }}
+                                    onChange={() => toggleObjectList([d], state !== "all")}
+                                  />
                                   <span
                                     className={cx(
-                                      "rounded px-1 text-[10px] leading-4 tabular-nums",
-                                      state === "some" ? "bg-accent/15 font-medium text-accent" : "text-muted",
+                                      "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] leading-3.5 font-medium whitespace-nowrap",
+                                      STATUS_BADGE[d.status],
                                     )}
                                   >
-                                    {state === "some" ? `${pickedSet.size}/${d.items.length}` : d.items.length}
+                                    {d.status === "same" ? "=" : t(`sync.action.${d.status}`)}
+                                    {d.status === "create" || d.status === "alter" ? " →" : d.status === "drop" ? " ×" : ""}
                                   </span>
-                                )}
-                                {d.error && <CircleX size={12} className="shrink-0 text-red-600 dark:text-red-400" />}
-                                {d.dataLoss.length > 0 && <TriangleAlert size={12} className="shrink-0 text-red-500" />}
+                                  {hasItems && d.status !== "same" && state === "some" && (
+                                    <span className="text-[10px] font-medium text-accent tabular-nums">
+                                      {pickedSet.size}/{d.items.length}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {/* 第 3 列：目标是什么 */}
+                                <div className="flex min-w-0 items-center gap-1.5 px-3">
+                                  {d.status !== "create" ? (
+                                    <>
+                                      <ObjectIcon kind={d.kind} />
+                                      <span className="truncate font-mono font-medium select-text" title={objLabel(d)}>
+                                        {objLabel(d)}
+                                      </span>
+                                      {d.table && <span className="truncate text-[11px] text-muted">({d.table})</span>}
+                                    </>
+                                  ) : (
+                                    <span className="text-muted/65">{t("sync.none")}</span>
+                                  )}
+                                </div>
+
+                                {/* 第 4 列：改动了什么 */}
+                                <div className="min-w-0 border-l border-line/50 px-3">{renderObjectChanges(d)}</div>
                               </div>
 
+                              {/* 展开的表内细项对比行（字段 / 主键 / 索引 / 外键 / 约束 / 表属性） */}
                               {tableOpen && (
-                                <div className="border-l border-line/70 ml-7">
+                                <div className="bg-subtle/15">
                                   {TABLE_ITEM_KINDS.filter((ik) => d.items.some((it) => it.kind === ik)).map((ik) => {
                                     const subItems = d.items.filter(
-                                      (it) =>
-                                        it.kind === ik &&
-                                        (!q ||
-                                          !matchedSubItems ||
-                                          it.name.toLowerCase().includes(q) ||
-                                          it.sourceDef.toLowerCase().includes(q) ||
-                                          it.targetDef.toLowerCase().includes(q)),
+                                      (it) => it.kind === ik && (!q || !matchedSubItems || itemMatchesQuery(it, q)),
                                     );
                                     if (!subItems.length) return null;
                                     const allCatItems = d.items.filter((it) => it.kind === ik);
@@ -1609,7 +1844,8 @@ export function SchemaSyncWizard({
                                     const catOn = allCatItems.filter((it) => pickedSet.has(it.id)).length;
                                     return (
                                       <div key={ik}>
-                                        <div className="flex h-6 items-center gap-1.5 pr-2 pl-2.5 text-[11px] text-muted">
+                                        {/* 细项类别小标题行 */}
+                                        <div className="flex h-6 items-center gap-1.5 border-t border-line/40 bg-subtle/30 pr-3 pl-9 text-[11px] text-muted">
                                           <input
                                             type="checkbox"
                                             className="accent-[var(--color-accent)]"
@@ -1621,47 +1857,110 @@ export function SchemaSyncWizard({
                                             onChange={() => toggleTableItems(d, catIds, catOn < catIds.length)}
                                           />
                                           {ITEM_ICON[ik]}
-                                          <span className="flex-1 truncate">{t(`sync.item.${ik}`)}</span>
-                                          <span className="text-[10px] tabular-nums">
-                                            {catOn}/{catIds.length}
+                                          <span className="font-medium">{t(`sync.item.${ik}`)}</span>
+                                          <span className="text-[10.5px] tabular-nums">
+                                            ({catOn}/{catIds.length})
                                           </span>
                                         </div>
+
+                                        {/* 每个字段/索引/外键/约束/表属性四列对比行 */}
                                         {subItems.map((it) => {
                                           const itemOn = pickedSet.has(it.id);
+                                          const isFocusedItem = focus === id && highlightItemId === it.id;
                                           return (
                                             <div
                                               key={it.id}
                                               onClick={() => {
                                                 setFocus(id);
                                                 setHighlightItemId(it.id);
-                                                setDetailTab("items");
                                               }}
+                                              onDoubleClick={() => toggleTableItems(d, [it.id], !itemOn)}
                                               className={cx(
-                                                "flex h-6 cursor-pointer items-center gap-1.5 pr-2 pl-6 text-[11.5px] hover:bg-subtle/80",
-                                                focus === id && highlightItemId === it.id && "bg-accent/10",
-                                                !itemOn && "opacity-60",
+                                                CMP_GRID,
+                                                "min-h-7 cursor-pointer border-t border-line/35 py-1 text-xs transition-colors hover:bg-subtle/65",
+                                                isFocusedItem && "bg-accent/10",
+                                                !itemOn && "opacity-55",
                                               )}
                                             >
-                                              <input
-                                                type="checkbox"
-                                                className="accent-[var(--color-accent)]"
-                                                disabled={!selectable(d)}
-                                                checked={itemOn}
-                                                onClick={(e) => e.stopPropagation()}
-                                                onChange={() => toggleTableItems(d, [it.id], !itemOn)}
-                                              />
-                                              <span
-                                                className={cx(
-                                                  "w-2.5 shrink-0 text-center font-mono text-[11px] font-bold",
-                                                  STATUS_COLOR[it.status],
+                                              {/* 第 1 列：源的定义 */}
+                                              <div className="flex min-w-0 items-baseline gap-2 pr-2.5 pl-12">
+                                                {it.status !== "drop" ? (
+                                                  <>
+                                                    <span
+                                                      className={cx(
+                                                        "shrink-0 font-mono text-[11.5px] font-semibold select-text",
+                                                        it.status === "create"
+                                                          ? "text-emerald-700 dark:text-emerald-300"
+                                                          : "text-ink",
+                                                      )}
+                                                    >
+                                                      {it.sourceName || t(`sync.item.${ik}`)}
+                                                    </span>
+                                                    {it.sourceDef && (
+                                                      <span
+                                                        className="truncate font-mono text-[11px] text-muted select-text"
+                                                        title={it.sourceDef}
+                                                      >
+                                                        {it.sourceDef}
+                                                      </span>
+                                                    )}
+                                                  </>
+                                                ) : (
+                                                  <span className="text-[11px] text-muted/60">{t("sync.none")}</span>
                                                 )}
+                                              </div>
+
+                                              {/* 第 2 列：细项勾选 + 动作 */}
+                                              <div
+                                                className="flex items-center justify-center gap-1.5 border-x border-line/40 px-2"
+                                                onClick={(e) => e.stopPropagation()}
                                               >
-                                                {STATUS_MARK[it.status]}
-                                              </span>
-                                              <span className="min-w-0 flex-1 truncate font-mono" title={it.name || t(`sync.item.${ik}`)}>
-                                                {it.name || t(`sync.item.${ik}`)}
-                                              </span>
-                                              {it.dataLoss && <TriangleAlert size={11} className="shrink-0 text-red-500" />}
+                                                <input
+                                                  type="checkbox"
+                                                  className="accent-[var(--color-accent)]"
+                                                  disabled={!selectable(d)}
+                                                  checked={itemOn}
+                                                  onChange={() => toggleTableItems(d, [it.id], !itemOn)}
+                                                />
+                                                <span
+                                                  className={cx(
+                                                    "rounded px-1.5 py-0.5 text-[10.5px] leading-3.5 font-medium whitespace-nowrap",
+                                                    STATUS_BADGE[it.status],
+                                                  )}
+                                                >
+                                                  {t(`sync.action.${it.status}`)}
+                                                  {it.status === "drop" ? " ×" : " →"}
+                                                </span>
+                                              </div>
+
+                                              {/* 第 3 列：目标当前的定义 */}
+                                              <div className="flex min-w-0 items-baseline gap-2 px-3">
+                                                {it.status !== "create" ? (
+                                                  <>
+                                                    <span
+                                                      className={cx(
+                                                        "shrink-0 font-mono text-[11.5px] font-semibold select-text",
+                                                        it.status === "drop" ? "text-red-700 dark:text-red-300" : "text-ink",
+                                                      )}
+                                                    >
+                                                      {it.targetName || t(`sync.item.${ik}`)}
+                                                    </span>
+                                                    {it.targetDef && (
+                                                      <span
+                                                        className="truncate font-mono text-[11px] text-muted select-text"
+                                                        title={it.targetDef}
+                                                      >
+                                                        {it.targetDef}
+                                                      </span>
+                                                    )}
+                                                  </>
+                                                ) : (
+                                                  <span className="text-[11px] text-muted/60">{t("sync.none")}</span>
+                                                )}
+                                              </div>
+
+                                              {/* 第 4 列：这一项具体改了什么 */}
+                                              <div className="min-w-0 border-l border-line/40 px-3">{renderItemChanges(it)}</div>
                                             </div>
                                           );
                                         })}
@@ -1680,85 +1979,108 @@ export function SchemaSyncWizard({
             </div>
           </div>
 
-          {/* 右侧：细项表 / DDL 对比 + 实时同步语句预览 */}
-          <div className="flex min-h-0 flex-col gap-3">
+          {/* 上下高度拖动分隔条 */}
+          <div
+            title={t("common.resizeHeightHint")}
+            onMouseDown={startResizeBottom}
+            onDoubleClick={() => setBottomHeight(DEFAULT_BOTTOM_HEIGHT)}
+            className="group flex h-2.5 shrink-0 cursor-row-resize items-center justify-center"
+          >
+            <div className="h-0.5 w-10 rounded-full bg-line transition-colors group-hover:bg-accent" />
+          </div>
+
+          {/* 下半部分：当前选中对象/细项的 DDL 行内对比、属性改动详情与实时同步语句预览 */}
+          <div style={{ height: bottomHeight }} className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
             {!focused ? (
-              <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-line text-xs text-muted">
-                {t("sync.pickObject")}
-              </div>
+              <div className="flex flex-1 items-center justify-center text-xs text-muted">{t("sync.pickObject")}</div>
             ) : (
               <>
-                <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-surface">
-                  <div className="flex h-9.5 shrink-0 items-center justify-between gap-2 border-b border-line bg-subtle/35 px-3">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <ObjectIcon kind={focused.kind} />
-                      <span className="truncate font-mono text-[13px] font-medium select-text">{objLabel(focused)}</span>
-                      {focused.table && <span className="truncate text-xs text-muted">({focused.table})</span>}
-                      <span className={cx("shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium", STATUS_BADGE[focused.status])}>
-                        {t(`sync.status.${focused.status}`)}
+                <div className="flex h-8.5 shrink-0 items-center justify-between gap-2 border-b border-line bg-subtle/40 px-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <ObjectIcon kind={focused.kind} />
+                    <span className="truncate font-mono text-xs font-medium select-text">{objLabel(focused)}</span>
+                    {focusedItem && (
+                      <span className="inline-flex items-center gap-1 rounded bg-accent/12 px-1.5 py-0.5 font-mono text-[11px] text-accent">
+                        <span>{focusedItem.name}</span>
+                        <button type="button" onClick={() => setHighlightItemId("")} className="hover:opacity-75">
+                          <X size={11} />
+                        </button>
                       </span>
-                    </div>
-                    {focusedHasItems && (
-                      <div className="inline-flex h-7 rounded-lg bg-subtle p-0.5 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setDetailTab("items")}
-                          className={cx(
-                            "rounded-md px-2.5 transition-colors",
-                            activeDetailTab === "items" ? "bg-surface font-medium text-ink shadow-sm" : "text-muted hover:text-ink",
-                          )}
-                        >
-                          {t("sync.tabItems")} ({focusedPickedSet.size}/{focused.items.length})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDetailTab("ddl")}
-                          className={cx(
-                            "rounded-md px-2.5 transition-colors",
-                            activeDetailTab === "ddl" ? "bg-surface font-medium text-ink shadow-sm" : "text-muted hover:text-ink",
-                          )}
-                        >
-                          {t("sync.tabDdl")}
-                        </button>
-                      </div>
+                    )}
+                    {(activeError || activeLosses.length > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => setInspectorTab("changes")}
+                        className="inline-flex items-center gap-1 rounded bg-red-500/12 px-1.5 py-0.5 text-[11px] font-medium text-red-600 dark:text-red-400"
+                      >
+                        <TriangleAlert size={11} />
+                        <span>{activeError ? 1 : activeLosses.length}</span>
+                      </button>
                     )}
                   </div>
 
-                  {activeDetailTab === "items" && focusedHasItems ? (
-                    <TableItemsCompare
-                      diff={focused}
-                      pickedSet={focusedPickedSet}
-                      highlightItemId={highlightItemId}
-                      onToggleItems={(ids, on) => toggleTableItems(focused, ids, on)}
-                    />
-                  ) : (
-                    <DdlCompare diff={focused} onCopy={copyText} />
-                  )}
-                </div>
-
-                {focused.status !== "same" && (
-                  <div className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
-                    <div className="flex h-8 items-center justify-between gap-2 border-b border-line bg-subtle/35 px-3 text-xs">
+                  <div className="flex items-center gap-2">
+                    <div className="inline-flex h-6.5 rounded-lg bg-subtle p-0.5 text-xs">
                       <button
                         type="button"
-                        onClick={() => setPreviewOpen((v) => !v)}
-                        className="flex items-center gap-1.5 font-medium text-ink"
-                      >
-                        {previewOpen ? <ChevronDown size={13} className="text-muted" /> : <ChevronRight size={13} className="text-muted" />}
-                        <span>{t("sync.sqlPreview")}</span>
-                        {focusPlan && focusPlan.statements > 0 && (
-                          <span className="font-normal text-muted tabular-nums">{t("sync.stmtCount", { n: focusPlan.statements })}</span>
+                        onClick={() => setInspectorTab("ddl")}
+                        className={cx(
+                          "rounded-md px-2.5 transition-colors",
+                          effectiveTab === "ddl" ? "bg-surface font-medium text-ink shadow-sm" : "text-muted hover:text-ink",
                         )}
+                      >
+                        {t("sync.tabDdl")}
                       </button>
-                      {focusPlan?.preview && (
-                        <IconButton label={t("common.copy")} size="sm" className="!size-6" onClick={() => copyText(focusPlan.preview)}>
-                          <Copy size={12} />
-                        </IconButton>
+                      {focused.status !== "same" && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setInspectorTab("changes")}
+                            className={cx(
+                              "rounded-md px-2.5 transition-colors",
+                              effectiveTab === "changes" ? "bg-surface font-medium text-ink shadow-sm" : "text-muted hover:text-ink",
+                            )}
+                          >
+                            {t("sync.tabChanges")}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setInspectorTab("sql")}
+                            className={cx(
+                              "rounded-md px-2.5 transition-colors",
+                              effectiveTab === "sql" ? "bg-surface font-medium text-ink shadow-sm" : "text-muted hover:text-ink",
+                            )}
+                          >
+                            {t("sync.sqlPreview")}
+                            {focusPlan && focusPlan.statements > 0 ? ` (${focusPlan.statements})` : ""}
+                          </button>
+                        </>
                       )}
                     </div>
+                    {effectiveTab === "sql" && focusPlan?.preview && (
+                      <IconButton label={t("common.copy")} size="sm" className="!size-6" onClick={() => copyText(focusPlan.preview)}>
+                        <Copy size={12} />
+                      </IconButton>
+                    )}
+                  </div>
+                </div>
 
+                {effectiveTab === "ddl" && <DdlCompare diff={focused} focusItem={focusedItem} onCopy={copyText} />}
+
+                {effectiveTab === "changes" && (
+                  <ChangeDetailsPanel
+                    diff={focused}
+                    focusItem={focusedItem}
+                    error={activeError}
+                    losses={activeLosses}
+                    notes={activeNotes}
+                  />
+                )}
+
+                {effectiveTab === "sql" && (
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                     {(activeError || activeLosses.length > 0 || activeNotes.length > 0) && (
-                      <div className="flex max-h-24 flex-col gap-1 overflow-y-auto border-b border-line bg-subtle/15 px-3 py-1.5 text-xs">
+                      <div className="flex max-h-16 shrink-0 flex-col gap-0.5 overflow-y-auto border-b border-line bg-subtle/15 px-3 py-1.5 text-xs">
                         {activeError && (
                           <div className="flex items-start gap-1.5 text-red-600 dark:text-red-400">
                             <CircleX size={12} className="mt-0.5 shrink-0" />
@@ -1779,15 +2101,13 @@ export function SchemaSyncWizard({
                         ))}
                       </div>
                     )}
-
-                    {previewOpen &&
-                      (!focusChecked || !focusPlan?.preview ? (
-                        <div className="px-3 py-2.5 text-xs text-muted">{t(!focusChecked ? "sync.objectUnchecked" : "sync.scriptEmpty")}</div>
-                      ) : (
-                        <div className="h-28 overflow-hidden">
-                          <SqlViewer kind={activeKind} value={focusPlan.preview} fontSize={12} compact className="h-full" />
-                        </div>
-                      ))}
+                    {!focusChecked || !focusPlan?.preview ? (
+                      <div className="px-3 py-3 text-xs text-muted">{t(!focusChecked ? "sync.objectUnchecked" : "sync.scriptEmpty")}</div>
+                    ) : (
+                      <div className="min-h-0 flex-1 overflow-hidden">
+                        <SqlViewer kind={activeKind} value={focusPlan.preview} fontSize={12} compact className="h-full" />
+                      </div>
+                    )}
                   </div>
                 )}
               </>
@@ -1997,7 +2317,7 @@ export function SchemaSyncWizard({
         )
       }
     >
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="[&>div]:mb-0">
           <Steps steps={steps} step={step} />
         </div>

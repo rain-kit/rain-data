@@ -964,14 +964,23 @@ export type DiffStatus = "create" | "drop" | "alter" | "same";
 
 export type TableItemKind = "column" | "primaryKey" | "index" | "foreignKey" | "check" | "option";
 
+export interface TableItemChange {
+  field: string;
+  source: string;
+  target: string;
+}
+
 /** 表内可单独勾选同步的细项差异。 */
 export interface TableItemDiff {
   id: string;
   kind: TableItemKind;
   name: string;
+  sourceName: string;
+  targetName: string;
   status: Exclude<DiffStatus, "same">;
   sourceDef: string;
   targetDef: string;
+  changes: TableItemChange[];
   dataLoss: I18nMsg | null;
   requires: string[];
 }

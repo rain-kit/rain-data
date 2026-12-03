@@ -490,52 +490,65 @@ pub fn column_spec(kind: DbKind, c: &ColumnDef, inline_pk: bool) -> String {
     s
 }
 
-/// 用于结构同步明细显示的主键定义片段。
-pub fn pk_spec(kind: DbKind, t: &TableDef) -> String {
+/// 用于结构同步明细显示的主键定义片段（不含约束名）。
+pub fn pk_spec(_kind: DbKind, t: &TableDef) -> String {
     if t.primary_key.is_empty() {
         return String::new();
     }
-    let scope = Scope { kind, database: "", schema: "" };
-    Gen { scope, index_sql: true }.primary_key(t)
+    format!("({})", t.primary_key.join(", "))
 }
 
-/// 用于结构同步明细显示的索引定义片段。
-pub fn index_spec(kind: DbKind, table: &str, idx: &IndexDef) -> String {
+/// 用于结构同步明细显示的索引定义片段（不含表名与索引名）。
+pub fn index_spec(kind: DbKind, _table: &str, idx: &IndexDef) -> String {
     let scope = Scope { kind, database: "", schema: "" };
     let g = Gen { scope, index_sql: true };
-    match kind {
-        DbKind::Mysql => g.mysql_index(idx),
-        _ if idx.constraint && idx.columns.iter().all(|p| p.expr.is_empty() && !p.desc) => {
-            let cols: Vec<String> = idx.columns.iter().map(|p| p.column.clone()).collect();
-            format!("{}UNIQUE ({})", g.named(&idx.name), g.list(&cols))
-        }
-        _ => {
-            let mut s = g.new_index(table, idx);
-            if let Some(att) = g.attach_index(idx) {
-                s.push_str("; ");
-                s.push_str(&att);
-            }
-            s
-        }
+    let prefix = if !idx.kind.is_empty() {
+        format!("{} ", idx.kind.to_ascii_uppercase())
+    } else if idx.unique {
+        "UNIQUE ".to_string()
+    } else {
+        String::new()
+    };
+    let mut s = format!("{prefix}({})", g.parts(idx));
+    if !idx.method.is_empty() && idx.kind.is_empty() {
+        s.push_str(&format!(" USING {}", idx.method));
     }
+    let tail = index_tail(kind, &idx.sql);
+    if !tail.is_empty() {
+        s.push(' ');
+        s.push_str(&tail);
+    }
+    if kind == DbKind::Postgres && !idx.attach_to.is_empty() {
+        s.push_str(&format!(" ATTACH TO {}", idx.attach_to));
+    }
+    s
 }
 
-/// 用于结构同步明细显示的外键定义片段。
-pub fn fk_spec(kind: DbKind, fk: &ForeignKeyDef) -> String {
-    let scope = Scope { kind, database: "", schema: "" };
-    Gen { scope, index_sql: true }.foreign_key(fk)
+/// 用于结构同步明细显示的外键定义片段（不含外键约束名）。
+pub fn fk_spec(_kind: DbKind, fk: &ForeignKeyDef) -> String {
+    let ref_tbl = if fk.ref_schema.is_empty() {
+        fk.ref_table.clone()
+    } else {
+        format!("{}.{}", fk.ref_schema, fk.ref_table)
+    };
+    let mut s = format!("({}) → {} ({})", fk.columns.join(", "), ref_tbl, fk.ref_columns.join(", "));
+    if !fk.on_delete.is_empty() {
+        s.push_str(&format!(" ON DELETE {}", fk.on_delete));
+    }
+    if !fk.on_update.is_empty() {
+        s.push_str(&format!(" ON UPDATE {}", fk.on_update));
+    }
+    s
 }
 
-/// 用于结构同步明细显示的检查约束定义片段。
-pub fn check_spec(kind: DbKind, ck: &CheckDef) -> String {
-    let scope = Scope { kind, database: "", schema: "" };
-    Gen { scope, index_sql: true }.check(ck)
+/// 用于结构同步明细显示的检查约束定义片段（不含约束名）。
+pub fn check_spec(_kind: DbKind, ck: &CheckDef) -> String {
+    format!("CHECK ({})", ck.expr.trim())
 }
 
-/// 用于结构同步明细显示的排除约束定义片段。
-pub fn exclusion_spec(kind: DbKind, x: &CheckDef) -> String {
-    let scope = Scope { kind, database: "", schema: "" };
-    Gen { scope, index_sql: true }.exclusion(x)
+/// 用于结构同步明细显示的排除约束定义片段（不含约束名）。
+pub fn exclusion_spec(_kind: DbKind, x: &CheckDef) -> String {
+    x.expr.trim().to_string()
 }
 
 /// PostgreSQL 标识列的 GENERATED 后面的写法。

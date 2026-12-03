@@ -11,7 +11,7 @@ use super::model::{self, ObjModel};
 use super::schema::{ObjectDef, SchemaDef, table_order};
 use crate::core::db::{DbKind, ObjRef, ObjectKind};
 use crate::core::dump::{drop_if_exists, mentions, sort_views};
-use crate::core::schema::{CheckDef, ColumnDef, ForeignKeyDef, IndexDef, TableDef};
+use crate::core::schema::{CheckDef, ColumnDef, ForeignKeyDef, IndexDef, IndexPart, TableDef};
 use crate::core::sql::ddl::Scope;
 use crate::core::sql::design;
 use crate::core::sql::lexer::Lexer;
@@ -84,6 +84,15 @@ pub enum TableItemKind {
     Option,
 }
 
+/// 单个细项内某一项属性的具体变化（“改动了什么”）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemChange {
+    pub field: String,
+    pub source: String,
+    pub target: String,
+}
+
 /// 表内一项可单独勾选的差异（字段、主键、索引、外键、检查/排除约束、表属性）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,9 +100,12 @@ pub struct TableItemDiff {
     pub id: String,
     pub kind: TableItemKind,
     pub name: String,
+    pub source_name: String,
+    pub target_name: String,
     pub status: DiffStatus,
     pub source_def: String,
     pub target_def: String,
+    pub changes: Vec<ItemChange>,
     pub data_loss: Option<Msg>,
     pub requires: Vec<String>,
 }
@@ -771,16 +783,13 @@ impl Ctx<'_> {
             }
             let id = format!("col:+:{}", c.name);
             col_ids.push((c.name.clone(), id.clone()));
-            items.push(TableItemDiff {
+            items.push(item_create(
                 id,
-                kind: TableItemKind::Column,
-                name: c.name.clone(),
-                status: DiffStatus::Create,
-                source_def: design::column_spec(self.kind, c, inline_pk && c.name == def.primary_key[0]),
-                target_def: String::new(),
-                data_loss: None,
-                requires: Vec::new(),
-            });
+                TableItemKind::Column,
+                c.name.clone(),
+                design::column_spec(self.kind, c, inline_pk && c.name == def.primary_key[0]),
+                Vec::new(),
+            ));
         }
         let col_req = |names: &[String]| -> Vec<String> {
             let mut r = Vec::new();
@@ -802,16 +811,13 @@ impl Ctx<'_> {
         };
 
         if !def.primary_key.is_empty() {
-            items.push(TableItemDiff {
-                id: "pk".into(),
-                kind: TableItemKind::PrimaryKey,
-                name: pk_label(self.kind, def),
-                status: DiffStatus::Create,
-                source_def: design::pk_spec(self.kind, def),
-                target_def: String::new(),
-                data_loss: None,
-                requires: col_req(&def.primary_key),
-            });
+            items.push(item_create(
+                "pk".into(),
+                TableItemKind::PrimaryKey,
+                pk_label(self.kind, def),
+                design::pk_spec(self.kind, def),
+                col_req(&def.primary_key),
+            ));
         }
         for (i, idx) in def.indexes.iter().enumerate() {
             let mut req = Vec::new();
@@ -829,52 +835,40 @@ impl Ctx<'_> {
             for id in expr_req(&design::index_tail(self.kind, &idx.sql)) {
                 dedup_push(&mut req, id);
             }
-            items.push(TableItemDiff {
-                id: format!("idx:+:{i}:{}", idx.name),
-                kind: TableItemKind::Index,
-                name: index_label(idx),
-                status: DiffStatus::Create,
-                source_def: design::index_spec(self.kind, &def.name, idx),
-                target_def: String::new(),
-                data_loss: None,
-                requires: req,
-            });
+            items.push(item_create(
+                format!("idx:+:{i}:{}", idx.name),
+                TableItemKind::Index,
+                index_label(idx),
+                design::index_spec(self.kind, &def.name, idx),
+                req,
+            ));
         }
         for (i, fk) in def.foreign_keys.iter().enumerate() {
-            items.push(TableItemDiff {
-                id: format!("fk:+:{i}:{}", fk.name),
-                kind: TableItemKind::ForeignKey,
-                name: fk_label(fk),
-                status: DiffStatus::Create,
-                source_def: design::fk_spec(self.kind, fk),
-                target_def: String::new(),
-                data_loss: None,
-                requires: col_req(&fk.columns),
-            });
+            items.push(item_create(
+                format!("fk:+:{i}:{}", fk.name),
+                TableItemKind::ForeignKey,
+                fk_label(fk),
+                design::fk_spec(self.kind, fk),
+                col_req(&fk.columns),
+            ));
         }
         for (i, ck) in def.checks.iter().enumerate() {
-            items.push(TableItemDiff {
-                id: format!("chk:+:{i}:{}", ck.name),
-                kind: TableItemKind::Check,
-                name: check_label("CHECK", ck),
-                status: DiffStatus::Create,
-                source_def: design::check_spec(self.kind, ck),
-                target_def: String::new(),
-                data_loss: None,
-                requires: expr_req(&ck.expr),
-            });
+            items.push(item_create(
+                format!("chk:+:{i}:{}", ck.name),
+                TableItemKind::Check,
+                check_label("CHECK", ck),
+                design::check_spec(self.kind, ck),
+                expr_req(&ck.expr),
+            ));
         }
         for (i, x) in def.exclusions.iter().enumerate() {
-            items.push(TableItemDiff {
-                id: format!("excl:+:{i}:{}", x.name),
-                kind: TableItemKind::Check,
-                name: check_label("EXCLUDE", x),
-                status: DiffStatus::Create,
-                source_def: design::exclusion_spec(self.kind, x),
-                target_def: String::new(),
-                data_loss: None,
-                requires: expr_req(&x.expr),
-            });
+            items.push(item_create(
+                format!("excl:+:{i}:{}", x.name),
+                TableItemKind::Check,
+                check_label("EXCLUDE", x),
+                design::exclusion_spec(self.kind, x),
+                expr_req(&x.expr),
+            ));
         }
         if !def.comment.is_empty() {
             items.push(opt_item("opt:comment", "COMMENT", DiffStatus::Create, def.comment.clone(), String::new(), Vec::new()));
@@ -1081,28 +1075,26 @@ impl Ctx<'_> {
         let mut renamed_cols: Vec<(String, String, String)> = Vec::new();
         let mut altered_origs: HashSet<String> = HashSet::new();
 
-        for mc in &merged.columns {
+        for (mi, mc) in merged.columns.iter().enumerate() {
             if mc.orig.is_empty() {
                 if pg && mc.inherited && merged.has_parent() {
                     continue;
                 }
                 let id = format!("col:+:{}", mc.name);
                 created_cols.push((mc.name.clone(), id.clone()));
-                items.push(TableItemDiff {
+                items.push(item_create(
                     id,
-                    kind: TableItemKind::Column,
-                    name: mc.name.clone(),
-                    status: DiffStatus::Create,
-                    source_def: design::column_spec(self.kind, mc, inline_new && mc.name == merged.primary_key[0]),
-                    target_def: String::new(),
-                    data_loss: None,
-                    requires: Vec::new(),
-                });
+                    TableItemKind::Column,
+                    mc.name.clone(),
+                    design::column_spec(self.kind, mc, inline_new && mc.name == merged.primary_key[0]),
+                    Vec::new(),
+                ));
                 continue;
             }
-            let Some(oc) = old.columns.iter().find(|o| o.name == mc.orig) else {
+            let Some(oi) = old.columns.iter().position(|o| o.name == mc.orig) else {
                 continue;
             };
+            let oc = &old.columns[oi];
             let moved = moved_origs.contains(&oc.name);
             let def_changed = if pg && oc.inherited && mc.inherited {
                 let adjusted = ColumnDef {
@@ -1137,14 +1129,19 @@ impl Ctx<'_> {
             } else {
                 None
             };
+            let old_prev = oi.checked_sub(1).map(|k| old.columns[k].name.as_str());
+            let new_prev = mi.checked_sub(1).map(|k| merged.columns[k].name.as_str());
             let label = if renamed { format!("{} → {}", oc.name, mc.name) } else { mc.name.clone() };
             items.push(TableItemDiff {
                 id,
                 kind: TableItemKind::Column,
                 name: label,
+                source_name: mc.name.clone(),
+                target_name: oc.name.clone(),
                 status: DiffStatus::Alter,
                 source_def: design::column_spec(self.kind, mc, inline_new && mc.name == merged.primary_key[0]),
                 target_def: design::column_spec(self.kind, oc, inline_old && oc.name == old.primary_key[0]),
+                changes: column_changes(self.kind, oc, mc, old_prev, new_prev, moved),
                 data_loss: loss,
                 requires: Vec::new(),
             });
@@ -1158,20 +1155,17 @@ impl Ctx<'_> {
             }
             let id = format!("col:-:{}", oc.name);
             dropped_cols.push((oc.name.clone(), id.clone()));
-            items.push(TableItemDiff {
+            items.push(item_drop(
                 id,
-                kind: TableItemKind::Column,
-                name: oc.name.clone(),
-                status: DiffStatus::Drop,
-                source_def: String::new(),
-                target_def: design::column_spec(self.kind, oc, inline_old && oc.name == old.primary_key[0]),
-                data_loss: Some(msg!(
+                TableItemKind::Column,
+                oc.name.clone(),
+                design::column_spec(self.kind, oc, inline_old && oc.name == old.primary_key[0]),
+                Some(msg!(
                     "sync.loss.dropColumn",
                     "删除列 {column}，这一列的数据会丢失",
                     column = &oc.name
                 )),
-                requires: Vec::new(),
-            });
+            ));
         }
 
         let new_col_req = |names: &[String]| -> Vec<String> {
@@ -1216,13 +1210,18 @@ impl Ctx<'_> {
                     add_drop_req(oc_id, "pk");
                 }
             }
+            let s_name = if merged.primary_key.is_empty() { String::new() } else { pk_label(self.kind, merged) };
+            let t_name = if old.primary_key.is_empty() { String::new() } else { pk_label(self.kind, old) };
             items.push(TableItemDiff {
                 id: "pk".into(),
                 kind: TableItemKind::PrimaryKey,
-                name: if !merged.primary_key.is_empty() { pk_label(self.kind, merged) } else { pk_label(self.kind, old) },
+                name: if !s_name.is_empty() { s_name.clone() } else { t_name.clone() },
+                source_name: s_name,
+                target_name: t_name,
                 status,
                 source_def: design::pk_spec(self.kind, merged),
                 target_def: design::pk_spec(self.kind, old),
+                changes: if status == DiffStatus::Alter { pk_changes(self.kind, old, merged) } else { Vec::new() },
                 data_loss: None,
                 requires: new_col_req(&merged.primary_key),
             });
@@ -1235,16 +1234,13 @@ impl Ctx<'_> {
                 ItemPair::Same(..) => {}
                 ItemPair::Create { id, ni } => {
                     let si = &merged.indexes[*ni];
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::Index,
-                        name: index_label(si),
-                        status: DiffStatus::Create,
-                        source_def: design::index_spec(self.kind, &merged.name, si),
-                        target_def: String::new(),
-                        data_loss: None,
-                        requires: self.index_reqs(si, &new_col_req, &expr_req),
-                    });
+                    items.push(item_create(
+                        id.clone(),
+                        TableItemKind::Index,
+                        index_label(si),
+                        design::index_spec(self.kind, &merged.name, si),
+                        self.index_reqs(si, &new_col_req, &expr_req),
+                    ));
                 }
                 ItemPair::Alter { id, oj, ni } => {
                     let ti = &old.indexes[*oj];
@@ -1254,13 +1250,20 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
+                    let s_def = design::index_spec(self.kind, &merged.name, si);
+                    let t_def = design::index_spec(self.kind, &old.name, ti);
+                    let s_name = index_label(si);
+                    let t_name = index_label(ti);
                     items.push(TableItemDiff {
                         id: id.clone(),
                         kind: TableItemKind::Index,
-                        name: index_label(si),
+                        name: s_name.clone(),
+                        source_name: s_name,
+                        target_name: t_name,
                         status: DiffStatus::Alter,
-                        source_def: design::index_spec(self.kind, &merged.name, si),
-                        target_def: design::index_spec(self.kind, &old.name, ti),
+                        changes: index_changes(self.kind, ti, si, &s_def, &t_def),
+                        source_def: s_def,
+                        target_def: t_def,
                         data_loss: None,
                         requires: self.index_reqs(si, &new_col_req, &expr_req),
                     });
@@ -1272,16 +1275,13 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::Index,
-                        name: index_label(ti),
-                        status: DiffStatus::Drop,
-                        source_def: String::new(),
-                        target_def: design::index_spec(self.kind, &old.name, ti),
-                        data_loss: None,
-                        requires: Vec::new(),
-                    });
+                    items.push(item_drop(
+                        id.clone(),
+                        TableItemKind::Index,
+                        index_label(ti),
+                        design::index_spec(self.kind, &old.name, ti),
+                        None,
+                    ));
                 }
             }
         }
@@ -1293,16 +1293,13 @@ impl Ctx<'_> {
                 ItemPair::Same(..) => {}
                 ItemPair::Create { id, ni } => {
                     let sf = &merged.foreign_keys[*ni];
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::ForeignKey,
-                        name: fk_label(sf),
-                        status: DiffStatus::Create,
-                        source_def: design::fk_spec(self.kind, sf),
-                        target_def: String::new(),
-                        data_loss: None,
-                        requires: new_col_req(&sf.columns),
-                    });
+                    items.push(item_create(
+                        id.clone(),
+                        TableItemKind::ForeignKey,
+                        fk_label(sf),
+                        design::fk_spec(self.kind, sf),
+                        new_col_req(&sf.columns),
+                    ));
                 }
                 ItemPair::Alter { id, oj, ni } => {
                     let tf = &old.foreign_keys[*oj];
@@ -1312,13 +1309,18 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
+                    let s_name = fk_label(sf);
+                    let t_name = fk_label(tf);
                     items.push(TableItemDiff {
                         id: id.clone(),
                         kind: TableItemKind::ForeignKey,
-                        name: fk_label(sf),
+                        name: s_name.clone(),
+                        source_name: s_name,
+                        target_name: t_name,
                         status: DiffStatus::Alter,
                         source_def: design::fk_spec(self.kind, sf),
                         target_def: design::fk_spec(self.kind, tf),
+                        changes: fk_changes(tf, sf),
                         data_loss: None,
                         requires: new_col_req(&sf.columns),
                     });
@@ -1330,16 +1332,13 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::ForeignKey,
-                        name: fk_label(tf),
-                        status: DiffStatus::Drop,
-                        source_def: String::new(),
-                        target_def: design::fk_spec(self.kind, tf),
-                        data_loss: None,
-                        requires: Vec::new(),
-                    });
+                    items.push(item_drop(
+                        id.clone(),
+                        TableItemKind::ForeignKey,
+                        fk_label(tf),
+                        design::fk_spec(self.kind, tf),
+                        None,
+                    ));
                 }
             }
         }
@@ -1351,16 +1350,13 @@ impl Ctx<'_> {
                 ItemPair::Same(..) => {}
                 ItemPair::Create { id, ni } => {
                     let sc = &merged.checks[*ni];
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::Check,
-                        name: check_label("CHECK", sc),
-                        status: DiffStatus::Create,
-                        source_def: design::check_spec(self.kind, sc),
-                        target_def: String::new(),
-                        data_loss: None,
-                        requires: expr_req(&sc.expr),
-                    });
+                    items.push(item_create(
+                        id.clone(),
+                        TableItemKind::Check,
+                        check_label("CHECK", sc),
+                        design::check_spec(self.kind, sc),
+                        expr_req(&sc.expr),
+                    ));
                 }
                 ItemPair::Alter { id, oj, ni } => {
                     let tc = &old.checks[*oj];
@@ -1370,13 +1366,18 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
+                    let s_name = check_label("CHECK", sc);
+                    let t_name = check_label("CHECK", tc);
                     items.push(TableItemDiff {
                         id: id.clone(),
                         kind: TableItemKind::Check,
-                        name: check_label("CHECK", sc),
+                        name: s_name.clone(),
+                        source_name: s_name,
+                        target_name: t_name,
                         status: DiffStatus::Alter,
                         source_def: design::check_spec(self.kind, sc),
                         target_def: design::check_spec(self.kind, tc),
+                        changes: check_changes(tc, sc),
                         data_loss: None,
                         requires: expr_req(&sc.expr),
                     });
@@ -1388,16 +1389,13 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::Check,
-                        name: check_label("CHECK", tc),
-                        status: DiffStatus::Drop,
-                        source_def: String::new(),
-                        target_def: design::check_spec(self.kind, tc),
-                        data_loss: None,
-                        requires: Vec::new(),
-                    });
+                    items.push(item_drop(
+                        id.clone(),
+                        TableItemKind::Check,
+                        check_label("CHECK", tc),
+                        design::check_spec(self.kind, tc),
+                        None,
+                    ));
                 }
             }
         }
@@ -1408,16 +1406,13 @@ impl Ctx<'_> {
                 ItemPair::Same(..) => {}
                 ItemPair::Create { id, ni } => {
                     let sx = &merged.exclusions[*ni];
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::Check,
-                        name: check_label("EXCLUDE", sx),
-                        status: DiffStatus::Create,
-                        source_def: design::exclusion_spec(self.kind, sx),
-                        target_def: String::new(),
-                        data_loss: None,
-                        requires: expr_req(&sx.expr),
-                    });
+                    items.push(item_create(
+                        id.clone(),
+                        TableItemKind::Check,
+                        check_label("EXCLUDE", sx),
+                        design::exclusion_spec(self.kind, sx),
+                        expr_req(&sx.expr),
+                    ));
                 }
                 ItemPair::Alter { id, oj, ni } => {
                     let tx = &old.exclusions[*oj];
@@ -1427,13 +1422,18 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
+                    let s_name = check_label("EXCLUDE", sx);
+                    let t_name = check_label("EXCLUDE", tx);
                     items.push(TableItemDiff {
                         id: id.clone(),
                         kind: TableItemKind::Check,
-                        name: check_label("EXCLUDE", sx),
+                        name: s_name.clone(),
+                        source_name: s_name,
+                        target_name: t_name,
                         status: DiffStatus::Alter,
                         source_def: design::exclusion_spec(self.kind, sx),
                         target_def: design::exclusion_spec(self.kind, tx),
+                        changes: check_changes(tx, sx),
                         data_loss: None,
                         requires: expr_req(&sx.expr),
                     });
@@ -1445,16 +1445,13 @@ impl Ctx<'_> {
                             add_drop_req(oc_id, id);
                         }
                     }
-                    items.push(TableItemDiff {
-                        id: id.clone(),
-                        kind: TableItemKind::Check,
-                        name: check_label("EXCLUDE", tx),
-                        status: DiffStatus::Drop,
-                        source_def: String::new(),
-                        target_def: design::exclusion_spec(self.kind, tx),
-                        data_loss: None,
-                        requires: Vec::new(),
-                    });
+                    items.push(item_drop(
+                        id.clone(),
+                        TableItemKind::Check,
+                        check_label("EXCLUDE", tx),
+                        design::exclusion_spec(self.kind, tx),
+                        None,
+                    ));
                 }
             }
         }
@@ -2525,6 +2522,50 @@ fn dedup_push(list: &mut Vec<String>, item: String) {
     }
 }
 
+fn item_create(
+    id: String,
+    kind: TableItemKind,
+    name: String,
+    source_def: String,
+    requires: Vec<String>,
+) -> TableItemDiff {
+    TableItemDiff {
+        id,
+        kind,
+        source_name: name.clone(),
+        target_name: String::new(),
+        name,
+        status: DiffStatus::Create,
+        source_def,
+        target_def: String::new(),
+        changes: Vec::new(),
+        data_loss: None,
+        requires,
+    }
+}
+
+fn item_drop(
+    id: String,
+    kind: TableItemKind,
+    name: String,
+    target_def: String,
+    data_loss: Option<Msg>,
+) -> TableItemDiff {
+    TableItemDiff {
+        id,
+        kind,
+        source_name: String::new(),
+        target_name: name.clone(),
+        name,
+        status: DiffStatus::Drop,
+        source_def: String::new(),
+        target_def,
+        changes: Vec::new(),
+        data_loss,
+        requires: Vec::new(),
+    }
+}
+
 fn opt_item(
     id: &str,
     name: &str,
@@ -2533,16 +2574,234 @@ fn opt_item(
     target_def: String,
     requires: Vec<String>,
 ) -> TableItemDiff {
+    let changes = if status == DiffStatus::Alter {
+        vec![chg("value", &source_def, &target_def)]
+    } else {
+        Vec::new()
+    };
     TableItemDiff {
         id: id.into(),
         kind: TableItemKind::Option,
+        source_name: if status == DiffStatus::Drop { String::new() } else { name.into() },
+        target_name: if status == DiffStatus::Create { String::new() } else { name.into() },
         name: name.into(),
         status,
         source_def,
         target_def,
+        changes,
         data_loss: None,
         requires,
     }
+}
+
+fn chg(field: &str, source: &str, target: &str) -> ItemChange {
+    ItemChange {
+        field: field.into(),
+        source: source.into(),
+        target: target.into(),
+    }
+}
+
+fn auto_inc_text(kind: DbKind, c: &ColumnDef) -> String {
+    if !c.auto_increment {
+        return String::new();
+    }
+    match kind {
+        DbKind::Postgres => format!("IDENTITY ({})", if c.always { "ALWAYS" } else { "BY DEFAULT" }),
+        DbKind::Sqlite => "AUTOINCREMENT".into(),
+        _ => "AUTO_INCREMENT".into(),
+    }
+}
+
+fn gen_text(c: &ColumnDef) -> String {
+    if c.generated.trim().is_empty() {
+        String::new()
+    } else {
+        format!("({}) {}", c.generated.trim(), if c.stored { "STORED" } else { "VIRTUAL" })
+    }
+}
+
+fn pos_text(prev: Option<&str>) -> String {
+    match prev {
+        Some(p) => format!("AFTER {p}"),
+        None => "FIRST".into(),
+    }
+}
+
+fn column_changes(
+    kind: DbKind,
+    oc: &ColumnDef,
+    mc: &ColumnDef,
+    old_prev: Option<&str>,
+    new_prev: Option<&str>,
+    moved: bool,
+) -> Vec<ItemChange> {
+    let pg_inh = kind == DbKind::Postgres && oc.inherited && mc.inherited;
+    let mut out = Vec::new();
+    if mc.name != oc.name {
+        out.push(chg("name", &mc.name, &oc.name));
+    }
+    if !pg_inh && !design::same_text(&mc.data_type, &oc.data_type) {
+        out.push(chg("type", mc.data_type.trim(), oc.data_type.trim()));
+    }
+    if mc.not_null != oc.not_null {
+        out.push(chg(
+            "nullable",
+            if mc.not_null { "NOT NULL" } else { "NULL" },
+            if oc.not_null { "NOT NULL" } else { "NULL" },
+        ));
+    }
+    if mc.auto_increment != oc.auto_increment
+        || (mc.auto_increment && kind == DbKind::Postgres && mc.always != oc.always)
+    {
+        out.push(chg("autoIncrement", &auto_inc_text(kind, mc), &auto_inc_text(kind, oc)));
+    }
+    if !design::same_text(&mc.default, &oc.default) {
+        out.push(chg("default", mc.default.trim(), oc.default.trim()));
+    }
+    if !design::same_text(&mc.generated, &oc.generated)
+        || (!mc.generated.trim().is_empty() && mc.stored != oc.stored)
+    {
+        out.push(chg("generated", &gen_text(mc), &gen_text(oc)));
+    }
+    if !design::same_text(&mc.on_update, &oc.on_update) {
+        out.push(chg("onUpdate", mc.on_update.trim(), oc.on_update.trim()));
+    }
+    if !design::same_text(&mc.charset, &oc.charset) {
+        out.push(chg("charset", &mc.charset, &oc.charset));
+    }
+    if !pg_inh && !design::same_text(&mc.collation, &oc.collation) {
+        out.push(chg("collation", &mc.collation, &oc.collation));
+    }
+    if mc.comment != oc.comment {
+        out.push(chg("comment", &mc.comment, &oc.comment));
+    }
+    if moved && kind != DbKind::Postgres && old_prev != new_prev {
+        out.push(chg("position", &pos_text(new_prev), &pos_text(old_prev)));
+    }
+    out
+}
+
+fn pk_changes(kind: DbKind, old: &TableDef, merged: &TableDef) -> Vec<ItemChange> {
+    let mut out = Vec::new();
+    if kind == DbKind::Postgres
+        && !merged.primary_key_name.is_empty()
+        && !old.primary_key_name.is_empty()
+        && merged.primary_key_name != old.primary_key_name
+    {
+        out.push(chg("name", &merged.primary_key_name, &old.primary_key_name));
+    }
+    if merged.primary_key != old.primary_key {
+        out.push(chg("columns", &merged.primary_key.join(", "), &old.primary_key.join(", ")));
+    }
+    out
+}
+
+fn fmt_idx_parts(parts: &[IndexPart]) -> String {
+    parts
+        .iter()
+        .map(|p| {
+            let mut s = if !p.expr.is_empty() { format!("({})", p.expr) } else { p.column.clone() };
+            if let Some(len) = p.length {
+                s.push_str(&format!("({len})"));
+            }
+            if p.desc {
+                s.push_str(" DESC");
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn idx_kind_text(ix: &IndexDef) -> String {
+    if !ix.kind.is_empty() {
+        ix.kind.to_ascii_uppercase()
+    } else if ix.unique {
+        "UNIQUE".into()
+    } else {
+        "INDEX".into()
+    }
+}
+
+fn index_changes(kind: DbKind, ti: &IndexDef, si: &IndexDef, s_def: &str, t_def: &str) -> Vec<ItemChange> {
+    let mut out = Vec::new();
+    if !si.name.is_empty() && !ti.name.is_empty() && si.name != ti.name {
+        out.push(chg("name", &si.name, &ti.name));
+    }
+    let sk = idx_kind_text(si);
+    let tk = idx_kind_text(ti);
+    if sk != tk {
+        out.push(chg("unique", &sk, &tk));
+    }
+    let sc = fmt_idx_parts(&si.columns);
+    let tc = fmt_idx_parts(&ti.columns);
+    if sc != tc {
+        out.push(chg("columns", &sc, &tc));
+    }
+    if !design::same_text(&si.method, &ti.method) {
+        out.push(chg("method", &si.method, &ti.method));
+    }
+    let st = design::index_tail(kind, &si.sql);
+    let tt = design::index_tail(kind, &ti.sql);
+    if !design::same_text(&st, &tt) {
+        out.push(chg("expr", &st, &tt));
+    }
+    if out.is_empty() && s_def != t_def {
+        out.push(chg("expr", s_def, t_def));
+    }
+    out
+}
+
+fn fk_ref_text(fk: &ForeignKeyDef) -> String {
+    let tbl = if fk.ref_schema.is_empty() {
+        fk.ref_table.clone()
+    } else {
+        format!("{}.{}", fk.ref_schema, fk.ref_table)
+    };
+    format!("{tbl} ({})", fk.ref_columns.join(", "))
+}
+
+fn fk_rule_text(rule: &str) -> String {
+    let r = rule.trim().to_ascii_uppercase();
+    if r.is_empty() { "NO ACTION".into() } else { r }
+}
+
+fn fk_changes(tf: &ForeignKeyDef, sf: &ForeignKeyDef) -> Vec<ItemChange> {
+    let mut out = Vec::new();
+    if !sf.name.is_empty() && !tf.name.is_empty() && sf.name != tf.name {
+        out.push(chg("name", &sf.name, &tf.name));
+    }
+    if sf.columns != tf.columns {
+        out.push(chg("columns", &sf.columns.join(", "), &tf.columns.join(", ")));
+    }
+    let sr = fk_ref_text(sf);
+    let tr = fk_ref_text(tf);
+    if sr != tr {
+        out.push(chg("ref", &sr, &tr));
+    }
+    let sd = fk_rule_text(&sf.on_delete);
+    let td = fk_rule_text(&tf.on_delete);
+    if sd != td {
+        out.push(chg("onDelete", &sd, &td));
+    }
+    let su = fk_rule_text(&sf.on_update);
+    let tu = fk_rule_text(&tf.on_update);
+    if su != tu {
+        out.push(chg("onUpdateRule", &su, &tu));
+    }
+    out
+}
+
+fn check_changes(tc: &CheckDef, sc: &CheckDef) -> Vec<ItemChange> {
+    let mut out = Vec::new();
+    if !sc.name.is_empty() && !tc.name.is_empty() && sc.name != tc.name {
+        out.push(chg("name", &sc.name, &tc.name));
+    }
+    if sc.expr.trim() != tc.expr.trim() {
+        out.push(chg("expr", sc.expr.trim(), tc.expr.trim()));
+    }
+    out
 }
 
 fn prop_status(old_v: &str, new_v: &str) -> DiffStatus {
@@ -3112,9 +3371,17 @@ mod tests {
         let t_side = Side { def: &tgt, database: "shop2", schema: "" };
         let diffs = compare(DbKind::Mysql, &s_side, &t_side, &o, &all_kinds());
         let ord = find(&diffs, "orders");
-        assert!(ord.items.iter().any(|x| x.id == "col:+:email" && x.status == DiffStatus::Create));
-        assert!(ord.items.iter().any(|x| x.id == "col:~:note" && x.status == DiffStatus::Alter && x.data_loss.is_some()));
+        assert!(ord.items.iter().any(|x| x.id == "col:+:email" && x.status == DiffStatus::Create && x.source_name == "email" && x.target_name.is_empty()));
+        let alt_note = ord.items.iter().find(|x| x.id == "col:~:note").unwrap();
+        assert_eq!(alt_note.status, DiffStatus::Alter);
+        assert!(alt_note.data_loss.is_some());
+        assert_eq!(alt_note.source_name, "note");
+        assert_eq!(alt_note.target_name, "note");
+        assert!(alt_note.changes.contains(&chg("type", "varchar(50)", "varchar(100)")), "{:?}", alt_note.changes);
+        let opt_comment = ord.items.iter().find(|x| x.id == "opt:comment").unwrap();
+        assert_eq!(opt_comment.changes, vec![chg("value", "订单", "旧")]);
         let drop_legacy = ord.items.iter().find(|x| x.id == "col:-:legacy").unwrap();
+        assert!(drop_legacy.source_name.is_empty() && drop_legacy.target_name == "legacy");
         assert!(drop_legacy.requires.iter().any(|r| r.starts_with("idx:-:")));
         let add_idx_email = ord.items.iter().find(|x| x.name == "idx_email").unwrap();
         assert_eq!(add_idx_email.requires, vec!["col:+:email".to_string()]);
