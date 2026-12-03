@@ -1,7 +1,9 @@
+pub mod ardm;
 pub mod conn;
 pub mod connfile;
 pub mod data_sync;
 pub mod data_transfer;
+pub mod dbeaver;
 pub mod design;
 pub mod dump;
 pub mod edit;

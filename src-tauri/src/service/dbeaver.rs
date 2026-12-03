@@ -1,0 +1,357 @@
+//! 读取 DBeaver 工作区里的连接配置（`.dbeaver/data-sources*.json`）。
+//! 已保存的用户名和密码在同目录的 `credentials-config.json`：前 16 字节是初始向量，
+//! 其余是用固定密钥 AES-128-CBC 加密的 JSON。密码存在 Eclipse 安全存储里时读不到，只导入连接。
+
+use std::path::{Path, PathBuf};
+
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::navicat::aes128_cbc_decrypt;
+use crate::core::db::{DbKind, SslMode};
+use crate::core::proxy::{ProxyConfig, ProxyKind};
+use crate::core::ssh::SshAuth;
+use crate::model::{Connection, MAX_KEEPALIVE, ProxyMode, parse_addr};
+
+const CREDENTIALS_KEY: &[u8; 16] = &[
+    0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53, 0xc9, 0x6c, 0x2d, 0x65, 0x3d, 0xfe, 0x54, 0x4a,
+];
+
+/// DBeaver 默认工作区的配置目录，不存在时返回 None。
+pub fn default_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let base = dirs::home_dir()?.join("Library");
+    #[cfg(not(target_os = "macos"))]
+    let base = dirs::data_dir()?;
+    let dir = base.join("DBeaverData").join("workspace6").join("General").join(".dbeaver");
+    dir.is_dir().then_some(dir)
+}
+
+/// 和 data-sources 文件对应的凭据文件：`data-sources-2.json` 先找 `credentials-config-2.json`，再找 `credentials-config.json`。
+pub fn credential_files(data_sources: &Path) -> Vec<PathBuf> {
+    let Some(dir) = data_sources.parent() else {
+        return Vec::new();
+    };
+    let stem = data_sources.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut out = Vec::new();
+    if let Some(suffix) = stem.strip_prefix("data-sources").filter(|s| !s.is_empty()) {
+        out.push(dir.join(format!("credentials-config{suffix}.json")));
+    }
+    out.push(dir.join("credentials-config.json"));
+    out
+}
+
+/// 解密 credentials-config.json，内容是 `{连接 ID: {"#connection": {user, password}, "network/ssh_tunnel": {...}}}`。
+pub fn decrypt_credentials(data: &[u8]) -> Option<Value> {
+    if data.len() <= 16 {
+        return None;
+    }
+    let (iv, rest) = data.split_at(16);
+    let plain = aes128_cbc_decrypt(CREDENTIALS_KEY, iv.try_into().ok()?, rest)?;
+    serde_json::from_slice(&plain).ok()
+}
+
+/// 按文件里的顺序读取 connections 对象。
+struct Entries(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Entries {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Entries;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Entries, A::Error> {
+                let mut out = Vec::new();
+                while let Some(e) = m.next_entry::<String, Value>()? {
+                    out.push(e);
+                }
+                Ok(Entries(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+#[derive(Deserialize)]
+struct File {
+    connections: Option<Entries>,
+}
+
+/// 字符串、数字和布尔值都转成文本。
+fn text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn flag(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn first(items: impl IntoIterator<Item = String>) -> String {
+    items.into_iter().find(|s| !s.is_empty()).unwrap_or_default()
+}
+
+/// 只填了 JDBC URL 的连接：`jdbc:mysql://host:port/db?…` 取出主机、端口和数据库。
+fn parse_url(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.trim().strip_prefix("jdbc:").unwrap_or(url);
+    let (_, rest) = rest.split_once("://")?;
+    let rest = rest.split(['?', ';']).next()?;
+    let (addr, db) = rest.split_once('/').unwrap_or((rest, ""));
+    let addr = addr.rsplit_once('@').map_or(addr, |(_, a)| a);
+    let (host, port) = parse_addr(addr.split(',').next()?, 0)?;
+    Some((host, port, db.to_string()))
+}
+
+/// 解析 data-sources.json。只取 Rain Data 支持的数据库类型，其他类型的连接跳过。
+pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>, serde_json::Error> {
+    let file: File = serde_json::from_str(json)?;
+    let entries = file
+        .connections
+        .ok_or_else(|| <serde_json::Error as de::Error>::missing_field("connections"))?;
+    let mut out = Vec::new();
+    for (id, obj) in entries.0 {
+        let a = |k: &str| text(obj.get(k));
+        let driver = a("driver").to_ascii_lowercase();
+        let kind = match a("provider").to_ascii_lowercase().as_str() {
+            "mysql" => DbKind::Mysql,
+            "postgresql" => DbKind::Postgres,
+            "sqlite" => DbKind::Sqlite,
+            "generic" if driver.contains("sqlite") => DbKind::Sqlite,
+            "redis" => DbKind::Redis,
+            _ => continue,
+        };
+        let cfg = obj.get("configuration").unwrap_or(&Value::Null);
+        let cf = |k: &str| text(cfg.get(k));
+        let cred = |k: &str| credentials.and_then(|c| c.get(&id)).and_then(|c| c.get(k));
+        let mut c = Connection {
+            name: a("name"),
+            kind,
+            group: a("folder"),
+            read_only: flag(obj.get("read-only")),
+            production: cf("type").eq_ignore_ascii_case("prod"),
+            save_password: true,
+            ..Default::default()
+        };
+        if kind == DbKind::Sqlite {
+            c.file = first([cf("database"), cf("url").strip_prefix("jdbc:sqlite:").unwrap_or("").to_string()]);
+            out.push(c);
+            continue;
+        }
+        c.host = cf("host");
+        c.port = cf("port").parse().unwrap_or(0);
+        c.database = cf("database");
+        if c.host.is_empty()
+            && let Some((host, port, db)) = parse_url(&cf("url"))
+        {
+            c.host = host;
+            c.port = port;
+            if c.database.is_empty() {
+                c.database = db;
+            }
+        }
+        let main = cred("#connection");
+        c.user = first([text(main.and_then(|m| m.get("user"))), cf("user")]);
+        c.password = first([text(main.and_then(|m| m.get("password"))), cf("password")]);
+        c.save_password = flag(obj.get("save-password")) || !c.password.is_empty();
+        if kind == DbKind::Redis && c.database.parse::<u32>().is_err() {
+            c.database.clear();
+        }
+        if let Some(queries) = cfg.pointer("/bootstrap/initQueries").and_then(Value::as_array) {
+            let lines: Vec<&str> = queries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|q| q.trim().trim_end_matches(';').trim_end())
+                .filter(|q| !q.is_empty())
+                .collect();
+            if !lines.is_empty() {
+                c.init_sql = format!("{};", lines.join(";\n"));
+            }
+        }
+        if let Ok(n) = cf("keepAliveInterval").parse::<u32>() {
+            c.keepalive = n.min(MAX_KEEPALIVE);
+        }
+        let handlers = cfg.get("handlers").and_then(Value::as_object);
+        for (hid, h) in handlers.into_iter().flatten() {
+            if !flag(h.get("enabled")) {
+                continue;
+            }
+            let props = h.get("properties").unwrap_or(&Value::Null);
+            let p = |k: &str| text(props.get(k));
+            let hc = cred(&format!("network/{hid}"));
+            let user = first([text(hc.and_then(|m| m.get("user"))), text(h.get("user")), p("user")]);
+            let password = first([text(hc.and_then(|m| m.get("password"))), text(h.get("password"))]);
+            match hid.as_str() {
+                "ssh_tunnel" => {
+                    let s = &mut c.ssh;
+                    s.enabled = true;
+                    s.server.host = p("host");
+                    s.server.port = p("port").parse().unwrap_or(0);
+                    s.server.user = user;
+                    match p("authType").to_ascii_uppercase().as_str() {
+                        // 私钥认证时保存的密码就是私钥密码。
+                        "PUBLIC_KEY" => {
+                            s.server.auth = SshAuth::Key;
+                            s.server.key_file = p("keyPath");
+                            s.server.passphrase = password;
+                        }
+                        "AGENT" => s.server.auth = SshAuth::Agent,
+                        _ => {
+                            s.server.auth = SshAuth::Password;
+                            s.server.password = password;
+                        }
+                    }
+                }
+                "socks_proxy" => {
+                    c.proxy_mode = ProxyMode::Custom;
+                    c.proxy = ProxyConfig {
+                        kind: ProxyKind::Socks5,
+                        host: p("socks-host"),
+                        port: p("socks-port").parse().unwrap_or(1080),
+                        user,
+                        password,
+                    };
+                }
+                id if id.ends_with("ssl") => {
+                    c.ssl.ca_file = first([p("ssl.ca.cert"), p("sslRootCert"), p("ssl.root.cert")]);
+                    c.ssl.cert_file = first([p("ssl.client.cert"), p("sslClientCert")]);
+                    c.ssl.key_file = first([p("ssl.client.key"), p("sslClientKey")]);
+                    c.ssl.mode = match first([p("ssl.mode"), p("sslMode")]).to_ascii_lowercase().as_str() {
+                        "disable" => SslMode::Disable,
+                        "allow" | "prefer" => SslMode::Prefer,
+                        "require" => SslMode::Require,
+                        "verify-ca" => SslMode::VerifyCa,
+                        "verify-full" => SslMode::VerifyFull,
+                        _ if flag(props.get("ssl.verify.server")) => SslMode::VerifyCa,
+                        _ => SslMode::Require,
+                    };
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encrypt(iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+        use aes::Aes128;
+        use aes::cipher::{Block, BlockCipherEncrypt, KeyInit};
+        let c = Aes128::new_from_slice(CREDENTIALS_KEY).unwrap();
+        let pad = 16 - plain.len() % 16;
+        let mut data = plain.to_vec();
+        data.extend(std::iter::repeat_n(pad as u8, pad));
+        let mut prev = *iv;
+        let mut out = iv.to_vec();
+        for chunk in data.chunks(16) {
+            let mut b = Block::<Aes128>::default();
+            b.copy_from_slice(chunk);
+            for (x, y) in b.iter_mut().zip(&prev) {
+                *x ^= y;
+            }
+            c.encrypt_block(&mut b);
+            prev.copy_from_slice(&b);
+            out.extend_from_slice(&b);
+        }
+        out
+    }
+
+    #[test]
+    fn credentials() {
+        let plain = r##"{"mysql8-1":{"#connection":{"user":"root","password":"密码"}}}"##;
+        let v = decrypt_credentials(&encrypt(&[7; 16], plain.as_bytes())).unwrap();
+        assert_eq!(v["mysql8-1"]["#connection"]["password"], "密码");
+        assert!(decrypt_credentials(b"short").is_none());
+        assert!(decrypt_credentials(&[0; 33]).is_none());
+    }
+
+    #[test]
+    fn files() {
+        let p = Path::new("/w/.dbeaver/data-sources-2.json");
+        assert_eq!(
+            credential_files(p),
+            [
+                PathBuf::from("/w/.dbeaver/credentials-config-2.json"),
+                PathBuf::from("/w/.dbeaver/credentials-config.json")
+            ]
+        );
+        assert_eq!(credential_files(Path::new("/w/data-sources.json")).len(), 1);
+    }
+
+    #[test]
+    fn parse_file() {
+        let json = r#"{
+  "folders": {"Prod": {}},
+  "connections": {
+    "pg-1": {
+      "provider": "postgresql", "driver": "postgres-jdbc", "name": "pg", "save-password": true,
+      "folder": "Prod", "read-only": true,
+      "configuration": {
+        "host": "db", "port": "5433", "database": "app", "type": "prod",
+        "bootstrap": {"initQueries": ["SET search_path = app;", "SET a = 1"]},
+        "handlers": {
+          "ssh_tunnel": {"type": "TUNNEL", "enabled": true, "save-password": true,
+            "properties": {"host": "bastion", "port": 2222, "authType": "PUBLIC_KEY", "keyPath": "~/.ssh/id_rsa"}},
+          "postgre_ssl": {"type": "CONFIG", "enabled": true, "properties": {"ssl.mode": "verify-full", "sslRootCert": "/ca.pem"}},
+          "socks_proxy": {"type": "PROXY", "enabled": false, "properties": {"socks-host": "p"}}
+        }
+      }
+    },
+    "mysql8-1": {
+      "provider": "mysql", "driver": "mysql8", "name": "local",
+      "configuration": {"url": "jdbc:mysql://127.0.0.1:3307/shop?useSSL=false", "type": "dev",
+        "handlers": {"mysql_ssl": {"enabled": true, "properties": {"ssl.verify.server": "true"}}}}
+    },
+    "sqlite_jdbc-1": {"provider": "generic", "driver": "sqlite_jdbc", "name": "lite",
+      "configuration": {"database": "C:\\data\\a.db"}},
+    "oracle-1": {"provider": "oracle", "name": "ora", "configuration": {"host": "x"}}
+  }
+}"#;
+        let creds = serde_json::json!({
+            "pg-1": {"#connection": {"user": "app", "password": "pw"}, "network/ssh_tunnel": {"user": "ops", "password": "kp"}},
+            "mysql8-1": {"#connection": {"user": "root"}}
+        });
+        let list = parse(json, Some(&creds)).unwrap();
+        assert_eq!(list.len(), 3);
+        let pg = &list[0];
+        assert_eq!((pg.kind, pg.name.as_str(), pg.group.as_str()), (DbKind::Postgres, "pg", "Prod"));
+        assert_eq!((pg.host.as_str(), pg.port, pg.database.as_str()), ("db", 5433, "app"));
+        assert_eq!((pg.user.as_str(), pg.password.as_str()), ("app", "pw"));
+        assert!(pg.production && pg.read_only && pg.save_password);
+        assert_eq!(pg.init_sql, "SET search_path = app;\nSET a = 1;");
+        assert!(pg.ssh.enabled);
+        assert_eq!(pg.ssh.server.auth, SshAuth::Key);
+        assert_eq!((pg.ssh.server.port, pg.ssh.server.user.as_str()), (2222, "ops"));
+        assert_eq!(pg.ssh.server.passphrase, "kp");
+        assert_eq!((pg.ssl.mode, pg.ssl.ca_file.as_str()), (SslMode::VerifyFull, "/ca.pem"));
+        assert!(pg.proxy_mode.is_none());
+
+        let my = &list[1];
+        assert_eq!(my.kind, DbKind::Mysql);
+        assert_eq!((my.host.as_str(), my.port, my.database.as_str()), ("127.0.0.1", 3307, "shop"));
+        assert_eq!(my.user, "root");
+        assert!(!my.save_password && !my.production);
+        assert_eq!(my.ssl.mode, SslMode::VerifyCa);
+
+        assert_eq!((list[2].kind, list[2].file.as_str()), (DbKind::Sqlite, "C:\\data\\a.db"));
+
+        // 没有凭据文件时只导入连接。
+        assert!(parse(json, None).unwrap()[0].password.is_empty());
+        assert!(parse(r#"{"a": 1}"#, None).is_err());
+        assert!(parse("[]", None).is_err());
+    }
+}

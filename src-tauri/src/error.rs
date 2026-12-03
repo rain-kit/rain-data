@@ -189,6 +189,13 @@ pub const IMPORT_NO_KEY: Code = Code(
 pub const CONN_IMPORT_FAILED: Code = Code(700010, "err.connImportFailed", "导入失败");
 pub const NAVICAT_FILE_INVALID: Code =
     Code(700011, "err.navicatFileInvalid", "不是 Navicat 导出的连接文件");
+pub const DBEAVER_FILE_INVALID: Code =
+    Code(700012, "err.dbeaverFileInvalid", "不是 DBeaver 的连接配置文件");
+pub const ARDM_FILE_INVALID: Code = Code(
+    700013,
+    "err.ardmFileInvalid",
+    "不是 Another Redis Desktop Manager 导出的连接文件",
+);
 
 // -------------------- 数据传输、同步 800000 -------------------- //
 pub const TRANSFER_SAME_TARGET: Code = Code(800001, "err.transferSameTarget", "源表和目标表是同一张表");

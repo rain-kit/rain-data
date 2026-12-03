@@ -14,6 +14,7 @@ use crate::model::{Connection, MAX_KEEPALIVE};
 const AES_KEY: &[u8; 16] = b"libcckeylibcckey";
 const AES_IV: &[u8; 16] = b"libcciv libcciv ";
 
+#[cfg(test)]
 fn aes() -> Aes128 {
     Aes128::new_from_slice(AES_KEY).expect("key length")
 }
@@ -30,11 +31,16 @@ fn xor(a: &mut [u8], b: &[u8]) {
 
 /// Navicat 12 以后：AES-128-CBC，PKCS#7 填充。
 fn decrypt12(data: &[u8]) -> Option<Vec<u8>> {
+    aes128_cbc_decrypt(AES_KEY, AES_IV, data)
+}
+
+/// AES-128-CBC 解密并去掉 PKCS#7 填充，长度或填充不对时返回 None。
+pub fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
     if data.is_empty() || !data.len().is_multiple_of(16) {
         return None;
     }
-    let c = aes();
-    let mut prev = *AES_IV;
+    let c = Aes128::new_from_slice(key).expect("key length");
+    let mut prev = *iv;
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(16) {
         let mut b = Block::<Aes128>::default();

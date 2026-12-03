@@ -54,6 +54,8 @@ pub fn run() {
             commands::conn::conn_import_pick,
             commands::conn::conn_import,
             commands::conn::conn_import_navicat,
+            commands::conn::conn_import_dbeaver,
+            commands::conn::conn_import_ardm,
             commands::conn::pick_sqlite_file,
             commands::conn::pick_key_file,
             commands::conn::hostkey_pending,

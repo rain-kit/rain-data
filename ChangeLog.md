@@ -6,6 +6,10 @@
 缺少当前版本的内容时，发布会失败。
 -->
 
+## v0.1.2
+
+- “从其他客户端导入”新增 DBeaver 和 Another Redis Desktop Manager：DBeaver 选择工作区 `.dbeaver` 目录里的 `data-sources.json`，导入 MySQL、PostgreSQL、SQLite 连接以及文件夹分组、SSH 隧道、SSL、SOCKS 代理、生产环境和只读标记，同目录保存的用户名和密码一起导入；Another Redis Desktop Manager 选择设置里导出的 `.ano` 文件，导入 Redis 连接，包括 Sentinel、Cluster、SSH 隧道、TLS、键名分隔符和只读标记。
+
 ## v0.1.1
 
 - 设置页新增“代理”分类，可以配置默认的 HTTP 或 SOCKS5 代理并测试是否可用；连接的代理改为三种方式：不使用代理、使用默认代理、自定义代理。原来已填写代理的连接自动改为自定义代理；“导出全部”会连同默认代理一起导出。

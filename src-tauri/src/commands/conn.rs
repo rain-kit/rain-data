@@ -10,10 +10,10 @@ use crate::app::AppState;
 use crate::core::db::{Capabilities, DbKind};
 use crate::error::{self, ApiResult};
 use crate::i18n::pick;
-use crate::model::{ConnView, HostKeyPrompt, SaveConnReq, TestResult};
+use crate::model::{ConnView, Connection, HostKeyPrompt, SaveConnReq, TestResult};
 use crate::service::conn::ImportConnResult;
 use crate::service::connfile::{self, Settings};
-use crate::service::navicat;
+use crate::service::{ardm, dbeaver, navicat};
 use crate::util::write_file_atomic;
 
 type S<'a> = State<'a, AppState>;
@@ -259,9 +259,63 @@ pub async fn conn_import_navicat(app: AppHandle, s: S<'_>) -> ApiResult<Option<I
     let Some(path) = choose(dlg).await else {
         return Ok(None);
     };
-    let bytes = std::fs::read(&path).map_err(|e| error::FILE_IO.cause(e))?;
-    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+    let text = read_text(&path)?;
     let conns = navicat::parse(text.trim_start()).map_err(|e| error::NAVICAT_FILE_INVALID.cause(e))?;
+    import_conns(&s, conns)
+}
+
+/// 选择 DBeaver 工作区里的 data-sources.json 并导入其中的连接，同目录的 credentials-config.json 里有已保存的密码时一起导入。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_dbeaver(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
+    let mut dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["从 DBeaver 导入", "從 DBeaver 匯入", "Import from DBeaver"]))
+        .add_filter("DBeaver", &["json"])
+        .add_filter("*", &["*"]);
+    if let Some(dir) = dbeaver::default_dir() {
+        dlg = dlg.set_directory(dir);
+    }
+    let Some(path) = choose(dlg).await else {
+        return Ok(None);
+    };
+    let text = read_text(&path)?;
+    let creds = dbeaver::credential_files(&path)
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+        .and_then(|b| dbeaver::decrypt_credentials(&b));
+    let conns = dbeaver::parse(&text, creds.as_ref()).map_err(|e| error::DBEAVER_FILE_INVALID.cause(e))?;
+    import_conns(&s, conns)
+}
+
+/// 选择 Another Redis Desktop Manager 导出的 .ano 文件并导入其中的连接（含密码）。取消时返回 None。
+#[tauri::command]
+pub async fn conn_import_ardm(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick([
+            "从 Another Redis Desktop Manager 导入",
+            "從 Another Redis Desktop Manager 匯入",
+            "Import from Another Redis Desktop Manager",
+        ]))
+        .add_filter("Another Redis Desktop Manager", &["ano"])
+        .add_filter("*", &["*"]);
+    let Some(path) = choose(dlg).await else {
+        return Ok(None);
+    };
+    let text = read_text(&path)?;
+    let conns = ardm::parse(&text).map_err(|e| error::ARDM_FILE_INVALID.cause(e))?;
+    import_conns(&s, conns)
+}
+
+/// 读取文本文件，去掉 UTF-8 BOM。
+fn read_text(path: &Path) -> ApiResult<String> {
+    let bytes = std::fs::read(path).map_err(|e| error::FILE_IO.cause(e))?;
+    Ok(String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).into_owned())
+}
+
+fn import_conns(s: &S<'_>, conns: Vec<Connection>) -> ApiResult<Option<ImportConnResult>> {
     if conns.is_empty() {
         return Err(error::CONN_IMPORT_FAILED.msg(msg!("err.import.empty", "文件中没有可以导入的连接")));
     }

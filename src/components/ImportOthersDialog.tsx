@@ -19,6 +19,8 @@ interface Source {
 /** 「从其他客户端导入」里的来源，图标表示选文件还是选文件夹。新增一种客户端时在这里加一项。 */
 const SOURCES: Source[] = [
   { kind: "navicat", label: "backup.importNavicat", hint: "backup.importNavicatHint", icon: <FileInput size={16} />, run: connFileApi.importNavicat },
+  { kind: "dbeaver", label: "backup.importDbeaver", hint: "backup.importDbeaverHint", icon: <FileInput size={16} />, run: connFileApi.importDbeaver },
+  { kind: "ardm", label: "backup.importArdm", hint: "backup.importArdmHint", icon: <FileInput size={16} />, run: connFileApi.importArdm },
 ];
 
 /** 选择来源后关闭对话框，再弹出选择文件；导入的结果用提示显示。 */

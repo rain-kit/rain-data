@@ -422,6 +422,10 @@ export const connFileApi = {
   importFrom: (path: string, password: string) => invoke<ConnImportResult>("conn_import", { path, password }),
   /** 选择 Navicat 导出的 .ncx 文件并导入，取消时返回 null。 */
   importNavicat: () => invoke<ImportConnResult | null>("conn_import_navicat"),
+  /** 选择 DBeaver 的 data-sources.json 并导入（同目录有凭据文件时带上密码），取消时返回 null。 */
+  importDbeaver: () => invoke<ImportConnResult | null>("conn_import_dbeaver"),
+  /** 选择 Another Redis Desktop Manager 导出的 .ano 文件并导入，取消时返回 null。 */
+  importArdm: () => invoke<ImportConnResult | null>("conn_import_ardm"),
 };
 
 export const updateApi = {
