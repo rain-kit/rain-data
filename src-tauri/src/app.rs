@@ -69,6 +69,7 @@ pub fn setup(
         sink,
         TunnelService::new(host_keys.clone()),
     ));
+    conns.proxy().set_config(cfg.proxy.clone());
     let pool = DbPool::new(conns.clone());
     let history = Arc::new(History::new(data_dir.join("history.jsonl")));
     pool.kv().set_history(history.clone());

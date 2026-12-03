@@ -29,14 +29,15 @@ pub struct TunnelSpec {
 }
 
 impl TunnelSpec {
-    /// 连接没有开启 SSH 隧道和代理时返回 None。
-    pub fn from_conn(c: &Connection) -> Option<Self> {
-        if c.kind.is_file() || !(c.ssh.enabled || c.proxy.enabled()) {
+    /// proxy 是这个连接实际要经过的代理（自定义的或设置里的）。没有开启 SSH 隧道也不经代理时返回 None。
+    pub fn from_conn(c: &Connection, proxy: Option<ProxyConfig>) -> Option<Self> {
+        let proxy = proxy.filter(ProxyConfig::enabled);
+        if c.kind.is_file() || !(c.ssh.enabled || proxy.is_some()) {
             return None;
         }
         Some(TunnelSpec {
             ssh: if c.ssh.enabled { c.ssh.chain() } else { vec![] },
-            proxy: c.proxy.enabled().then(|| c.proxy.clone()),
+            proxy,
             host: c.host.clone(),
             port: c.port(),
             timeout: Duration::from_secs(c.connect_timeout.into()),

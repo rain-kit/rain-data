@@ -54,6 +54,7 @@ impl ConnStore {
         }
         let mut f: ConnFile = serde_json::from_slice(&data)?;
         for c in &mut f.connections {
+            c.upgrade();
             c.normalize();
         }
         Ok(f.connections)

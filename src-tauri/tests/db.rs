@@ -19,7 +19,8 @@ use rain_data::core::ssh::known_hosts::HostKeyStore;
 use rain_data::core::ssh::{SshAuth, SshHost, keyfile};
 use rain_data::core::sync::diff::{DiffStatus, Step};
 use rain_data::events::{self, EventSink, NoopSink};
-use rain_data::model::{Connection, SaveConnReq};
+use rain_data::config::ProxySettings;
+use rain_data::model::{Connection, ProxyMode, SaveConnReq};
 use rain_data::secrets::{MemoryBackend, Secrets};
 use rain_data::service::conn::ConnService;
 use rain_data::service::connfile;
@@ -2057,7 +2058,7 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
     let (conn, _) = f.conns.connect_options(&id, None).unwrap();
     let t = f
         .tunnels
-        .get(&id, &conn.name, &TunnelSpec::from_conn(&conn).unwrap())
+        .get(&id, &conn.name, &TunnelSpec::from_conn(&conn, None).unwrap())
         .await
         .unwrap();
     assert!(Arc::strong_count(&t) >= 3, "会话没有共用隧道");
@@ -2200,6 +2201,7 @@ async fn proxy(f: &Fixture, c: &Containers) {
         ..Default::default()
     };
     let mut direct = server(DbKind::Mysql, c.port("mysql", "3306"), "root", "rootpw");
+    direct.proxy_mode = ProxyMode::Custom;
     direct.proxy = socks.clone();
     let id = f.save(direct);
     f.pool.open(&id, None).await.unwrap();
@@ -2208,10 +2210,29 @@ async fn proxy(f: &Fixture, c: &Containers) {
     assert!(count.load(Ordering::SeqCst) >= 2, "会话没有经过代理");
     f.pool.close(&id);
 
+    // 默认代理：设置里没有配置时报错，配置后经它连接。
+    let mut by_default = server(DbKind::Mysql, c.port("mysql", "3306"), "root", "rootpw");
+    by_default.proxy_mode = ProxyMode::Default;
+    let id = f.save(by_default);
+    let err = f.pool.open(&id, None).await.unwrap_err();
+    assert_eq!(err.msg.i18n, "err.conn.proxyNotConfigured", "{err}");
+    f.conns.proxy().set_config(ProxySettings {
+        kind: "socks5".into(),
+        host: "127.0.0.1".into(),
+        port,
+        user: String::new(),
+    });
+    let before = count.load(Ordering::SeqCst);
+    f.pool.open(&id, None).await.unwrap();
+    assert!(count.load(Ordering::SeqCst) > before, "没有经过默认代理");
+    f.pool.close(&id);
+    f.conns.proxy().set_config(ProxySettings::default());
+
     let mut tunneled = server(DbKind::Postgres, 5432, "postgres", "pgpw");
     tunneled.host = "postgres".into();
     tunneled.ssh.enabled = true;
     tunneled.ssh.server = ssh_host(c.port("ssh", "22"));
+    tunneled.proxy_mode = ProxyMode::Custom;
     tunneled.proxy = socks;
     let before = count.load(Ordering::SeqCst);
     let id = f.save(tunneled);
@@ -2226,6 +2247,7 @@ async fn proxy(f: &Fixture, c: &Containers) {
     f.pool.close(&id);
 
     let mut bad = server(DbKind::Mysql, c.port("mysql", "3306"), "root", "rootpw");
+    bad.proxy_mode = ProxyMode::Custom;
     bad.proxy = ProxyConfig {
         kind: ProxyKind::Http,
         host: "127.0.0.1".into(),

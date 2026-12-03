@@ -1,12 +1,13 @@
-import { ArrowLeft, ArrowUpCircle, Database, Keyboard, Monitor, Moon, RefreshCw, Settings2, Sun } from "lucide-react";
+import { ArrowLeft, ArrowUpCircle, Database, Globe, Keyboard, Monitor, Moon, RefreshCw, Settings2, Sun } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import FontSelect from "../components/FontSelect";
 import KeymapSettings from "../components/KeymapSettings";
 import PageHeader from "../components/PageHeader";
-import { Button, Card, cx, Input, Segmented, Select, Switch } from "../components/ui";
+import { Button, Card, Confirm, cx, Field, Input, PasswordInput, Segmented, Select, Switch } from "../components/ui";
+import { errorMessage, settingsApi } from "../lib/api";
 import { useI18n, type Language } from "../lib/i18n";
-import { useSettings, useToast, useUpdate } from "../lib/store";
-import type { DataSettings, EditorSettings, SettingsInput, ThemeMode } from "../lib/types";
+import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
+import type { DataSettings, EditorSettings, ProxyInput, ProxyKind, ProxySettings, SettingsInput, ThemeMode } from "../lib/types";
 
 /** 与后端 config.rs 的范围一致。 */
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
@@ -58,7 +59,160 @@ function Row({ title, desc, children }: { title: string; desc?: ReactNode; child
 /** 配置文件里手动改成的值不在预设里时也显示出来。 */
 const withValue = (list: number[], v: number) => (list.includes(v) ? list : [...list, v].sort((a, b) => a - b));
 
-type Section = "system" | "data" | "keys";
+const proxyForm = (p: ProxySettings) => ({ kind: p.kind, host: p.host, port: String(p.port), user: p.user });
+
+/** 默认代理：表单改完后点保存才生效，可以先测试。 */
+function ProxySection({ proxy }: { proxy: ProxySettings }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const { saveProxy } = useSettings();
+  const { conns } = useConns();
+  const [form, setForm] = useState(() => proxyForm(proxy));
+  const [password, setPassword] = useState("");
+  const [clearPassword, setClearPassword] = useState(false);
+  const [busy, setBusy] = useState<"test" | "save" | null>(null);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [confirmOff, setConfirmOff] = useState(false);
+
+  // 保存后或导入设置后，表单换成新的设置。
+  const saved = JSON.stringify(proxy);
+  useEffect(() => {
+    setForm(proxyForm(proxy));
+    setPassword("");
+    setClearPassword(false);
+  }, [saved]);
+
+  const set = (patch: Partial<typeof form>) => {
+    setForm((f) => ({ ...f, ...patch }));
+    setResult(null);
+  };
+  const port = Number(form.port);
+  const portOk = /^\d+$/.test(form.port.trim()) && port >= 1 && port <= 65535;
+  const enabled = form.kind !== "none";
+  const dirty = JSON.stringify(form) !== JSON.stringify(proxyForm(proxy)) || !!password || clearPassword;
+  const input = (): ProxyInput => ({ ...form, host: form.host.trim(), user: form.user.trim(), port, password, clearPassword });
+  const using = conns.filter((c) => c.proxyMode === "default").length;
+
+  const test = async () => {
+    setBusy("test");
+    setResult(null);
+    try {
+      const ms = await settingsApi.testProxy(input());
+      setResult({ ok: true, text: t("settings.proxy.testOk", { ms }) });
+    } catch (e) {
+      setResult({ ok: false, text: errorMessage(e) });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const save = async () => {
+    setBusy("save");
+    try {
+      await saveProxy(input());
+      toast.success(t("settings.proxy.saved"));
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <>
+      <Group title={t("settings.proxy")}>
+        <Row title={t("settings.proxy.kind")}>
+          <Segmented<ProxyKind>
+            value={form.kind}
+            onChange={(kind) => set({ kind })}
+            options={[
+              { value: "none", label: t("settings.proxy.kind.none") },
+              { value: "socks5", label: "SOCKS5" },
+              { value: "http", label: "HTTP" },
+            ]}
+          />
+        </Row>
+        {enabled && (
+          <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-[1fr_7rem] gap-3">
+              <Field label={t("editor.host")}>
+                <Input mono value={form.host} placeholder="127.0.0.1" onChange={(e) => set({ host: e.target.value })} />
+              </Field>
+              <Field label={t("editor.port")}>
+                <Input mono value={form.port} invalid={!portOk} inputMode="numeric" onChange={(e) => set({ port: e.target.value })} />
+              </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label={t("proxy.user")}>
+                <Input mono value={form.user} placeholder={t("proxy.userPlaceholder")} onChange={(e) => set({ user: e.target.value })} />
+              </Field>
+              <Field
+                label={t("conn.password")}
+                extra={
+                  proxy.hasPassword && (
+                    <button
+                      type="button"
+                      className="text-xs text-accent hover:underline"
+                      onClick={() => {
+                        setClearPassword((v) => !v);
+                        setPassword("");
+                        setResult(null);
+                      }}
+                    >
+                      {t(clearPassword ? "settings.proxy.keepPassword" : "settings.proxy.clearPassword")}
+                    </button>
+                  )
+                }
+              >
+                <PasswordInput
+                  value={password}
+                  disabled={clearPassword}
+                  placeholder={clearPassword ? t("settings.proxy.passwordCleared") : proxy.hasPassword ? t("settings.proxy.passwordSaved") : undefined}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setResult(null);
+                  }}
+                />
+              </Field>
+            </div>
+          </div>
+        )}
+        <div className="flex items-center gap-2">
+          <div
+            className={cx(
+              "min-w-0 flex-1 text-xs break-words",
+              result ? (result.ok ? "text-emerald-600 dark:text-emerald-400" : "text-red-600 dark:text-red-400") : "text-muted",
+            )}
+          >
+            {result?.text ?? (busy === "test" ? t("settings.proxy.testing") : null)}
+          </div>
+          <Button size="sm" disabled={!enabled || !portOk || !!busy} onClick={test}>
+            {t("settings.proxy.test")}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!dirty || (enabled && !portOk) || !!busy}
+            onClick={() => (!enabled && proxy.kind !== "none" && using > 0 ? setConfirmOff(true) : save())}
+          >
+            {t("common.save")}
+          </Button>
+        </div>
+      </Group>
+      <p className="-mt-3 px-1 text-xs leading-relaxed text-muted">{t("settings.proxyDesc")}</p>
+      <Confirm
+        open={confirmOff}
+        title={t("settings.proxy.disableTitle")}
+        message={t("settings.proxy.disableMessage", { count: using })}
+        confirmText={t("settings.proxy.disable")}
+        danger
+        onConfirm={save}
+        onClose={() => setConfirmOff(false)}
+      />
+    </>
+  );
+}
+
+type Section = "system" | "data" | "proxy" | "keys";
 
 /** 离开设置页再回来时停在上次看的分类。 */
 let lastSection: Section = "system";
@@ -198,6 +352,7 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
   const sections: { id: Section; icon: ReactNode; label: string; badge?: boolean; content: ReactNode }[] = [
     { id: "system", icon: <Settings2 size={15} />, label: t("settings.system"), badge: !!newVersion, content: system },
     { id: "data", icon: <Database size={15} />, label: t("settings.data"), content: data },
+    { id: "proxy", icon: <Globe size={15} />, label: t("settings.proxy"), content: <ProxySection proxy={s.proxy} /> },
     { id: "keys", icon: <Keyboard size={15} />, label: t("keys.title"), content: <KeymapSettings /> },
   ];
   const current = sections.find((x) => x.id === currentId) ?? sections[0];

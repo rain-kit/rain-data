@@ -13,7 +13,7 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppConfig, DataConfig, EditorConfig, Keymap, UiConfig};
+use crate::config::{AppConfig, DataConfig, EditorConfig, Keymap, ProxySettings, UiConfig};
 use crate::error::{self, ApiError, ApiResult};
 use crate::model::Connection;
 use crate::secrets::random;
@@ -40,7 +40,7 @@ struct ExportFile {
     secrets: Sealed,
 }
 
-/// 系统设置：界面、编辑器、数据显示和快捷键。日志级别不导出。
+/// 系统设置：界面、编辑器、数据显示、快捷键和默认代理。日志级别不导出。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -49,24 +49,35 @@ pub struct Settings {
     pub data: DataConfig,
     #[serde(default)]
     pub keymap: Keymap,
+    /// 旧版本导出的文件没有，导入时保持当前的默认代理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySettings>,
+    /// 默认代理的密码，加密后放在 secrets 里，不以明文写进文件。
+    #[serde(skip)]
+    pub proxy_password: String,
 }
 
 impl Settings {
-    pub fn from_config(cfg: &AppConfig) -> Self {
+    pub fn from_config(cfg: &AppConfig, proxy_password: String) -> Self {
         Settings {
             ui: cfg.ui.clone(),
             editor: cfg.editor.clone(),
             data: cfg.data.clone(),
             keymap: cfg.keymap.clone(),
+            proxy: Some(cfg.proxy.clone()),
+            proxy_password,
         }
     }
 
-    /// 换成文件里的设置，其他设置保持不变。
+    /// 换成文件里的设置，其他设置保持不变。密码由调用方保存。
     pub fn apply(self, cfg: &mut AppConfig) {
         cfg.ui = self.ui;
         cfg.editor = self.editor;
         cfg.data = self.data;
         cfg.keymap = self.keymap;
+        if let Some(p) = self.proxy {
+            cfg.proxy = p;
+        }
     }
 }
 
@@ -87,6 +98,9 @@ struct Sealed {
 struct SecretPayload {
     /// 连接 ID → 凭据种类（见 Connection::secrets_mut）→ 值
     connections: BTreeMap<String, BTreeMap<String, String>>,
+    /// 设置里默认代理的密码。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    proxy_password: String,
 }
 
 /// 读出的导入文件，连接已经填好密码并校验过，设置也校验过，由调用方保存。
@@ -101,11 +115,17 @@ fn invalid_file() -> ApiError {
 }
 
 /// 导出为一个 JSON 文件。conns 带着已保存的密码；settings 只在导出全部时传入。
-pub fn export(conns: Vec<Connection>, settings: Option<Settings>, password: &str) -> ApiResult<String> {
+pub fn export(conns: Vec<Connection>, mut settings: Option<Settings>, password: &str) -> ApiResult<String> {
     if password.is_empty() {
         return Err(error::EXPORT_PASSWORD_REQUIRED.err());
     }
-    let mut payload = SecretPayload::default();
+    let mut payload = SecretPayload {
+        proxy_password: settings
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.proxy_password))
+            .unwrap_or_default(),
+        ..Default::default()
+    };
     let connections = conns
         .into_iter()
         .map(|mut c| {
@@ -157,6 +177,9 @@ pub fn import(text: &str, password: &str) -> ApiResult<Imported> {
         })?;
     }
     let mut payload = open(password, &file.secrets)?;
+    if let Some(s) = &mut file.settings {
+        s.proxy_password = std::mem::take(&mut payload.proxy_password);
+    }
     for c in &mut file.connections {
         // 文件里的明文密码不生效，只用加密的内容。
         c.clear_secrets();
@@ -167,6 +190,7 @@ pub fn import(text: &str, password: &str) -> ApiResult<Imported> {
                 }
             }
         }
+        c.upgrade();
         c.normalize();
         c.validate().map_err(|reason| {
             let name = &c.name;
@@ -269,8 +293,19 @@ mod tests {
         cfg.ui.theme = "dark".into();
         cfg.editor.font_size = 16;
         cfg.keymap.insert("run".into(), vec!["F9".into()]);
-        let text = export(vec![with_ssh()], Some(Settings::from_config(&cfg)), "export-pw").unwrap();
-        for secret in ["\"pw\"", "sshpw"] {
+        cfg.proxy = ProxySettings {
+            kind: "http".into(),
+            host: "proxy.local".into(),
+            port: 3128,
+            user: "pu".into(),
+        };
+        let text = export(
+            vec![with_ssh()],
+            Some(Settings::from_config(&cfg, "proxypw".into())),
+            "export-pw",
+        )
+        .unwrap();
+        for secret in ["\"pw\"", "sshpw", "proxypw"] {
             assert!(!text.contains(secret), "导出文件里没有明文 {secret}");
         }
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -294,6 +329,25 @@ mod tests {
         assert_eq!(s.ui.theme, "dark");
         assert_eq!(s.editor.font_size, 16);
         assert_eq!(s.keymap["run"], vec!["F9"]);
+        assert_eq!(s.proxy.as_ref(), Some(&cfg.proxy));
+        assert_eq!(s.proxy_password, "proxypw");
+    }
+
+    #[test]
+    fn old_file_keeps_current_proxy() {
+        let mut value: serde_json::Value = serde_json::from_str(
+            &export(vec![], Some(Settings::from_config(&AppConfig::default(), String::new())), "p").unwrap(),
+        )
+        .unwrap();
+        value["settings"].as_object_mut().unwrap().remove("proxy");
+        let s = import(&value.to_string(), "p").unwrap().settings.unwrap();
+        assert_eq!(s.proxy, None);
+        let mut cfg = AppConfig::default();
+        cfg.proxy.kind = "socks5".into();
+        cfg.proxy.host = "h".into();
+        let before = cfg.proxy.clone();
+        s.apply(&mut cfg);
+        assert_eq!(cfg.proxy, before, "文件里没有代理时保持不变");
     }
 
     #[test]
@@ -312,7 +366,7 @@ mod tests {
     fn import_checks_everything_first() {
         let text = export(
             vec![mysql("a", ""), mysql("b", "")],
-            Some(Settings::from_config(&AppConfig::default())),
+            Some(Settings::from_config(&AppConfig::default(), String::new())),
             "p",
         )
         .unwrap();

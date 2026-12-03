@@ -163,6 +163,8 @@ pub fn run() {
             commands::db::query_explain,
             commands::settings::settings_get,
             commands::settings::settings_save,
+            commands::settings::proxy_save,
+            commands::settings::proxy_test,
             commands::settings::font_list,
             commands::settings::open_url,
             commands::transfer::task_cancel,

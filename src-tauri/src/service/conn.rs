@@ -7,14 +7,18 @@ use chrono::Local;
 use serde::Serialize;
 use tracing::{error, info, warn};
 
+use super::proxy::ProxyService;
 use super::tunnel::{ConnDialer, TunnelService, TunnelSpec};
 use crate::core::db::{self, ConnectOptions, Dialer, SentinelOptions, Session};
+use crate::core::proxy::ProxyConfig;
 use crate::core::redis::KvSession;
 use crate::core::redis::cluster::{Connector, format_addr};
 use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
 use crate::i18n::pick;
-use crate::model::{ConnView, Connection, REDIS_PORT, SENTINEL_PORT, SaveConnReq, TestResult, parse_addr};
+use crate::model::{
+    ConnView, Connection, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, TestResult, parse_addr,
+};
 use crate::secrets::{self, Secrets};
 use crate::store::{ConnStore, StoreError};
 use crate::util::{expand_home, new_id};
@@ -43,7 +47,8 @@ pub struct ImportConnResult {
 
 pub struct ConnService {
     store: ConnStore,
-    secrets: Secrets,
+    secrets: Arc<Secrets>,
+    proxy: ProxyService,
     events: Arc<dyn EventSink>,
     tunnels: Arc<TunnelService>,
     /// 不保存密码的连接，本次运行中输入过的密码。
@@ -250,8 +255,10 @@ impl ConnService {
         events: Arc<dyn EventSink>,
         tunnels: Arc<TunnelService>,
     ) -> Self {
+        let secrets = Arc::new(secrets);
         ConnService {
             store,
+            proxy: ProxyService::new(secrets.clone()),
             secrets,
             events,
             tunnels,
@@ -259,8 +266,33 @@ impl ConnService {
         }
     }
 
-    fn options(&self, c: &Connection) -> ConnectOptions {
-        let dialer = TunnelSpec::from_conn(c).map(|spec| {
+    /// 设置里的默认代理。
+    pub fn proxy(&self) -> &ProxyService {
+        &self.proxy
+    }
+
+    /// 连接实际要经过的代理。选了默认代理但设置里没有启用时报错，不直接连接。
+    fn proxy_for(&self, c: &Connection) -> ApiResult<Option<ProxyConfig>> {
+        match c.proxy_mode {
+            _ if c.kind.is_file() => Ok(None),
+            ProxyMode::None => Ok(None),
+            ProxyMode::Custom => Ok(Some(c.proxy.clone())),
+            ProxyMode::Default => match self.proxy.current()? {
+                Some(p) => Ok(Some(p)),
+                None => {
+                    let name = &c.name;
+                    Err(error::CONN_INVALID.msg(msg!(
+                        "err.conn.proxyNotConfigured",
+                        "连接“{name}”设置了使用默认代理，但设置里还没有配置代理",
+                        name
+                    )))
+                }
+            },
+        }
+    }
+
+    fn options(&self, c: &Connection) -> ApiResult<ConnectOptions> {
+        let dialer = TunnelSpec::from_conn(c, self.proxy_for(c)?).map(|spec| {
             Arc::new(ConnDialer {
                 svc: self.tunnels.clone(),
                 conn_id: c.id.clone(),
@@ -268,7 +300,7 @@ impl ConnService {
                 spec,
             }) as Arc<dyn Dialer>
         });
-        ConnectOptions {
+        Ok(ConnectOptions {
             kind: c.kind,
             host: c.host.clone(),
             port: c.port(),
@@ -305,7 +337,7 @@ impl ConnService {
                         .collect(),
                 )
             }),
-        }
+        })
     }
 
     fn changed(&self) {
@@ -367,7 +399,7 @@ impl ConnService {
                 }
             }
         }
-        let opts = self.options(&c);
+        let opts = self.options(&c)?;
         Ok((c, opts))
     }
 
@@ -567,7 +599,7 @@ impl ConnService {
         // ID 留空：测试用的隧道不和已打开的会话共用。
         c.id.clear();
         let begin = Instant::now();
-        let opts = self.options(&c);
+        let opts = self.options(&c)?;
         if !c.kind.is_sql() {
             let s = open_kv(&opts, kv_db(&c), c.kv.command_timeout()).await?;
             let info = s.server_info().await.map_err(|e| error::DB_CONNECT_FAILED.cause(e))?;
@@ -715,6 +747,29 @@ mod tests {
         assert_eq!(opts.password, "typed");
         s.remember_password(&conn);
         assert_eq!(s.connect_options(&id, None).unwrap().1.password, "typed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn default_proxy_comes_from_settings() {
+        let (s, dir) = service();
+        let mut c = mysql("", "");
+        c.proxy_mode = ProxyMode::Default;
+        let id = s.save(req(c)).unwrap().conn.id;
+        let plain = s.save(req(mysql("", ""))).unwrap().conn.id;
+
+        let err = s.connect_options(&id, None).unwrap_err();
+        assert_eq!(err.msg.i18n, "err.conn.proxyNotConfigured");
+        assert!(s.connect_options(&plain, None).unwrap().1.dialer.is_none());
+
+        s.proxy().set_config(crate::config::ProxySettings {
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 7890,
+            user: String::new(),
+        });
+        assert!(s.connect_options(&id, None).unwrap().1.dialer.is_some());
+        assert!(s.connect_options(&plain, None).unwrap().1.dialer.is_none(), "不用代理的连接不受影响");
         let _ = std::fs::remove_dir_all(dir);
     }
 

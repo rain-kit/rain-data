@@ -14,6 +14,9 @@ use crate::util::write_file_atomic;
 
 /// 数据库密码。其他种类见 [`Connection::secrets_mut`]。
 pub const PASSWORD: &str = "password";
+/// 设置里的默认代理的密码按这个 ID 保存，不会和连接 ID 重复。
+pub const DEFAULT_PROXY_ID: &str = "@settings";
+pub const DEFAULT_PROXY_PASS: &str = "proxy.password";
 
 /// 密码存储后端：正式运行用加密文件，测试用内存实现。
 pub trait SecretBackend: Send + Sync {

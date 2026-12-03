@@ -44,8 +44,29 @@ export interface Settings {
   data: DataSettings;
   /** 改过的快捷键：命令 ID → 按键，空数组表示不绑定。见 lib/keys.ts。 */
   keymap: Record<string, string[]>;
+  proxy: ProxySettings;
   version: string;
   dataDir: string;
+}
+
+/** 设置里的默认代理，kind 为 none 时没有默认代理。 */
+export interface ProxySettings {
+  kind: ProxyKind;
+  host: string;
+  port: number;
+  /** 为空表示不认证。 */
+  user: string;
+  hasPassword: boolean;
+}
+
+/** 保存或测试默认代理：密码留空表示使用已保存的，clearPassword 时删除已保存的密码。 */
+export interface ProxyInput {
+  kind: ProxyKind;
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  clearPassword: boolean;
 }
 
 export interface SettingsInput {
@@ -143,6 +164,9 @@ export interface Connection {
   /** 没有开启过时不出现。 */
   ssh?: SshConfig;
   ssl?: SslConfig;
+  /** 不出现表示不用代理。 */
+  proxyMode?: ProxyMode;
+  /** 自定义的代理，只在 proxyMode 为 custom 时有内容。 */
   proxy?: ProxyConfig;
   /** Redis 的选项，都是默认值时不出现。 */
   kv?: KvConfig;
@@ -215,6 +239,9 @@ export interface SslConfig {
 }
 
 export type ProxyKind = "none" | "http" | "socks5";
+
+/** 连接用哪个代理：不用、设置里的默认代理、连接里单独填写的。 */
+export type ProxyMode = "none" | "default" | "custom";
 
 export interface ProxyConfig {
   kind: ProxyKind;

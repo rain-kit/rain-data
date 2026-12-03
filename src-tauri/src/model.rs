@@ -88,6 +88,9 @@ pub struct Connection {
     #[serde(default, skip_serializing_if = "SslConfig::is_default")]
     pub ssl: SslConfig,
     /// 代理：连接 SSH 服务器（开启 SSH 隧道时）或数据库时经过。
+    #[serde(default, skip_serializing_if = "ProxyMode::is_none")]
+    pub proxy_mode: ProxyMode,
+    /// 自定义的代理，只在 proxy_mode 为 Custom 时有内容。
     #[serde(default, skip_serializing_if = "ProxyConfig::is_off")]
     pub proxy: ProxyConfig,
     /// 键值数据库（Redis）的选项。
@@ -95,6 +98,24 @@ pub struct Connection {
     pub kv: KvConfig,
     #[serde(default)]
     pub created_at: Option<DateTime<Local>>,
+}
+
+/// 连接用哪个代理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    #[default]
+    None,
+    /// 设置里的默认代理。
+    Default,
+    /// 连接里单独填写的代理。
+    Custom,
+}
+
+impl ProxyMode {
+    pub fn is_none(&self) -> bool {
+        *self == ProxyMode::None
+    }
 }
 
 pub const DEFAULT_COMMAND_TIMEOUT: u32 = 30;
@@ -300,6 +321,14 @@ impl Connection {
         }
     }
 
+    /// 读取旧版本保存或导出的连接：那时没有 proxy_mode，填了代理就是自定义代理。
+    /// 新版本保存时不用代理就会清空 proxy，所以对新数据没有影响。
+    pub fn upgrade(&mut self) {
+        if self.proxy_mode.is_none() && self.proxy.enabled() {
+            self.proxy_mode = ProxyMode::Custom;
+        }
+    }
+
     /// 去掉首尾空白、填充默认值，清掉当前类型用不到的字段。
     pub fn normalize(&mut self) {
         for s in [
@@ -375,6 +404,7 @@ impl Connection {
             self.keepalive = 0;
             self.ssh = SshConfig::default();
             self.ssl = SslConfig::default();
+            self.proxy_mode = ProxyMode::None;
             self.proxy = ProxyConfig::default();
         } else {
             self.file.clear();
@@ -402,13 +432,16 @@ impl Connection {
             } else {
                 self.ssl.password.clear();
             }
-            if self.proxy.enabled() {
+            if self.proxy_mode == ProxyMode::Custom && self.proxy.enabled() {
                 trim(&mut self.proxy.host);
                 trim(&mut self.proxy.user);
                 if self.proxy.user.is_empty() {
                     self.proxy.password.clear();
                 }
             } else {
+                if self.proxy_mode == ProxyMode::Custom {
+                    self.proxy_mode = ProxyMode::None;
+                }
                 self.proxy = ProxyConfig::default();
             }
         }
@@ -600,7 +633,7 @@ impl Connection {
                 }
             }
         }
-        if self.proxy.enabled() && !self.proxy.user.is_empty() {
+        if self.proxy_mode == ProxyMode::Custom && !self.proxy.user.is_empty() {
             out.push(("proxy.password".to_string(), &mut self.proxy.password));
         }
         if self.ssl.mode != SslMode::Disable && self.ssl.pkcs12() {
@@ -838,6 +871,71 @@ pub(crate) mod tests {
         s.normalize();
         assert_eq!((s.time_zone.as_str(), s.keepalive), ("", 0));
         assert_eq!(s.init_sql, "PRAGMA foreign_keys = ON");
+    }
+
+    #[test]
+    fn proxy_modes() {
+        use crate::core::proxy::ProxyKind;
+        let custom = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: " 127.0.0.1 ".into(),
+            port: 1080,
+            user: "u".into(),
+            password: "pw".into(),
+        };
+
+        // 旧版本只有 proxy，读取时当作自定义代理。
+        let mut old = mysql("a", "");
+        old.proxy = custom.clone();
+        let mut v = serde_json::to_value(&old).unwrap();
+        assert!(v.get("proxyMode").is_none());
+        v["proxy"]["password"] = "".into();
+        let mut c: Connection = serde_json::from_value(v).unwrap();
+        c.upgrade();
+        c.normalize();
+        assert_eq!(c.proxy_mode, ProxyMode::Custom);
+        assert_eq!(c.proxy.host, "127.0.0.1");
+        assert!(c.secrets_mut().iter().any(|(k, _)| k == "proxy.password"));
+
+        // 默认代理和不用代理时丢掉自定义的内容，不保存代理密码。
+        for mode in [ProxyMode::Default, ProxyMode::None] {
+            let mut c = mysql("a", "");
+            c.proxy_mode = mode;
+            c.proxy = custom.clone();
+            c.normalize();
+            assert_eq!((c.proxy_mode, c.proxy.is_off()), (mode, true));
+            assert!(!c.secrets_mut().iter().any(|(k, _)| k == "proxy.password"));
+            c.upgrade();
+            assert_eq!(c.proxy_mode, mode, "新数据不受 upgrade 影响");
+        }
+        let v = serde_json::to_value({
+            let mut c = mysql("a", "");
+            c.proxy_mode = ProxyMode::Default;
+            c
+        })
+        .unwrap();
+        assert_eq!(v["proxyMode"], "default");
+
+        // 自定义代理没有选类型时当作不用代理。
+        let mut c = mysql("a", "");
+        c.proxy_mode = ProxyMode::Custom;
+        c.normalize();
+        assert_eq!(c.proxy_mode, ProxyMode::None);
+
+        let mut c = mysql("a", "");
+        c.proxy_mode = ProxyMode::Custom;
+        c.proxy = ProxyConfig { kind: ProxyKind::Http, ..Default::default() };
+        c.normalize();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.proxyRequired");
+
+        let mut s = Connection {
+            kind: DbKind::Sqlite,
+            file: "a.db".into(),
+            proxy_mode: ProxyMode::Default,
+            ..Default::default()
+        };
+        s.normalize();
+        assert_eq!(s.proxy_mode, ProxyMode::None);
     }
 
     #[test]

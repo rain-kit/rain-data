@@ -3,7 +3,7 @@ import { connApi, errorMessage, events, settingsApi, updateApi } from "./api";
 import { DbProvider } from "./db";
 import { setLanguage, t } from "./i18n";
 import { KvProvider } from "./kvStore";
-import type { ConnView, Settings, SettingsInput, UpdateInfo } from "./types";
+import type { ConnView, ProxyInput, Settings, SettingsInput, UpdateInfo } from "./types";
 
 // ---------- 提示 ----------
 
@@ -55,6 +55,7 @@ interface SettingsCtx {
   settings: Settings | null;
   dark: boolean;
   save: (patch: Partial<SettingsInput>) => Promise<void>;
+  saveProxy: (input: ProxyInput) => Promise<void>;
 }
 
 const SettingsContext = createContext<SettingsCtx>(null!);
@@ -112,7 +113,11 @@ function SettingsProvider({ children }: { children: ReactNode }) {
     [settings],
   );
 
-  const value = useMemo(() => ({ settings, dark, save }), [settings, dark, save]);
+  const saveProxy = useCallback(async (input: ProxyInput) => {
+    setSettings(await settingsApi.saveProxy(input));
+  }, []);
+
+  const value = useMemo(() => ({ settings, dark, save, saveProxy }), [settings, dark, save, saveProxy]);
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 }
 

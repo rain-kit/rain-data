@@ -111,6 +111,7 @@ pub const HOST_KEY_EXPIRED: Code = Code(
     "指纹确认已超时或已取消",
 );
 pub const TUNNEL_FAILED: Code = Code(200004, "err.tunnelFailed", "经隧道连接数据库失败");
+pub const PROXY_FAILED: Code = Code(200005, "err.proxyFailed", "代理不可用");
 
 // -------------------- 数据库连接 300000 -------------------- //
 pub const DB_CONNECT_FAILED: Code = Code(300001, "err.dbConnectFailed", "连接数据库失败");

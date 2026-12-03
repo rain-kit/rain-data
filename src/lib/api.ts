@@ -73,6 +73,7 @@ import type {
   OpenInfo,
   PageReq,
   PageResult,
+  ProxyInput,
   QueryEvent,
   Relation,
   SaveConnReq,
@@ -124,6 +125,9 @@ export function errorMessage(e: unknown): string {
 export const settingsApi = {
   get: () => invoke<Settings>("settings_get"),
   save: (input: SettingsInput) => invoke<Settings>("settings_save", { input }),
+  saveProxy: (input: ProxyInput) => invoke<Settings>("proxy_save", { input }),
+  /** 经代理连接 github.com，返回耗时（毫秒）。 */
+  testProxy: (input: ProxyInput) => invoke<number>("proxy_test", { input }),
   /** 本机安装的字体，按族名排序。 */
   fonts: () => invoke<FontFamily[]>("font_list"),
   /** 用系统浏览器打开 http / https 链接。 */

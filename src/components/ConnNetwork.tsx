@@ -2,8 +2,8 @@ import { FolderOpen, Plus, Trash2 } from "lucide-react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { connApi } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import { useToast } from "../lib/store";
-import type { ConnView, DbKind, ProxyKind, SaveConnReq, SshAuth, SshHost, SslMode } from "../lib/types";
+import { useSettings, useToast } from "../lib/store";
+import type { ConnView, DbKind, ProxyKind, ProxyMode, SaveConnReq, SshAuth, SshHost, SslMode } from "../lib/types";
 import { Button, Field, IconButton, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
 
 /** 跳板机最多几级，与 src-tauri/src/core/ssh/mod.rs 一致。 */
@@ -23,7 +23,8 @@ export interface HostForm {
 export interface NetForm {
   ssh: { enabled: boolean; server: HostForm; jumps: HostForm[] };
   ssl: { mode: SslMode; caFile: string; certFile: string; keyFile: string; password: string };
-  proxy: { kind: ProxyKind; host: string; port: string; user: string; password: string };
+  /** kind 是自定义代理的类型，只在 mode 为 custom 时用到。 */
+  proxy: { mode: ProxyMode; kind: Exclude<ProxyKind, "none">; host: string; port: string; user: string; password: string };
 }
 
 export type NetErrors = Record<string, string | undefined>;
@@ -61,7 +62,8 @@ export function netFromConn(c: ConnView | null): NetForm {
       password: "",
     },
     proxy: {
-      kind: c?.proxy?.kind ?? "none",
+      mode: c?.proxyMode ?? "none",
+      kind: c?.proxy?.kind === "http" ? "http" : "socks5",
       host: c?.proxy?.host ?? "",
       port: c?.proxy?.port ? String(c.proxy.port) : "",
       user: c?.proxy?.user ?? "",
@@ -70,11 +72,16 @@ export function netFromConn(c: ConnView | null): NetForm {
   };
 }
 
-export function netToReq(n: NetForm): Pick<SaveConnReq, "ssh" | "ssl" | "proxy"> {
+export function netToReq(n: NetForm): Pick<SaveConnReq, "ssh" | "ssl" | "proxyMode" | "proxy"> {
+  const { mode, ...p } = n.proxy;
   return {
     ssh: { enabled: n.ssh.enabled, ...toHost(n.ssh.server), id: undefined, jumps: n.ssh.jumps.map(toHost) },
     ssl: { ...n.ssl, caFile: n.ssl.caFile.trim(), certFile: n.ssl.certFile.trim(), keyFile: n.ssl.keyFile.trim() },
-    proxy: { ...n.proxy, host: n.proxy.host.trim(), user: n.proxy.user.trim(), port: n.proxy.port.trim() ? Number(n.proxy.port) : 0 },
+    proxyMode: mode,
+    proxy:
+      mode === "custom"
+        ? { ...p, host: p.host.trim(), user: p.user.trim(), port: p.port.trim() ? Number(p.port) : 0 }
+        : { kind: "none", port: 0 },
   };
 }
 
@@ -94,7 +101,7 @@ export function validateNet(n: NetForm, t: ReturnType<typeof useI18n>["t"]): Net
     host(n.ssh.server, "ssh");
     n.ssh.jumps.forEach((j, i) => host(j, `jump.${i}`));
   }
-  if (n.proxy.kind !== "none") {
+  if (n.proxy.mode === "custom") {
     if (!n.proxy.host.trim()) e["proxy.host"] = t("err.conn.proxyRequired");
     if (!isPort(n.proxy.port)) e["proxy.port"] = t("editor.portInvalid");
   }
@@ -376,24 +383,46 @@ export function SslPanel({ kind, prefer = true, net, onChange, errors, saved, on
 
 export function ProxyFields({ net, onChange, errors, saved, onEnter }: PanelProps) {
   const { t } = useI18n();
+  const { settings } = useSettings();
   const p = net.proxy;
   const set = <K extends keyof NetForm["proxy"]>(k: K, v: NetForm["proxy"][K]) => onChange({ ...net, proxy: { ...p, [k]: v } }, `proxy.${k}`);
+  const def = settings?.proxy;
+  const hint = p.mode === "none" ? undefined : t(net.ssh.enabled ? "proxy.hintSsh" : "proxy.hint");
   return (
     <>
-      <Field label={t("proxy.kind")} hint={t(net.ssh.enabled ? "proxy.hintSsh" : "proxy.hint")}>
-        <Segmented<ProxyKind>
-          value={p.kind}
-          onChange={(v) => set("kind", v)}
+      <Field label={t("proxy.kind")} hint={hint}>
+        <Segmented<ProxyMode>
+          value={p.mode}
+          onChange={(v) => set("mode", v)}
           className="flex w-full [&>button]:flex-1 [&>button]:justify-center"
           options={[
-            { value: "none", label: t("proxy.none") },
-            { value: "http", label: "HTTP" },
-            { value: "socks5", label: "SOCKS5" },
+            { value: "none", label: t("proxy.mode.none") },
+            { value: "default", label: t("proxy.mode.default") },
+            { value: "custom", label: t("proxy.mode.custom") },
           ]}
         />
       </Field>
-      {p.kind !== "none" && (
+      {p.mode === "default" &&
+        (def && def.kind !== "none" ? (
+          <p className="text-xs text-muted">
+            {t("proxy.defaultUses", { proxy: `${def.kind === "http" ? "HTTP" : "SOCKS5"} ${def.host}:${def.port}` })}
+          </p>
+        ) : (
+          <p className="text-xs text-amber-600 dark:text-amber-400">{t("proxy.defaultMissing")}</p>
+        ))}
+      {p.mode === "custom" && (
         <>
+          <Field label={t("proxy.type")}>
+            <Segmented<NetForm["proxy"]["kind"]>
+              value={p.kind}
+              onChange={(v) => set("kind", v)}
+              className="self-start"
+              options={[
+                { value: "socks5", label: "SOCKS5" },
+                { value: "http", label: "HTTP" },
+              ]}
+            />
+          </Field>
           <div className="flex items-start gap-3">
             <Field label={t("editor.host")} error={errors["proxy.host"]} className="min-w-0 flex-1">
               <Input mono value={p.host} invalid={!!errors["proxy.host"]} onChange={(e) => set("host", e.target.value)} onKeyDown={onEnter} />

@@ -4,10 +4,11 @@ use tauri_plugin_opener::OpenerExt;
 use tracing::info;
 
 use crate::app::AppState;
-use crate::config::{self, AppConfig, DataConfig, EditorConfig, Keymap};
+use crate::config::{self, AppConfig, DataConfig, EditorConfig, Keymap, ProxySettings};
 use crate::error::{self, ApiResult};
 use crate::service::connfile::Settings;
 use crate::service::fonts::{self, FontFamily};
+use crate::service::proxy;
 use crate::{events, i18n, window};
 
 type S<'a> = State<'a, AppState>;
@@ -21,8 +22,30 @@ pub struct SettingsView {
     editor: EditorConfig,
     data: DataConfig,
     keymap: Keymap,
+    proxy: ProxyView,
     version: String,
     data_dir: String,
+}
+
+/// 设置里的默认代理，不含密码。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyView {
+    #[serde(flatten)]
+    config: ProxySettings,
+    has_password: bool,
+}
+
+/// 保存或测试默认代理：密码留空表示使用已保存的，clear_password 为 true 时删除已保存的密码。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyInput {
+    #[serde(flatten)]
+    config: ProxySettings,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    clear_password: bool,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +73,10 @@ fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
         editor: cfg.editor,
         data: cfg.data,
         keymap: cfg.keymap,
+        proxy: ProxyView {
+            config: cfg.proxy,
+            has_password: s.conns.proxy().has_password(),
+        },
         version: app.package_info().version.to_string(),
         data_dir: s.data_dir.display().to_string(),
     }
@@ -88,16 +115,62 @@ pub async fn settings_save(
     Ok(settings_view(&app, &s))
 }
 
-/// 保存导入文件里带的设置，并通知前端重新读取设置。
-pub(super) fn import_settings(app: &AppHandle, s: &AppState, settings: Settings) -> ApiResult<()> {
+/// 保存默认代理。已经打开的会话不受影响，之后新建的会话使用新设置。
+#[tauri::command]
+pub async fn proxy_save(app: AppHandle, s: S<'_>, input: ProxyInput) -> ApiResult<SettingsView> {
+    let mut cfg: AppConfig = s.config.lock().unwrap().clone();
+    let mut p = input.config;
+    p.host = p.host.trim().to_string();
+    p.user = p.user.trim().to_string();
+    p.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
+    proxy::check_password(&input.password)?;
+    cfg.proxy = p;
+    let svc = s.conns.proxy();
+    svc.store_password(&input.password, input.clear_password)?;
+    config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+    svc.set_config(cfg.proxy.clone());
+    info!(kind = %cfg.proxy.kind, host = %cfg.proxy.host, port = cfg.proxy.port, "代理设置已保存");
+    *s.config.lock().unwrap() = cfg;
+    Ok(settings_view(&app, &s))
+}
+
+/// 用表单里的内容（密码留空时用已保存的）经代理连接 github.com:443，返回耗时（毫秒）。
+#[tauri::command]
+pub async fn proxy_test(s: S<'_>, input: ProxyInput) -> ApiResult<u64> {
+    let mut cfg = input.config;
+    cfg.host = cfg.host.trim().to_string();
+    cfg.user = cfg.user.trim().to_string();
+    cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
+    let svc = s.conns.proxy();
+    let pass = if input.password.is_empty() && !input.clear_password {
+        svc.password()?
+    } else {
+        input.password
+    };
+    let p = proxy::build(&cfg, pass).ok_or_else(|| {
+        error::PARAM_INVALID.msg(msg!("err.config.proxyDisabled", "请先选择代理类型"))
+    })?;
+    proxy::test(&p).await
+}
+
+/// 保存导入文件里带的设置（含默认代理和它的密码），并通知前端重新读取设置。
+pub(super) fn import_settings(app: &AppHandle, s: &AppState, mut settings: Settings) -> ApiResult<()> {
     let old: AppConfig = s.config.lock().unwrap().clone();
     let mut cfg = old.clone();
+    let proxy_password = settings.proxy.is_some().then(|| std::mem::take(&mut settings.proxy_password));
     settings.apply(&mut cfg);
+    if let Some(pass) = &proxy_password {
+        s.conns.proxy().store_password(pass, true)?;
+    }
     if cfg == old {
+        if proxy_password.is_some() {
+            let _ = app.emit(events::SETTINGS_CHANGED, ());
+        }
         return Ok(());
     }
     cfg.validate().map_err(|e| error::PARAM_INVALID.msg(e))?;
     config::save(&s.data_dir, &cfg).map_err(|e| error::SETTING_SAVE_FAILED.cause(e))?;
+    s.conns.proxy().set_config(cfg.proxy.clone());
     window::apply_theme(app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
     *s.config.lock().unwrap() = cfg;

@@ -15,6 +15,7 @@ pub mod navicat;
 pub mod object;
 pub mod pool;
 pub mod profile;
+pub mod proxy;
 pub mod query;
 pub mod routine;
 pub mod run_log;

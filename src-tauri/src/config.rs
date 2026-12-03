@@ -91,6 +91,63 @@ impl Default for DataConfig {
 /// 命令和默认按键在前端 `src/lib/keys.ts`，这里只检查长度。
 pub type Keymap = BTreeMap<String, Vec<String>>;
 
+/// 设置页“代理”分类：连接选了“使用默认代理”时经过它。
+/// 密码不写在这里，加密保存在 secrets.json。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxySettings {
+    /// none/socks5/http，none 表示没有默认代理；切回 none 时保留下面的内容，方便再次启用
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    /// 为空表示不认证
+    pub user: String,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        ProxySettings {
+            kind: "none".into(),
+            host: String::new(),
+            port: 1080,
+            user: String::new(),
+        }
+    }
+}
+
+impl ProxySettings {
+    pub fn enabled(&self) -> bool {
+        self.kind != "none"
+    }
+
+    pub fn validate(&self) -> Result<(), Msg> {
+        if !PROXY_KINDS.contains(&self.kind.as_str()) {
+            return Err(msg!(
+                "err.config.proxyKindInvalid",
+                "代理类型无效: {value}",
+                value = self.kind
+            ));
+        }
+        if !self.enabled() {
+            return Ok(());
+        }
+        if self.host.is_empty() || self.host.chars().any(char::is_whitespace) {
+            return Err(msg!("err.config.proxyHostRequired", "请填写代理地址"));
+        }
+        if self.port == 0 {
+            return Err(msg!("err.config.proxyPortInvalid", "端口应在 1 到 65535 之间"));
+        }
+        if self.user.len() > MAX_PROXY_CREDENTIAL {
+            return Err(msg!(
+                "err.config.proxyUserTooLong",
+                "代理用户名不能超过 {max} 个字节",
+                max = MAX_PROXY_CREDENTIAL
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// config.yaml 的内容。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -100,9 +157,13 @@ pub struct AppConfig {
     pub editor: EditorConfig,
     pub data: DataConfig,
     pub keymap: Keymap,
+    pub proxy: ProxySettings,
 }
 
 pub const LOG_LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
+pub const PROXY_KINDS: [&str; 3] = ["none", "socks5", "http"];
+/// SOCKS5 的用户名和密码最长 255 字节（RFC 1929）。
+pub const MAX_PROXY_CREDENTIAL: usize = 255;
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
 pub const FONT_SIZES: RangeInclusive<u32> = 8..=32;
 pub const PAGE_SIZES: RangeInclusive<u32> = 10..=100_000;
@@ -175,7 +236,7 @@ impl AppConfig {
         if !keymap_valid(&self.keymap) {
             return Err(msg!("err.config.keymapInvalid", "快捷键设置无效"));
         }
-        Ok(())
+        self.proxy.validate()
     }
 
     /// 把无效的值恢复为默认值，用于读取手动改坏的配置文件。
@@ -203,6 +264,14 @@ impl AppConfig {
         fix(&mut self.data.max_rows, MAX_ROWS, def.data.max_rows);
         if !keymap_valid(&self.keymap) {
             self.keymap = def.keymap;
+        }
+        if self.proxy.validate().is_err() {
+            // 保留填过的内容，只是不启用；类型本身无效时连同其他内容恢复默认。
+            if PROXY_KINDS.contains(&self.proxy.kind.as_str()) {
+                self.proxy.kind = def.proxy.kind;
+            } else {
+                self.proxy = def.proxy;
+            }
         }
     }
 
@@ -329,5 +398,46 @@ mod tests {
         assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.keymapInvalid");
         cfg.sanitize();
         assert!(cfg.keymap.is_empty(), "无效时整个恢复为默认");
+    }
+
+    #[test]
+    fn proxy_defaults_and_validation() {
+        let cfg: AppConfig = serde_yaml::from_str("ui:\n    theme: dark\n").unwrap();
+        assert!(!cfg.proxy.enabled(), "旧配置没有代理时没有默认代理");
+
+        let mut cfg = AppConfig::default();
+        cfg.proxy.kind = "socks5".into();
+        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyHostRequired");
+        cfg.proxy.host = "127.0.0.1".into();
+        assert!(cfg.validate().is_ok());
+        cfg.proxy.port = 0;
+        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyPortInvalid");
+        cfg.proxy.port = 7890;
+        cfg.proxy.user = "u".repeat(MAX_PROXY_CREDENTIAL + 1);
+        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyUserTooLong");
+        cfg.proxy.user.clear();
+        cfg.proxy.kind = "ftp".into();
+        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyKindInvalid");
+        cfg.proxy.kind = "none".into();
+        cfg.proxy.host.clear();
+        assert!(cfg.validate().is_ok(), "没有默认代理时不检查地址");
+    }
+
+    #[test]
+    fn load_disables_invalid_proxy() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            config_file(&dir),
+            "proxy:\n    kind: http\n    host: ''\n    port: 8080\n    user: u\n",
+        )
+        .unwrap();
+        let cfg = load(&dir).unwrap();
+        assert_eq!(cfg.proxy.kind, "none", "地址为空时不启用");
+        assert_eq!((cfg.proxy.port, cfg.proxy.user.as_str()), (8080, "u"), "填过的内容保留");
+
+        std::fs::write(config_file(&dir), "proxy:\n    kind: ftp\n    host: h\n").unwrap();
+        assert_eq!(load(&dir).unwrap().proxy, ProxySettings::default());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

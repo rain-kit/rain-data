@@ -175,9 +175,12 @@ pub async fn conn_export(
     };
     let conns = s.conns.export(&ids)?;
     let count = conns.len();
-    let settings = ids
-        .is_empty()
-        .then(|| Settings::from_config(&s.config.lock().unwrap()));
+    let settings = if ids.is_empty() {
+        let proxy_password = s.conns.proxy().password()?;
+        Some(Settings::from_config(&s.config.lock().unwrap(), proxy_password))
+    } else {
+        None
+    };
     let text = tokio::task::spawn_blocking(move || connfile::export(conns, settings, &password))
         .await
         .map_err(|e| error::SERVICE_ERROR.cause(e))??;
