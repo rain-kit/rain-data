@@ -3,19 +3,21 @@ import { Copy, Database, FolderTree, Info, Loader2, RefreshCw, X } from "lucide-
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { formatBytes, formatNumber, KIND_LABEL } from "../lib/format";
+import { DEFAULT_PORT, formatBytes, formatNumber, hostPort, KIND_LABEL } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isRelation, OBJECT_KINDS, objId, objLabel } from "../lib/objects";
 import { useConns, useToast } from "../lib/store";
-import type { DatabaseInfo, ObjectKind, ObjRef, TableStat } from "../lib/types";
+import type { ConnView, DatabaseInfo, ObjectKind, ObjRef, TableStat } from "../lib/types";
+import ConnFlags from "./ConnFlags";
 import KindIcon from "./KindIcon";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
-import { Empty, IconButton, Segmented } from "./ui";
+import { cx, Empty, IconButton, Segmented } from "./ui";
 
-/** 信息面板显示的内容：数据库（schema 不为空时是模式），或数据库里的一个对象。 */
+/** 信息面板显示的内容：连接，数据库（schema 不为空时是模式），或数据库里的一个对象。 */
 export type InfoTarget =
+  | { type: "conn"; connId: string }
   | { type: "database"; connId: string; database: string; schema: string }
   | { type: "object"; connId: string; database: string; schema: string; obj: ObjRef };
 
@@ -29,7 +31,9 @@ type Result<T> = { key: string } & ({ value: T } | { error: string });
 
 const empty = (v: unknown) => v === null || v === undefined || v === "";
 
-/** 主界面右侧的信息面板：选中数据库时显示字符集、大小、对象数量等，选中表时显示行数、大小、引擎等和 DDL。 */
+type Item = [string, ReactNode];
+
+/** 主界面右侧的信息面板：选中连接时显示连接信息，选中数据库时还显示字符集、大小、对象数量等，选中表时显示行数、大小、引擎等和 DDL。 */
 export default function InfoPanel({ target, onClose }: { target: InfoTarget | null; onClose: () => void }) {
   const { t } = useI18n();
   const toast = useToast();
@@ -45,7 +49,8 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
 
   const conn = target ? conns.find((c) => c.id === target.connId) : undefined;
   const open = !!target && db.states[target.connId]?.status === "open";
-  const usable = !!target && !!conn && conn.caps.model === "sql" && open;
+  /** 数据库和对象要从数据库读取；连接信息直接取自配置和连接状态。 */
+  const usable = !!target && target.type !== "conn" && !!conn && conn.caps.model === "sql" && open;
   const key = usable ? JSON.stringify(target) : "";
   const cur = data?.key === key ? data : null;
   const curDdl = ddl?.key === key ? ddl : null;
@@ -58,7 +63,7 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
     () =>
       actions.onChanged((tg) => {
         const x = targetRef.current;
-        if (x && tg.conn.id === x.connId && (!tg.database || tg.database === x.database)) reload();
+        if (x && tg.conn.id === x.connId && (!tg.database || x.type === "conn" || tg.database === x.database)) reload();
       }),
     [],
   );
@@ -119,8 +124,98 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
   );
   const errorText = (msg: string) => <div className="px-4 py-3 text-[13px] break-words text-red-600 dark:text-red-400">{msg}</div>;
 
+  const list = (items: Item[]) => (
+    <dl className="space-y-3 text-[13px]">
+      {items
+        .filter(([, v]) => !empty(v))
+        .map(([label, value]) => (
+          <div key={label}>
+            <dt className="text-xs text-muted">{label}</dt>
+            <dd className="mt-0.5 break-words whitespace-pre-wrap select-text">{value}</dd>
+          </div>
+        ))}
+    </dl>
+  );
+  /** 带标题的一组属性，全部为空时不显示。 */
+  const section = (title: string, items: Item[]) =>
+    items.some(([, v]) => !empty(v)) && (
+      <section className="px-4 pb-4">
+        <div className="mb-2.5 flex items-center gap-2 text-[11px] font-semibold tracking-wide text-muted uppercase">
+          {title}
+          <span className="h-px flex-1 bg-line" />
+        </div>
+        {list(items)}
+      </section>
+    );
+
+  /** 连接的配置和状态，参考 Navicat 选中连接时的信息。 */
+  const connItems = (c: ConnView, withName: boolean): Item[] => {
+    const state = db.states[c.id];
+    const server = state?.status === "open" ? state.info : undefined;
+    const status = state?.status ?? "closed";
+    const kv = c.kind === "redis" ? c.kv : undefined;
+    const deploy = c.kind === "redis" ? (server?.kv?.mode ?? (kv?.cluster?.enabled ? "cluster" : kv?.sentinel?.master ? "sentinel" : "standalone")) : null;
+    const ssh = c.ssh?.enabled ? c.ssh : null;
+    const proxy = c.proxyMode && c.proxyMode !== "none" ? c.proxyMode : null;
+    return [
+      [t("info.connName"), withName ? c.name : ""],
+      [
+        t("info.status"),
+        <span className="inline-flex items-center gap-1.5">
+          <span className={cx("size-2 rounded-full", status === "open" ? "bg-emerald-500" : status === "opening" ? "bg-amber-500" : "bg-zinc-400")} />
+          {t(`info.status.${status}`)}
+        </span>,
+      ],
+      [t("info.type"), KIND_LABEL[c.kind]],
+      [t("info.serverVersion"), server?.serverVersion],
+      [t("info.deploy"), deploy && t(`kv.mode.${deploy}`)],
+      [t("info.file"), c.kind === "sqlite" ? c.file : ""],
+      [t("editor.host"), c.kind === "sqlite" ? "" : c.host],
+      [t("editor.port"), c.kind === "sqlite" ? "" : String(c.port || DEFAULT_PORT[c.kind])],
+      [t("editor.user"), c.user],
+      [t("editor.sentinelMaster"), kv?.sentinel?.master],
+      [t("info.ssh"), ssh && `${ssh.user ? `${ssh.user}@` : ""}${hostPort(ssh.host, ssh.port || 22)}${ssh.jumps?.length ? t("info.viaJumps", { n: ssh.jumps.length }) : ""}`],
+      [t("info.ssl"), c.ssl && c.ssl.mode !== "disable" ? t(`ssl.mode.${c.ssl.mode}`) : ""],
+      [
+        t("info.proxy"),
+        proxy &&
+          `${t(`proxy.mode.${proxy}`)}${proxy === "custom" && c.proxy?.host ? ` · ${c.proxy.kind.toUpperCase()} ${hostPort(c.proxy.host, c.proxy.port)}` : ""}`,
+      ],
+      [t("editor.charset"), c.charset],
+      [t("editor.timeZone"), c.timeZone],
+      [t("editor.group"), c.group],
+      [
+        t("info.flags"),
+        (c.production || c.readOnly) && (
+          <span className="flex flex-wrap gap-1.5">
+            <ConnFlags conn={c} />
+          </span>
+        ),
+      ],
+      [t("editor.note"), c.note],
+    ];
+  };
+
   const body = (): ReactNode => {
-    if (!usable || !target || !conn) return <Empty compact icon={<Info size={22} />} title={t("info.empty")} />;
+    if (!target || !conn) return <Empty compact icon={<Info size={22} />} title={t("info.empty")} />;
+    if (target.type === "conn")
+      return (
+        <>
+          <div className="flex items-center gap-2.5 px-4 pt-4 pb-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-subtle">
+              <KindIcon kind={conn.kind} size={18} />
+            </div>
+            <div className="min-w-0">
+              <div className="truncate font-semibold select-text" title={conn.name}>
+                {conn.name}
+              </div>
+              <div className="text-xs text-muted">{t("info.conn")}</div>
+            </div>
+          </div>
+          <div className="px-4 pb-4">{list(connItems(conn, false))}</div>
+        </>
+      );
+    if (!usable) return <Empty compact icon={<Info size={22} />} title={t("info.empty")} />;
     const { database, schema } = target;
     let icon: ReactNode;
     let name: string;
@@ -172,32 +267,37 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
     if (!cur) return withHeader(spinner);
     if ("error" in cur) return withHeader(errorText(cur.error));
 
-    const where: [string, ReactNode][] = [
+    const where: Item[] = [
       [t("info.database"), conn.caps.databases ? database : ""],
       [t("info.schema"), schema],
     ];
-    let items: [string, ReactNode][];
+    let items: Item[];
     if (cur.value.type === "database") {
       const info = cur.value.info;
-      const serverVersion = db.states[conn.id]?.info?.serverVersion;
       const objects = !conn.caps.schemas || schema ? db.objects[cacheKey(conn.id, database, schema)] : undefined;
       const schemas = conn.caps.schemas && !schema ? db.schemas[cacheKey(conn.id, database)] : undefined;
-      items = [
-        [t("info.conn"), conn.name],
-        [t("info.server"), serverVersion ? `${KIND_LABEL[conn.kind]} ${serverVersion}` : ""],
-        ...(schema ? [[t("info.database"), database] as [string, ReactNode]] : []),
+      const dbItems: Item[] = [
+        ...(schema ? [[t("info.database"), database] as Item] : []),
         [t("info.charset"), info.charset],
         [t("objects.col.collation"), info.collation],
         [t("objects.col.owner"), info.owner],
         [t("info.size"), info.size === null ? "" : formatBytes(info.size)],
         [t("info.schemas"), schemas ? formatNumber(schemas.length) : ""],
-        ...OBJECT_KINDS.map((k): [string, ReactNode] => {
+        ...OBJECT_KINDS.map((k): Item => {
           const n = objects?.filter((o) => o.kind === k).length;
           return [t(`tree.kind.${k}`), n || (k === "table" && objects) ? formatNumber(n ?? 0) : ""];
         }),
-        [t("info.file"), info.file],
+        // SQLite 的文件已经在连接信息里。
+        [t("info.file"), conn.kind === "sqlite" && info.file === conn.file ? "" : info.file],
         [t("objects.col.comment"), info.comment],
       ];
+      return (
+        <>
+          {header}
+          {section(t("info.conn"), connItems(conn, true))}
+          {section(t(schema ? "info.kind.schema" : "info.kind.database"), dbItems)}
+        </>
+      );
     } else if (target.type === "object" && isRelation(target.obj.kind)) {
       const s = cur.value.stat;
       if (!s) return withHeader(errorText(t("info.notFound")));
@@ -224,16 +324,7 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
     return (
       <>
         {header}
-        <dl className="space-y-3 px-4 pb-4 text-[13px]">
-          {items
-            .filter(([, v]) => !empty(v))
-            .map(([label, value]) => (
-              <div key={label}>
-                <dt className="text-xs text-muted">{label}</dt>
-                <dd className="mt-0.5 break-words whitespace-pre-wrap select-text">{value}</dd>
-              </div>
-            ))}
-        </dl>
+        <div className="px-4 pb-4">{list(items)}</div>
       </>
     );
   };

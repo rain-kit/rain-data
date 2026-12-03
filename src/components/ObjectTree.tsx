@@ -460,12 +460,13 @@ export default function ObjectTree({
   useEffect(() => {
     selectRef.current(selTarget);
   }, [selTarget?.connId, selTarget?.database, selTarget?.schema]);
-  /** 数据库、模式和分类显示所在数据库（模式）的信息；没有数据库一层的连接显示它唯一的数据库。 */
+  /** 连接显示连接信息；数据库、模式和分类显示所在数据库（模式）的信息；没有数据库一层的连接显示它唯一的数据库。Redis 只显示连接信息。 */
   const infoTarget = (row: Row): InfoTarget | null => {
-    if (row.type === "group" || row.type === "loading" || row.type === "empty" || isKv(row.conn)) return null;
+    if (row.type === "group" || row.type === "loading" || row.type === "empty") return null;
     const connId = row.conn.id;
+    if (isKv(row.conn)) return row.type === "conn" || row.type === "db" ? { type: "conn", connId } : null;
     if (row.type === "obj") return { type: "object", connId, database: row.database, schema: row.schema, obj: objRef(row.obj) };
-    if (row.type === "conn") return row.conn.caps.databases ? null : { type: "database", connId, database: "main", schema: "" };
+    if (row.type === "conn") return row.conn.caps.databases ? { type: "conn", connId } : { type: "database", connId, database: "main", schema: "" };
     if (row.type === "db" || row.type === "schema" || row.type === "cat")
       return { type: "database", connId, database: row.database, schema: row.type === "db" ? "" : row.schema };
     return null;
