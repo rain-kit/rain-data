@@ -100,22 +100,29 @@ export default function TopBar({
 }) {
   const { t } = useI18n();
   const update = useUpdate().info;
+  const iconSize = isMac ? 16 : 17;
   return (
-    <header data-tauri-drag-region className="flex h-12 shrink-0 items-center gap-5 border-b border-line bg-surface/60">
+    <header
+      data-tauri-drag-region
+      className={cx("flex shrink-0 items-center border-b border-line bg-surface/60", isMac ? "h-9.5 pr-3" : "h-12 gap-5")}
+    >
       {/* macOS 左侧留出红绿灯按钮的位置。 */}
       <div data-tauri-drag-region className={cx("flex items-center", isMac ? "pl-20" : "pl-4")}>
         {/* 不能放进拖动区域，否则按下鼠标就开始拖窗口，点击不生效。 */}
         <button
           onClick={() => onChange("main")}
           title={t("nav.backToMain")}
-          className="-ml-1.5 flex h-8 items-center gap-2.5 rounded-lg px-1.5 transition-colors hover:bg-subtle"
+          className={cx(
+            "flex items-center rounded-lg transition-colors hover:bg-subtle",
+            isMac ? "-ml-2 h-7 px-2 text-[13px]" : "-ml-1.5 h-8 gap-2.5 px-1.5",
+          )}
         >
-          <img src="/logo.svg" alt="" className="pointer-events-none size-6" />
+          {!isMac && <img src="/logo.svg" alt="" className="pointer-events-none size-6" />}
           <span className="font-bold tracking-tight">Rain Data</span>
         </button>
       </div>
 
-      <div data-tauri-drag-region className="flex-1 self-stretch" />
+      <div data-tauri-drag-region className="min-w-5 flex-1 self-stretch" />
 
       <div className="flex items-center gap-1">
         <Menu
@@ -127,7 +134,7 @@ export default function TopBar({
               icon={<ArrowRightLeft size={14} />}
               title={t("dataManage.hint")}
               onClick={toggle}
-              className={cx("h-8 text-muted hover:text-ink", (view === "data" || isOpen) && "bg-subtle text-ink")}
+              className={cx(!isMac && "h-8", "text-muted hover:text-ink", (view === "data" || isOpen) && "bg-subtle text-ink")}
             >
               {t("dataManage.title")}
               <ChevronDown size={14} className={cx("transition-transform", isOpen && "rotate-180")} />
@@ -156,11 +163,17 @@ export default function TopBar({
           ]}
         />
         {view === "main" && (
-          <IconButton label={t(infoOpen ? "info.hide" : "info.show")} onClick={onToggleInfo} className={cx(infoOpen && "bg-subtle text-ink")}>
-            <PanelRight size={17} />
+          <IconButton
+            size={isMac ? "sm" : "md"}
+            label={t(infoOpen ? "info.hide" : "info.show")}
+            onClick={onToggleInfo}
+            className={cx(infoOpen && "bg-subtle text-ink")}
+          >
+            <PanelRight size={iconSize} />
           </IconButton>
         )}
         <IconButton
+          size={isMac ? "sm" : "md"}
           label={
             view === "settings"
               ? t("nav.backToMain")
@@ -171,18 +184,21 @@ export default function TopBar({
           onClick={() => onChange(view === "settings" ? "main" : "settings")}
           className={cx("relative", view === "settings" && "bg-subtle text-ink")}
         >
-          {view === "settings" ? <X size={17} /> : <Settings size={17} />}
-          {update?.hasUpdate && view !== "settings" && <span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-red-500" />}
+          {view === "settings" ? <X size={iconSize} /> : <Settings size={iconSize} />}
+          {update?.hasUpdate && view !== "settings" && (
+            <span className={cx("absolute size-2 rounded-full bg-red-500", isMac ? "top-1 right-1" : "top-1.5 right-1.5")} />
+          )}
         </IconButton>
       </div>
 
-      {isWindows && isTauri() ? (
-        <div className="h-full">
-          <WindowControls />
-        </div>
-      ) : (
-        <div className="w-1" />
-      )}
+      {!isMac &&
+        (isWindows && isTauri() ? (
+          <div className="h-full">
+            <WindowControls />
+          </div>
+        ) : (
+          <div className="w-1" />
+        ))}
     </header>
   );
 }
