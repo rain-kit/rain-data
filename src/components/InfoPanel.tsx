@@ -1,0 +1,276 @@
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { Copy, Database, FolderTree, Info, Loader2, RefreshCw, X } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { dbApi, errorMessage } from "../lib/api";
+import { cacheKey, useDb } from "../lib/db";
+import { formatBytes, formatNumber, KIND_LABEL } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { isRelation, OBJECT_KINDS, objId, objLabel } from "../lib/objects";
+import { useConns, useToast } from "../lib/store";
+import type { DatabaseInfo, ObjectKind, ObjRef, TableStat } from "../lib/types";
+import KindIcon from "./KindIcon";
+import { useObjectActions } from "./ObjectActions";
+import ObjectIcon from "./ObjectIcon";
+import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
+import { Empty, IconButton, Segmented } from "./ui";
+
+/** 信息面板显示的内容：数据库（schema 不为空时是模式），或数据库里的一个对象。 */
+export type InfoTarget =
+  | { type: "database"; connId: string; database: string; schema: string }
+  | { type: "object"; connId: string; database: string; schema: string; obj: ObjRef };
+
+const WIDTH: SizeSpec = { key: "info.width", initial: 0.2, min: 0.12, max: 0.45 };
+const TAB_KEY = "info.tab";
+
+type Tab = "general" | "ddl";
+type Loaded = { type: "database"; info: DatabaseInfo } | { type: "object"; stat: TableStat | null };
+/** 读取结果带上所属的 target，切换后旧的结果不再显示。 */
+type Result<T> = { key: string } & ({ value: T } | { error: string });
+
+const empty = (v: unknown) => v === null || v === undefined || v === "";
+
+/** 主界面右侧的信息面板：选中数据库时显示字符集、大小、对象数量等，选中表时显示行数、大小、引擎等和 DDL。 */
+export default function InfoPanel({ target, onClose }: { target: InfoTarget | null; onClose: () => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const db = useDb();
+  const actions = useObjectActions();
+  const { conns } = useConns();
+  const [width, setWidth, commitWidth] = useStoredSize(WIDTH);
+  const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "ddl" ? "ddl" : "general"));
+  const [data, setData] = useState<Result<Loaded> | null>(null);
+  const [ddl, setDdl] = useState<Result<string> | null>(null);
+  const [version, setVersion] = useState(0);
+  const [loading, setLoading] = useState(false);
+
+  const conn = target ? conns.find((c) => c.id === target.connId) : undefined;
+  const open = !!target && db.states[target.connId]?.status === "open";
+  const usable = !!target && !!conn && conn.caps.model === "sql" && open;
+  const key = usable ? JSON.stringify(target) : "";
+  const cur = data?.key === key ? data : null;
+  const curDdl = ddl?.key === key ? ddl : null;
+  const loaded = cur && "value" in cur ? cur.value : null;
+
+  const reload = () => setVersion((v) => v + 1);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  useEffect(
+    () =>
+      actions.onChanged((tg) => {
+        const x = targetRef.current;
+        if (x && tg.conn.id === x.connId && (!tg.database || tg.database === x.database)) reload();
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    if (!usable || !target || !conn) return;
+    let stale = false;
+    const done = (r: { value: Loaded } | { error: string }) => {
+      if (stale) return;
+      setData({ key, ...r });
+      setLoading(false);
+    };
+    const fail = (e: unknown) => done({ error: errorMessage(e) });
+    const { connId, database, schema } = target;
+    setLoading(true);
+    if (target.type === "database") {
+      dbApi.databaseInfo(connId, database, schema).then((info) => done({ value: { type: "database", info } }), fail);
+      // 对象数量取对象树里的缓存，还没读取过时在后台读取。
+      if (!conn.caps.schemas || schema) db.loadObjects(connId, database, schema, false, true);
+    } else if (isRelation(target.obj.kind)) {
+      dbApi.tableStat(connId, database, schema, target.obj.name).then((stat) => done({ value: { type: "object", stat } }), fail);
+    } else {
+      done({ value: { type: "object", stat: null } });
+    }
+    return () => {
+      stale = true;
+    };
+  }, [key, version]);
+
+  // 从标签打开的表不知道是表还是视图，等统计信息读出类型后再读取 DDL。
+  const ddlKind: ObjectKind | null =
+    target?.type !== "object" ? null : !isRelation(target.obj.kind) ? target.obj.kind : loaded?.type === "object" ? (loaded.stat?.kind ?? target.obj.kind) : null;
+  useEffect(() => {
+    if (!usable || tab !== "ddl" || target?.type !== "object" || !ddlKind) return;
+    let stale = false;
+    dbApi.ddl(target.connId, target.database, target.schema, { ...target.obj, kind: ddlKind }).then(
+      (sql) => !stale && setDdl({ key, value: sql }),
+      (e) => !stale && setDdl({ key, error: errorMessage(e) }),
+    );
+    return () => {
+      stale = true;
+    };
+  }, [key, version, tab, ddlKind]);
+
+  const changeTab = (v: Tab) => {
+    setTab(v);
+    localStorage.setItem(TAB_KEY, v);
+  };
+
+  const isObject = usable && target?.type === "object";
+  const sql = curDdl && "value" in curDdl ? curDdl.value : null;
+
+  const spinner = (
+    <div className="flex h-24 items-center justify-center gap-2 text-sm text-muted">
+      <Loader2 size={14} className="animate-spin" />
+      {t("common.loading")}
+    </div>
+  );
+  const errorText = (msg: string) => <div className="px-4 py-3 text-[13px] break-words text-red-600 dark:text-red-400">{msg}</div>;
+
+  const body = (): ReactNode => {
+    if (!usable || !target || !conn) return <Empty compact icon={<Info size={22} />} title={t("info.empty")} />;
+    const { database, schema } = target;
+    let icon: ReactNode;
+    let name: string;
+    let kindLabel: string;
+    if (target.type === "database") {
+      icon = schema ? <FolderTree size={18} className="text-muted" /> : conn.caps.databases ? <Database size={18} className="text-amber-600 dark:text-amber-400" /> : <KindIcon kind={conn.kind} size={18} />;
+      name = schema || (conn.caps.databases ? database : conn.name);
+      kindLabel = t(schema ? "info.kind.schema" : "info.kind.database");
+    } else {
+      const kind = ddlKind ?? target.obj.kind;
+      icon = <ObjectIcon kind={kind} size={18} />;
+      name = objLabel(target.obj);
+      kindLabel = t(`obj.kind.${kind}`);
+    }
+    const header = (
+      <div className="flex items-center gap-2.5 px-4 pt-4 pb-3">
+        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-subtle">{icon}</div>
+        <div className="min-w-0">
+          <div className="truncate font-semibold select-text" title={name}>
+            {name}
+          </div>
+          <div className="text-xs text-muted first-letter:uppercase">{kindLabel}</div>
+        </div>
+      </div>
+    );
+
+    if (isObject && tab === "ddl")
+      return (
+        <>
+          {header}
+          {!curDdl ? (
+            spinner
+          ) : "error" in curDdl ? (
+            errorText(curDdl.error)
+          ) : (
+            <pre className="mx-3 mb-3 overflow-x-auto rounded-lg border border-line bg-surface px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre select-text">
+              {curDdl.value}
+            </pre>
+          )}
+        </>
+      );
+
+    const withHeader = (node: ReactNode) => (
+      <>
+        {header}
+        {node}
+      </>
+    );
+    if (!cur) return withHeader(spinner);
+    if ("error" in cur) return withHeader(errorText(cur.error));
+
+    const where: [string, ReactNode][] = [
+      [t("info.database"), conn.caps.databases ? database : ""],
+      [t("info.schema"), schema],
+    ];
+    let items: [string, ReactNode][];
+    if (cur.value.type === "database") {
+      const info = cur.value.info;
+      const serverVersion = db.states[conn.id]?.info?.serverVersion;
+      const objects = !conn.caps.schemas || schema ? db.objects[cacheKey(conn.id, database, schema)] : undefined;
+      const schemas = conn.caps.schemas && !schema ? db.schemas[cacheKey(conn.id, database)] : undefined;
+      items = [
+        [t("info.conn"), conn.name],
+        [t("info.server"), serverVersion ? `${KIND_LABEL[conn.kind]} ${serverVersion}` : ""],
+        ...(schema ? [[t("info.database"), database] as [string, ReactNode]] : []),
+        [t("info.charset"), info.charset],
+        [t("objects.col.collation"), info.collation],
+        [t("objects.col.owner"), info.owner],
+        [t("info.size"), info.size === null ? "" : formatBytes(info.size)],
+        [t("info.schemas"), schemas ? formatNumber(schemas.length) : ""],
+        ...OBJECT_KINDS.map((k): [string, ReactNode] => {
+          const n = objects?.filter((o) => o.kind === k).length;
+          return [t(`tree.kind.${k}`), n || (k === "table" && objects) ? formatNumber(n ?? 0) : ""];
+        }),
+        [t("info.file"), info.file],
+        [t("objects.col.comment"), info.comment],
+      ];
+    } else if (target.type === "object" && isRelation(target.obj.kind)) {
+      const s = cur.value.stat;
+      if (!s) return withHeader(errorText(t("info.notFound")));
+      const num = (v: number | null, f: (n: number) => string) => (v === null ? "" : f(v));
+      items = [
+        ...where,
+        [t("objects.col.rows"), num(s.rows, formatNumber)],
+        [t("objects.col.dataSize"), num(s.dataSize, formatBytes)],
+        [t("objects.col.indexSize"), num(s.indexSize, formatBytes)],
+        [t("objects.col.engine"), s.engine],
+        [t("objects.col.collation"), s.collation],
+        [t("objects.col.autoIncrement"), num(s.autoIncrement, formatNumber)],
+        [t("objects.col.created"), s.created],
+        [t("objects.col.updated"), s.updated],
+        [t("objects.col.owner"), s.owner],
+        [t("objects.col.comment"), s.comment],
+      ];
+    } else if (target.type === "object") {
+      const id = objId(target.obj);
+      const comment = db.objects[cacheKey(conn.id, database, schema)]?.find((o) => objId(o) === id)?.comment;
+      items = [...where, [t("info.table"), target.obj.table], [t("info.args"), target.obj.args], [t("objects.col.comment"), comment]];
+    } else items = [];
+
+    return (
+      <>
+        {header}
+        <dl className="space-y-3 px-4 pb-4 text-[13px]">
+          {items
+            .filter(([, v]) => !empty(v))
+            .map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-xs text-muted">{label}</dt>
+                <dd className="mt-0.5 break-words whitespace-pre-wrap select-text">{value}</dd>
+              </div>
+            ))}
+        </dl>
+      </>
+    );
+  };
+
+  return (
+    <aside className="relative flex min-w-0 shrink-0 flex-col border-l border-line bg-surface/60" style={{ width: `${width * 100}%` }}>
+      <ResizeHandle spec={WIDTH} side="left" size={width} onChange={setWidth} onCommit={commitWidth} />
+      <div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-line pr-1.5 pl-2">
+        {isObject ? (
+          <Segmented
+            className="h-7"
+            value={tab}
+            onChange={changeTab}
+            options={[
+              { value: "general", label: t("info.general") },
+              { value: "ddl", label: "DDL" },
+            ]}
+          />
+        ) : (
+          <span className="px-1.5 text-xs font-semibold tracking-wide text-muted">{t("info.title")}</span>
+        )}
+        <div className="flex-1" />
+        {isObject && tab === "ddl" && (
+          <IconButton label={t("common.copy")} size="sm" disabled={sql === null} onClick={() => sql !== null && writeText(sql).then(() => toast.success(t("common.copied")), toast.error)}>
+            <Copy size={14} />
+          </IconButton>
+        )}
+        {usable && (
+          <IconButton label={t("common.refresh")} size="sm" disabled={loading} onClick={reload}>
+            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
+          </IconButton>
+        )}
+        <IconButton label={t("info.hide")} size="sm" onClick={onClose}>
+          <X size={15} />
+        </IconButton>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto">{body()}</div>
+    </aside>
+  );
+}

@@ -1273,6 +1273,29 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
         }
         DbKind::Sqlite | DbKind::Redis => {}
     }
+    let one = f.pool.table_stat(id, database, schema, "src").await.unwrap().expect("有 src");
+    assert_eq!((one.kind, &one.engine, &one.owner, &one.comment), (src.kind, &src.engine, &src.owner, &src.comment));
+    assert!(f.pool.table_stat(id, database, schema, "no_such_table").await.unwrap().is_none());
+
+    let info = f.pool.database_info(id, database, "").await.unwrap();
+    match kind {
+        DbKind::Mysql => {
+            assert!(!info.charset.is_empty() && !info.collation.is_empty(), "{info:?}");
+            assert!(info.size.is_some_and(|n| n > 0), "{info:?}");
+        }
+        DbKind::Postgres => {
+            assert_eq!(info.charset, "UTF8");
+            assert_eq!(info.owner, "postgres");
+            assert!(info.size.is_some_and(|n| n > 0), "{info:?}");
+            let sc = f.pool.database_info(id, database, schema).await.unwrap();
+            assert!(!sc.owner.is_empty() && sc.size.is_some_and(|n| n > 0), "{sc:?}");
+        }
+        DbKind::Sqlite => {
+            assert_eq!(info.charset, "UTF-8");
+            assert!(info.size.is_some_and(|n| n > 0), "{info:?}");
+        }
+        DbKind::Redis => {}
+    }
 
     let op = |v: Value| -> ObjectReq {
         serde_json::from_value(

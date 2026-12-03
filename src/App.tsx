@@ -9,11 +9,19 @@ import type { DataPage } from "./pages/DataManage";
 import Settings, { type SettingsSection } from "./pages/Settings";
 import Workbench from "./pages/Workbench";
 
+/** 主界面右侧的信息面板是否显示。 */
+const INFO_KEY = "info.open";
+
 export default function App() {
   const [view, setView] = useState<View>("main");
   const [dataKind, setDataKind] = useState<DataPage>("transfer");
   /** 打开设置时直接进入的分类；不指定则停在上次看的分类。 */
   const [section, setSection] = useState<SettingsSection | null>(null);
+  const [infoOpen, setInfoOpen] = useState(() => localStorage.getItem(INFO_KEY) !== "0");
+  const toggleInfo = (open: boolean) => {
+    setInfoOpen(open);
+    localStorage.setItem(INFO_KEY, open ? "1" : "0");
+  };
   const openSettings = (id?: SettingsSection) => {
     setSection(id ?? null);
     setView("settings");
@@ -46,9 +54,11 @@ export default function App() {
           setDataKind(kind);
           setView("data");
         }}
+        infoOpen={infoOpen}
+        onToggleInfo={() => toggleInfo(!infoOpen)}
       />
       {/* 打开设置或数据管理时主界面只隐藏不卸载，打开的标签保持不变。 */}
-      <Workbench view={view} dataKind={dataKind} onView={setView} onSettings={openSettings} />
+      <Workbench view={view} dataKind={dataKind} onView={setView} onSettings={openSettings} infoOpen={infoOpen} onInfoClose={() => toggleInfo(false)} />
       {view === "settings" && (
         <main className="flex min-h-0 flex-1 flex-col">
           <Settings section={section} onBack={() => setView("main")} />

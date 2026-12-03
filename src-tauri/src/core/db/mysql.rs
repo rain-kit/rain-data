@@ -14,7 +14,7 @@ use mysql_async::{
 };
 
 use super::{
-    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DbError, DbObject,
+    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbObject,
     DbResult, Collect, Grid, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, Variable, parse_u64,
     query_grid, query_variables, read_pem, terminate,
 };
@@ -228,6 +228,46 @@ impl MysqlSession {
         Ok(rows
             .into_iter()
             .map(|r| r.unwrap().into_iter().map(|v| value_text(codec, v)).collect())
+            .collect())
+    }
+
+    /// 数据库下表和视图的统计信息，指定 table 时只查这一张。
+    async fn stats(&mut self, database: &str, table: Option<&str>) -> DbResult<Vec<TableStat>> {
+        let mut sql = "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, ENGINE, \
+                       TABLE_COLLATION, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COMMENT \
+                       FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?"
+            .to_string();
+        let mut params: Vec<Value> = vec![database.into()];
+        if let Some(t) = table {
+            sql.push_str(" AND TABLE_NAME = ?");
+            params.push(t.into());
+        }
+        sql.push_str(" ORDER BY TABLE_NAME");
+        Ok(self
+            .rows(&sql, params)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let mut it = r.into_iter();
+                let mut next = || it.next().flatten();
+                let name = next().unwrap_or_default();
+                let kind = table_kind(&next().unwrap_or_default());
+                let table = kind == ObjectKind::Table;
+                TableStat {
+                    name,
+                    kind: Some(kind),
+                    rows: parse_u64(next()).filter(|_| table),
+                    data_size: parse_u64(next()),
+                    index_size: parse_u64(next()),
+                    engine: next().unwrap_or_default(),
+                    collation: next().unwrap_or_default(),
+                    auto_increment: parse_u64(next()),
+                    created: next().unwrap_or_default(),
+                    updated: next().unwrap_or_default(),
+                    owner: String::new(),
+                    comment: next().filter(|_| table).unwrap_or_default(),
+                }
+            })
             .collect())
     }
 
@@ -733,38 +773,41 @@ impl Session for MysqlSession {
     }
 
     async fn table_stats(&mut self, database: &str, _schema: &str) -> DbResult<Vec<TableStat>> {
-        let rows = self
+        self.stats(database, None).await
+    }
+
+    async fn table_stat(
+        &mut self,
+        database: &str,
+        _schema: &str,
+        table: &str,
+    ) -> DbResult<Option<TableStat>> {
+        // 表名不区分大小写时可能查到多张，优先取名称完全一致的。
+        let mut list = self.stats(database, Some(table)).await?;
+        let exact = list.iter().position(|s| s.name == table);
+        Ok(exact.map(|i| list.swap_remove(i)).or_else(|| list.pop()))
+    }
+
+    async fn database_info(&mut self, database: &str, _schema: &str) -> DbResult<DatabaseInfo> {
+        let row = self
             .rows(
-                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, ENGINE, \
-                 TABLE_COLLATION, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COMMENT \
-                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
+                "SELECT s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME, \
+                 (SELECT SUM(t.DATA_LENGTH + t.INDEX_LENGTH) FROM information_schema.TABLES t \
+                  WHERE t.TABLE_SCHEMA = s.SCHEMA_NAME) \
+                 FROM information_schema.SCHEMATA s WHERE s.SCHEMA_NAME = ?",
                 vec![database.into()],
             )
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let mut it = r.into_iter();
-                let mut next = || it.next().flatten();
-                let name = next().unwrap_or_default();
-                let kind = table_kind(&next().unwrap_or_default());
-                let table = kind == ObjectKind::Table;
-                TableStat {
-                    name,
-                    kind: Some(kind),
-                    rows: parse_u64(next()).filter(|_| table),
-                    data_size: parse_u64(next()),
-                    index_size: parse_u64(next()),
-                    engine: next().unwrap_or_default(),
-                    collation: next().unwrap_or_default(),
-                    auto_increment: parse_u64(next()),
-                    created: next().unwrap_or_default(),
-                    updated: next().unwrap_or_default(),
-                    owner: String::new(),
-                    comment: next().filter(|_| table).unwrap_or_default(),
-                }
-            })
-            .collect())
+            .await?
+            .pop()
+            .unwrap_or_default();
+        let mut it = row.into_iter();
+        let mut next = || it.next().flatten();
+        Ok(DatabaseInfo {
+            charset: next().unwrap_or_default(),
+            collation: next().unwrap_or_default(),
+            size: parse_u64(next()),
+            ..Default::default()
+        })
     }
 
     async fn ddl(

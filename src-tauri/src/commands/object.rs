@@ -1,7 +1,7 @@
 use tauri::State;
 
 use crate::app::AppState;
-use crate::core::db::{ObjRef, TableStat};
+use crate::core::db::{DatabaseInfo, ObjRef, TableStat};
 use crate::core::sql::ddl::Maintain;
 use crate::error::ApiResult;
 use crate::service::object::{self, MaintainResult, ObjectReq, RunResult};
@@ -17,6 +17,29 @@ pub async fn db_table_stats(
     schema: String,
 ) -> ApiResult<Vec<TableStat>> {
     s.pool.table_stats(&id, &database, &schema).await
+}
+
+/// 信息面板：一张表或视图的统计信息，不存在时返回 null。
+#[tauri::command]
+pub async fn db_table_stat(
+    s: S<'_>,
+    id: String,
+    database: String,
+    schema: String,
+    table: String,
+) -> ApiResult<Option<TableStat>> {
+    s.pool.table_stat(&id, &database, &schema, &table).await
+}
+
+/// 信息面板：数据库的属性，schema 不为空时是模式的属性。
+#[tauri::command]
+pub async fn db_database_info(
+    s: S<'_>,
+    id: String,
+    database: String,
+    schema: String,
+) -> ApiResult<DatabaseInfo> {
+    s.pool.database_info(&id, &database, &schema).await
 }
 
 #[tauri::command]

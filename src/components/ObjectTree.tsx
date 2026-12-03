@@ -51,6 +51,7 @@ import type { ConnView, DbObject, ObjectKind } from "../lib/types";
 import BackupDialog, { type BackupTask } from "./BackupDialog";
 import ConnEditor from "./ConnEditor";
 import ImportOthersDialog from "./ImportOthersDialog";
+import type { InfoTarget } from "./InfoPanel";
 import KeyTypeIcon from "./KeyTypeIcon";
 import KindIcon from "./KindIcon";
 import KvDialog, { type KvTask } from "./KvDialogs";
@@ -83,6 +84,8 @@ interface Props {
   onOpenConsole: (conn: ConnView, db: number, text?: string) => void;
   /** 选中的位置变化后调用，没有选中连接时为 null。 */
   onSelect: (target: TreeTarget | null) => void;
+  /** 点击一行后调用，信息面板显示它；没有可以显示的信息时为 null。 */
+  onFocus: (target: InfoTarget | null) => void;
 }
 
 type Row =
@@ -164,7 +167,19 @@ function loadExpanded(): Set<string> {
 }
 
 /** 左侧的对象树：分组 → 连接 → 数据库 → 模式 → 对象分类 → 对象。 */
-export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onOpenServer, onOpenPubSub, onOpenAnalysis, onOpenLua, onOpenKey, onOpenConsole, onSelect }: Props) {
+export default function ObjectTree({
+  onOpenTable,
+  onNewQuery,
+  onOpenObjects,
+  onOpenServer,
+  onOpenPubSub,
+  onOpenAnalysis,
+  onOpenLua,
+  onOpenKey,
+  onOpenConsole,
+  onSelect,
+  onFocus,
+}: Props) {
   const { t, tx } = useI18n();
   const toast = useToast();
   const { conns, loaded, move, reorder } = useConns();
@@ -445,6 +460,21 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
   useEffect(() => {
     selectRef.current(selTarget);
   }, [selTarget?.connId, selTarget?.database, selTarget?.schema]);
+  /** 数据库、模式和分类显示所在数据库（模式）的信息；没有数据库一层的连接显示它唯一的数据库。 */
+  const infoTarget = (row: Row): InfoTarget | null => {
+    if (row.type === "group" || row.type === "loading" || row.type === "empty" || isKv(row.conn)) return null;
+    const connId = row.conn.id;
+    if (row.type === "obj") return { type: "object", connId, database: row.database, schema: row.schema, obj: objRef(row.obj) };
+    if (row.type === "conn") return row.conn.caps.databases ? null : { type: "database", connId, database: "main", schema: "" };
+    if (row.type === "db" || row.type === "schema" || row.type === "cat")
+      return { type: "database", connId, database: row.database, schema: row.type === "db" ? "" : row.schema };
+    return null;
+  };
+  const select = (row: Row) => {
+    setSelected(row.id);
+    onFocus(infoTarget(row));
+  };
+
   const newQuery = (row: Row | null) => {
     const tg = target(row);
     const c = tg && conns.find((x) => x.id === tg.connId);
@@ -1025,7 +1055,7 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
               data-row={row.id}
               title={row.type === "conn" ? connAddress(row.conn) : undefined}
               onPointerDown={(e) => startDrag(row, e)}
-              onMouseDown={(e) => e.button === 0 && setSelected(row.id)}
+              onMouseDown={(e) => e.button === 0 && select(row)}
               onDoubleClick={() => {
                 if (row.type === "obj") {
                   if (isRelation(row.obj.kind)) onOpenTable(row.conn, row.database, row.schema, row.obj.name);
@@ -1035,7 +1065,7 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
-                setSelected(row.id);
+                select(row);
                 setMenu({ at: { x: e.clientX, y: e.clientY }, row });
               }}
               style={{ paddingLeft: 4 + row.depth * 14 }}

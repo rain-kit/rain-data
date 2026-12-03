@@ -12,7 +12,7 @@ use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::{CancelToken, Client, SimpleQueryMessage};
 
 use super::{
-    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DbError, DbKind,
+    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbKind,
     DbObject, Collect, DbResult, Grid, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslConfig, SslMode, TableStat,
     Variable, query_grid, query_variables, read_pem, terminate,
 };
@@ -221,6 +221,43 @@ impl PgSession {
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> DbResult<Vec<tokio_postgres::Row>> {
         self.client.query(sql, params).await.map_err(convert)
+    }
+
+    /// 模式下表和视图的统计信息，指定 table 时只查这一张。
+    async fn stats(&self, schema: &str, table: Option<&str>) -> DbResult<Vec<TableStat>> {
+        let rows = self
+            .strings(
+                "SELECT c.relname::text, c.relkind::text, \
+                 CASE WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples::int8 END, \
+                 CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_table_size(c.oid) END, \
+                 CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_indexes_size(c.oid) END, \
+                 pg_get_userbyid(c.relowner)::text, \
+                 COALESCE(obj_description(c.oid, 'pg_class'), '') \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+                 AND ($2::text IS NULL OR c.relname = $2) \
+                 ORDER BY c.relname",
+                &[&schema, &table],
+            )
+            .await?;
+        let size = |v: Option<i64>| v.and_then(|n| u64::try_from(n).ok());
+        Ok(rows
+            .iter()
+            .map(|r| TableStat {
+                name: r.get(0),
+                kind: Some(match r.get::<_, String>(1).as_str() {
+                    "v" => ObjectKind::View,
+                    "m" => ObjectKind::MaterializedView,
+                    _ => ObjectKind::Table,
+                }),
+                rows: size(r.get(2)),
+                data_size: size(r.get(3)),
+                index_size: size(r.get(4)),
+                owner: r.get(5),
+                comment: r.get(6),
+                ..Default::default()
+            })
+            .collect())
     }
 
     /// 结果列来自的表和列：prepare 给出表的 oid 和列号，再查系统表换成名称。查询出错时都当作没有来源。
@@ -749,38 +786,63 @@ impl Session for PgSession {
     }
 
     async fn table_stats(&mut self, _database: &str, schema: &str) -> DbResult<Vec<TableStat>> {
+        self.stats(schema, None).await
+    }
+
+    async fn table_stat(
+        &mut self,
+        _database: &str,
+        schema: &str,
+        table: &str,
+    ) -> DbResult<Option<TableStat>> {
+        Ok(self.stats(schema, Some(table)).await?.pop())
+    }
+
+    async fn database_info(&mut self, database: &str, schema: &str) -> DbResult<DatabaseInfo> {
+        let size = |v: Option<i64>| v.and_then(|n| u64::try_from(n).ok());
+        if schema.is_empty() {
+            // 没有 CONNECT 权限时 pg_database_size 报错。
+            let rows = self
+                .strings(
+                    "SELECT pg_encoding_to_char(d.encoding)::text, d.datcollate::text, \
+                     pg_get_userbyid(d.datdba)::text, \
+                     CASE WHEN has_database_privilege(d.oid, 'CONNECT') THEN pg_database_size(d.oid) END, \
+                     COALESCE(shobj_description(d.oid, 'pg_database'), '') \
+                     FROM pg_database d WHERE d.datname = $1",
+                    &[&database],
+                )
+                .await?;
+            return Ok(rows
+                .first()
+                .map(|r| DatabaseInfo {
+                    charset: r.get(0),
+                    collation: r.get(1),
+                    owner: r.get(2),
+                    size: size(r.get(3)),
+                    comment: r.get(4),
+                    ..Default::default()
+                })
+                .unwrap_or_default());
+        }
         let rows = self
             .strings(
-                "SELECT c.relname::text, c.relkind::text, \
-                 CASE WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples::int8 END, \
-                 CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_table_size(c.oid) END, \
-                 CASE WHEN c.relkind IN ('r', 'm', 'p') THEN pg_indexes_size(c.oid) END, \
-                 pg_get_userbyid(c.relowner)::text, \
-                 COALESCE(obj_description(c.oid, 'pg_class'), '') \
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
-                 ORDER BY c.relname",
+                "SELECT pg_get_userbyid(n.nspowner)::text, \
+                 COALESCE(obj_description(n.oid, 'pg_namespace'), ''), \
+                 (SELECT SUM(pg_total_relation_size(c.oid))::int8 FROM pg_class c \
+                  WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'm')) \
+                 FROM pg_namespace n WHERE n.nspname = $1",
                 &[&schema],
             )
             .await?;
-        let size = |v: Option<i64>| v.and_then(|n| u64::try_from(n).ok());
         Ok(rows
-            .iter()
-            .map(|r| TableStat {
-                name: r.get(0),
-                kind: Some(match r.get::<_, String>(1).as_str() {
-                    "v" => ObjectKind::View,
-                    "m" => ObjectKind::MaterializedView,
-                    _ => ObjectKind::Table,
-                }),
-                rows: size(r.get(2)),
-                data_size: size(r.get(3)),
-                index_size: size(r.get(4)),
-                owner: r.get(5),
-                comment: r.get(6),
+            .first()
+            .map(|r| DatabaseInfo {
+                owner: r.get(0),
+                comment: r.get(1),
+                size: size(r.get(2)),
                 ..Default::default()
             })
-            .collect())
+            .unwrap_or_default())
     }
 
     async fn ddl(

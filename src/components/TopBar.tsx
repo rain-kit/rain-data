@@ -1,6 +1,6 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ArrowRightLeft, ChevronDown, Copy, Minus, ScrollText, Settings, Square, X } from "lucide-react";
+import { ArrowRightLeft, ChevronDown, Copy, Minus, PanelRight, ScrollText, Settings, Square, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { isMac, isWindows } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -87,11 +87,16 @@ export default function TopBar({
   dataKind,
   onChange,
   onOpenData,
+  infoOpen,
+  onToggleInfo,
 }: {
   view: View;
   dataKind: DataPage;
   onChange: (v: View) => void;
   onOpenData: (kind: DataPage) => void;
+  /** 主界面右侧的信息面板是否显示，按钮只在主界面出现。 */
+  infoOpen: boolean;
+  onToggleInfo: () => void;
 }) {
   const { t } = useI18n();
   const update = useUpdate().info;
@@ -150,6 +155,11 @@ export default function TopBar({
             },
           ]}
         />
+        {view === "main" && (
+          <IconButton label={t(infoOpen ? "info.hide" : "info.show")} onClick={onToggleInfo} className={cx(infoOpen && "bg-subtle text-ink")}>
+            <PanelRight size={17} />
+          </IconButton>
+        )}
         <IconButton
           label={
             view === "settings"

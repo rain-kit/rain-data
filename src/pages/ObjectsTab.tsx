@@ -1,5 +1,6 @@
 import { ArrowDown, ArrowUp, FileCode2, Grid2x2Plus, LayoutGrid, List, Loader2, RefreshCw, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import type { InfoTarget } from "../components/InfoPanel";
 import ObjectIcon from "../components/ObjectIcon";
 import { useObjectActions, type ObjTarget } from "../components/ObjectActions";
 import { ContextMenu, cx, Empty, IconButton, Input, Segmented, type MenuItem } from "../components/ui";
@@ -15,6 +16,8 @@ interface Props {
   schema: string;
   onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
   onNewQuery: (conn: ConnView, database: string) => void;
+  /** 选中对象或点击空白处后调用，信息面板显示这个对象或数据库。 */
+  onFocus: (target: InfoTarget) => void;
 }
 
 type Col = keyof Omit<TableStat, "name" | "kind">;
@@ -37,7 +40,7 @@ const VIEW_KEY = "objects.view";
 const hasValue = (v: unknown) => v !== null && v !== undefined && v !== "";
 
 /** 对象列表：一个数据库（模式）下的表和视图，带行数、大小等信息。 */
-export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQuery }: Props) {
+export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQuery, onFocus }: Props) {
   const { t } = useI18n();
   const actions = useObjectActions();
   const [list, setList] = useState<TableStat[] | null>(null);
@@ -94,10 +97,18 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
   }, [list, q, sort]);
 
   const open = (s: TableStat) => onOpenTable(conn, database, schema, s.name);
+  const select = (s: TableStat | null) => {
+    setSelected(s?.name ?? null);
+    onFocus(
+      s
+        ? { type: "object", connId: conn.id, database, schema, obj: { kind: s.kind ?? "table", name: s.name } }
+        : { type: "database", connId: conn.id, database, schema },
+    );
+  };
   const itemMenu = (s: TableStat, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    setSelected(s.name);
+    select(s);
     setMenu({ at: { x: e.clientX, y: e.clientY }, items: actions.objectMenu(target, { kind: s.kind ?? "table", name: s.name }, () => open(s)) });
   };
   const blankMenu = (e: React.MouseEvent) => {
@@ -150,7 +161,7 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
         />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto" onContextMenu={blankMenu} onMouseDown={(e) => e.target === e.currentTarget && setSelected(null)}>
+      <div className="min-h-0 flex-1 overflow-auto" onContextMenu={blankMenu} onMouseDown={(e) => e.target === e.currentTarget && select(null)}>
         {error ? (
           <div className="px-4 py-6 text-sm text-red-600 dark:text-red-400">{error}</div>
         ) : !list ? (
@@ -166,7 +177,7 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
               <div
                 key={s.name}
                 title={s.comment || undefined}
-                onMouseDown={() => setSelected(s.name)}
+                onMouseDown={() => select(s)}
                 onDoubleClick={() => open(s)}
                 onContextMenu={(e) => itemMenu(s, e)}
                 className={cx("flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] select-none", selected === s.name ? "bg-accent/10" : "hover:bg-subtle")}
@@ -188,7 +199,7 @@ export default function ObjectsTab({ conn, database, schema, onOpenTable, onNewQ
               {rows.map((s) => (
                 <tr
                   key={s.name}
-                  onMouseDown={() => setSelected(s.name)}
+                  onMouseDown={() => select(s)}
                   onDoubleClick={() => open(s)}
                   onContextMenu={(e) => itemMenu(s, e)}
                   className={cx("select-none", selected === s.name ? "bg-accent/10" : "hover:bg-subtle")}

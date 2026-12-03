@@ -8,8 +8,8 @@ use rusqlite::{InterruptHandle, OpenFlags, OptionalExtension};
 use tokio::sync::mpsc;
 
 use super::{
-    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DbError, DbObject,
-    DbResult, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, TableStat, Variable,
+    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError,
+    DbObject, DbResult, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, TableStat, Variable,
     query_scalar, terminate,
 };
 use crate::core::schema::{
@@ -296,6 +296,31 @@ impl Session for SqliteSession {
                 ..Default::default()
             })
             .collect())
+    }
+
+    async fn database_info(&mut self, database: &str, _schema: &str) -> DbResult<DatabaseInfo> {
+        let db = quote(database);
+        let name = database.to_string();
+        self.with(move |c| {
+            let pragma = |p: &str| c.query_row(&format!("PRAGMA {db}.{p}"), [], |r| r.get::<_, i64>(0));
+            let size = pragma("page_count")?.checked_mul(pragma("page_size")?);
+            let charset = c.query_row(&format!("PRAGMA {db}.encoding"), [], |r| r.get(0))?;
+            let mut stmt = c.prepare("PRAGMA database_list")?;
+            let file = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, f)| f)
+                .unwrap_or_default();
+            Ok(DatabaseInfo {
+                charset,
+                size: size.and_then(|n| u64::try_from(n).ok()),
+                file,
+                ..Default::default()
+            })
+        })
+        .await
     }
 
     async fn ddl(

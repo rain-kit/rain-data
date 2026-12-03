@@ -661,6 +661,21 @@ pub struct TableStat {
     pub comment: String,
 }
 
+/// 信息面板里数据库或模式的属性，数据库提供不了的项为空。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseInfo {
+    /// 默认字符集；PostgreSQL、SQLite 是编码。
+    pub charset: String,
+    pub collation: String,
+    pub owner: String,
+    /// 占用的空间（字节）。
+    pub size: Option<u64>,
+    pub comment: String,
+    /// SQLite 的数据库文件，内存数据库为空。
+    pub file: String,
+}
+
 /// 表的一列。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -702,6 +717,21 @@ pub trait Session: Send {
     async fn relations(&mut self) -> DbResult<Vec<Relation>>;
     /// 表和视图的统计信息，对象列表页用。
     async fn table_stats(&mut self, database: &str, schema: &str) -> DbResult<Vec<TableStat>>;
+    /// 一张表或视图的统计信息，不存在时返回 None。默认从 table_stats 里找。
+    async fn table_stat(
+        &mut self,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> DbResult<Option<TableStat>> {
+        Ok(self
+            .table_stats(database, schema)
+            .await?
+            .into_iter()
+            .find(|s| s.name == table))
+    }
+    /// 信息面板用的数据库属性；schema 不为空时是这个模式的属性。
+    async fn database_info(&mut self, database: &str, schema: &str) -> DbResult<DatabaseInfo>;
     /// 对象的定义（可以直接执行的 SQL），对象不存在或没有权限查看时返回 None。
     async fn ddl(&mut self, database: &str, schema: &str, obj: &ObjRef)
     -> DbResult<Option<String>>;

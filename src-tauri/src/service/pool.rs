@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use super::conn::{ConnService, open_session};
 use super::kv::KvPool;
 use crate::core::db::{
-    Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DbKind, DbObject, DbResult, Grid,
+    Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbKind, DbObject, DbResult, Grid,
     ObjRef, Relation, Session, TableStat, Variable,
 };
 use crate::core::redis::ServerInfo;
@@ -520,6 +520,37 @@ impl DbPool {
         self.with_meta(conn_id, database, move |s| {
             let (db, sc) = (db.clone(), sc.clone());
             Box::pin(async move { s.table_stats(&db, &sc).await })
+        })
+        .await
+    }
+
+    /// 信息面板用的一张表或视图的统计信息，不存在时返回 None。
+    pub async fn table_stat(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        table: &str,
+    ) -> ApiResult<Option<TableStat>> {
+        let (db, sc, t) = (database.to_string(), schema.to_string(), table.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, t) = (db.clone(), sc.clone(), t.clone());
+            Box::pin(async move { s.table_stat(&db, &sc, &t).await })
+        })
+        .await
+    }
+
+    /// 信息面板用的数据库属性；schema 不为空时是这个模式的属性。
+    pub async fn database_info(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+    ) -> ApiResult<DatabaseInfo> {
+        let (db, sc) = (database.to_string(), schema.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc) = (db.clone(), sc.clone());
+            Box::pin(async move { s.database_info(&db, &sc).await })
         })
         .await
     }

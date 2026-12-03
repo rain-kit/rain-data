@@ -338,6 +338,19 @@ export interface TableStat {
   comment: string;
 }
 
+/** 信息面板里数据库或模式的属性，数据库提供不了的项为 null 或空字符串。 */
+export interface DatabaseInfo {
+  /** 默认字符集；PostgreSQL、SQLite 是编码。 */
+  charset: string;
+  collation: string;
+  owner: string;
+  /** 占用的空间（字节）。 */
+  size: number | null;
+  comment: string;
+  /** SQLite 的数据库文件。 */
+  file: string;
+}
+
 export interface ColumnInfo {
   name: string;
   typeName: string;

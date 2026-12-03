@@ -144,6 +144,8 @@ pub fn run() {
             commands::kv::kv_monitor,
             commands::kv::kv_watch_stop,
             commands::object::db_table_stats,
+            commands::object::db_table_stat,
+            commands::object::db_database_info,
             commands::object::db_ddl,
             commands::object::object_sql,
             commands::object::object_run,

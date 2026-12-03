@@ -1,6 +1,7 @@
 import { Activity, ChartColumnBig, FileCode2, LayoutList, PencilRuler, Radio, ScrollText, SquareTerminal, Table2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import KeyTypeIcon from "../components/KeyTypeIcon";
+import InfoPanel, { type InfoTarget } from "../components/InfoPanel";
 import { ObjectActionsProvider, isRoutine, type ObjTarget, type RoutineKind } from "../components/ObjectActions";
 import ObjectIcon from "../components/ObjectIcon";
 import ObjectTree, { type TreeTarget } from "../components/ObjectTree";
@@ -9,7 +10,7 @@ import TabBar, { type TabItem } from "../components/TabBar";
 import type { View } from "../components/TopBar";
 import { Confirm, cx } from "../components/ui";
 import { fileApi } from "../lib/api";
-import { useDb } from "../lib/db";
+import { cacheKey, useDb } from "../lib/db";
 import { fileName, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, isHotkey, useKeymap, type CommandId } from "../lib/keys";
@@ -90,11 +91,16 @@ export default function Workbench({
   dataKind,
   onView,
   onSettings,
+  infoOpen,
+  onInfoClose,
 }: {
   view: View;
   dataKind: DataPage;
   onView: (v: View) => void;
   onSettings: (section?: SettingsSection) => void;
+  /** 显示右侧的信息面板。 */
+  infoOpen: boolean;
+  onInfoClose: () => void;
 }) {
   const visible = view === "main";
   const { t } = useI18n();
@@ -112,6 +118,8 @@ export default function Workbench({
   /** 有未提交修改的表数据标签。 */
   const [dirty, setDirty] = useState<Record<string, boolean>>({});
   const [closing, setClosing] = useState<string[] | null>(null);
+  /** 信息面板显示的内容：最近在对象树、对象列表里选中的，或切换到的标签里的表、数据库。 */
+  const [info, setInfo] = useState<InfoTarget | null>(null);
   const queryNo = useRef(0);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -395,6 +403,21 @@ export default function Workbench({
 
   const activeTab = tabs.find((x) => x.key === active) ?? null;
 
+  // 切换到表、对象列表、设计器和编辑器标签时，信息面板跟着显示它们的表或数据库。
+  useEffect(() => {
+    const x = activeTab;
+    if (!x) return;
+    const at = { connId: x.connId, database: x.database, schema: "schema" in x ? x.schema : "" };
+    const object = (obj: ObjRef): InfoTarget => ({ type: "object", ...at, obj });
+    if (x.type === "objects") setInfo({ type: "database", ...at });
+    else if (x.type === "table") {
+      const hit = db.objects[cacheKey(x.connId, x.database, x.schema)]?.find((o) => o.name === x.table && isRelation(o.kind));
+      setInfo(object({ kind: hit?.kind ?? "table", name: x.table }));
+    } else if (x.type === "design" && x.table) setInfo(object({ kind: "table", name: x.table }));
+    else if (x.type === "view" && x.view) setInfo(object({ kind: "view", name: x.view }));
+    else if (x.type === "routine" && x.obj) setInfo(object(x.obj));
+  }, [active]);
+
   // 主界面的快捷键。编辑器和表格已经处理过的按键、打开着对话框时不处理。
   const km = useKeymap();
   const keys = useRef({ activeTab, close, newQuery, byId, km, onSettings });
@@ -512,6 +535,7 @@ export default function Workbench({
         onSelect={(tg) => {
           treeSel.current = tg;
         }}
+        onFocus={setInfo}
       />
       <main className="flex min-w-0 flex-1 flex-col">
         {tabs.length > 0 && (
@@ -615,7 +639,14 @@ export default function Workbench({
                 ) : x.type === "server" ? (
                   <ServerTab conn={c} active={visible && x.key === active} />
                 ) : x.type === "objects" ? (
-                  <ObjectsTab conn={c} database={x.database} schema={x.schema} onOpenTable={openTable} onNewQuery={(cn, d) => newQuery(cn, d)} />
+                  <ObjectsTab
+                    conn={c}
+                    database={x.database}
+                    schema={x.schema}
+                    onOpenTable={openTable}
+                    onNewQuery={(cn, d) => newQuery(cn, d)}
+                    onFocus={setInfo}
+                  />
                 ) : x.type === "design" ? (
                   <TableDesigner
                     conn={c}
@@ -670,6 +701,7 @@ export default function Workbench({
           )}
         </div>
       </main>
+      {infoOpen && <InfoPanel target={info} onClose={onInfoClose} />}
 
       <QuickOpen
         open={quickOpen}

@@ -21,6 +21,7 @@ import type {
   ConnExportResult,
   ConnImportResult,
   ConnView,
+  DatabaseInfo,
   DbKind,
   DbObject,
   DesignInfo,
@@ -181,6 +182,11 @@ export const dbApi = {
   split: (kind: DbKind, sql: string) => invoke<Stmt[]>("sql_split", { kind, sql }),
   /** 对象列表页：表和视图的行数、大小等。 */
   tableStats: (id: string, database: string, schema: string) => invoke<TableStat[]>("db_table_stats", { id, database, schema }),
+  /** 信息面板：一张表或视图的统计信息，不存在时为 null。 */
+  tableStat: (id: string, database: string, schema: string, table: string) =>
+    invoke<TableStat | null>("db_table_stat", { id, database, schema, table }),
+  /** 信息面板：数据库的属性，schema 不为空时是模式的属性。 */
+  databaseInfo: (id: string, database: string, schema: string) => invoke<DatabaseInfo>("db_database_info", { id, database, schema }),
   ddl: (id: string, database: string, schema: string, obj: ObjRef) => invoke<string>("db_ddl", { id, database, schema, obj }),
 };
 
