@@ -174,15 +174,66 @@ pub fn compare(kind: DbKind, source: &Side, target: &Side, opts: &CompareOptions
     out
 }
 
-/// 把选中的部署语句排好顺序、去掉重复，拼成可以执行的脚本；没有语句时返回空字符串。
+/// 把一条语句收成一行。引号里的换行保留；DELIMITER 脚本的换行是语法的一部分，保持原样。
+fn one_line(sql: &str) -> String {
+    if sql.lines().any(|l| l.trim_start().get(..9).is_some_and(|s| s.eq_ignore_ascii_case("DELIMITER"))) {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut spaced = false;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && q == '\'' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == q {
+                if chars.peek() == Some(&q) {
+                    out.push(chars.next().unwrap());
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        // 行注释吃到行尾，去掉换行会把后面的语句注释掉，这种语句保持原样。
+        if c == '-' && chars.peek() == Some(&'-') {
+            return sql.to_string();
+        }
+        if c == '\'' || c == '"' || c == '`' {
+            if spaced && !out.is_empty() {
+                out.push(' ');
+                spaced = false;
+            }
+            quote = Some(c);
+            out.push(c);
+            continue;
+        }
+        if c.is_whitespace() {
+            spaced = !out.is_empty();
+            continue;
+        }
+        if spaced {
+            out.push(' ');
+            spaced = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 把选中的部署语句排好顺序、去掉重复，拼成可以执行的脚本；没有语句时返回空字符串。每条语句占一行。
 pub fn script(kind: DbKind, database: &str, schema: &str, steps: &[Step]) -> String {
     let mut steps: Vec<&Step> = steps.iter().collect();
     steps.sort_by_key(|s| (s.phase, s.order));
     let mut seen = HashSet::new();
-    let body: Vec<&str> = steps
+    let body: Vec<String> = steps
         .into_iter()
         .filter(|s| seen.insert((s.phase, s.sql.as_str())))
-        .map(|s| s.sql.as_str())
+        .map(|s| one_line(&s.sql))
         .collect();
     if body.is_empty() {
         return String::new();
@@ -199,7 +250,7 @@ pub fn script(kind: DbKind, database: &str, schema: &str, steps: &[Step]) -> Str
         ),
         DbKind::Sqlite | DbKind::Redis => ("PRAGMA foreign_keys = OFF;\n\n".to_string(), "\n\nPRAGMA foreign_keys = ON;\n".to_string()),
     };
-    format!("{head}{}{foot}", body.join("\n\n"))
+    format!("{head}{}{foot}", body.join("\n"))
 }
 
 fn kind_rank(k: ObjectKind) -> u8 {
@@ -1103,6 +1154,14 @@ fn affinity(t: &str) -> Affinity {
 mod tests {
     use super::*;
     use crate::core::schema::{CheckDef, ColumnDef, IndexPart};
+
+    #[test]
+    fn script_statement_is_one_line() {
+        let flat = one_line("ALTER TABLE `db`.`t`\n  ADD COLUMN `a` int,\n  ADD COLUMN `b` int COMMENT 'a\nb';");
+        assert_eq!(flat, "ALTER TABLE `db`.`t` ADD COLUMN `a` int, ADD COLUMN `b` int COMMENT 'a\nb';");
+        assert!(one_line("DELIMITER $$\nCREATE PROCEDURE `p`()\nBEGIN SELECT 1; END$$\nDELIMITER ;").contains('\n'));
+        assert_eq!(one_line("SELECT 1 -- keep\nFROM t"), "SELECT 1 -- keep\nFROM t");
+    }
 
     fn col(name: &str, ty: &str) -> ColumnDef {
         ColumnDef { name: name.into(), data_type: ty.into(), orig: name.into(), ..Default::default() }
