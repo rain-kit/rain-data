@@ -25,13 +25,13 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import ConnFlags from "../components/ConnFlags";
 import ExportDialog from "../components/ExportDialog";
-import FilterBuilder, { newCondition } from "../components/FilterBuilder";
+import FilterBuilder, { newCond } from "../components/FilterBuilder";
 import FkPicker, { type FkTarget } from "../components/FkPicker";
 import RecordForm from "../components/RecordForm";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
 import { Button, Confirm, Dialog, IconButton, Input, type MenuItem } from "../components/ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
-import { buildWhere, conditionSql, isComplete, type Condition } from "../lib/filter";
+import { conditionSql, filterSql, type FilterNode } from "../lib/filter";
 import { fileName, formatDuration, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -88,8 +88,8 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [form, setForm] = useState<number | null>(null);
   /** 直接编写 WHERE；默认按列筛选，打开时带了过滤条件就用 WHERE。 */
   const [sqlMode, setSqlMode] = useState(!!filterRequest?.text.trim());
-  /** conds 为 null 时还没动过，显示一行空条件。 */
-  const [builder, setBuilder] = useState<{ conds: Condition[] | null; any: boolean }>({ conds: null, any: false });
+  /** 为 null 时还没动过，显示一行空条件。 */
+  const [builder, setBuilder] = useState<FilterNode[] | null>(null);
   /** 正在为第 r 行选择外键 fk 的参考值。 */
   const [picking, setPicking] = useState<{ r: number; c: number; fk: ForeignKeyDef } | null>(null);
   const grid = useRef<GridHandle>(null);
@@ -433,17 +433,18 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
 
   const from = page * pageSize;
 
-  const conds = builder.conds ?? (columns.length ? [newCondition(columns[0].name)] : []);
+  // 默认的一行固定 id，还没改动时每次渲染重新生成也不会让输入框重建。
+  const nodes = builder ?? (columns.length ? [{ ...newCond(columns[0].name), id: 0 }] : []);
   const applyBuilder = () => {
     const numeric = new Set(columns.filter((c) => c.numeric).map((c) => c.name));
-    const where = buildWhere(conn.kind, conds.filter(isComplete), builder.any, (c) => numeric.has(c));
+    const where = filterSql(conn.kind, nodes, (c) => numeric.has(c));
     setFilter(where);
     apply(where);
   };
   const clearFilter = () =>
     guard(() => {
       setFilter("");
-      setBuilder({ conds: null, any: false });
+      setBuilder(null);
       setTotal(null);
       setPage(0);
       setApplied("");
@@ -473,9 +474,8 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           ) : (
             <FilterBuilder
               columns={columns}
-              conds={conds}
-              any={builder.any}
-              onChange={(conds, any) => setBuilder({ conds, any })}
+              nodes={nodes}
+              onChange={setBuilder}
               onApply={applyBuilder}
             />
           )}

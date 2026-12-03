@@ -104,6 +104,29 @@ export function conditionSql(kind: DbKind, cond: Condition, numeric: boolean): s
 export const isComplete = (c: Condition) =>
   !!c.column && (NO_VALUE_OPS.includes(c.op) || (c.value !== "" && (c.op !== "between" || c.value2 !== "")));
 
+export type Join = "and" | "or";
+
+/** 筛选条件树的一项：一个条件或一对括号；join 是和前一项之间的连接词，每层的第一项不用。 */
+export type FilterNode =
+  | ({ id: number; type: "cond"; join: Join } & Condition)
+  | { id: number; type: "group"; join: Join; children: FilterNode[] };
+
+/** 拼成 WHERE 后面的部分；没填完的条件和空括号跳过，AND、OR 按 SQL 的优先级计算。 */
+export function filterSql(kind: DbKind, nodes: FilterNode[], isNumeric: (column: string) => boolean): string {
+  let sql = "";
+  for (const n of nodes) {
+    let part = "";
+    if (n.type === "cond") {
+      if (isComplete(n)) part = conditionSql(kind, n, isNumeric(n.column));
+    } else {
+      const inner = filterSql(kind, n.children, isNumeric);
+      if (inner) part = `(${inner})`;
+    }
+    if (part) sql = sql ? `${sql} ${n.join.toUpperCase()} ${part}` : part;
+  }
+  return sql;
+}
+
 /** 把条件拼成 WHERE 后面的部分；any 为 true 时用 OR 连接。 */
 export function buildWhere(kind: DbKind, conds: Condition[], any: boolean, isNumeric: (column: string) => boolean): string {
   return conds
