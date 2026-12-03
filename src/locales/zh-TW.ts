@@ -1010,7 +1010,7 @@ const zhTW: Messages = {
   "grid.freezeTo": "凍結至此欄位",
   "grid.unfreeze": "取消凍結",
 
-  "filter.builder": "條件建構器",
+  "filter.sql": "直接撰寫 WHERE 條件",
   "filter.match": "符合",
   "filter.all": "全部條件",
   "filter.any": "任一條件",

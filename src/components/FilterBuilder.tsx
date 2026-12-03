@@ -11,16 +11,17 @@ interface Props {
   conds: Condition[];
   any: boolean;
   onChange: (conds: Condition[], any: boolean) => void;
-  /** 生成 WHERE 并应用。 */
+  /** 在值里按回车时应用。 */
   onApply: () => void;
 }
 
-/** 简单条件构建器：每行一个“列 运算符 值”，全部满足或任一满足。 */
+/** 按列筛选：每行一个“列 运算符 值”，多个条件时选择全部满足或任一满足。 */
 export default function FilterBuilder({ columns, conds, any, onChange, onApply }: Props) {
   const { t } = useI18n();
   const colOptions = columns.map((c) => ({ value: c.name, label: c.name, sub: c.typeName || undefined }));
   const opOptions = FILTER_OPS.map((op) => ({ value: op, label: t(`filter.op.${op}`) }));
   const update = (i: number, patch: Partial<Condition>) => onChange(conds.map((c, j) => (j === i ? { ...c, ...patch } : c)), any);
+  const add = () => onChange([...conds, newCondition(columns[0]?.name)], any);
   const onKey = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -28,20 +29,31 @@ export default function FilterBuilder({ columns, conds, any, onChange, onApply }
     }
   };
 
-  return (
-    <div className="flex shrink-0 flex-col gap-2 border-b border-line bg-subtle/40 px-3 py-2.5">
-      <div className="flex items-center gap-2 text-xs text-muted">
-        <span>{t("filter.match")}</span>
-        <Segmented
-          className="h-7.5"
-          value={any ? "any" : "all"}
-          options={[
-            { value: "all", label: t("filter.all") },
-            { value: "any", label: t("filter.any") },
-          ]}
-          onChange={(v) => onChange(conds, v === "any")}
-        />
+  if (!conds.length)
+    return (
+      <div className="flex h-8.5 items-center">
+        <Button size="sm" variant="ghost" icon={<Plus size={14} />} disabled={!columns.length} onClick={add}>
+          {t("filter.add")}
+        </Button>
       </div>
+    );
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      {conds.length > 1 && (
+        <div className="flex h-8.5 items-center gap-2 text-xs text-muted">
+          <span>{t("filter.match")}</span>
+          <Segmented
+            className="h-7.5"
+            value={any ? "any" : "all"}
+            options={[
+              { value: "all", label: t("filter.all") },
+              { value: "any", label: t("filter.any") },
+            ]}
+            onChange={(v) => onChange(conds, v === "any")}
+          />
+        </div>
+      )}
       {conds.map((c, i) => {
         const noValue = NO_VALUE_OPS.includes(c.op);
         return (
@@ -71,18 +83,12 @@ export default function FilterBuilder({ columns, conds, any, onChange, onApply }
             <IconButton label={t("filter.remove")} size="sm" onClick={() => onChange(conds.filter((_, j) => j !== i), any)}>
               <X size={14} />
             </IconButton>
+            <IconButton label={t("filter.add")} size="sm" className={i === conds.length - 1 ? undefined : "invisible"} onClick={add}>
+              <Plus size={14} />
+            </IconButton>
           </div>
         );
       })}
-      <div className="flex items-center gap-2">
-        <Button size="sm" variant="ghost" icon={<Plus size={14} />} disabled={!columns.length} onClick={() => onChange([...conds, newCondition(columns[0]?.name)], any)}>
-          {t("filter.add")}
-        </Button>
-        <span className="flex-1" />
-        <Button size="sm" variant="primary" onClick={onApply}>
-          {t("table.applyFilter")}
-        </Button>
-      </div>
     </div>
   );
 }

@@ -37,7 +37,7 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
   const actions = useObjectActions();
   const { conns } = useConns();
   const [width, setWidth, commitWidth] = useStoredSize(WIDTH);
-  const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "ddl" ? "ddl" : "general"));
+  const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "general" ? "general" : "ddl"));
   const [data, setData] = useState<Result<Loaded> | null>(null);
   const [ddl, setDdl] = useState<Result<string> | null>(null);
   const [version, setVersion] = useState(0);
@@ -248,8 +248,8 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
             value={tab}
             onChange={changeTab}
             options={[
-              { value: "general", label: t("info.general") },
               { value: "ddl", label: "DDL" },
+              { value: "general", label: t("info.general") },
             ]}
           />
         ) : (

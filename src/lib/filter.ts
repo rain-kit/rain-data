@@ -100,6 +100,10 @@ export function conditionSql(kind: DbKind, cond: Condition, numeric: boolean): s
   }
 }
 
+/** 选了列，并且填好了运算符需要的值。 */
+export const isComplete = (c: Condition) =>
+  !!c.column && (NO_VALUE_OPS.includes(c.op) || (c.value !== "" && (c.op !== "between" || c.value2 !== "")));
+
 /** 把条件拼成 WHERE 后面的部分；any 为 true 时用 OR 连接。 */
 export function buildWhere(kind: DbKind, conds: Condition[], any: boolean, isNumeric: (column: string) => boolean): string {
   return conds

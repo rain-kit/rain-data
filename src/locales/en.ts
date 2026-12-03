@@ -1035,7 +1035,7 @@ const en: Messages = {
   "grid.freezeTo": "Freeze up to this column",
   "grid.unfreeze": "Unfreeze columns",
 
-  "filter.builder": "Filter builder",
+  "filter.sql": "Write the WHERE clause directly",
   "filter.match": "Match",
   "filter.all": "All conditions",
   "filter.any": "Any condition",

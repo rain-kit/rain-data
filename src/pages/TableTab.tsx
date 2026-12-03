@@ -12,7 +12,6 @@ import {
   Hash,
   Link2,
   ListChecks,
-  ListFilter,
   Loader2,
   Lock,
   Minus,
@@ -32,7 +31,7 @@ import RecordForm from "../components/RecordForm";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
 import { Button, Confirm, Dialog, IconButton, Input, type MenuItem } from "../components/ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
-import { buildWhere, conditionSql, type Condition } from "../lib/filter";
+import { buildWhere, conditionSql, isComplete, type Condition } from "../lib/filter";
 import { fileName, formatDuration, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -87,7 +86,10 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [pending, setPending] = useState<(() => void) | null>(null);
   const [confirmCommit, setConfirmCommit] = useState(false);
   const [form, setForm] = useState<number | null>(null);
-  const [builder, setBuilder] = useState<{ open: boolean; conds: Condition[]; any: boolean }>({ open: false, conds: [], any: false });
+  /** 直接编写 WHERE；默认按列筛选，打开时带了过滤条件就用 WHERE。 */
+  const [sqlMode, setSqlMode] = useState(!!filterRequest?.text.trim());
+  /** conds 为 null 时还没动过，显示一行空条件。 */
+  const [builder, setBuilder] = useState<{ conds: Condition[] | null; any: boolean }>({ conds: null, any: false });
   /** 正在为第 r 行选择外键 fk 的参考值。 */
   const [picking, setPicking] = useState<{ r: number; c: number; fk: ForeignKeyDef } | null>(null);
   const grid = useRef<GridHandle>(null);
@@ -179,6 +181,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   useEffect(() => {
     if (!filterRequest || filterRequest.n === handledFilter.current) return;
     handledFilter.current = filterRequest.n;
+    setSqlMode(true);
     setFilter(filterRequest.text);
     apply(filterRequest.text);
   }, [filterRequest?.n]);
@@ -430,74 +433,83 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
 
   const from = page * pageSize;
 
-  const toggleBuilder = () =>
-    setBuilder((b) => ({ ...b, open: !b.open, conds: !b.open && !b.conds.length && columns.length ? [newCondition(columns[0].name)] : b.conds }));
+  const conds = builder.conds ?? (columns.length ? [newCondition(columns[0].name)] : []);
   const applyBuilder = () => {
     const numeric = new Set(columns.filter((c) => c.numeric).map((c) => c.name));
-    const where = buildWhere(conn.kind, builder.conds, builder.any, (c) => numeric.has(c));
+    const where = buildWhere(conn.kind, conds.filter(isComplete), builder.any, (c) => numeric.has(c));
     setFilter(where);
     apply(where);
   };
+  const clearFilter = () =>
+    guard(() => {
+      setFilter("");
+      setBuilder({ conds: null, any: false });
+      setTotal(null);
+      setPage(0);
+      setApplied("");
+    });
 
   return (
     <div ref={box} className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
-        <Filter size={14} className="shrink-0 text-muted" />
-        <span className="shrink-0 font-mono text-xs text-muted">WHERE</span>
-        <div className="min-w-0 flex-1">
-          <Input
-            mono
-            className="h-7.5"
-            value={filter}
-            placeholder={t("table.filterPlaceholder")}
-            onChange={(e) => setFilter(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && apply()}
-            suffix={
-              applied || filter ? (
-                <IconButton
-                  label={t("table.clearFilter")}
-                  size="sm"
-                  onClick={() =>
-                    guard(() => {
-                      setFilter("");
-                      setTotal(null);
-                      setPage(0);
-                      setApplied("");
-                    })
-                  }
-                >
-                  <X size={13} />
-                </IconButton>
-              ) : undefined
-            }
-          />
+      <div className="flex shrink-0 items-start gap-2 border-b border-line px-3 py-1.25">
+        <div className="flex h-8.5 shrink-0 items-center">
+          <Filter size={14} className="text-muted" />
         </div>
-        <Button size="sm" onClick={() => apply()}>
-          {t("table.applyFilter")}
-        </Button>
-        <IconButton label={t("filter.builder")} size="sm" disabled={!columns.length} onClick={toggleBuilder}>
-          <ListFilter size={15} className={builder.open ? "text-accent" : undefined} />
-        </IconButton>
-        <IconButton label={t("common.refresh")} size="sm" onClick={() => guard(() => (loadMeta(), load()))} disabled={loading}>
-          <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
-        </IconButton>
-        <IconButton label={t("table.showSql")} size="sm" onClick={() => setShowSql((v) => !v)}>
-          <Code2 size={15} className={showSql ? "text-accent" : undefined} />
-        </IconButton>
-        <IconButton label={t("export.title")} size="sm" onClick={() => setExporting(true)}>
-          <Download size={15} />
-        </IconButton>
+        <div className="min-w-0 flex-1">
+          {sqlMode ? (
+            <div className="flex h-8.5 items-center gap-2">
+              <span className="shrink-0 font-mono text-xs text-muted">WHERE</span>
+              <div className="min-w-0 flex-1">
+                <Input
+                  mono
+                  className="h-7.5"
+                  value={filter}
+                  placeholder={t("table.filterPlaceholder")}
+                  onChange={(e) => setFilter(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && apply()}
+                />
+              </div>
+            </div>
+          ) : (
+            <FilterBuilder
+              columns={columns}
+              conds={conds}
+              any={builder.any}
+              onChange={(conds, any) => setBuilder({ conds, any })}
+              onApply={applyBuilder}
+            />
+          )}
+        </div>
+        <div className="flex h-8.5 shrink-0 items-center gap-2">
+          <Button size="sm" onClick={() => (sqlMode ? apply() : applyBuilder())}>
+            {t("table.applyFilter")}
+          </Button>
+          {(applied || (sqlMode && filter)) && (
+            <IconButton label={t("table.clearFilter")} size="sm" onClick={clearFilter}>
+              <X size={14} />
+            </IconButton>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            title={t("filter.sql")}
+            aria-pressed={sqlMode}
+            className="px-1.5 font-mono"
+            onClick={() => setSqlMode((v) => !v)}
+          >
+            <span className={sqlMode ? "text-accent" : "text-muted"}>WHERE</span>
+          </Button>
+          <IconButton label={t("common.refresh")} size="sm" onClick={() => guard(() => (loadMeta(), load()))} disabled={loading}>
+            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
+          </IconButton>
+          <IconButton label={t("table.showSql")} size="sm" onClick={() => setShowSql((v) => !v)}>
+            <Code2 size={15} className={showSql ? "text-accent" : undefined} />
+          </IconButton>
+          <IconButton label={t("export.title")} size="sm" onClick={() => setExporting(true)}>
+            <Download size={15} />
+          </IconButton>
+        </div>
       </div>
-
-      {builder.open && (
-        <FilterBuilder
-          columns={columns}
-          conds={builder.conds}
-          any={builder.any}
-          onChange={(conds, any) => setBuilder((b) => ({ ...b, conds, any }))}
-          onApply={applyBuilder}
-        />
-      )}
 
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
         {editable ? (

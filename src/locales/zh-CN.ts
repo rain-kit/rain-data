@@ -1009,7 +1009,7 @@ const zhCN = {
   "fk.binary": "参考值是二进制，不能直接填入",
   "fk.noColumn": "参考表的结果里没有列 {column}",
 
-  "filter.builder": "条件构建器",
+  "filter.sql": "直接编写 WHERE 条件",
   "filter.match": "满足",
   "filter.all": "全部条件",
   "filter.any": "任一条件",
