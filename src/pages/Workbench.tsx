@@ -604,7 +604,6 @@ export default function Workbench({
                     onDirty={setTabDirty(x.key)}
                     onDraft={setDraft(x.key)}
                     onPath={(p) => setPath(x.key, p)}
-                    onOpenFile={(f) => newQuery(c, x.database, f.content, f.path)}
                     autoRun={x.run}
                     onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
                     onConn={(id, d) => setQueryTarget(x.key, id, d)}

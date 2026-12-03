@@ -6,14 +6,11 @@ import {
   CircleSlash,
   CircleX,
   Download,
-  FolderOpen,
   History as HistoryIcon,
   ListTree,
   ListVideo,
   Loader2,
   Play,
-  Save,
-  SaveAll,
   Square,
   Undo2,
   WandSparkles,
@@ -37,7 +34,7 @@ import { hotkey, useKeymap, withHotkey } from "../lib/keys";
 import { isRelation } from "../lib/objects";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useConns, useSettings, useToast } from "../lib/store";
-import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent, SqlFile } from "../lib/types";
+import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent } from "../lib/types";
 
 const RESULTS: SizeSpec = { key: "query.results", initial: 0.45, min: 0.15, max: 0.85 };
 
@@ -83,8 +80,6 @@ interface Props {
   onDraft?: (sql: string) => void;
   /** 保存到了新的文件。 */
   onPath: (path: string) => void;
-  /** 当前编辑器有内容时，打开的文件放到新标签。 */
-  onOpenFile: (file: SqlFile) => void;
   /** 打开后立即执行全部内容，如执行函数、存储过程。 */
   autoRun?: boolean;
   /** 打开表数据标签并按 filter 过滤（结果里的外键跳转）。 */
@@ -137,7 +132,6 @@ export default function QueryTab({
   onDirty,
   onDraft,
   onPath,
-  onOpenFile,
   autoRun,
   onOpenTable,
   onConn,
@@ -277,12 +271,6 @@ export default function QueryTab({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [exportSql, setExportSql] = useState<string | null>(null);
 
-  const replaceDoc = (text: string) => {
-    const v = editor.current?.view();
-    if (!v) return;
-    v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: text } });
-  };
-
   /** 格式化选中部分，没有选中时格式化全部。 */
   const formatSql = () => {
     const v = editor.current?.view();
@@ -300,29 +288,15 @@ export default function QueryTab({
     v.focus();
   };
 
-  const save = async (saveAs = false) => {
+  const save = async () => {
     try {
       const content = doc.current;
-      const p = await fileApi.saveSql(saveAs ? null : (path ?? null), name, content);
+      const p = await fileApi.saveSql(path ?? null, name, content);
       if (!p) return;
       savedDoc.current = content;
       setDirty(false);
       if (p !== path) onPath(p);
       toast.success(t("query.saved"));
-    } catch (e) {
-      toast.error(e);
-    }
-  };
-
-  const openFile = async () => {
-    try {
-      const f = await fileApi.openSql();
-      if (!f) return;
-      if (doc.current.trim() || path) return onOpenFile(f);
-      savedDoc.current = f.content;
-      replaceDoc(f.content);
-      onPath(f.path);
-      setDirty(false);
     } catch (e) {
       toast.error(e);
     }
@@ -656,75 +630,69 @@ export default function QueryTab({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
-        <div className="w-44 min-w-28 shrink" title={t("query.connection")}>
-          <Select size="sm" value={conn.id} disabled={running || inTx} options={connOptions} onChange={changeConn} />
+      <div className="shrink-0 border-b border-line">
+        <div className="flex h-11 items-center gap-2 px-3">
+          <div className="w-44 min-w-28 shrink" title={t("query.connection")}>
+            <Select size="sm" value={conn.id} disabled={running || inTx} options={connOptions} onChange={changeConn} />
+          </div>
+          <div className="w-44 min-w-28 shrink" title={t("query.database")}>
+            <Select size="sm" value={database} disabled={running || inTx || !conn.caps.databases} options={dbOptions} onChange={changeDatabase} />
+          </div>
+          <span className="mx-1 h-4 w-px bg-line" />
+          <Button size="sm" variant="primary" icon={<Play size={13} />} disabled={running} onClick={runCurrent} title={hotkey(km, "run")}>
+            {t("query.run")}
+          </Button>
+          <Button size="sm" icon={<ListVideo size={14} />} disabled={running} onClick={runAll} title={hotkey(km, "runAll")}>
+            {t("query.runAll")}
+          </Button>
+          <Button
+            size="sm"
+            variant={running ? "danger" : "secondary"}
+            icon={<Square size={11} className={running ? undefined : "text-red-500"} />}
+            disabled={!running || cancelling}
+            onClick={cancel}
+            title={hotkey(km, "stop")}
+          >
+            {t("query.stop")}
+          </Button>
+          <Button size="sm" icon={<ListTree size={14} />} disabled={running} onClick={explain} title={withHotkey(t("query.explainHint"), km, "explain")}>
+            {t("query.explain")}
+          </Button>
+          <div className="ml-auto truncate text-xs text-muted">{status()}</div>
+          {inTx && (
+            <span className="flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400">
+              <CircleDot size={11} />
+              {t("query.inTx")}
+            </span>
+          )}
+          <ConnFlags conn={conn} />
         </div>
-        <div className="w-44 min-w-28 shrink" title={t("query.database")}>
-          <Select size="sm" value={database} disabled={running || inTx || !conn.caps.databases} options={dbOptions} onChange={changeDatabase} />
+        <div className="flex h-9 items-center gap-2 border-t border-line px-3">
+          <label
+            className="flex shrink-0 items-center gap-1.5 text-xs text-muted select-none"
+            title={inTx ? t("query.txOpenHint") : t("query.manualCommitHint")}
+          >
+            <Switch checked={manual} disabled={running || inTx} onChange={setManual} label={t("query.manualCommit")} />
+            {t("query.manualCommit")}
+          </label>
+          {(manual || inTx) && (
+            <>
+              <Button size="sm" icon={<Check size={13} />} disabled={running || !inTx} onClick={() => endTx(true)}>
+                {t("query.commit")}
+              </Button>
+              <Button size="sm" icon={<Undo2 size={13} />} disabled={running || !inTx} onClick={() => endTx(false)}>
+                {t("query.rollback")}
+              </Button>
+            </>
+          )}
+          <span className="mx-1 h-4 w-px bg-line" />
+          <IconButton label={withHotkey(t("query.format"), km, "format")} size="sm" onClick={formatSql}>
+            <WandSparkles size={14} />
+          </IconButton>
+          <IconButton label={t("history.title")} size="sm" onClick={() => setHistoryOpen(true)}>
+            <HistoryIcon size={15} />
+          </IconButton>
         </div>
-        <span className="mx-1 h-4 w-px bg-line" />
-        <Button size="sm" variant="primary" icon={<Play size={13} />} disabled={running} onClick={runCurrent} title={hotkey(km, "run")}>
-          {t("query.run")}
-        </Button>
-        <Button size="sm" icon={<ListVideo size={14} />} disabled={running} onClick={runAll} title={hotkey(km, "runAll")}>
-          {t("query.runAll")}
-        </Button>
-        <Button
-          size="sm"
-          variant={running ? "danger" : "secondary"}
-          icon={<Square size={11} className={running ? undefined : "text-red-500"} />}
-          disabled={!running || cancelling}
-          onClick={cancel}
-          title={hotkey(km, "stop")}
-        >
-          {t("query.stop")}
-        </Button>
-        <Button size="sm" icon={<ListTree size={14} />} disabled={running} onClick={explain} title={withHotkey(t("query.explainHint"), km, "explain")}>
-          {t("query.explain")}
-        </Button>
-        <span className="mx-1 h-4 w-px bg-line" />
-        <label
-          className="flex shrink-0 items-center gap-1.5 text-xs text-muted select-none"
-          title={inTx ? t("query.txOpenHint") : t("query.manualCommitHint")}
-        >
-          <Switch checked={manual} disabled={running || inTx} onChange={setManual} label={t("query.manualCommit")} />
-          {t("query.manualCommit")}
-        </label>
-        {(manual || inTx) && (
-          <>
-            <Button size="sm" icon={<Check size={13} />} disabled={running || !inTx} onClick={() => endTx(true)}>
-              {t("query.commit")}
-            </Button>
-            <Button size="sm" icon={<Undo2 size={13} />} disabled={running || !inTx} onClick={() => endTx(false)}>
-              {t("query.rollback")}
-            </Button>
-          </>
-        )}
-        <span className="mx-1 h-4 w-px bg-line" />
-        <IconButton label={withHotkey(t("query.format"), km, "format")} size="sm" onClick={formatSql}>
-          <WandSparkles size={14} />
-        </IconButton>
-        <IconButton label={t("history.title")} size="sm" onClick={() => setHistoryOpen(true)}>
-          <HistoryIcon size={15} />
-        </IconButton>
-        <IconButton label={t("query.openFile")} size="sm" onClick={openFile}>
-          <FolderOpen size={15} />
-        </IconButton>
-        <IconButton label={withHotkey(t("query.save"), km, "save")} size="sm" onClick={() => save()}>
-          <Save size={15} />
-        </IconButton>
-        <IconButton label={t("query.saveAs")} size="sm" onClick={() => save(true)}>
-          <SaveAll size={15} />
-        </IconButton>
-        <div className="ml-auto truncate text-xs text-muted">{status()}</div>
-        {inTx && (
-          <span className="flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400">
-            <CircleDot size={11} />
-            {t("query.inTx")}
-          </span>
-        )}
-        <ConnFlags conn={conn} />
       </div>
 
       <div className="relative min-h-0 flex-1">
