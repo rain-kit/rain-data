@@ -455,6 +455,8 @@ export default function ObjectTree({
     return { connId: row.conn.id, database, schema: "schema" in row ? row.schema : "" };
   };
   const selectedRow = rows.find((r) => r.id === selected) ?? null;
+  const queryKv =
+    !!selectedRow && selectedRow.type !== "group" && selectedRow.type !== "loading" && selectedRow.type !== "empty" && isKv(selectedRow.conn);
   const selTarget = target(selectedRow);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
@@ -1023,10 +1025,7 @@ export default function ObjectTree({
         />
       </div>
       <div className="flex h-11 shrink-0 items-center gap-1 pr-2 pl-4">
-        <span className="flex-1 truncate text-xs font-semibold tracking-wide text-muted">{t("tree.title")}</span>
-        <IconButton label={t("query.new")} size="sm" disabled={!target(selectedRow)} onClick={() => newQuery(selectedRow)}>
-          <FileCode2 size={15} />
-        </IconButton>
+        <span className="truncate text-xs font-semibold tracking-wide text-muted">{t("tree.title")}</span>
         <Menu
           items={[newConn, newGroup]}
           trigger={(open) => (
@@ -1035,6 +1034,17 @@ export default function ObjectTree({
             </IconButton>
           )}
         />
+        <span className="flex-1" />
+        <Button
+          size="sm"
+          variant="ghost"
+          className="px-2 text-muted hover:text-ink"
+          icon={queryKv ? <SquareTerminal size={15} /> : <FileCode2 size={15} />}
+          disabled={!target(selectedRow)}
+          onClick={() => newQuery(selectedRow)}
+        >
+          {t(queryKv ? "kv.console.new" : "query.new")}
+        </Button>
         <Menu
           trigger={(open) => (
             <IconButton label={t("tree.more")} size="sm" onClick={open}>
