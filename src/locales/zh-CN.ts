@@ -21,6 +21,8 @@ const zhCN = {
   "dataManage.hint": "在按钮下方选择数据传输、结构同步、数据同步或运行记录",
   "dataManage.new": "新建",
   "dataManage.transferDesc": "在数据库之间复制结构和数据，或导出为 SQL 文件；支持不同类型的数据库互传",
+  "dataManage.schemaSync": "结构同步-DDL",
+  "dataManage.dataSync": "数据同步-DML",
   "dataManage.schemaSyncDesc": "比较两个数据库或结构快照，生成部署脚本，让目标的结构与源一致",
   "dataManage.dataSyncDesc": "按比较键逐行比较同类型数据库的表，让目标的数据与源相同",
   "dataManage.profiles": "保存的配置",

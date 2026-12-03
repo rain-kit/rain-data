@@ -16,8 +16,8 @@ const KINDS: Kind[] = ["transfer", "structureSync", "dataSync"];
 
 const TOOL = {
   transfer: { Icon: ArrowRightLeft, title: "transfer.dataTransfer", desc: "dataManage.transferDesc" },
-  structureSync: { Icon: GitCompareArrows, title: "sync.title", desc: "dataManage.schemaSyncDesc" },
-  dataSync: { Icon: DatabaseZap, title: "dataSync.title", desc: "dataManage.dataSyncDesc" },
+  structureSync: { Icon: GitCompareArrows, title: "dataManage.schemaSync", desc: "dataManage.schemaSyncDesc" },
+  dataSync: { Icon: DatabaseZap, title: "dataManage.dataSync", desc: "dataManage.dataSyncDesc" },
 } as const satisfies Record<Kind, { Icon: typeof ArrowRightLeft; title: string; desc: string }>;
 
 /** 顶栏“数据管理”下拉里的三种工具；runs 是三种工具共用的运行记录。 */

@@ -22,6 +22,8 @@ const en: Messages = {
   "dataManage.hint": "Choose data transfer, schema sync, data sync, or run history below the button",
   "dataManage.new": "New",
   "dataManage.transferDesc": "Copy structure and data between databases, including different database types, or export them to a SQL file.",
+  "dataManage.schemaSync": "Schema Sync - DDL",
+  "dataManage.dataSync": "Data Sync - DML",
   "dataManage.schemaSyncDesc": "Compare two databases or a schema snapshot and generate a deployment script that makes the target match the source.",
   "dataManage.dataSyncDesc": "Compare tables row by row using a compare key and make the target data match the source. Both sides must be the same database type.",
   "dataManage.profiles": "Saved Profiles",

@@ -22,6 +22,8 @@ const zhTW: Messages = {
   "dataManage.hint": "在按鈕下方選擇資料傳輸、結構同步、資料同步或執行記錄",
   "dataManage.new": "新增",
   "dataManage.transferDesc": "在資料庫之間複製結構和資料，或匯出為 SQL 檔案；支援不同類型的資料庫互傳",
+  "dataManage.schemaSync": "結構同步-DDL",
+  "dataManage.dataSync": "資料同步-DML",
   "dataManage.schemaSyncDesc": "比較兩個資料庫或結構快照，產生部署指令碼，讓目標的結構與來源一致",
   "dataManage.dataSyncDesc": "依比較鍵逐列比較同類型資料庫的資料表，讓目標的資料與來源相同",
   "dataManage.profiles": "儲存的設定檔",
