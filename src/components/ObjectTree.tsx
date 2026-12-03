@@ -34,12 +34,14 @@ import {
   Trash2,
   Unplug,
   Upload,
+  X,
 } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { connApi, connFileApi, errorMessage } from "../lib/api";
+import { connApi, connFileApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { colorClass, connAddress } from "../lib/format";
+import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups } from "../lib/groups";
 import { useI18n } from "../lib/i18n";
 import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } from "../lib/kv";
 import { buildKeyTree, kvConfig, scanKey, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
@@ -48,13 +50,14 @@ import { useConns, useToast } from "../lib/store";
 import type { ConnView, DbObject, ObjectKind } from "../lib/types";
 import BackupDialog, { type BackupTask } from "./BackupDialog";
 import ConnEditor from "./ConnEditor";
+import ImportOthersDialog from "./ImportOthersDialog";
 import KeyTypeIcon from "./KeyTypeIcon";
 import KindIcon from "./KindIcon";
 import KvDialog, { type KvTask } from "./KvDialogs";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
-import { Button, Confirm, ContextMenu, cx, IconButton, Input, Menu, type MenuItem } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Menu, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
 export interface TreeTarget {
@@ -130,11 +133,12 @@ type DragItem = { type: "conn"; id: string } | { type: "group"; name: string };
 /** 放下的位置：某一行的上方、下方、分组里，或列表末尾（未分组）。 */
 type DropAt = { rowId: string; pos: "before" | "after" | "into" } | { rowId: null; pos: "end" };
 
-/** 分组按其中第一个连接出现的位置排序。 */
-function groupOrder(conns: ConnView[]): string[] {
-  const out: string[] = [];
+/** 全部分组的先后：按拖动排好的顺序，没排过的在后面，先是显式新建的，再按其中第一个连接出现的位置。 */
+function sortGroups(conns: ConnView[], stored: string[], order: string[]): string[] {
+  const out = [...stored];
   for (const c of conns) if (c.group && !out.includes(c.group)) out.push(c.group);
-  return out;
+  const rank = new Map(order.map((g, i) => [g, i]));
+  return out.sort((a, b) => (rank.get(a) ?? order.length) - (rank.get(b) ?? order.length));
 }
 
 /** 按分组顺序稳定排序，保证调整组内顺序时分组之间的先后不变；未分组的排在最后。 */
@@ -204,7 +208,52 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; row: Row | null } | null>(null);
   const [deleting, setDeleting] = useState<ConnView | null>(null);
   const [backup, setBackup] = useState<BackupTask | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [width, setWidth, commitWidth] = useStoredSize(WIDTH);
+  const [storedGroups, setStoredGroups] = useState(loadGroups);
+  const [groupOrder, setGroupOrder] = useState(loadGroupOrder);
+  const [naming, setNaming] = useState(false);
+  const [groupName, setGroupName] = useState("");
+  const [groupError, setGroupError] = useState("");
+  const groupNames = useMemo(() => sortGroups(conns, storedGroups, groupOrder), [conns, storedGroups, groupOrder]);
+  /** 有连接的分组；其余的是显式新建、还没有连接的。 */
+  const usedGroups = useMemo(() => new Set(conns.map((c) => c.group ?? "")), [conns]);
+
+  const saveOrder = (order: string[]) => {
+    setGroupOrder(order);
+    saveGroupOrder(order);
+  };
+
+  // 新建的分组放在最后（未分组的连接之前），展开并滚动到能看见。
+  const addGroup = (name: string) => {
+    const next = [...storedGroups.filter((g) => g !== name), name];
+    setStoredGroups(next);
+    saveGroups(next);
+    saveOrder([...groupNames.filter((g) => g !== name), name]);
+    setOpen(`g${name}`, true);
+    requestAnimationFrame(() => listRef.current?.querySelector(`[data-row="${CSS.escape(`g${name}`)}"]`)?.scrollIntoView({ block: "nearest" }));
+  };
+
+  const removeGroup = (name: string) => {
+    const next = storedGroups.filter((g) => g !== name);
+    setStoredGroups(next);
+    saveGroups(next);
+    if (groupOrder.includes(name)) saveOrder(groupOrder.filter((g) => g !== name));
+  };
+
+  const askGroup = () => {
+    setGroupName("");
+    setGroupError("");
+    setNaming(true);
+  };
+
+  const submitGroup = () => {
+    const name = groupName.trim();
+    if (!name) return setGroupError(t("conn.groupRequired"));
+    if (groupNames.includes(name)) return setGroupError(t("conn.groupExists"));
+    addGroup(name);
+    setNaming(false);
+  };
 
   const setOpen = (id: string, open: boolean) =>
     setExpanded((cur) => {
@@ -371,17 +420,18 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g)!.push(c);
     }
-    const ungrouped = groups.get("") ?? [];
-    groups.delete("");
-    for (const [g, list] of groups) {
+    // 显式新建的分组没有连接时也显示，搜索时按分组名匹配。
+    for (const g of groupNames) {
+      const list = groups.get(g) ?? [];
+      if (!list.length && (usedGroups.has(g) || (qn && !g.toLowerCase().includes(qn)))) continue;
       const id = `g${g}`;
       out.push({ type: "group", id, depth: 0, name: g, count: list.length });
       if (!expanded.has(id) && !qn) continue;
       for (const c of list) pushConn(c, 1);
     }
-    for (const c of ungrouped) pushConn(c, 0);
+    for (const c of groups.get("") ?? []) pushConn(c, 0);
     return out;
-  }, [conns, db.states, db.objects, db.schemas, db.loading, kv.scans, expanded, folded, qn, kvList]);
+  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, expanded, folded, qn, kvList]);
 
   const target = (row: Row | null): TreeTarget | null => {
     if (!row || row.type === "group" || row.type === "loading" || row.type === "empty") return null;
@@ -468,14 +518,17 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
   };
 
   const drop = (item: DragItem, at: DropAt) => {
-    const groups = groupOrder(conns);
+    const groups = groupNames;
     const groupOf = new Map(conns.map((c) => [c.id, c.group ?? ""]));
     if (item.type === "group") {
       const target = rows.find((r) => r.id === at.rowId);
       if (target?.type !== "group") return;
       const next = groups.filter((g) => g !== item.name);
       next.splice(next.indexOf(target.name) + (at.pos === "after" ? 1 : 0), 0, item.name);
-      reorder(sortByGroup(conns.map((c) => c.id), (id) => groupOf.get(id)!, next));
+      saveOrder(next);
+      // 连接的保存顺序也按分组排好，导出后再导入时分组的先后不变。
+      const ids = sortByGroup(conns.map((c) => c.id), (id) => groupOf.get(id)!, next);
+      if (ids.some((id, i) => id !== conns[i].id)) reorder(ids);
       return;
     }
     const ids = conns.map((c) => c.id).filter((id) => id !== item.id);
@@ -548,25 +601,25 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
       if (path) setBackup({ mode: "import", path });
     });
 
-  const importNavicat = () =>
-    run(async () => {
-      const r = await connFileApi.importNavicat();
-      if (!r) return;
-      if (r.imported) toast.success(t("backup.imported", { count: r.imported }));
-      for (const f of r.failed) toast.error(t("backup.skipped", { name: f.name, error: errorMessage(f.error) }));
-    });
-
   const connFileItems: MenuItem[] = [
     { label: t("backup.exportAll"), icon: <Upload size={14} />, disabled: !conns.length, onClick: () => setBackup({ mode: "export", ids: [] }) },
     { label: t("backup.importMenu"), icon: <Download size={14} />, onClick: importBackup },
-    { label: t("backup.importNavicat"), icon: <Import size={14} />, onClick: importNavicat },
+    { label: t("backup.importOthersMenu"), icon: <Import size={14} />, onClick: () => setImportOpen(true) },
   ];
 
+  const newConn: MenuItem = { label: t("conn.new"), icon: <Plus size={14} />, onClick: () => setEditor({ open: true, conn: null }) };
+  const newGroup: MenuItem = { label: t("conn.newGroup"), icon: <FolderPlus size={14} />, onClick: askGroup };
+
   const rowMenu = (row: Row | null): MenuItem[] => {
-    const newConn: MenuItem = { label: t("conn.new"), icon: <Plus size={14} />, onClick: () => setEditor({ open: true, conn: null }) };
-    if (!row) return [newConn, ...grouped(connFileItems)];
+    if (!row) return [newConn, newGroup, ...grouped(connFileItems)];
     if (row.type === "group")
-      return [{ label: t("conn.newInGroup"), icon: <Plus size={14} />, onClick: () => setEditor({ open: true, conn: null, group: row.name }) }];
+      return [
+        { label: t("conn.newInGroup"), icon: <Plus size={14} />, onClick: () => setEditor({ open: true, conn: null, group: row.name }) },
+        newGroup,
+        ...(usedGroups.has(row.name)
+          ? []
+          : [{ label: t("conn.deleteGroup"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => removeGroup(row.name) }]),
+      ];
     if (row.type === "loading" || row.type === "empty") return [];
     const c = row.conn;
     const open = db.states[c.id]?.status === "open";
@@ -808,13 +861,28 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
 
   const label = (row: Row): ReactNode => {
     switch (row.type) {
-      case "group":
+      case "group": {
+        const action = (title: string, onClick: () => void, children: ReactNode) => (
+          <button
+            className="flex size-5 shrink-0 items-center justify-center rounded text-muted opacity-0 group-hover/row:opacity-100 hover:bg-surface hover:text-ink"
+            title={title}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onClick={onClick}
+          >
+            {children}
+          </button>
+        );
         return (
           <>
             <span className="truncate text-[11px] font-semibold tracking-wide text-muted">{row.name}</span>
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
+            {!drag && action(t("conn.newInGroup"), () => setEditor({ open: true, conn: null, group: row.name }), <Plus size={12} />)}
+            {!drag && !usedGroups.has(row.name) && action(t("conn.deleteGroup"), () => removeGroup(row.name), <X size={12} />)}
           </>
         );
+      }
       case "conn": {
         const color = colorClass(row.conn.color);
         const st = db.states[row.conn.id];
@@ -912,9 +980,14 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
         <IconButton label={t("query.new")} size="sm" disabled={!target(selectedRow)} onClick={() => newQuery(selectedRow)}>
           <FileCode2 size={15} />
         </IconButton>
-        <IconButton label={t("conn.new")} size="sm" onClick={() => setEditor({ open: true, conn: null })}>
-          <Plus size={16} />
-        </IconButton>
+        <Menu
+          items={[newConn, newGroup]}
+          trigger={(open) => (
+            <IconButton label={t("conn.add")} size="sm" onClick={open}>
+              <Plus size={16} />
+            </IconButton>
+          )}
+        />
         <Menu
           trigger={(open) => (
             <IconButton label={t("tree.more")} size="sm" onClick={open}>
@@ -935,7 +1008,7 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
         }}
       >
         {first > 0 && <div style={{ height: first * view.rowH }} />}
-        {loaded && conns.length === 0 ? (
+        {loaded && conns.length === 0 && storedGroups.length === 0 ? (
           <div className="flex flex-col items-center px-3 pt-10 text-center">
             <div className="text-[13px] font-medium">{t("conn.empty")}</div>
             <div className="mt-1 text-xs text-muted">{t("conn.emptyDesc")}</div>
@@ -967,7 +1040,7 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
               }}
               style={{ paddingLeft: 4 + row.depth * 14 }}
               className={cx(
-                "flex h-7 items-center gap-1.5 rounded-md pr-2 text-[13px] select-none",
+                "group/row flex h-7 items-center gap-1.5 rounded-md pr-2 text-[13px] select-none",
                 selected === row.id ? "bg-accent/10" : !drag && "hover:bg-subtle",
                 drag && ((drag.type === "conn" && row.type === "conn" && row.conn.id === drag.id) || (drag.type === "group" && row.type === "group" && row.name === drag.name)) && "opacity-50",
                 dropClass(row),
@@ -1022,6 +1095,37 @@ export default function ObjectTree({ onOpenTable, onNewQuery, onOpenObjects, onO
         onClose={() => setDeleting(null)}
       />
       <BackupDialog task={backup} onClose={() => setBackup(null)} />
+      <ImportOthersDialog open={importOpen} onClose={() => setImportOpen(false)} />
+      <Dialog
+        open={naming}
+        onClose={() => setNaming(false)}
+        title={t("conn.newGroup")}
+        width="max-w-sm"
+        footer={
+          <>
+            <Button onClick={() => setNaming(false)}>{t("common.cancel")}</Button>
+            <Button variant="primary" onClick={submitGroup}>
+              {t("common.confirm")}
+            </Button>
+          </>
+        }
+      >
+        <Field label={t("conn.groupName")} error={groupError}>
+          <Input
+            autoFocus
+            placeholder={t("conn.groupNamePlaceholder")}
+            value={groupName}
+            invalid={!!groupError}
+            onChange={(e) => {
+              setGroupName(e.target.value);
+              if (groupError) setGroupError("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submitGroup();
+            }}
+          />
+        </Field>
+      </Dialog>
       <KvDialog
         task={kvTask}
         onClose={() => setKvTask(null)}

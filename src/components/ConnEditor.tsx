@@ -1,6 +1,7 @@
 import { Check, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { connApi } from "../lib/api";
+import { loadGroups } from "../lib/groups";
 import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, type ConnColor } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
@@ -237,7 +238,7 @@ export default function ConnEditor({
     setTab("general");
   }, [open, conn, kind, group]);
 
-  const groups = useMemo(() => [...new Set(conns.map((c) => c.group).filter((g): g is string => !!g))], [conns]);
+  const groups = useMemo(() => [...new Set([...loadGroups(), ...conns.map((c) => c.group).filter((g): g is string => !!g)])], [conns, open]);
   const file = f.kind === "sqlite";
   const info = kinds.find((k) => k.kind === f.kind);
   const charsets = info?.charsets ?? [];
