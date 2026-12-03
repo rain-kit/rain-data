@@ -378,7 +378,7 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
         }
       >
         {viewing?.log ? (
-          <pre className="max-h-[60vh] overflow-auto font-mono text-xs whitespace-pre-wrap break-all">{viewing.log}</pre>
+          <pre className="max-h-[60vh] max-w-full overflow-auto font-mono text-xs whitespace-pre">{viewing.log}</pre>
         ) : (
           <div className="text-sm text-muted">{t("dataManage.noLog")}</div>
         )}

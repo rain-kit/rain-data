@@ -1024,13 +1024,13 @@ export function DataSyncWizard({
             {runErrors.length > 0 && (
               <div className="max-h-36 overflow-auto rounded-lg border border-line py-1 text-xs">
                 {runErrors.map((e, i) => (
-                  <div key={i} className="flex gap-2 px-3 py-0.5">
+                  <div key={i} className="flex w-max min-w-full gap-2 px-3 py-0.5">
                     <CircleX size={12} className="mt-0.5 shrink-0 text-red-600 dark:text-red-400" />
                     <span className="w-28 shrink-0 truncate font-mono text-muted">{e.table}</span>
                     <span className={cx("w-10 shrink-0", OP_COLOR[e.op])}>{t(`dataSync.op.${e.op}`)}</span>
-                    <div className="min-w-0 flex-1 select-text">
-                      <pre className="truncate font-mono text-[11px]">{e.sql}</pre>
-                      <div className="text-red-600 dark:text-red-400">{errorMessage(e.error)}</div>
+                    <div className="select-text">
+                      <pre className="font-mono text-[11px] whitespace-nowrap">{e.sql}</pre>
+                      <div className="whitespace-nowrap text-red-600 dark:text-red-400">{errorMessage(e.error)}</div>
                     </div>
                   </div>
                 ))}

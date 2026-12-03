@@ -769,16 +769,16 @@ export function SchemaSyncWizard({
             </div>
             <div className="max-h-44 overflow-auto rounded-lg border border-line py-1 text-xs">
               {runRows.map((r) => (
-                <div key={r.index} className="flex gap-2 px-3 py-0.5">
+                <div key={r.index} className="flex w-max min-w-full gap-2 px-3 py-0.5">
                   {r.error ? (
                     <CircleX size={12} className="mt-0.5 shrink-0 text-red-600 dark:text-red-400" />
                   ) : (
                     <CircleCheck size={12} className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                   )}
                   <span className="w-16 shrink-0 text-muted tabular-nums">{t("transfer.line", { n: r.line })}</span>
-                  <div className="min-w-0 flex-1 select-text">
-                    <pre className="truncate font-mono text-[11px]">{r.sql}</pre>
-                    {r.error && <div className="text-red-600 dark:text-red-400">{errorMessage(r.error)}</div>}
+                  <div className="select-text">
+                    <pre className="font-mono text-[11px] whitespace-nowrap">{r.sql}</pre>
+                    {r.error && <div className="whitespace-nowrap text-red-600 dark:text-red-400">{errorMessage(r.error)}</div>}
                   </div>
                   <span className="shrink-0 text-muted tabular-nums">{formatDuration(r.elapsedMs)}</span>
                 </div>

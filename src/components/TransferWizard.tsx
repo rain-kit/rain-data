@@ -907,13 +907,13 @@ export function TransferWizard({
           >
             <div className="max-h-56 overflow-auto rounded-lg border border-line py-1 text-xs">
               {log.map((e, i) => (
-                <div key={i} className="flex gap-2 px-3 py-0.5">
+                <div key={i} className="flex w-max min-w-full gap-2 px-3 py-0.5">
                   <span className="shrink-0 text-muted tabular-nums">{formatClock(e.time)}</span>
                   {LEVEL_ICON[e.level]}
-                  <div className="min-w-0 flex-1 select-text">
-                    <div className={cx(e.level === "error" && "text-red-600 dark:text-red-400")}>{tm(e.msg)}</div>
-                    {e.error && <div className="text-red-600 dark:text-red-400">{errorMessage(e.error)}</div>}
-                    {e.sql && <pre className="truncate font-mono text-[11px] text-muted">{e.sql}</pre>}
+                  <div className="select-text">
+                    <div className={cx("whitespace-nowrap", e.level === "error" && "text-red-600 dark:text-red-400")}>{tm(e.msg)}</div>
+                    {e.error && <div className="whitespace-nowrap text-red-600 dark:text-red-400">{errorMessage(e.error)}</div>}
+                    {e.sql && <pre className="font-mono text-[11px] whitespace-nowrap text-muted">{e.sql}</pre>}
                   </div>
                 </div>
               ))}

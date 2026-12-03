@@ -201,8 +201,9 @@ const highlight = HighlightStyle.define([
 const theme = EditorView.theme({
   "&": { height: "100%", backgroundColor: "var(--color-surface)", color: "var(--color-ink)" },
   "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { lineHeight: "1.6" },
-  ".cm-content": { caretColor: "var(--color-accent)", padding: "6px 0" },
+  ".cm-scroller": { lineHeight: "1.6", overflowX: "auto" },
+  ".cm-content": { caretColor: "var(--color-accent)", padding: "6px 0", whiteSpace: "pre", overflowWrap: "normal", wordBreak: "normal" },
+  ".cm-line": { whiteSpace: "pre" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--color-accent)", borderLeftWidth: "2px" },
   ".cm-gutters": { backgroundColor: "var(--color-surface)", color: "var(--color-muted)", border: "none", paddingLeft: "4px" },
   ".cm-lineNumbers .cm-gutterElement": { minWidth: "28px", paddingRight: "10px", opacity: "0.7" },
