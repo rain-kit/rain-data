@@ -47,6 +47,7 @@ import type {
 import CallDialog from "./CallDialog";
 import { DataSyncWizard } from "./DataSyncWizard";
 import { SchemaSyncWizard } from "./SchemaSyncWizard";
+import { SqlViewer } from "./SqlEditor";
 import { DumpDialog, ImportWizard, RunFileDialog } from "./TransferDialogs";
 import { TransferWizard } from "./TransferWizard";
 import { Button, Dialog, Field, Input, Segmented, SwitchRow, type MenuItem } from "./ui";
@@ -413,7 +414,7 @@ function DdlDialog({ target, obj, onClose, onOpenQuery }: { target: ObjTarget; o
       ) : "error" in ddl ? (
         <div className="px-5 py-6 text-sm text-red-600 dark:text-red-400">{ddl.error}</div>
       ) : (
-        <pre className="max-h-[60vh] min-h-40 overflow-auto px-5 py-4 font-mono text-[13px] leading-relaxed whitespace-pre select-text">{ddl.sql}</pre>
+        <SqlViewer kind={target.conn.kind} value={ddl.sql} className="max-h-[60vh] min-h-40" onOpenQuery={() => onOpenQuery(ddl.sql)} />
       )}
     </Dialog>
   );

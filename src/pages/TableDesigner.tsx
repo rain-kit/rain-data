@@ -2,6 +2,7 @@ import { ArrowDown, ArrowUp, BetweenHorizontalStart, Check, Key, Loader2, Lock, 
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
 import { useObjectActions } from "../components/ObjectActions";
+import { SqlViewer } from "../components/SqlEditor";
 import { Button, Confirm, cx, Field, IconButton, Input, Segmented, Select, Switch, Tag } from "../components/ui";
 import { designApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
@@ -700,9 +701,7 @@ export default function TableDesigner({ conn, database, schema, table, onDirty, 
           ) : preview.sql.length === 0 ? (
             <div className="px-4 py-6 text-center text-xs text-muted">{t("design.noChanges")}</div>
           ) : (
-            <pre className="selectable min-h-0 flex-1 overflow-auto px-4 py-3 font-mono text-[13px] leading-relaxed whitespace-pre">
-              {preview.sql.map((s) => (s.trimEnd().endsWith(";") ? s : `${s};`)).join("\n\n")}
-            </pre>
+            <SqlViewer kind={conn.kind} value={preview.sql.map((s) => (s.trimEnd().endsWith(";") ? s : `${s};`)).join("\n\n")} className="min-h-0 flex-1" />
           )}
         </div>
       )}

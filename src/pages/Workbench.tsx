@@ -721,7 +721,7 @@ export default function Workbench({
           )}
         </div>
       </main>
-      {infoOpen && <InfoPanel target={info} onClose={onInfoClose} />}
+      {infoOpen && <InfoPanel target={info} onClose={onInfoClose} onOpenQuery={(c, d, sql) => newQuery(c, d, sql)} />}
 
       <QuickOpen
         open={quickOpen}

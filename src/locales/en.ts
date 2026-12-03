@@ -488,6 +488,7 @@ const en: Messages = {
   "sqlEditor.cut": "Cut",
   "sqlEditor.paste": "Paste",
   "sqlEditor.selectAll": "Select all",
+  "sqlEditor.find": "Find",
   "sqlEditor.upperCase": "Uppercase",
   "sqlEditor.lowerCase": "Lowercase",
   "sqlEditor.toggleComment": "Toggle comment",

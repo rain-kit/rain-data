@@ -37,11 +37,12 @@
   :root {
     color-scheme: light;
     --sql-keyword: #0b5cd5;
-    --sql-type: #8a3ffc;
+    --sql-type: #7c3aed;
+    --sql-func: #9a6700;
     --sql-string: #1a7f37;
     --sql-number: #c2410c;
     --sql-comment: #8b93a1;
-    --sql-ident: #9a3412;
+    --sql-ident: #0e7490;
     --sql-punct: #4b5563;
   }
 
@@ -49,10 +50,11 @@
     color-scheme: dark;
     --sql-keyword: #6cb6ff;
     --sql-type: #c4a5ff;
+    --sql-func: #e3b341;
     --sql-string: #7ee2a8;
     --sql-number: #ffab70;
     --sql-comment: #6b7280;
-    --sql-ident: #f0b77c;
+    --sql-ident: #56d4dd;
     --sql-punct: #a5adbb;
     --color-canvas: #0f1115;
     --color-surface: #171a20;

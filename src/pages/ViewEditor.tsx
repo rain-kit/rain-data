@@ -5,7 +5,7 @@ import ConnFlags from "../components/ConnFlags";
 import { useObjectActions } from "../components/ObjectActions";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
 import ResultGrid from "../components/ResultGrid";
-import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
+import SqlEditor, { SqlViewer, type SqlEditorHandle } from "../components/SqlEditor";
 import { Button, Confirm, Field, IconButton, Input, Segmented, Select } from "../components/ui";
 import { errorMessage, tabApi, viewApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
@@ -315,9 +315,7 @@ export default function ViewEditor({ conn, database, schema, view, onDirty, onSa
         ) : sql.sql.length === 0 ? (
           <div className="px-4 py-6 text-center text-xs text-muted">{t("design.noChanges")}</div>
         ) : (
-          <pre className="selectable min-h-0 flex-1 overflow-auto px-4 py-3 font-mono text-[13px] leading-relaxed whitespace-pre">
-            {sql.sql.map((s) => (s.trimEnd().endsWith(";") ? s : `${s};`)).join("\n\n")}
-          </pre>
+          <SqlViewer kind={conn.kind} value={sql.sql.map((s) => (s.trimEnd().endsWith(";") ? s : `${s};`)).join("\n\n")} className="min-h-0 flex-1" />
         )}
       </div>
 

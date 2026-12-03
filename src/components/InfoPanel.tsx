@@ -5,14 +5,15 @@ import { dbApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { DEFAULT_PORT, formatBytes, formatNumber, hostPort, KIND_LABEL } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { isRelation, OBJECT_KINDS, objId, objLabel } from "../lib/objects";
-import { useConns, useToast } from "../lib/store";
+import { objId, objLabel, isRelation, OBJECT_KINDS } from "../lib/objects";
+import { useConns, useSettings, useToast } from "../lib/store";
 import type { ConnView, DatabaseInfo, ObjectKind, ObjRef, TableStat } from "../lib/types";
 import ConnFlags from "./ConnFlags";
 import KindIcon from "./KindIcon";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
+import { SqlViewer } from "./SqlEditor";
 import { cx, Empty, IconButton, Segmented } from "./ui";
 
 /** 信息面板显示的内容：连接，数据库（schema 不为空时是模式），或数据库里的一个对象。 */
@@ -34,18 +35,28 @@ const empty = (v: unknown) => v === null || v === undefined || v === "";
 type Item = [string, ReactNode];
 
 /** 主界面右侧的信息面板：选中连接时显示连接信息，选中数据库时还显示字符集、大小、对象数量等，选中表时显示行数、大小、引擎等和 DDL。 */
-export default function InfoPanel({ target, onClose }: { target: InfoTarget | null; onClose: () => void }) {
+export default function InfoPanel({
+  target,
+  onClose,
+  onOpenQuery,
+}: {
+  target: InfoTarget | null;
+  onClose: () => void;
+  onOpenQuery?: (conn: ConnView, database: string, sql: string) => void;
+}) {
   const { t } = useI18n();
   const toast = useToast();
   const db = useDb();
   const actions = useObjectActions();
   const { conns } = useConns();
+  const { settings } = useSettings();
   const [width, setWidth, commitWidth] = useStoredSize(WIDTH);
   const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "general" ? "general" : "ddl"));
   const [data, setData] = useState<Result<Loaded> | null>(null);
   const [ddl, setDdl] = useState<Result<string> | null>(null);
   const [version, setVersion] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [ddlLoading, setDdlLoading] = useState(false);
 
   const conn = target ? conns.find((c) => c.id === target.connId) : undefined;
   const open = !!target && db.states[target.connId]?.status === "open";
@@ -95,13 +106,33 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
 
   // 从标签打开的表不知道是表还是视图，等统计信息读出类型后再读取 DDL。
   const ddlKind: ObjectKind | null =
-    target?.type !== "object" ? null : !isRelation(target.obj.kind) ? target.obj.kind : loaded?.type === "object" ? (loaded.stat?.kind ?? target.obj.kind) : null;
+    target?.type !== "object"
+      ? null
+      : !isRelation(target.obj.kind)
+        ? target.obj.kind
+        : cur
+          ? loaded?.type === "object"
+            ? (loaded.stat?.kind ?? target.obj.kind)
+            : target.obj.kind
+          : null;
   useEffect(() => {
-    if (!usable || tab !== "ddl" || target?.type !== "object" || !ddlKind) return;
+    if (!usable || tab !== "ddl" || target?.type !== "object" || !ddlKind) {
+      setDdlLoading(false);
+      return;
+    }
     let stale = false;
+    setDdlLoading(true);
     dbApi.ddl(target.connId, target.database, target.schema, { ...target.obj, kind: ddlKind }).then(
-      (sql) => !stale && setDdl({ key, value: sql }),
-      (e) => !stale && setDdl({ key, error: errorMessage(e) }),
+      (sql) => {
+        if (stale) return;
+        setDdl({ key, value: sql });
+        setDdlLoading(false);
+      },
+      (e) => {
+        if (stale) return;
+        setDdl({ key, error: errorMessage(e) });
+        setDdlLoading(false);
+      },
     );
     return () => {
       stale = true;
@@ -115,6 +146,7 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
 
   const isObject = usable && target?.type === "object";
   const sql = curDdl && "value" in curDdl ? curDdl.value : null;
+  const refreshing = loading || (isObject && tab === "ddl" && ddlLoading);
 
   const spinner = (
     <div className="flex h-24 items-center justify-center gap-2 text-sm text-muted">
@@ -245,16 +277,23 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
     if (isObject && tab === "ddl")
       return (
         <>
-          {header}
-          {!curDdl ? (
-            spinner
-          ) : "error" in curDdl ? (
-            errorText(curDdl.error)
-          ) : (
-            <pre className="mx-3 mb-3 overflow-x-auto rounded-lg border border-line bg-surface px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre select-text">
-              {curDdl.value}
-            </pre>
-          )}
+          <div className="shrink-0 border-b border-line">{header}</div>
+          <div className="flex min-h-0 flex-1 flex-col bg-surface">
+            {!curDdl ? (
+              spinner
+            ) : "error" in curDdl ? (
+              errorText(curDdl.error)
+            ) : (
+              <SqlViewer
+                compact
+                kind={conn.kind}
+                value={curDdl.value}
+                fontSize={Math.max(11, (settings?.editor.fontSize ?? 13) - 1)}
+                className="min-h-0 flex-1"
+                onOpenQuery={onOpenQuery ? () => onOpenQuery(conn, target.database, curDdl.value) : undefined}
+              />
+            )}
+          </div>
         </>
       );
 
@@ -353,15 +392,15 @@ export default function InfoPanel({ target, onClose }: { target: InfoTarget | nu
           </IconButton>
         )}
         {usable && (
-          <IconButton label={t("common.refresh")} size="sm" disabled={loading} onClick={reload}>
-            <RefreshCw size={14} className={loading ? "animate-spin" : undefined} />
+          <IconButton label={t("common.refresh")} size="sm" disabled={refreshing} onClick={reload}>
+            <RefreshCw size={14} className={refreshing ? "animate-spin" : undefined} />
           </IconButton>
         )}
         <IconButton label={t("info.hide")} size="sm" onClick={onClose}>
           <X size={15} />
         </IconButton>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">{body()}</div>
+      <div className={cx("min-h-0 flex-1", isObject && tab === "ddl" ? "flex flex-col overflow-hidden" : "overflow-y-auto")}>{body()}</div>
     </aside>
   );
 }

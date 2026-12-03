@@ -8,7 +8,7 @@ import {
   type CompletionContext,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, toggleComment } from "@codemirror/commands";
-import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQLite, type SQLDialect } from "@codemirror/lang-sql";
+import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, indentOnInput, LanguageSupport, StreamLanguage, syntaxHighlighting, type StringStream } from "@codemirror/language";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
@@ -37,10 +37,37 @@ import { MOD } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, useKeymap, type CommandId, type Keymap } from "../lib/keys";
 import { redisCompletion, type RedisCompleter } from "../lib/redisComplete";
+import { useSettings } from "../lib/store";
 import type { DbKind } from "../lib/types";
-import { ContextMenu, type MenuItem } from "./ui";
+import { ContextMenu, cx, type MenuItem } from "./ui";
 
-const DIALECT: Record<DbKind, SQLDialect> = { mysql: MySQL, postgres: PostgreSQL, sqlite: SQLite, redis: SQLite };
+const MYSQL = SQLDialect.define({
+  ...MySQL.spec,
+  backslashEscapes: true,
+  keywords:
+    `${MySQL.spec.keywords ?? ""} charset character always generated virtual stored visible invisible enforced srid delimiter definer undefined temptable merge compact compressed redundant fixed myisam memory archive blackhole secondary_engine stats_persistent stats_auto_recalc stats_sample_pages key_block_size compression encryption autoextend_size less than subpartition subpartitions`,
+  types: `${(MySQL.spec.types ?? "").replace(/\bcharacter\b/, "")} json enum geometry point linestring polygon multipoint multilinestring multipolygon geometrycollection serial year boolean`,
+  builtin:
+    "now curdate curtime unix_timestamp from_unixtime date_format str_to_date timestampdiff timestampadd datediff ifnull uuid uuid_to_bin bin_to_uuid json_extract json_unquote json_object json_array json_valid concat concat_ws md5 sha1 sha2",
+});
+
+const POSTGRES = SQLDialect.define({
+  ...PostgreSQL.spec,
+  keywords: `${PostgreSQL.spec.keywords ?? ""} btree hash gist spgist gin brin nocycle`,
+  types: `${PostgreSQL.spec.types ?? ""} bpchar oid regclass regtype regproc tsrange tstzrange daterange int4range int8range numrange citext hstore vector`,
+  builtin:
+    "now clock_timestamp statement_timestamp transaction_timestamp date_trunc date_part to_char to_date to_timestamp to_number age justify_interval nextval currval setval lastval gen_random_uuid uuid_generate_v4 md5 encode decode regexp_replace regexp_matches regexp_split_to_array string_agg json_build_object jsonb_build_object json_agg jsonb_agg jsonb_set to_json to_jsonb array_length array_to_string string_to_array",
+});
+
+const SQLITE = SQLDialect.define({
+  ...SQLite.spec,
+  keywords: `${SQLite.spec.keywords ?? ""} strict rowid nocase rtrim always generated stored virtual`,
+  types: `${SQLite.spec.types ?? ""} any json datetime nvarchar boolean`,
+  builtin:
+    "strftime julianday unixepoch last_insert_rowid typeof ifnull iif instr printf unicode hex unhex zeroblob random randomblob substr json_extract json_object json_array json_valid",
+});
+
+const DIALECT: Record<DbKind, SQLDialect> = { mysql: MYSQL, postgres: POSTGRES, sqlite: SQLITE, redis: SQLITE };
 
 /** Redis 命令行：每行第一个词是命令名，引号里是字符串，# 开头的行是注释。 */
 const redisLanguage = StreamLanguage.define<{ first: boolean }>({
@@ -189,12 +216,13 @@ function luaCompletion(ctx: CompletionContext) {
 }
 
 const highlight = HighlightStyle.define([
-  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: "var(--sql-keyword)", fontWeight: "500" },
-  { tag: [tags.typeName, tags.standard(tags.name)], color: "var(--sql-type)" },
-  { tag: [tags.string, tags.special(tags.string)], color: "var(--sql-string)" },
-  { tag: [tags.number, tags.bool, tags.null], color: "var(--sql-number)" },
+  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier, tags.null], color: "var(--sql-keyword)", fontWeight: "500" },
+  { tag: tags.typeName, color: "var(--sql-type)" },
+  { tag: tags.standard(tags.name), color: "var(--sql-func)" },
+  { tag: tags.string, color: "var(--sql-string)" },
+  { tag: [tags.number, tags.bool], color: "var(--sql-number)" },
   { tag: [tags.lineComment, tags.blockComment], color: "var(--sql-comment)", fontStyle: "italic" },
-  { tag: [tags.special(tags.name), tags.quote], color: "var(--sql-ident)" },
+  { tag: [tags.special(tags.string), tags.special(tags.name), tags.quote], color: "var(--sql-ident)" },
   { tag: [tags.operator, tags.punctuation, tags.bracket], color: "var(--sql-punct)" },
 ]);
 
@@ -505,7 +533,7 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
       ...(props.onFormat
         ? [{ label: t("query.format"), hint: hotkey(km, "format"), disabled: !editable, onClick: act(() => latest.current.onFormat?.()) }]
         : []),
-      { label: t("keys.cmd.find"), hint: hotkey(km, "find"), divider: true, onClick: act(() => openSearchPanel(v)) },
+      { label: t(editable ? "keys.cmd.find" : "sqlEditor.find"), hint: hotkey(km, "find"), divider: true, onClick: act(() => openSearchPanel(v)) },
     ];
   };
 
@@ -523,5 +551,156 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
     </>
   );
 });
+
+const viewerKeys = [...without(defaultKeymap, toggleComment), ...without(searchKeymap, openSearchPanel)];
+
+const viewerTheme = EditorView.theme({
+  "&": { minHeight: "0", maxHeight: "inherit", flex: "1 1 auto", backgroundColor: "var(--color-surface)", color: "var(--color-ink)" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-scroller": { lineHeight: "1.6", overflow: "auto", minHeight: "0", flex: "1 1 auto" },
+  ".cm-content": { whiteSpace: "pre", overflowWrap: "normal", wordBreak: "normal" },
+  ".cm-line": { whiteSpace: "pre" },
+  ".cm-cursorLayer": { display: "none !important" },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
+    backgroundColor: "color-mix(in srgb, var(--color-accent) 22%, transparent) !important",
+  },
+  ".cm-selectionMatch": { backgroundColor: "color-mix(in srgb, var(--color-accent) 12%, transparent)" },
+  "&.cm-focused .cm-matchingBracket": { backgroundColor: "color-mix(in srgb, var(--color-accent) 18%, transparent)", outline: "none" },
+  ".cm-panels": { backgroundColor: "var(--color-subtle)", color: "var(--color-ink)", borderColor: "var(--color-line)" },
+  ".cm-panels input, .cm-panels button": { fontSize: "12px" },
+  ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, #f59e0b 30%, transparent)" },
+  ".cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, #f59e0b 55%, transparent)" },
+});
+
+/** 只读的 SQL / DDL 视图：按数据库方言着色，支持选择复制、匹配高亮、Ctrl+F 查找和右键菜单，不带行号栏。 */
+export function SqlViewer({
+  kind,
+  value,
+  fontSize,
+  compact,
+  className,
+  onOpenQuery,
+}: {
+  kind: DbKind;
+  value: string;
+  fontSize?: number;
+  compact?: boolean;
+  className?: string;
+  onOpenQuery?: () => void;
+}) {
+  const { t } = useI18n();
+  const { settings } = useSettings();
+  const km = useKeymap();
+  const host = useRef<HTMLDivElement>(null);
+  const view = useRef<EditorView | null>(null);
+  const latest = useRef({ onOpenQuery });
+  latest.current = { onOpenQuery };
+  const lang = useRef(new Compartment());
+  const font = useRef(new Compartment());
+  const keys = useRef(new Compartment());
+  const size = fontSize ?? settings?.editor.fontSize ?? 13;
+  const family = settings?.editor.fontFamily ?? "";
+
+  const fontExt = (sz: number, fam: string, small?: boolean) =>
+    EditorView.theme({
+      "&": { fontSize: `${sz}px` },
+      ".cm-scroller": { fontFamily: editorFont(fam) },
+      ".cm-content": { padding: small ? "8px 0" : "12px 0" },
+      ".cm-line": { padding: small ? "0 12px" : "0 16px" },
+    });
+  const keysExt = (m: Keymap) => Prec.highest(keymap.of(m.find.map((key) => ({ key, run: openSearchPanel, scope: "editor search-panel" }))));
+
+  useEffect(() => {
+    const v = new EditorView({
+      parent: host.current!,
+      state: EditorState.create({
+        doc: value,
+        extensions: [
+          keys.current.of(keysExt(km)),
+          highlightSpecialChars(),
+          drawSelection(),
+          EditorState.allowMultipleSelections.of(true),
+          syntaxHighlighting(highlight),
+          bracketMatching(),
+          rectangularSelection(),
+          crosshairCursor(),
+          highlightSelectionMatches(),
+          keymap.of(viewerKeys),
+          EditorState.readOnly.of(true),
+          viewerTheme,
+          lang.current.of(DIALECT[kind].language),
+          font.current.of(fontExt(size, family, compact)),
+        ],
+      }),
+    });
+    view.current = v;
+    return () => {
+      v.destroy();
+      view.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const v = view.current;
+    if (!v) return;
+    const cur = v.state.doc.toString();
+    if (cur === value) return;
+    v.dispatch({ changes: { from: 0, to: cur.length, insert: value }, selection: { anchor: 0 } });
+    v.scrollDOM.scrollTo(0, 0);
+  }, [value]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: lang.current.reconfigure(DIALECT[kind].language) });
+  }, [kind]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: font.current.reconfigure(fontExt(size, family, compact)) });
+  }, [size, family, compact]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: keys.current.reconfigure(keysExt(km)) });
+  }, [km]);
+
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  const menuItems = (): MenuItem[] => {
+    const v = view.current;
+    if (!v) return [];
+    const selected = v.state.selection.ranges
+      .filter((r) => !r.empty)
+      .map((r) => v.state.sliceDoc(r.from, r.to))
+      .join(v.state.lineBreak);
+    const act = (f: () => void) => () => {
+      f();
+      v.focus();
+    };
+    return [
+      {
+        label: t("common.copy"),
+        hint: `${MOD}+C`,
+        onClick: act(() => {
+          const text = selected || v.state.doc.toString();
+          if (text) writeText(text).catch(() => {});
+        }),
+      },
+      { label: t("sqlEditor.selectAll"), hint: `${MOD}+A`, onClick: act(() => selectAll(v)) },
+      ...(onOpenQuery ? [{ label: t("obj.openInQuery"), divider: true, onClick: () => latest.current.onOpenQuery?.() }] : []),
+      { label: t("sqlEditor.find"), hint: hotkey(km, "find"), divider: !onOpenQuery, onClick: act(() => openSearchPanel(v)) },
+    ];
+  };
+
+  return (
+    <>
+      <div
+        ref={host}
+        className={cx("flex min-h-0 flex-col overflow-hidden selectable", className)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenuAt({ x: e.clientX, y: e.clientY });
+        }}
+      />
+      <ContextMenu at={menuAt} items={menuAt ? menuItems() : []} onClose={() => setMenuAt(null)} />
+    </>
+  );
+}
 
 export default SqlEditor;

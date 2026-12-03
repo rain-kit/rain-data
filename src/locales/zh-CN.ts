@@ -478,6 +478,7 @@ const zhCN = {
   "sqlEditor.cut": "剪切",
   "sqlEditor.paste": "粘贴",
   "sqlEditor.selectAll": "全选",
+  "sqlEditor.find": "查找",
   "sqlEditor.upperCase": "转为大写",
   "sqlEditor.lowerCase": "转为小写",
   "sqlEditor.toggleComment": "注释 / 取消注释",

@@ -479,6 +479,7 @@ const zhTW: Messages = {
   "sqlEditor.cut": "剪下",
   "sqlEditor.paste": "貼上",
   "sqlEditor.selectAll": "全選",
+  "sqlEditor.find": "尋找",
   "sqlEditor.upperCase": "轉為大寫",
   "sqlEditor.lowerCase": "轉為小寫",
   "sqlEditor.toggleComment": "註解 / 取消註解",
