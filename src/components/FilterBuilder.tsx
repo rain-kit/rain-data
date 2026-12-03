@@ -1,9 +1,24 @@
-import { Brackets, CalendarDays, Clock, Plus, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, CalendarDays, Check, Clock, Filter, Minimize2, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
-import { dateKind, FILTER_OPS, NO_VALUE_OPS, type Condition, type DateKind, type FilterNode, type FilterOp, type Join } from "../lib/filter";
+import {
+  dateKind,
+  FILTER_OPS,
+  newCond,
+  newGroup,
+  newSort,
+  nextRuleId,
+  NO_VALUE_OPS,
+  TWO_VALUE_OPS,
+  type Condition,
+  type DateKind,
+  type FilterNode,
+  type FilterOp,
+  type Join,
+  type SortRule,
+} from "../lib/filter";
 import { useI18n } from "../lib/i18n";
 import type { Column } from "../lib/types";
-import { Button, ContextMenu, IconButton, Input, Select, type MenuItem } from "./ui";
+import { Button, ContextMenu, cx, IconButton, Input, Select, type MenuItem } from "./ui";
 
 /** 直接对应 SQL 运算符的显示原样写法，不翻译。 */
 const OP_SQL = {
@@ -16,13 +31,14 @@ const OP_SQL = {
   in: "IN",
   notIn: "NOT IN",
   between: "BETWEEN",
+  notBetween: "NOT BETWEEN",
   isNull: "IS NULL",
   notNull: "IS NOT NULL",
 } satisfies Partial<Record<FilterOp, string>>;
 const isSqlOp = (op: FilterOp): op is keyof typeof OP_SQL => op in OP_SQL;
 
 /** 日期时间列上可以用选择器填值的运算符。 */
-const DATE_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between"];
+const DATE_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween"];
 const DATE_FORMAT: Record<DateKind, string> = { date: "YYYY-MM-DD", datetime: "YYYY-MM-DD HH:MM:SS", time: "HH:MM:SS" };
 
 /** 把选择器的值换成 SQL 里的写法；datetime 列只选日期，补上零点或当天最后一秒。 */
@@ -30,6 +46,62 @@ function pickedValue(kind: DateKind, v: string, endOfDay: boolean): string {
   if (kind === "date") return v;
   if (kind === "time") return v.length === 5 ? `${v}:00` : v;
   return `${v} ${endOfDay ? "23:59:59" : "00:00:00"}`;
+}
+
+/** 括号加号图标 ()+，对应添加括号条件组。 */
+function ParenPlusIcon({ className }: { className?: string }) {
+  return (
+    <svg width="16" height="13" viewBox="0 0 16 13" fill="none" className={className} aria-hidden>
+      <path d="M3.6 1.5C2 3.2 2 9.8 3.6 11.5M7.4 1.5C9 3.2 9 9.8 7.4 11.5" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+      <path d="M12.8 4.2V8.8M10.5 6.5H15.1" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** 准则启用/停用勾选框。 */
+function RuleCheck({ checked, label, onChange }: { checked: boolean; label: string; onChange: (v: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      title={label}
+      aria-label={label}
+      onClick={() => onChange(!checked)}
+      className={cx(
+        "flex size-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors focus-visible:outline-2 focus-visible:outline-accent/60",
+        checked ? "border-accent bg-accent text-white" : "border-muted/50 bg-surface hover:border-accent/70",
+      )}
+    >
+      {checked && <Check size={11} strokeWidth={3} />}
+    </button>
+  );
+}
+
+/** 筛选、排序栏标题和空状态里的线框加号按钮。 */
+function AddBadgeButton({
+  label,
+  disabled,
+  onClick,
+  children,
+}: {
+  label: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onClick}
+      className="inline-flex h-6 min-w-6.5 shrink-0 items-center justify-center rounded-md border border-accent/45 bg-surface px-1.5 text-accent shadow-2xs transition-colors hover:border-accent hover:bg-accent hover:text-white disabled:pointer-events-none disabled:opacity-40"
+    >
+      {children}
+    </button>
+  );
 }
 
 /** 日历按钮：打开系统的日期或时间选择器。 */
@@ -67,41 +139,113 @@ function DatePick({ kind, label, onPick }: { kind: DateKind; label: string; onPi
   );
 }
 
-let seq = 0;
-export const newCond = (column = "", join: Join = "and"): FilterNode => ({ id: ++seq, type: "cond", join, column, op: "eq", value: "", value2: "" });
-const newGroup = (column: string, join: Join = "and"): FilterNode => ({ id: ++seq, type: "group", join, children: [newCond(column)] });
-
 /** 先处理里层再处理本层，对每一层的列表应用 f。 */
 const mapLists = (nodes: FilterNode[], f: (list: FilterNode[]) => FilterNode[]): FilterNode[] =>
   f(nodes.map((n) => (n.type === "group" ? { ...n, children: mapLists(n.children, f) } : n)));
 
 interface Props {
   columns: Column[];
+  sqlMode: boolean;
+  onSqlModeChange: (sqlMode: boolean) => void;
   nodes: FilterNode[];
-  onChange: (nodes: FilterNode[]) => void;
-  /** 在值里按回车时应用。 */
+  onNodesChange: (nodes: FilterNode[]) => void;
+  rawFilter: string;
+  onRawFilterChange: (value: string) => void;
+  sorts: SortRule[];
+  onSortsChange: (sorts: SortRule[]) => void;
+  previewWhere: string;
+  previewOrder: string;
+  unapplied: boolean;
+  canClear: boolean;
   onApply: () => void;
+  onClear: () => void;
 }
 
-/** 按列筛选，参考 Navicat：每行一个“列 运算符 值”，点加号添加条件，点连接词切换 AND / OR，右键添加括号。 */
-export default function FilterBuilder({ columns, nodes, onChange, onApply }: Props) {
+/** 表数据筛选与排序面板（参考 Navicat 布局并美化）：支持创建工具 / 文本切换、条件与括号组勾选、多列排序及实时 SQL 预览。 */
+export default function FilterBuilder({
+  columns,
+  sqlMode,
+  onSqlModeChange,
+  nodes,
+  onNodesChange,
+  rawFilter,
+  onRawFilterChange,
+  sorts,
+  onSortsChange,
+  previewWhere,
+  previewOrder,
+  unapplied,
+  canClear,
+  onApply,
+  onClear,
+}: Props) {
   const { t } = useI18n();
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
+  /** 新添加的条件 ID，渲染时自动把焦点放到它的值输入框上。 */
+  const focusId = useRef<number | null>(null);
+
   const first = columns[0]?.name ?? "";
   const colOptions = columns.map((c) => ({ value: c.name, label: c.name }));
+  const colSearch = columns.length > 8 ? t("grid.columnsSearch") : undefined;
   const opOptions = FILTER_OPS.map((op) => ({ value: op, label: isSqlOp(op) ? OP_SQL[op] : t(`filter.op.${op}`) }));
 
-  const edit = (f: (list: FilterNode[]) => FilterNode[]) => onChange(mapLists(nodes, f));
-  const update = (id: number, patch: Partial<Condition> | { join: Join }) =>
+  // ---------- 筛选准则编辑 ----------
+
+  const edit = (f: (list: FilterNode[]) => FilterNode[]) => onNodesChange(mapLists(nodes, f));
+  const update = (id: number, patch: Partial<Condition> | { join?: Join; enabled?: boolean }) =>
     edit((list) => list.map((n) => (n.id === id ? ({ ...n, ...patch } as FilterNode) : n)));
   const remove = (id: number) => edit((list) => list.filter((n) => n.id !== id));
+
+  const createCond = (column = first) => {
+    const c = newCond(column);
+    focusId.current = c.id;
+    return c;
+  };
+  const createGroup = (column = first) => {
+    const g = newGroup(column);
+    if (g.type === "group" && g.children[0]) focusId.current = g.children[0].id;
+    return g;
+  };
+
+  const appendRoot = (node: FilterNode) => onNodesChange([...nodes, node]);
   const insertAfter = (id: number, node: FilterNode) => edit((list) => list.flatMap((n) => (n.id === id ? [n, node] : [n])));
-  const append = (id: number, node: FilterNode) =>
+  const appendInside = (id: number, node: FilterNode) =>
     edit((list) => list.map((n) => (n.id === id && n.type === "group" ? { ...n, children: [...n.children, node] } : n)));
   const wrap = (id: number) =>
-    edit((list) => list.map((n) => (n.id === id ? { id: ++seq, type: "group", join: n.join, children: [{ ...n, join: "and" }] } : n)));
+    edit((list) =>
+      list.map((n) =>
+        n.id === id ? { id: nextRuleId(), type: "group", enabled: true, join: n.join, children: [{ ...n, join: "and" }] } : n,
+      ),
+    );
   const unwrap = (id: number) =>
-    edit((list) => list.flatMap((n) => (n.id === id && n.type === "group" ? n.children.map((c, i) => (i === 0 ? { ...c, join: n.join } : c)) : [n])));
+    edit((list) =>
+      list.flatMap((n) =>
+        n.id === id && n.type === "group" ? n.children.map((c, i) => (i === 0 ? { ...c, join: n.join } : c)) : [n],
+      ),
+    );
+
+  // ---------- 排序准则编辑 ----------
+
+  /** 新增排序时优先挑一个还没在排序列表里的列。 */
+  const nextSortCol = () => {
+    const used = new Set(sorts.map((s) => s.column));
+    return columns.find((c) => !used.has(c.name))?.name ?? first;
+  };
+  const appendSort = () => columns.length && onSortsChange([...sorts, newSort(nextSortCol())]);
+  const insertSortAfter = (id: number) =>
+    columns.length && onSortsChange(sorts.flatMap((s) => (s.id === id ? [s, newSort(nextSortCol())] : [s])));
+  const updateSort = (id: number, patch: Partial<SortRule>) =>
+    onSortsChange(sorts.map((s) => (s.id === id ? { ...s, ...patch } : s)));
+  const removeSort = (id: number) => onSortsChange(sorts.filter((s) => s.id !== id));
+  const moveSort = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= sorts.length) return;
+    const next = [...sorts];
+    [next[index], next[target]] = [next[target], next[index]];
+    onSortsChange(next);
+  };
+
+  // ---------- 右键菜单 ----------
 
   const openMenu = (e: React.MouseEvent, items: MenuItem[]) => {
     // 菜单通过 portal 渲染，右键菜单本身时事件也会冒泡到这里。
@@ -111,41 +255,61 @@ export default function FilterBuilder({ columns, nodes, onChange, onApply }: Pro
     setMenu({ at: { x: e.clientX, y: e.clientY }, items });
   };
   const condMenu = (n: FilterNode & { type: "cond" }): MenuItem[] => [
-    { label: t("filter.add"), icon: <Plus size={14} />, onClick: () => insertAfter(n.id, newCond(n.column)) },
-    { label: t("filter.addGroup"), icon: <Brackets size={14} />, onClick: () => insertAfter(n.id, newGroup(n.column)) },
+    { label: t("filter.add"), icon: <Plus size={14} />, onClick: () => insertAfter(n.id, createCond(n.column)) },
+    { label: t("filter.addGroup"), icon: <ParenPlusIcon />, onClick: () => insertAfter(n.id, createGroup(n.column)) },
     { label: t("filter.wrap"), onClick: () => wrap(n.id) },
     { label: t("filter.remove"), icon: <X size={14} />, danger: true, divider: true, onClick: () => remove(n.id) },
   ];
   const groupMenu = (n: FilterNode & { type: "group" }): MenuItem[] => [
-    { label: t("filter.addInside"), icon: <Plus size={14} />, onClick: () => append(n.id, newCond(first)) },
-    { label: t("filter.addGroupInside"), icon: <Brackets size={14} />, onClick: () => append(n.id, newGroup(first)) },
-    { label: t("filter.addGroup"), divider: true, onClick: () => insertAfter(n.id, newGroup(first)) },
-    { label: t("filter.unwrap"), onClick: () => unwrap(n.id) },
+    { label: t("filter.addInside"), icon: <Plus size={14} />, onClick: () => appendInside(n.id, createCond(first)) },
+    { label: t("filter.addGroupInside"), icon: <ParenPlusIcon />, onClick: () => appendInside(n.id, createGroup(first)) },
+    { label: t("filter.addGroup"), divider: true, onClick: () => insertAfter(n.id, createGroup(first)) },
+    { label: t("filter.unwrap"), disabled: !n.children.length, onClick: () => unwrap(n.id) },
     { label: t("filter.removeGroup"), icon: <X size={14} />, danger: true, divider: true, onClick: () => remove(n.id) },
   ];
   const rootMenu: MenuItem[] = [
-    { label: t("filter.add"), icon: <Plus size={14} />, disabled: !columns.length, onClick: () => onChange([...nodes, newCond(first)]) },
-    { label: t("filter.addGroup"), icon: <Brackets size={14} />, disabled: !columns.length, onClick: () => onChange([...nodes, newGroup(first)]) },
+    { label: t("filter.add"), icon: <Plus size={14} />, disabled: !columns.length, onClick: () => appendRoot(createCond()) },
+    { label: t("filter.addGroup"), icon: <ParenPlusIcon />, disabled: !columns.length, onClick: () => appendRoot(createGroup()) },
   ];
 
-  const onKey = (e: React.KeyboardEvent) => {
+  const onValueKey = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
       e.preventDefault();
       onApply();
     }
   };
 
-  const joinCell = (n: FilterNode, i: number) =>
-    i === 0 ? (
-      <span className="w-12 shrink-0" />
-    ) : (
-      <Button size="sm" variant="ghost" title={t("filter.toggleJoin")} className="w-12 shrink-0 px-0 font-mono" onClick={() => update(n.id, { join: n.join === "and" ? "or" : "and" })}>
-        <span className="text-accent">{n.join.toUpperCase()}</span>
-      </Button>
+  const joinSlot = (n: FilterNode, i: number, depth: number) => {
+    const width = depth > 0 ? "w-11" : "w-12";
+    if (i === 0) {
+      return depth === 0 ? (
+        <span className={cx(width, "flex shrink-0 justify-center font-mono text-[11px] font-semibold text-muted/75")}>WHERE</span>
+      ) : (
+        <span className={cx(width, "shrink-0")} />
+      );
+    }
+    const isOr = n.join === "or";
+    return (
+      <button
+        type="button"
+        title={t("filter.toggleJoin")}
+        onClick={() => update(n.id, { join: isOr ? "and" : "or" })}
+        className={cx(
+          width,
+          "inline-flex h-6 shrink-0 items-center justify-center rounded-md font-mono text-[11px] font-semibold transition-colors",
+          isOr
+            ? "bg-amber-500/14 text-amber-600 hover:bg-amber-500/24 dark:text-amber-400"
+            : "bg-accent/10 text-accent hover:bg-accent/20",
+        )}
+      >
+        {n.join.toUpperCase()}
+      </button>
     );
+  };
 
   const typeOf = (column: string) => columns.find((c) => c.name === column)?.typeName ?? "";
-  /** 日期时间列比较大小时值旁边显示选择器；second 是 BETWEEN 的上限。 */
+
+  /** 日期时间列比较大小时值旁边显示选择器；second 是 BETWEEN / NOT BETWEEN 的上限。 */
   const valueInput = (n: FilterNode & { type: "cond" }, second: boolean) => {
     const kind = DATE_OPS.includes(n.op) ? dateKind(typeOf(n.column)) : null;
     const set = (v: string) => update(n.id, second ? { value2: v } : { value: v });
@@ -153,84 +317,391 @@ export default function FilterBuilder({ columns, nodes, onChange, onApply }: Pro
     const endOfDay = second || n.op === "le" || n.op === "gt";
     return (
       <Input
+        ref={
+          second
+            ? undefined
+            : (el) => {
+                if (el && focusId.current === n.id) {
+                  focusId.current = null;
+                  el.focus();
+                }
+              }
+        }
         mono
+        className="h-7.5 rounded-md text-[13px]"
         value={second ? n.value2 : n.value}
         placeholder={kind ? DATE_FORMAT[kind] : n.op === "in" || n.op === "notIn" ? t("filter.listPlaceholder") : t("filter.value")}
         onChange={(e) => set(e.target.value)}
-        onKeyDown={onKey}
-        suffix={kind && <DatePick kind={kind} label={t(kind === "time" ? "filter.pickTime" : "filter.pickDate")} onPick={(v) => set(pickedValue(kind, v, endOfDay))} />}
+        onKeyDown={onValueKey}
+        suffix={
+          kind && (
+            <DatePick
+              kind={kind}
+              label={t(kind === "time" ? "filter.pickTime" : "filter.pickDate")}
+              onPick={(v) => set(pickedValue(kind, v, endOfDay))}
+            />
+          )
+        }
       />
     );
   };
 
-  const condRow = (n: FilterNode & { type: "cond" }) => {
-    const noValue = NO_VALUE_OPS.includes(n.op);
-    return (
-      <>
-        <Select className="w-52 shrink-0" value={n.column} options={colOptions} onChange={(column) => update(n.id, { column })} />
-        <Select<FilterOp> className="w-36 shrink-0" value={n.op} options={opOptions} onChange={(op) => update(n.id, { op })} />
-        {!noValue && <div className="min-w-0 flex-1">{valueInput(n, false)}</div>}
-        {n.op === "between" && (
-          <>
-            <span className="font-mono text-xs text-muted">AND</span>
-            <div className="min-w-0 flex-1">{valueInput(n, true)}</div>
-          </>
-        )}
-        {noValue && <span className="flex-1" />}
-        <IconButton label={t("filter.remove")} size="sm" onClick={() => remove(n.id)}>
-          <X size={14} />
-        </IconButton>
-        <IconButton label={t("filter.add")} size="sm" onClick={() => insertAfter(n.id, newCond(n.column))}>
-          <Plus size={14} />
-        </IconButton>
-      </>
-    );
-  };
-
-  const paren = (text: string) => <span className="font-mono text-sm font-semibold text-muted">{text}</span>;
-
   const renderList = (list: FilterNode[], depth: number): ReactNode[] =>
-    list.flatMap((n, i) => {
-      const indent = { paddingLeft: depth * 20 };
-      if (n.type === "cond")
-        return [
-          <div key={n.id} className="flex items-center gap-2" style={indent} onContextMenu={(e) => openMenu(e, condMenu(n))}>
-            {joinCell(n, i)}
-            {condRow(n)}
-          </div>,
-        ];
-      const onMenu = (e: React.MouseEvent) => openMenu(e, groupMenu(n));
-      return [
-        <div key={n.id} className="flex h-8.5 items-center gap-2" style={indent} onContextMenu={onMenu}>
-          {joinCell(n, i)}
-          {paren("(")}
-          <span className="flex-1" />
-          <IconButton label={t("filter.removeGroup")} size="sm" onClick={() => remove(n.id)}>
-            <X size={14} />
-          </IconButton>
-          <IconButton label={t("filter.addInside")} size="sm" onClick={() => append(n.id, newCond(first))}>
-            <Plus size={14} />
-          </IconButton>
-        </div>,
-        ...renderList(n.children, depth + 1),
-        <div key={`${n.id})`} className="flex h-5 items-center gap-2" style={indent} onContextMenu={onMenu}>
-          <span className="w-12 shrink-0" />
-          {paren(")")}
-        </div>,
-      ];
+    list.map((n, i) => {
+      if (n.type === "cond") {
+        const noValue = NO_VALUE_OPS.includes(n.op);
+        const twoValues = TWO_VALUE_OPS.includes(n.op);
+        return (
+          <div
+            key={n.id}
+            onContextMenu={(e) => openMenu(e, condMenu(n))}
+            className={cx(
+              "flex items-center gap-1.5 rounded-md px-1 py-0.5 transition-colors hover:bg-subtle/60",
+              !n.enabled && "opacity-55",
+            )}
+          >
+            <RuleCheck checked={n.enabled} label={t("filter.toggleRule")} onChange={(enabled) => update(n.id, { enabled })} />
+            {joinSlot(n, i, depth)}
+            <Select
+              size="sm"
+              className="w-44 shrink-0"
+              value={n.column}
+              options={colOptions}
+              searchPlaceholder={colSearch}
+              emptyText={t("grid.columnsNone")}
+              onChange={(column) => update(n.id, { column })}
+            />
+            <Select<FilterOp>
+              size="sm"
+              className="w-34 shrink-0"
+              value={n.op}
+              options={opOptions}
+              onChange={(op) => update(n.id, { op })}
+            />
+            {!noValue && <div className="min-w-24 flex-1">{valueInput(n, false)}</div>}
+            {twoValues && (
+              <>
+                <span className="shrink-0 font-mono text-[11px] font-semibold text-muted">AND</span>
+                <div className="min-w-24 flex-1">{valueInput(n, true)}</div>
+              </>
+            )}
+            {noValue && <span className="flex-1" />}
+            <div className="flex shrink-0 items-center gap-0.5">
+              <IconButton label={t("filter.add")} size="sm" className="size-6.5" onClick={() => insertAfter(n.id, createCond(n.column))}>
+                <Plus size={13.5} />
+              </IconButton>
+              <IconButton label={t("filter.addGroup")} size="sm" className="size-6.5" onClick={() => insertAfter(n.id, createGroup(n.column))}>
+                <ParenPlusIcon />
+              </IconButton>
+              <IconButton label={t("filter.remove")} size="sm" tone="danger" className="size-6.5" onClick={() => remove(n.id)}>
+                <Minus size={13.5} />
+              </IconButton>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div
+          key={n.id}
+          onContextMenu={(e) => openMenu(e, groupMenu(n))}
+          className={cx("flex items-start gap-1.5 px-1 py-0.5", !n.enabled && "opacity-55")}
+        >
+          <div className="flex h-7.5 shrink-0 items-center gap-1.5">
+            <RuleCheck checked={n.enabled} label={t("filter.toggleRule")} onChange={(enabled) => update(n.id, { enabled })} />
+            {joinSlot(n, i, depth)}
+          </div>
+          <div className="min-w-0 flex-1 rounded-lg border border-accent/25 bg-accent/[0.03] px-2.5 py-1.5 dark:border-accent/30 dark:bg-accent/[0.05]">
+            <div className="flex items-center gap-1.5">
+              <span className="inline-flex h-5 items-center rounded bg-accent/12 px-1.5 font-mono text-xs font-bold text-accent">(</span>
+              {!n.children.length && (
+                <button
+                  type="button"
+                  disabled={!columns.length}
+                  onClick={() => appendInside(n.id, createCond())}
+                  className="text-xs text-muted transition-colors hover:text-ink disabled:pointer-events-none"
+                >
+                  {t("filter.emptyHint")}
+                </button>
+              )}
+              <span className="flex-1" />
+              <IconButton
+                label={t("filter.addInside")}
+                size="sm"
+                className="size-6"
+                disabled={!columns.length}
+                onClick={() => appendInside(n.id, createCond())}
+              >
+                <Plus size={13} />
+              </IconButton>
+              <IconButton
+                label={t("filter.addGroupInside")}
+                size="sm"
+                className="size-6"
+                disabled={!columns.length}
+                onClick={() => appendInside(n.id, createGroup())}
+              >
+                <ParenPlusIcon />
+              </IconButton>
+              {n.children.length > 0 && (
+                <IconButton label={t("filter.unwrap")} size="sm" className="size-6" onClick={() => unwrap(n.id)}>
+                  <Minimize2 size={12.5} />
+                </IconButton>
+              )}
+              <IconButton label={t("filter.removeGroup")} size="sm" tone="danger" className="size-6" onClick={() => remove(n.id)}>
+                <Minus size={13} />
+              </IconButton>
+            </div>
+            {n.children.length > 0 && (
+              <div className="my-1 flex flex-col gap-1 border-l-2 border-accent/25 pl-2">{renderList(n.children, depth + 1)}</div>
+            )}
+            <div className="flex items-center">
+              <span className="inline-flex h-4.5 items-center rounded bg-accent/12 px-1.5 font-mono text-xs font-bold text-accent">)</span>
+            </div>
+          </div>
+        </div>
+      );
     });
 
+  const fullPreview = [previewWhere && `WHERE ${previewWhere}`, previewOrder && `ORDER BY ${previewOrder}`].filter(Boolean).join(" ");
+
   return (
-    <div className="flex flex-col gap-1.5" onContextMenu={(e) => openMenu(e, rootMenu)}>
-      {nodes.length ? (
-        renderList(nodes, 0)
-      ) : (
-        <div className="flex h-8.5 items-center">
-          <Button size="sm" variant="ghost" icon={<Plus size={14} />} disabled={!columns.length} onClick={() => onChange([newCond(first)])}>
-            {t("filter.add")}
-          </Button>
+    <div
+      className="flex shrink-0 flex-col border-b border-line bg-canvas/65 dark:bg-subtle/20"
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          onApply();
+        }
+      }}
+    >
+      <div className="max-h-[42vh] overflow-y-auto">
+        {/* 筛选区 */}
+        <div className="px-3 pt-2 pb-2" onContextMenu={!sqlMode ? (e) => openMenu(e, rootMenu) : undefined}>
+          <div className="mb-1.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5">
+              <Filter size={13} className="text-accent" />
+              <span className="text-xs font-semibold text-ink">{t("filter.title")}</span>
+              {!sqlMode && nodes.length > 0 && (
+                <div className="ml-1 flex items-center gap-1">
+                  <AddBadgeButton label={t("filter.add")} disabled={!columns.length} onClick={() => appendRoot(createCond())}>
+                    <Plus size={13} strokeWidth={2.2} />
+                  </AddBadgeButton>
+                  <AddBadgeButton label={t("filter.addGroup")} disabled={!columns.length} onClick={() => appendRoot(createGroup())}>
+                    <ParenPlusIcon />
+                  </AddBadgeButton>
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-1" role="radiogroup" aria-label={t("filter.title")}>
+              {(["builder", "sql"] as const).map((m) => {
+                const active = (m === "sql") === sqlMode;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => onSqlModeChange(m === "sql")}
+                    className={cx(
+                      "group inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs transition-colors",
+                      active ? "font-medium text-ink" : "text-muted hover:bg-subtle hover:text-ink",
+                    )}
+                  >
+                    <span
+                      className={cx(
+                        "size-3.5 rounded-full transition-colors",
+                        active ? "border-[4.5px] border-accent bg-white" : "border border-muted/60 bg-surface group-hover:border-ink/60",
+                      )}
+                    />
+                    {t(m === "builder" ? "filter.modeBuilder" : "filter.modeText")}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {sqlMode ? (
+            <div className="relative flex items-center">
+              <span className="pointer-events-none absolute left-2.5 z-10 font-mono text-[11px] font-semibold text-accent">WHERE</span>
+              <div className="min-w-0 flex-1">
+                <Input
+                  mono
+                  className="h-8 rounded-lg pl-15 text-[13px]"
+                  value={rawFilter}
+                  placeholder={t("table.filterPlaceholder")}
+                  onChange={(e) => onRawFilterChange(e.target.value)}
+                  onKeyDown={onValueKey}
+                  suffix={
+                    rawFilter ? (
+                      <IconButton label={t("filter.clearAll")} size="sm" className="size-6" onClick={() => onRawFilterChange("")}>
+                        <X size={13} />
+                      </IconButton>
+                    ) : undefined
+                  }
+                />
+              </div>
+            </div>
+          ) : nodes.length ? (
+            <div className="flex flex-col gap-1">{renderList(nodes, 0)}</div>
+          ) : (
+            <div className="flex items-center gap-2 rounded-lg border border-accent/18 bg-accent/[0.05] px-2.5 py-1.5 dark:border-accent/25 dark:bg-accent/[0.08]">
+              <AddBadgeButton label={t("filter.add")} disabled={!columns.length} onClick={() => appendRoot(createCond())}>
+                <Plus size={13} strokeWidth={2.2} />
+              </AddBadgeButton>
+              <AddBadgeButton label={t("filter.addGroup")} disabled={!columns.length} onClick={() => appendRoot(createGroup())}>
+                <ParenPlusIcon />
+              </AddBadgeButton>
+              <button
+                type="button"
+                disabled={!columns.length}
+                onClick={() => appendRoot(createCond())}
+                className="text-xs text-muted transition-colors hover:text-ink disabled:pointer-events-none"
+              >
+                {t("filter.emptyHint")}
+              </button>
+            </div>
+          )}
         </div>
-      )}
+
+        {/* 排序方式区 */}
+        {sorts.length === 0 ? (
+          <div className="flex items-center gap-2 border-t border-line/80 px-3 py-1.75">
+            <ArrowUpDown size={13} className="text-accent" />
+            <span className="text-xs font-semibold text-ink">{t("filter.sortTitle")}</span>
+            <AddBadgeButton label={t("filter.sortAdd")} disabled={!columns.length} onClick={appendSort}>
+              <Plus size={13} strokeWidth={2.2} />
+            </AddBadgeButton>
+            <button
+              type="button"
+              disabled={!columns.length}
+              onClick={appendSort}
+              className="text-xs text-muted transition-colors hover:text-ink disabled:pointer-events-none"
+            >
+              {t("filter.sortEmptyHint")}
+            </button>
+          </div>
+        ) : (
+          <div className="border-t border-line/80 px-3 py-2">
+            <div className="mb-1.5 flex items-center gap-2">
+              <ArrowUpDown size={13} className="text-accent" />
+              <span className="text-xs font-semibold text-ink">{t("filter.sortTitle")}</span>
+              <AddBadgeButton label={t("filter.sortAdd")} disabled={!columns.length} onClick={appendSort}>
+                <Plus size={13} strokeWidth={2.2} />
+              </AddBadgeButton>
+            </div>
+            <div className="flex flex-col gap-1">
+              {sorts.map((s, i) => (
+                <div
+                  key={s.id}
+                  className={cx(
+                    "flex items-center gap-1.5 rounded-md px-1 py-0.5 transition-colors hover:bg-subtle/60",
+                    !s.enabled && "opacity-55",
+                  )}
+                >
+                  <RuleCheck checked={s.enabled} label={t("filter.toggleRule")} onChange={(enabled) => updateSort(s.id, { enabled })} />
+                  {sorts.length > 1 && <span className="w-5 shrink-0 text-center font-mono text-[11px] text-muted tabular-nums">{i + 1}.</span>}
+                  <Select
+                    size="sm"
+                    className="w-52 shrink-0"
+                    value={s.column}
+                    options={colOptions}
+                    searchPlaceholder={colSearch}
+                    emptyText={t("grid.columnsNone")}
+                    onChange={(column) => updateSort(s.id, { column })}
+                  />
+                  <div className="inline-flex h-7.5 shrink-0 rounded-md border border-line bg-surface p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => updateSort(s.id, { desc: false })}
+                      className={cx(
+                        "inline-flex items-center gap-1 rounded px-2 transition-colors",
+                        !s.desc ? "bg-accent/12 font-medium text-accent" : "text-muted hover:text-ink",
+                      )}
+                    >
+                      <ArrowUp size={12} />
+                      {t("filter.sortAsc")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateSort(s.id, { desc: true })}
+                      className={cx(
+                        "inline-flex items-center gap-1 rounded px-2 transition-colors",
+                        s.desc ? "bg-accent/12 font-medium text-accent" : "text-muted hover:text-ink",
+                      )}
+                    >
+                      <ArrowDown size={12} />
+                      {t("filter.sortDesc")}
+                    </button>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {sorts.length > 1 && (
+                      <>
+                        <IconButton label={t("filter.moveUp")} size="sm" className="size-6.5" disabled={i === 0} onClick={() => moveSort(i, -1)}>
+                          <ArrowUp size={13} />
+                        </IconButton>
+                        <IconButton
+                          label={t("filter.moveDown")}
+                          size="sm"
+                          className="size-6.5"
+                          disabled={i === sorts.length - 1}
+                          onClick={() => moveSort(i, 1)}
+                        >
+                          <ArrowDown size={13} />
+                        </IconButton>
+                      </>
+                    )}
+                    <IconButton label={t("filter.sortAdd")} size="sm" className="size-6.5" disabled={!columns.length} onClick={() => insertSortAfter(s.id)}>
+                      <Plus size={13.5} />
+                    </IconButton>
+                    <IconButton label={t("filter.sortRemove")} size="sm" tone="danger" className="size-6.5" onClick={() => removeSort(s.id)}>
+                      <Minus size={13.5} />
+                    </IconButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 底部操作栏 */}
+      <div className="flex items-center gap-2 border-t border-line/80 bg-surface/80 px-3 py-1.5">
+        <Button size="sm" variant="primary" onClick={onApply}>
+          {t("filter.applyAll")}
+        </Button>
+        {canClear && (
+          <Button size="sm" variant="ghost" icon={<RotateCcw size={13} />} onClick={onClear}>
+            {t("filter.clearAll")}
+          </Button>
+        )}
+        {unapplied && (
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400">
+            <span className="size-1.5 rounded-full bg-current" />
+            {t("filter.unapplied")}
+          </span>
+        )}
+        <span className="flex-1" />
+        {(previewWhere || previewOrder) && (
+          <code
+            className="min-w-0 truncate rounded-md border border-line/70 bg-subtle/50 px-2 py-0.5 font-mono text-[11px] text-muted selectable"
+            title={fullPreview}
+          >
+            {previewWhere && (
+              <>
+                <span className="font-semibold text-accent">WHERE</span> {previewWhere}
+              </>
+            )}
+            {previewWhere && previewOrder && " "}
+            {previewOrder && (
+              <>
+                <span className="font-semibold text-accent">ORDER BY</span> {previewOrder}
+              </>
+            )}
+          </code>
+        )}
+      </div>
+
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
     </div>
   );

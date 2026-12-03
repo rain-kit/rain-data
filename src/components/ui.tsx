@@ -190,6 +190,7 @@ export function Select<T extends string>({
   value,
   options,
   onChange,
+  size = "md",
   invalid,
   disabled,
   className,
@@ -199,6 +200,7 @@ export function Select<T extends string>({
   value: T;
   options: SelectOption<T>[];
   onChange: (v: T) => void;
+  size?: "sm" | "md";
   invalid?: boolean;
   disabled?: boolean;
   className?: string;
@@ -294,7 +296,8 @@ export function Select<T extends string>({
         }}
         className={cx(
           inputBase,
-          "flex items-center gap-2 pr-8 text-left",
+          size === "sm" && "h-7.5 rounded-md px-2 text-[13px]",
+          "flex items-center gap-2 pr-7 text-left",
           invalid ? "border-red-500 focus:border-red-500 focus:ring-red-500/15" : open ? "border-accent ring-3 ring-accent/15" : "border-line",
         )}
       >
@@ -305,8 +308,12 @@ export function Select<T extends string>({
         {current?.sub && <span className="shrink-0 truncate max-w-36 font-mono text-xs text-muted">{current.sub}</span>}
       </button>
       <ChevronDown
-        size={15}
-        className={cx("pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-muted transition-transform", open && "rotate-180")}
+        size={size === "sm" ? 14 : 15}
+        className={cx(
+          "pointer-events-none absolute top-1/2 -translate-y-1/2 text-muted transition-transform",
+          size === "sm" ? "right-2" : "right-2.5",
+          open && "rotate-180",
+        )}
       />
       {open &&
         createPortal(

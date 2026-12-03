@@ -111,7 +111,7 @@ interface Props {
   rows: Cell[][];
   /** 行号从 rowOffset + 1 开始（分页时用）。 */
   rowOffset?: number;
-  sort?: Sort | null;
+  sort?: Sort | Sort[] | null;
   /** 点击列头排序，不传时列头不能点击。 */
   onSort?: (column: string) => void;
   edit?: GridEdit;
@@ -833,8 +833,10 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
             )}
           </div>
           {order.map((i, c) => {
+            const sortList = Array.isArray(sort) ? sort : sort ? [sort] : [];
             const col = columns[i];
-            const sorted = sort?.column === col.name ? sort : null;
+            const sortIdx = sortList.findIndex((s) => s.column === col.name);
+            const sorted = sortIdx >= 0 ? sortList[sortIdx] : null;
             return freeze(
               c,
               <div
@@ -855,7 +857,12 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
                 {c === nf - 1 && <Pin size={11} className="shrink-0 text-muted" />}
                 <span className="truncate">{col.name}</span>
                 {columnIcon?.(i)}
-                {sorted && (sorted.desc ? <ArrowDown size={12} className="shrink-0 text-accent" /> : <ArrowUp size={12} className="shrink-0 text-accent" />)}
+                {sorted && (
+                  <span className="flex shrink-0 items-center text-accent">
+                    {sorted.desc ? <ArrowDown size={12} /> : <ArrowUp size={12} />}
+                    {sortList.length > 1 && <span className="text-[10px] leading-none font-semibold tabular-nums">{sortIdx + 1}</span>}
+                  </span>
+                )}
                 <span
                   className="absolute inset-y-0 -right-1 z-[1] w-2 cursor-col-resize"
                   onPointerDown={(e) => startResize(i, e)}

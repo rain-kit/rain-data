@@ -23,19 +23,19 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import ConnFlags from "../components/ConnFlags";
 import ExportDialog from "../components/ExportDialog";
-import FilterBuilder, { newCond } from "../components/FilterBuilder";
+import FilterBuilder from "../components/FilterBuilder";
 import FkPicker, { type FkTarget } from "../components/FkPicker";
 import RecordForm from "../components/RecordForm";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
-import { Button, Confirm, Dialog, IconButton, Input, type MenuItem } from "../components/ui";
+import { Button, Confirm, cx, Dialog, IconButton, type MenuItem } from "../components/ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
-import { conditionSql, filterSql, type FilterNode } from "../lib/filter";
+import { activeSorts, conditionSql, filterSql, isComplete, newSort, orderSql, type FilterNode, type SortRule } from "../lib/filter";
 import { fileName, formatDuration, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useSettings, useToast } from "../lib/store";
-import type { Cell, CellReq, Change, ConnView, EditReq, EditValue, ForeignKeyDef, PageReq, PageResult, Sort, TableMeta } from "../lib/types";
+import type { Cell, CellReq, Change, Column, ConnView, EditReq, EditValue, ForeignKeyDef, PageReq, PageResult, Sort, TableMeta } from "../lib/types";
 
 interface Props {
   conn: ConnView;
@@ -54,6 +54,18 @@ const toCell = (v: EditValue): Cell => (v.t === "text" ? v.v : v.t === "file" ? 
 
 /** 十六进制查看时最多读取的字节数。 */
 const HEX_VIEW_BYTES = 64 * 1024;
+const FILTER_OPEN_KEY = "table.filterOpen";
+
+const sameSorts = (a: Sort[], b: Sort[]) => a.length === b.length && a.every((s, i) => s.column === b[i].column && s.desc === b[i].desc);
+
+function countActiveConds(nodes: FilterNode[]): number {
+  let c = 0;
+  for (const n of nodes) {
+    if (!n.enabled) continue;
+    c += n.type === "cond" ? (isComplete(n) ? 1 : 0) : countActiveConds(n.children);
+  }
+  return c;
+}
 
 /** 表数据标签：分页浏览、排序、过滤，有主键或唯一键时可以编辑，修改先暂存，提交时在一个事务里执行。 */
 export default function TableTab({ conn, database, schema, table, filterRequest, onBusy, onDirty, onOpenTable }: Props) {
@@ -64,9 +76,15 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const session = useTabSession(conn.id, database);
   const pageSize = settings?.data.pageSize ?? 1000;
   const [page, setPage] = useState(0);
-  const [sort, setSort] = useState<Sort | null>(null);
-  const [filter, setFilter] = useState(filterRequest?.text ?? "");
-  const [applied, setApplied] = useState(filterRequest?.text.trim() ?? "");
+  const [panelOpen, setPanelOpen] = useState(() => !!filterRequest?.text.trim() || localStorage.getItem(FILTER_OPEN_KEY) !== "0");
+  /** 直接编写 WHERE；默认用创建工具按列筛选，从外键跳转打开时带了过滤条件就显示文本模式。 */
+  const [sqlMode, setSqlMode] = useState(!!filterRequest?.text.trim());
+  const [nodes, setNodes] = useState<FilterNode[]>([]);
+  const [rawFilter, setRawFilter] = useState(filterRequest?.text ?? "");
+  const [rawDirty, setRawDirty] = useState(!!filterRequest?.text.trim());
+  const [sorts, setSorts] = useState<SortRule[]>([]);
+  const [appliedFilter, setAppliedFilter] = useState(filterRequest?.text.trim() ?? "");
+  const [appliedSort, setAppliedSort] = useState<Sort[]>([]);
   const [exporting, setExporting] = useState(false);
   const [data, setData] = useState<PageResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -81,10 +99,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [pending, setPending] = useState<(() => void) | null>(null);
   const [confirmCommit, setConfirmCommit] = useState(false);
   const [form, setForm] = useState<number | null>(null);
-  /** 直接编写 WHERE；默认按列筛选，打开时带了过滤条件就用 WHERE。 */
-  const [sqlMode, setSqlMode] = useState(!!filterRequest?.text.trim());
-  /** 为 null 时还没动过，显示一行空条件。 */
-  const [builder, setBuilder] = useState<FilterNode[] | null>(null);
   /** 正在为第 r 行选择外键 fk 的参考值。 */
   const [picking, setPicking] = useState<{ r: number; c: number; fk: ForeignKeyDef } | null>(null);
   const grid = useRef<GridHandle>(null);
@@ -92,7 +106,15 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [gridLayout, setGridLayout] = useState<GridLayout | null>(null);
   const seq = useRef(0);
 
-  const req = (p = page): PageReq => ({ database, schema, table, page: p, pageSize, sort: sort ? [sort] : [], filter: applied });
+  const req = (p = page, filter = appliedFilter, sort = appliedSort): PageReq => ({
+    database,
+    schema,
+    table,
+    page: p,
+    pageSize,
+    sort,
+    filter,
+  });
 
   const clearChanges = () => {
     setEdits(new Map());
@@ -100,11 +122,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     setAdded([]);
   };
 
-  const load = async (p = page) => {
+  const load = async (p = page, filter = appliedFilter, sort = appliedSort) => {
     const n = ++seq.current;
     setLoading(true);
     try {
-      const r = await session.call((id) => tabApi.page(id, req(p)));
+      const r = await session.call((id) => tabApi.page(id, req(p, filter, sort)));
       if (n !== seq.current) return;
       setData(r);
       setError(null);
@@ -120,7 +142,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
 
   useEffect(() => {
     load();
-  }, [page, sort, applied, pageSize]);
+  }, [page, appliedSort, appliedFilter, pageSize]);
 
   const loadMeta = () =>
     dbApi
@@ -152,32 +174,106 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     else fn();
   };
 
-  const apply = (text = filter) =>
+  // 结果里找不到定位行的列（例如列名大小写不同）时也不能编辑；首次加载完成前先退回 meta 的列信息供筛选器选择。
+  const columns: Column[] = useMemo(
+    () =>
+      data?.columns ??
+      meta?.columns.map((c) => ({
+        name: c.name,
+        typeName: c.typeName,
+        numeric: /int|dec|num|float|double|real|serial|bit|money/i.test(c.typeName),
+      })) ??
+      [],
+    [data, meta],
+  );
+  const numericCols = useMemo(() => new Set(columns.filter((c) => c.numeric).map((c) => c.name)), [columns]);
+  const builderWhere = useMemo(() => filterSql(conn.kind, nodes, (c) => numericCols.has(c)), [conn.kind, nodes, numericCols]);
+  const shownRaw = rawDirty ? rawFilter : builderWhere;
+  const draftFilter = (sqlMode ? shownRaw : builderWhere).trim();
+  const draftSort = useMemo(() => activeSorts(sorts), [sorts]);
+  const previewOrder = useMemo(() => orderSql(conn.kind, draftSort), [conn.kind, draftSort]);
+  const unapplied = draftFilter !== appliedFilter || !sameSorts(draftSort, appliedSort);
+  const hasApplied = !!appliedFilter || appliedSort.length > 0;
+  const canClear = hasApplied || nodes.length > 0 || !!shownRaw.trim() || sorts.length > 0;
+  const activeCount =
+    (appliedFilter ? (!sqlMode && appliedFilter === builderWhere ? Math.max(1, countActiveConds(nodes)) : 1) : 0) + appliedSort.length;
+
+  const togglePanel = () =>
+    setPanelOpen((v) => {
+      const next = !v;
+      localStorage.setItem(FILTER_OPEN_KEY, next ? "1" : "0");
+      return next;
+    });
+
+  const onNodesChange = (next: FilterNode[]) => {
+    setNodes(next);
+    setRawDirty(false);
+  };
+
+  const onRawChange = (v: string) => {
+    setRawFilter(v);
+    setRawDirty(true);
+  };
+
+  const onSqlModeChange = (nextSql: boolean) => {
+    if (nextSql && !rawDirty) setRawFilter(builderWhere);
+    setSqlMode(nextSql);
+  };
+
+  const applyAll = () =>
     guard(() => {
-      const f = text.trim();
+      const nextFilter = draftFilter;
+      const nextSort = draftSort;
+      if (!sqlMode) {
+        setRawFilter(nextFilter);
+        setRawDirty(false);
+      }
+      const same = page === 0 && nextFilter === appliedFilter && sameSorts(nextSort, appliedSort);
       setPage(0);
-      if (f === applied) load(0);
-      else setApplied(f);
+      setAppliedFilter(nextFilter);
+      setAppliedSort(nextSort);
+      if (same) load(0, nextFilter, nextSort);
+    });
+
+  const clearAll = () =>
+    guard(() => {
+      setNodes([]);
+      setRawFilter("");
+      setRawDirty(false);
+      setSorts([]);
+      const same = page === 0 && !appliedFilter && !appliedSort.length;
+      setPage(0);
+      setAppliedFilter("");
+      setAppliedSort([]);
+      if (same) load(0, "", []);
     });
 
   const handledFilter = useRef(filterRequest?.n);
   useEffect(() => {
     if (!filterRequest || filterRequest.n === handledFilter.current) return;
     handledFilter.current = filterRequest.n;
+    setPanelOpen(true);
     setSqlMode(true);
-    setFilter(filterRequest.text);
-    apply(filterRequest.text);
+    setRawFilter(filterRequest.text);
+    setRawDirty(true);
+    guard(() => {
+      const f = filterRequest.text.trim();
+      const same = page === 0 && f === appliedFilter;
+      setPage(0);
+      setAppliedFilter(f);
+      if (same) load(0, f, appliedSort);
+    });
   }, [filterRequest?.n]);
 
-  /** 点击列头：升序 → 降序 → 不排序。 */
+  /** 点击列头：升序 → 降序 → 不排序，同时同步到排序方式面板。 */
   const toggleSort = (column: string) =>
     guard(() => {
+      const sole = appliedSort.length === 1 && appliedSort[0].column === column ? appliedSort[0] : null;
+      const next: Sort[] = !sole ? [{ column, desc: false }] : !sole.desc ? [{ column, desc: true }] : [];
+      setSorts(next.map((s) => newSort(s.column, s.desc)));
       setPage(0);
-      setSort((s) => (s?.column !== column ? { column, desc: false } : !s.desc ? { column, desc: true } : null));
+      setAppliedSort(next);
     });
-
-  // 结果里找不到定位行的列（例如列名大小写不同）时也不能编辑。
-  const columns = data?.columns ?? [];
   const keyIdx = useMemo(() => (meta ? meta.key.map((k) => columns.findIndex((c) => c.name === k)) : []), [meta, columns]);
   const editable = !conn.readOnly && !!meta && meta.key.length > 0 && keyIdx.every((i) => i >= 0);
   const readOnlyReason = conn.readOnly ? t("table.readOnlyConn") : (metaError ?? (meta && !editable ? t("table.noKey") : null));
@@ -424,74 +520,8 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     else setPageInput(String(page + 1));
   };
 
-  // 默认的一行固定 id，还没改动时每次渲染重新生成也不会让输入框重建。
-  const nodes = builder ?? (columns.length ? [{ ...newCond(columns[0].name), id: 0 }] : []);
-  const applyBuilder = () => {
-    const numeric = new Set(columns.filter((c) => c.numeric).map((c) => c.name));
-    const where = filterSql(conn.kind, nodes, (c) => numeric.has(c));
-    setFilter(where);
-    apply(where);
-  };
-  const clearFilter = () =>
-    guard(() => {
-      setFilter("");
-      setBuilder(null);
-      setPage(0);
-      setApplied("");
-    });
-
   return (
     <div ref={box} className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>
-      <div className="flex shrink-0 items-start gap-2 border-b border-line px-3 py-1.25">
-        <div className="flex h-8.5 shrink-0 items-center">
-          <Button
-            size="sm"
-            variant="ghost"
-            title={t(sqlMode ? "filter.builder" : "filter.sql")}
-            className="w-14 px-0 font-mono"
-            onClick={() => setSqlMode((v) => !v)}
-          >
-            {sqlMode ? <span className="text-accent">WHERE</span> : <Filter size={14} className="text-muted" />}
-          </Button>
-        </div>
-        <div className="min-w-0 flex-1">
-          {sqlMode ? (
-            <div className="flex h-8.5 items-center">
-              <div className="min-w-0 flex-1">
-                <Input
-                  mono
-                  className="h-7.5"
-                  value={filter}
-                  placeholder={t("table.filterPlaceholder")}
-                  onChange={(e) => setFilter(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && apply()}
-                />
-              </div>
-            </div>
-          ) : (
-            <FilterBuilder
-              columns={columns}
-              nodes={nodes}
-              onChange={setBuilder}
-              onApply={applyBuilder}
-            />
-          )}
-        </div>
-        <div className="flex h-8.5 shrink-0 items-center gap-2">
-          <Button size="sm" onClick={() => (sqlMode ? apply() : applyBuilder())}>
-            {t("table.applyFilter")}
-          </Button>
-          {(applied || (sqlMode && filter)) && (
-            <IconButton label={t("table.clearFilter")} size="sm" onClick={clearFilter}>
-              <X size={14} />
-            </IconButton>
-          )}
-          <IconButton label={t("export.title")} size="sm" onClick={() => setExporting(true)}>
-            <Download size={15} />
-          </IconButton>
-        </div>
-      </div>
-
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
         {editable ? (
           <>
@@ -512,17 +542,44 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
               {t("table.previewSql")}
             </Button>
             {dirty && <span className="ml-1 text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>}
+            <span className="mx-1 h-3.5 w-px bg-line" />
           </>
         ) : (
           readOnlyReason && (
-            <span className="flex min-w-0 items-center gap-1.5 px-1 text-muted" title={readOnlyReason}>
-              <Lock size={13} className="shrink-0" />
-              <span className="truncate">{t("table.readOnly", { reason: readOnlyReason })}</span>
-            </span>
+            <>
+              <span className="flex min-w-0 items-center gap-1.5 px-1 text-muted" title={readOnlyReason}>
+                <Lock size={13} className="shrink-0" />
+                <span className="truncate">{t("table.readOnly", { reason: readOnlyReason })}</span>
+              </span>
+              <span className="mx-1 h-3.5 w-px bg-line" />
+            </>
           )
+        )}
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<Filter size={13.5} />}
+          onClick={togglePanel}
+          className={cx((panelOpen || hasApplied) && "bg-accent/10 text-accent hover:bg-accent/16")}
+        >
+          {t("filter.panelToggle")}
+          {hasApplied && (
+            <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-white tabular-nums">
+              {activeCount}
+            </span>
+          )}
+        </Button>
+        {!panelOpen && hasApplied && (
+          <IconButton label={t("table.clearFilter")} size="sm" onClick={clearAll}>
+            <X size={14} />
+          </IconButton>
         )}
         <span className="flex-1" />
         <ConnFlags conn={conn} />
+        <IconButton label={t("export.title")} size="sm" onClick={() => setExporting(true)}>
+          <Download size={15} />
+        </IconButton>
+        <span className="mx-0.5 h-3.5 w-px bg-line" />
         <IconButton label={t("table.gridView")} size="sm" onClick={() => setForm(null)}>
           <Rows3 size={14} className={form === null ? "text-accent" : undefined} />
         </IconButton>
@@ -535,6 +592,26 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           <SquareStack size={14} className={form !== null ? "text-accent" : undefined} />
         </IconButton>
       </div>
+
+      {panelOpen && (
+        <FilterBuilder
+          columns={columns}
+          sqlMode={sqlMode}
+          onSqlModeChange={onSqlModeChange}
+          nodes={nodes}
+          onNodesChange={onNodesChange}
+          rawFilter={shownRaw}
+          onRawFilterChange={onRawChange}
+          sorts={sorts}
+          onSortsChange={setSorts}
+          previewWhere={draftFilter}
+          previewOrder={previewOrder}
+          unapplied={unapplied}
+          canClear={canClear}
+          onApply={applyAll}
+          onClear={clearAll}
+        />
+      )}
 
       {error ? (
         <div className="m-3 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-[13px] whitespace-pre-wrap text-red-600 selectable dark:text-red-400">
@@ -575,7 +652,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           columns={columns}
           rows={rows}
           rowOffset={from}
-          sort={sort}
+          sort={appliedSort}
           onSort={toggleSort}
           edit={gridEdit}
           sqlTable={sqlTable}
@@ -660,7 +737,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         onClose={() => setExporting(false)}
         session={session}
         name={table}
-        source={{ table: { database, schema, table, sort: sort ? [sort] : [], filter: applied } }}
+        source={{ table: { database, schema, table, sort: appliedSort, filter: appliedFilter } }}
       />
       <Confirm
         open={!!pending}
