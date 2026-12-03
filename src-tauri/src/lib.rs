@@ -184,6 +184,8 @@ pub fn run() {
             commands::sync::transfer_pick_file,
             commands::sync::transfer_log_save,
             commands::sync::schema_compare,
+            commands::sync::schema_plan,
+            commands::sync::schema_sync_close,
             commands::sync::schema_script,
             commands::sync::schema_sync_run,
             commands::sync::schema_snapshot_pick_save,

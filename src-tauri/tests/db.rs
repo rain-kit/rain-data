@@ -17,7 +17,7 @@ use rain_data::core::sql::ddl::Maintain;
 use rain_data::core::sql::dml;
 use rain_data::core::ssh::known_hosts::HostKeyStore;
 use rain_data::core::ssh::{SshAuth, SshHost, keyfile};
-use rain_data::core::sync::diff::{DiffStatus, Step};
+use rain_data::core::sync::diff::{DiffStatus, ObjectSelection, Step};
 use rain_data::events::{self, EventSink, NoopSink};
 use rain_data::config::ProxySettings;
 use rain_data::model::{Connection, ProxyMode, SaveConnReq};
@@ -39,7 +39,9 @@ use rain_data::service::object::{self, ObjectReq};
 use rain_data::service::pool::{DbPool, Tab};
 use rain_data::service::query::{PageReq, QueryService, Sort};
 use rain_data::service::routine::{self, CallReq, RoutineReq};
-use rain_data::service::schema_sync::{self, CompareReq, CompareResult, RunReq, SnapshotReq};
+use rain_data::service::schema_sync::{
+    self, CompareReq, CompareResult, RunReq, SchemaSyncs, SnapshotReq,
+};
 use rain_data::service::sqlfile::{self, RunFileReq, RunFileResult};
 use rain_data::service::task::Tasks;
 use rain_data::service::tunnel::{TunnelService, TunnelSpec};
@@ -3157,12 +3159,95 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
         DbKind::Sqlite | DbKind::Redis => {}
     }
 
-    let steps: Vec<Step> = r.diffs.iter().flat_map(|d| d.steps.clone()).collect();
     let target_end = data_transfer::Endpoint {
         conn_id: t.id.into(),
         database: t.database.into(),
         schema: t.schema.into(),
     };
+    let tasks = Tasks::default();
+    let g = tasks.start("x").unwrap();
+
+    // 第一阶段：只勾选 customer 表的新增列 email，不同步其索引、删列和其他表。
+    let syncs = SchemaSyncs::default();
+    let cmp_req: CompareReq = serde_json::from_value(serde_json::json!({
+        "source": {
+            "connId": s.id,
+            "database": s.database,
+            "schema": s.schema,
+            "snapshot": "",
+        },
+        "target": { "connId": t.id, "database": t.database, "schema": t.schema },
+        "kinds": ["table", "view", "materializedView", "function", "procedure", "trigger", "event", "sequence"],
+    }))
+    .unwrap();
+    let stored = schema_sync::compare_stored(
+        &syncs,
+        "sync-test-1",
+        &f.pool,
+        &g.ctl,
+        &cmp_req,
+        Channel::new(|_| Ok(())),
+    )
+    .await
+    .unwrap();
+    let cust_items = &stored
+        .diffs
+        .iter()
+        .find(|d| d.name == "customer")
+        .unwrap()
+        .items;
+    assert!(cust_items.iter().any(|i| i.id == "col:+:email"), "{kind:?}: {cust_items:?}");
+    assert!(cust_items.iter().any(|i| i.name == "idx_email"), "{kind:?}: {cust_items:?}");
+    assert!(cust_items.iter().any(|i| i.id == "col:-:legacy"), "{kind:?}: {cust_items:?}");
+    let partial = schema_sync::plan(
+        &syncs,
+        &stored.id,
+        &[ObjectSelection {
+            kind: ObjectKind::Table,
+            name: "customer".into(),
+            table: String::new(),
+            args: String::new(),
+            items: Some(vec!["col:+:email".into()]),
+        }],
+    )
+    .unwrap();
+    assert_eq!(partial.losses, 0, "{kind:?}: {:?}", partial.data_loss);
+    assert!(!partial.script.contains("idx_email"), "{kind:?}:\n{}", partial.script);
+    let partial_run = schema_sync::run(
+        &f.pool,
+        &g.ctl,
+        &RunReq {
+            target: target_end.clone(),
+            script: partial.script.clone(),
+            continue_on_error: false,
+        },
+        Channel::new(|_| Ok(())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial_run.errors, 0, "{kind:?}:\n{}", partial.script);
+    syncs.close(&stored.id);
+
+    // 重新比较：email 列已同步，但 idx_email 与 legacy 列仍待同步，再同步全部剩余差异。
+    let r = sync_compare(f, s, t, "").await;
+    let cust_after_partial = r.diffs.iter().find(|d| d.name == "customer").unwrap();
+    assert!(
+        !cust_after_partial.items.iter().any(|i| i.id == "col:+:email"),
+        "{kind:?}: {:?}",
+        cust_after_partial.items
+    );
+    assert!(
+        cust_after_partial.items.iter().any(|i| i.name == "idx_email"),
+        "{kind:?}: {:?}",
+        cust_after_partial.items
+    );
+    assert!(
+        cust_after_partial.items.iter().any(|i| i.id == "col:-:legacy"),
+        "{kind:?}: {:?}",
+        cust_after_partial.items
+    );
+
+    let steps: Vec<Step> = r.diffs.iter().flat_map(|d| d.steps.clone()).collect();
     let script = schema_sync::script(&f.pool, &target_end, &steps).unwrap();
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = events.clone();
@@ -3172,8 +3257,6 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
         }
         Ok(())
     });
-    let tasks = Tasks::default();
-    let g = tasks.start("x").unwrap();
     let req = RunReq {
         target: target_end.clone(),
         script: script.clone(),

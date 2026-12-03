@@ -17,6 +17,7 @@ use crate::service::pool::DbPool;
 use crate::service::profile::Profiles;
 use crate::service::run_log::RunLogs;
 use crate::service::query::QueryService;
+use crate::service::schema_sync::SchemaSyncs;
 use crate::service::task::Tasks;
 use crate::store::ConnStore;
 use crate::update::{self, Updater};
@@ -32,6 +33,7 @@ pub struct AppState {
     pub host_keys: Arc<HostKeyService>,
     pub tasks: Arc<Tasks>,
     pub data_syncs: DataSyncs,
+    pub schema_syncs: SchemaSyncs,
     pub profiles: Profiles,
     pub run_logs: RunLogs,
     pub updater: Updater,
@@ -78,6 +80,7 @@ pub fn setup(
         profiles: Profiles::new(data_dir.join("profiles")),
         run_logs: RunLogs::new(data_dir.join("runs")),
         data_syncs: DataSyncs::new(data_dir.join("tmp").join("data-sync")),
+        schema_syncs: SchemaSyncs::default(),
         data_dir,
         config: Mutex::new(cfg),
         conns,

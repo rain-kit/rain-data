@@ -1,7 +1,9 @@
 //! 结构同步：读取源和目标的结构并比较，按选中的差异生成部署脚本，在目标上逐条执行。
 //! 源可以是连接上的数据库（模式），也可以是保存的结构快照文件。
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,10 +16,43 @@ use super::sqlfile::{Discard, snippet};
 use super::task::{TaskCtl, Throttle};
 use crate::core::db::{DbKind, ObjRef, ObjectKind};
 use crate::core::sql::split::split;
-use crate::core::sync::diff::{self, CompareOptions, ObjectDiff, Side, Step};
+use crate::core::sync::diff::{self, CompareOptions, ObjectDiff, ObjectSelection, PlanOut, Side, Step};
 use crate::core::sync::schema::{SNAPSHOT_FORMAT, SNAPSHOT_VERSION, SchemaDef, Snapshot, read_schema};
 use crate::error::{self, ApiError, ApiResult};
 use crate::util::write_file_atomic;
+
+struct StoredSchema {
+    kind: DbKind,
+    options: CompareOptions,
+    kinds: Vec<ObjectKind>,
+    source: SchemaDef,
+    sdb: String,
+    sschema: String,
+    target: SchemaDef,
+    tdb: String,
+    tschema: String,
+}
+
+/// 保存的结构比较快照，用于在勾选表内细项时实时生成同步脚本；关闭向导时释放。
+#[derive(Default)]
+pub struct SchemaSyncs {
+    map: Mutex<HashMap<String, Arc<StoredSchema>>>,
+}
+
+impl SchemaSyncs {
+    fn put(&self, id: String, data: StoredSchema) {
+        self.map.lock().unwrap().insert(id, Arc::new(data));
+    }
+
+    fn get(&self, id: &str) -> ApiResult<Arc<StoredSchema>> {
+        self.map.lock().unwrap().get(id).cloned().ok_or_else(|| error::DATA_SYNC_EXPIRED.err())
+    }
+
+    pub fn close(&self, id: &str) {
+        let gone = self.map.lock().unwrap().remove(id);
+        drop(gone);
+    }
+}
 
 /// 比较的源：连接上的数据库（模式），conn_id 为空时是快照文件。
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -53,6 +88,7 @@ pub struct ReadProgress {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompareResult {
+    pub id: String,
     pub kind: DbKind,
     pub diffs: Vec<ObjectDiff>,
     pub elapsed_ms: u64,
@@ -107,6 +143,28 @@ async fn read_side(
 }
 
 pub async fn compare(pool: &DbPool, ctl: &TaskCtl, req: &CompareReq, channel: Channel<ReadProgress>) -> ApiResult<CompareResult> {
+    compare_inner(None, String::new(), pool, ctl, req, channel).await
+}
+
+pub async fn compare_stored(
+    store: &SchemaSyncs,
+    id: &str,
+    pool: &DbPool,
+    ctl: &TaskCtl,
+    req: &CompareReq,
+    channel: Channel<ReadProgress>,
+) -> ApiResult<CompareResult> {
+    compare_inner(Some(store), id.to_string(), pool, ctl, req, channel).await
+}
+
+async fn compare_inner(
+    store: Option<&SchemaSyncs>,
+    id: String,
+    pool: &DbPool,
+    ctl: &TaskCtl,
+    req: &CompareReq,
+    channel: Channel<ReadProgress>,
+) -> ApiResult<CompareResult> {
     let started = Instant::now();
     let kind = pool.conn(&req.target.conn_id)?.kind;
     let kinds = &req.kinds;
@@ -150,11 +208,36 @@ pub async fn compare(pool: &DbPool, ctl: &TaskCtl, req: &CompareReq, channel: Ch
     } else {
         let s = Side { def: &source, database: &sdb, schema: &sschema };
         let t = Side { def: &target, database: &req.target.database, schema: &req.target.schema };
-        diff::compare(kind, &s, &t, &req.options, kinds)
+        let out = diff::compare(kind, &s, &t, &req.options, kinds);
+        if let Some(st) = store.filter(|_| !id.is_empty()) {
+            st.put(
+                id.clone(),
+                StoredSchema {
+                    kind,
+                    options: req.options,
+                    kinds: req.kinds.clone(),
+                    source,
+                    sdb,
+                    sschema,
+                    target,
+                    tdb: req.target.database.clone(),
+                    tschema: req.target.schema.clone(),
+                },
+            );
+        }
+        out
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
     info!(objects = diffs.len(), elapsed_ms, cancelled, "结构比较结束");
-    Ok(CompareResult { kind, diffs, elapsed_ms, cancelled })
+    Ok(CompareResult { id, kind, diffs, elapsed_ms, cancelled })
+}
+
+/// 按勾选的对象和表内细项生成同步计划与脚本。
+pub fn plan(store: &SchemaSyncs, id: &str, selections: &[ObjectSelection]) -> ApiResult<PlanOut> {
+    let st = store.get(id)?;
+    let s = Side { def: &st.source, database: &st.sdb, schema: &st.sschema };
+    let t = Side { def: &st.target, database: &st.tdb, schema: &st.tschema };
+    Ok(diff::plan(st.kind, &s, &t, &st.options, &st.kinds, selections))
 }
 
 /// 把选中对象的部署语句拼成脚本。

@@ -11,7 +11,7 @@ use super::model::{self, ObjModel};
 use super::schema::{ObjectDef, SchemaDef, table_order};
 use crate::core::db::{DbKind, ObjRef, ObjectKind};
 use crate::core::dump::{drop_if_exists, mentions, sort_views};
-use crate::core::schema::{ForeignKeyDef, IndexDef, TableDef};
+use crate::core::schema::{CheckDef, ColumnDef, ForeignKeyDef, IndexDef, TableDef};
 use crate::core::sql::ddl::Scope;
 use crate::core::sql::design;
 use crate::core::sql::lexer::Lexer;
@@ -28,8 +28,17 @@ pub struct CompareOptions {
     /// 比较自增值（MySQL 的 AUTO_INCREMENT）。
     pub auto_increment: bool,
     /// 比较表选项：存储引擎、行格式、PostgreSQL 的表空间、存储参数和 UNLOGGED、SQLite 的 WITHOUT ROWID 和 STRICT。
-    /// 分区和继承总是比较。
     pub table_options: bool,
+    /// 比较主键。
+    pub primary_key: bool,
+    /// 比较索引和唯一约束。
+    pub indexes: bool,
+    /// 比较外键。
+    pub foreign_keys: bool,
+    /// 比较检查约束和排除约束。
+    pub checks: bool,
+    /// 比较分区和继承。
+    pub partitions: bool,
     /// 名称不区分大小写。
     pub ignore_case: bool,
     /// 忽略定义里空白和注释的差异。
@@ -43,6 +52,11 @@ impl Default for CompareOptions {
             charset: true,
             auto_increment: false,
             table_options: true,
+            primary_key: true,
+            indexes: true,
+            foreign_keys: true,
+            checks: true,
+            partitions: true,
             ignore_case: false,
             ignore_whitespace: true,
         }
@@ -56,6 +70,32 @@ pub enum DiffStatus {
     Drop,
     Alter,
     Same,
+}
+
+/// 表内可单独选择同步的细项分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TableItemKind {
+    Column,
+    PrimaryKey,
+    Index,
+    ForeignKey,
+    Check,
+    Option,
+}
+
+/// 表内一项可单独勾选的差异（字段、主键、索引、外键、检查/排除约束、表属性）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableItemDiff {
+    pub id: String,
+    pub kind: TableItemKind,
+    pub name: String,
+    pub status: DiffStatus,
+    pub source_def: String,
+    pub target_def: String,
+    pub data_loss: Option<Msg>,
+    pub requires: Vec<String>,
 }
 
 // 部署语句的阶段：先删除依赖别人的对象，再按被依赖的先建的顺序创建和修改。
@@ -102,6 +142,46 @@ pub struct ObjectDiff {
     /// 无法生成语句的原因。
     pub error: Option<Msg>,
     pub steps: Vec<Step>,
+    /// 表内可单独勾选同步的细项；非表对象、相同或整表删除时为空。
+    pub items: Vec<TableItemDiff>,
+}
+
+/// 前端勾选的一个对象：items 为 None 表示同步该对象的全部变更，为 Some 时只同步选中的表内细项 ID。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ObjectSelection {
+    pub kind: ObjectKind,
+    pub name: String,
+    pub table: String,
+    pub args: String,
+    pub items: Option<Vec<String>>,
+}
+
+impl Default for ObjectSelection {
+    fn default() -> Self {
+        ObjectSelection {
+            kind: ObjectKind::Table,
+            name: String::new(),
+            table: String::new(),
+            args: String::new(),
+            items: None,
+        }
+    }
+}
+
+/// 按选中项生成的同步计划与脚本。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanOut {
+    pub script: String,
+    /// 不含库切换与外键开关头尾的语句预览（保留多行可读排版，用于单对象预览）。
+    pub preview: String,
+    pub statements: usize,
+    pub notes: Vec<Msg>,
+    pub data_loss: Vec<Msg>,
+    pub error: Option<Msg>,
+    pub drops: usize,
+    pub losses: usize,
 }
 
 impl ObjectDiff {
@@ -118,6 +198,7 @@ impl ObjectDiff {
             data_loss: Vec::new(),
             error: None,
             steps: Vec::new(),
+            items: Vec::new(),
         }
     }
 
@@ -168,10 +249,95 @@ pub fn compare(kind: DbKind, source: &Side, target: &Side, opts: &CompareOptions
     }
     cx.objects(&views, &mut out, &mut roots);
     if kind == DbKind::Postgres {
-        cx.rebuild_views(&views, &mut out, &roots);
+        cx.rebuild_views(&views, &mut out, &roots, &|_| true);
     }
     out.sort_by_cached_key(|d| (kind_rank(d.kind), cx.key(&d.name), cx.key(&d.table)));
     out
+}
+
+/// 按前端选中的对象和表内细项生成部署脚本与提示信息。
+pub fn plan(
+    kind: DbKind,
+    source: &Side,
+    target: &Side,
+    opts: &CompareOptions,
+    kinds: &[ObjectKind],
+    selections: &[ObjectSelection],
+) -> PlanOut {
+    let cx = Ctx { kind, o: opts, src: source, tgt: target, kinds };
+    let views = cx.view_orders();
+    let mut out = Vec::new();
+    let mut roots: Vec<(usize, String)> = Vec::new();
+    let find_table = |name: &str| -> Option<&ObjectSelection> {
+        selections.iter().find(|s| s.kind == ObjectKind::Table && cx.same_name(&s.name, name))
+    };
+    let find_obj = |o: &ObjectDef| -> Option<&ObjectSelection> {
+        selections.iter().find(|s| {
+            s.kind == o.kind && cx.same_name(&s.name, &o.name) && cx.same_name(&s.table, &o.table) && collapse(&s.args) == collapse(&o.args)
+        })
+    };
+
+    if kinds.contains(&ObjectKind::Table) {
+        let src = &source.def.tables;
+        let tgt = &target.def.tables;
+        let create_order = positions(&table_order(src));
+        let drop_order = positions(&table_order(tgt));
+        for (i, s) in src.iter().enumerate() {
+            let t_opt = tgt.iter().find(|t| cx.same_name(&t.name, &s.name));
+            let name = t_opt.map_or(s.name.as_str(), |t| t.name.as_str());
+            let Some(sel) = find_table(name).or_else(|| find_table(&s.name)) else {
+                continue;
+            };
+            let pick: Option<HashSet<&str>> = sel.items.as_ref().map(|v| v.iter().map(String::as_str).collect());
+            match t_opt {
+                None => out.push(cx.create_table_picked(s, create_order[i], pick.as_ref())),
+                Some(t) => {
+                    let (d, destructive) = cx.alter_table_picked(s, t, create_order[i], pick.as_ref());
+                    if destructive {
+                        roots.push((out.len(), t.name.clone()));
+                    }
+                    out.push(d);
+                }
+            }
+        }
+        let ts = cx.tscope();
+        for (i, t) in tgt.iter().enumerate() {
+            if src.iter().any(|s| cx.same_name(&s.name, &t.name)) || find_table(&t.name).is_none() {
+                continue;
+            }
+            let mut d = ObjectDiff::new(ObjectKind::Table, &t.name, DiffStatus::Drop);
+            d.data_loss.push(msg!("sync.loss.dropTable", "删除表 {name} 及其全部数据", name = &t.name));
+            let r = ObjRef { kind: ObjectKind::Table, name: t.name.clone(), table: String::new(), args: String::new() };
+            d.step(DROP_TABLE, tgt.len() as u32 - drop_order[i], &drop_if_exists(kind, &r, &|n| ts.name(n), false));
+            out.push(d);
+        }
+    }
+
+    cx.objects_filtered(&views, &mut out, &mut roots, &|o| find_obj(o).is_some());
+    if kind == DbKind::Postgres {
+        cx.rebuild_views(&views, &mut out, &roots, &|v| find_obj(v).is_some());
+    }
+
+    let mut steps = Vec::new();
+    let mut notes = Vec::new();
+    let mut data_loss = Vec::new();
+    let mut error = None;
+    let mut drops = 0;
+    for d in out {
+        if d.status == DiffStatus::Drop && !d.steps.is_empty() {
+            drops += 1;
+        }
+        if error.is_none() && d.error.is_some() {
+            error = d.error;
+        }
+        steps.extend(d.steps);
+        notes.extend(d.notes);
+        data_loss.extend(d.data_loss);
+    }
+    let losses = data_loss.len();
+    let (preview, statements) = preview_steps(&steps);
+    let script = script(kind, target.database, target.schema, &steps);
+    PlanOut { script, preview, statements, notes, data_loss, error, drops, losses }
 }
 
 /// 把一条语句收成一行。引号里的换行保留；DELIMITER 脚本的换行是语法的一部分，保持原样。
@@ -223,6 +389,21 @@ fn one_line(sql: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// 按部署顺序去重后的多行可读预览，并返回去重后的段数。
+fn preview_steps(steps: &[Step]) -> (String, usize) {
+    let mut steps: Vec<&Step> = steps.iter().collect();
+    steps.sort_by_key(|s| (s.phase, s.order));
+    let mut seen = HashSet::new();
+    let body: Vec<&str> = steps
+        .into_iter()
+        .filter(|s| seen.insert((s.phase, s.sql.as_str())))
+        .map(|s| s.sql.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let n = body.len();
+    (body.join("\n\n"), n)
 }
 
 /// 把选中的部署语句排好顺序、去掉重复，拼成可以执行的脚本；没有语句时返回空字符串。每条语句占一行。
@@ -384,9 +565,9 @@ impl Ctx<'_> {
         let drop_order = positions(&table_order(tgt));
         for (i, s) in src.iter().enumerate() {
             match tgt.iter().find(|t| self.same_name(&t.name, &s.name)) {
-                None => out.push(self.create_table(s, create_order[i])),
+                None => out.push(self.create_table_picked(s, create_order[i], None)),
                 Some(t) => {
-                    let (d, destructive) = self.alter_table(s, t, create_order[i]);
+                    let (d, destructive) = self.alter_table_picked(s, t, create_order[i], None);
                     if destructive {
                         roots.push((out.len(), t.name.clone()));
                     }
@@ -413,14 +594,156 @@ impl Ctx<'_> {
         design::create_table_synced(self.display_scope(), t).map(|s| join_statements(&s)).unwrap_or_default()
     }
 
-    fn create_table(&self, s: &TableDef, order: u32) -> ObjectDiff {
-        let mut d = ObjectDiff::new(ObjectKind::Table, &s.name, DiffStatus::Create);
-        d.source_ddl = self.table_ddl(s);
-        let ts = self.tscope();
+    /// 按比较选项裁剪新建表的定义。
+    fn filtered_create_def(&self, s: &TableDef) -> TableDef {
+        let o = self.o;
         let mut def = s.clone();
-        if !self.o.auto_increment {
+        if !o.comments {
+            def.comment.clear();
+            for c in &mut def.columns {
+                c.comment.clear();
+            }
+        }
+        if !o.charset {
+            def.charset.clear();
+            def.collation.clear();
+            for c in &mut def.columns {
+                c.charset.clear();
+                c.collation.clear();
+            }
+        }
+        if !o.auto_increment {
             def.auto_increment = None;
         }
+        if !o.table_options {
+            def.engine.clear();
+            def.options.clear();
+            def.row_format.clear();
+            def.key_block_size = None;
+            def.unlogged = false;
+            def.tablespace.clear();
+            def.storage.clear();
+        }
+        if !o.primary_key {
+            def.primary_key.clear();
+            def.primary_key_name.clear();
+        }
+        if !o.indexes {
+            def.indexes.clear();
+        }
+        if !o.foreign_keys {
+            def.foreign_keys.clear();
+        }
+        if !o.checks {
+            def.checks.clear();
+            def.exclusions.clear();
+        }
+        if !o.partitions {
+            def.partition_by.clear();
+            if def.partition_of.is_empty() {
+                def.inherits.clear();
+            }
+        }
+        def
+    }
+
+    fn create_table_picked(&self, s: &TableDef, order: u32, pick: Option<&HashSet<&str>>) -> ObjectDiff {
+        let mut d = ObjectDiff::new(ObjectKind::Table, &s.name, DiffStatus::Create);
+        d.source_ddl = self.table_ddl(s);
+        let base = self.filtered_create_def(s);
+        let items = self.collect_create_items(&base);
+        let on = |id: &str| pick.map_or(true, |p| p.contains(id));
+
+        let mut def = base.clone();
+        def.columns
+            .retain(|c| (self.kind == DbKind::Postgres && c.inherited && base.has_parent()) || on(&format!("col:+:{}", c.name)));
+        if def.columns.is_empty() {
+            d.items = items;
+            return d;
+        }
+        let col_keys: HashSet<String> = def.columns.iter().map(|c| self.key(&c.name)).collect();
+        let has_col = |n: &str| col_keys.contains(&self.key(n));
+        let dropped_new: Vec<&str> = base
+            .columns
+            .iter()
+            .filter(|c| !has_col(&c.name))
+            .map(|c| c.name.as_str())
+            .collect();
+        let mentions_missing = |expr: &str| dropped_new.iter().any(|dc| mentions(expr, dc));
+
+        if !def.primary_key.is_empty() && (!on("pk") || !def.primary_key.iter().all(|c| has_col(c))) {
+            def.primary_key.clear();
+            def.primary_key_name.clear();
+        }
+        def.indexes = base
+            .indexes
+            .iter()
+            .enumerate()
+            .filter(|(i, idx)| {
+                on(&format!("idx:+:{i}:{}", idx.name))
+                    && idx.columns.iter().all(|p| if p.expr.is_empty() { has_col(&p.column) } else { !mentions_missing(&p.expr) })
+                    && !mentions_missing(&design::index_tail(self.kind, &idx.sql))
+            })
+            .map(|(_, idx)| idx.clone())
+            .collect();
+        def.foreign_keys = base
+            .foreign_keys
+            .iter()
+            .enumerate()
+            .filter(|(i, fk)| on(&format!("fk:+:{i}:{}", fk.name)) && fk.columns.iter().all(|c| has_col(c)))
+            .map(|(_, fk)| fk.clone())
+            .collect();
+        def.checks = base
+            .checks
+            .iter()
+            .enumerate()
+            .filter(|(i, ck)| on(&format!("chk:+:{i}:{}", ck.name)) && !mentions_missing(&ck.expr))
+            .map(|(_, ck)| ck.clone())
+            .collect();
+        def.exclusions = base
+            .exclusions
+            .iter()
+            .enumerate()
+            .filter(|(i, x)| on(&format!("excl:+:{i}:{}", x.name)) && !mentions_missing(&x.expr))
+            .map(|(_, x)| x.clone())
+            .collect();
+        if !on("opt:comment") {
+            def.comment.clear();
+        }
+        if !on("opt:engine") {
+            def.engine.clear();
+        }
+        if !on("opt:charset") {
+            def.charset.clear();
+            def.collation.clear();
+        }
+        if !on("opt:autoIncrement") {
+            def.auto_increment = None;
+        }
+        if !on("opt:rowFormat") {
+            def.row_format.clear();
+            def.key_block_size = None;
+        }
+        if !on("opt:options") {
+            def.options.clear();
+        }
+        if !on("opt:unlogged") {
+            def.unlogged = false;
+        }
+        if !on("opt:tablespace") {
+            def.tablespace.clear();
+        }
+        if !on("opt:storage") {
+            def.storage.clear();
+        }
+        if !on("opt:partition") || mentions_missing(&def.partition_by) {
+            def.partition_by.clear();
+        }
+        if !on("opt:inherits") {
+            def.inherits.clear();
+        }
+
+        let ts = self.tscope();
         match design::create_table_parts(ts, &def) {
             Ok(p) => {
                 for sql in p.create.iter().chain(&p.indexes) {
@@ -432,19 +755,205 @@ impl Ctx<'_> {
             }
             Err(e) => d.error = Some(e),
         }
+        d.items = items;
         d
     }
 
+    fn collect_create_items(&self, def: &TableDef) -> Vec<TableItemDiff> {
+        let mut items = Vec::new();
+        let inline_pk = self.kind == DbKind::Sqlite
+            && def.primary_key.len() == 1
+            && def.columns.iter().any(|c| c.name == def.primary_key[0] && c.auto_increment);
+        let mut col_ids: Vec<(String, String)> = Vec::new();
+        for c in &def.columns {
+            if self.kind == DbKind::Postgres && c.inherited && def.has_parent() {
+                continue;
+            }
+            let id = format!("col:+:{}", c.name);
+            col_ids.push((c.name.clone(), id.clone()));
+            items.push(TableItemDiff {
+                id,
+                kind: TableItemKind::Column,
+                name: c.name.clone(),
+                status: DiffStatus::Create,
+                source_def: design::column_spec(self.kind, c, inline_pk && c.name == def.primary_key[0]),
+                target_def: String::new(),
+                data_loss: None,
+                requires: Vec::new(),
+            });
+        }
+        let col_req = |names: &[String]| -> Vec<String> {
+            let mut r = Vec::new();
+            for n in names {
+                if let Some((_, id)) = col_ids.iter().find(|(cn, _)| self.same_name(cn, n)) {
+                    dedup_push(&mut r, id.clone());
+                }
+            }
+            r
+        };
+        let expr_req = |expr: &str| -> Vec<String> {
+            let mut r = Vec::new();
+            for (cn, id) in &col_ids {
+                if mentions(expr, cn) {
+                    dedup_push(&mut r, id.clone());
+                }
+            }
+            r
+        };
+
+        if !def.primary_key.is_empty() {
+            items.push(TableItemDiff {
+                id: "pk".into(),
+                kind: TableItemKind::PrimaryKey,
+                name: pk_label(self.kind, def),
+                status: DiffStatus::Create,
+                source_def: design::pk_spec(self.kind, def),
+                target_def: String::new(),
+                data_loss: None,
+                requires: col_req(&def.primary_key),
+            });
+        }
+        for (i, idx) in def.indexes.iter().enumerate() {
+            let mut req = Vec::new();
+            for p in &idx.columns {
+                if p.expr.is_empty() {
+                    for id in col_req(std::slice::from_ref(&p.column)) {
+                        dedup_push(&mut req, id);
+                    }
+                } else {
+                    for id in expr_req(&p.expr) {
+                        dedup_push(&mut req, id);
+                    }
+                }
+            }
+            for id in expr_req(&design::index_tail(self.kind, &idx.sql)) {
+                dedup_push(&mut req, id);
+            }
+            items.push(TableItemDiff {
+                id: format!("idx:+:{i}:{}", idx.name),
+                kind: TableItemKind::Index,
+                name: index_label(idx),
+                status: DiffStatus::Create,
+                source_def: design::index_spec(self.kind, &def.name, idx),
+                target_def: String::new(),
+                data_loss: None,
+                requires: req,
+            });
+        }
+        for (i, fk) in def.foreign_keys.iter().enumerate() {
+            items.push(TableItemDiff {
+                id: format!("fk:+:{i}:{}", fk.name),
+                kind: TableItemKind::ForeignKey,
+                name: fk_label(fk),
+                status: DiffStatus::Create,
+                source_def: design::fk_spec(self.kind, fk),
+                target_def: String::new(),
+                data_loss: None,
+                requires: col_req(&fk.columns),
+            });
+        }
+        for (i, ck) in def.checks.iter().enumerate() {
+            items.push(TableItemDiff {
+                id: format!("chk:+:{i}:{}", ck.name),
+                kind: TableItemKind::Check,
+                name: check_label("CHECK", ck),
+                status: DiffStatus::Create,
+                source_def: design::check_spec(self.kind, ck),
+                target_def: String::new(),
+                data_loss: None,
+                requires: expr_req(&ck.expr),
+            });
+        }
+        for (i, x) in def.exclusions.iter().enumerate() {
+            items.push(TableItemDiff {
+                id: format!("excl:+:{i}:{}", x.name),
+                kind: TableItemKind::Check,
+                name: check_label("EXCLUDE", x),
+                status: DiffStatus::Create,
+                source_def: design::exclusion_spec(self.kind, x),
+                target_def: String::new(),
+                data_loss: None,
+                requires: expr_req(&x.expr),
+            });
+        }
+        if !def.comment.is_empty() {
+            items.push(opt_item("opt:comment", "COMMENT", DiffStatus::Create, def.comment.clone(), String::new(), Vec::new()));
+        }
+        if !def.engine.is_empty() {
+            items.push(opt_item("opt:engine", "ENGINE", DiffStatus::Create, def.engine.clone(), String::new(), Vec::new()));
+        }
+        let cs = charset_text(&def.charset, &def.collation);
+        if !cs.is_empty() {
+            items.push(opt_item("opt:charset", "CHARSET", DiffStatus::Create, cs, String::new(), Vec::new()));
+        }
+        if let Some(n) = def.auto_increment {
+            items.push(opt_item("opt:autoIncrement", "AUTO_INCREMENT", DiffStatus::Create, n.to_string(), String::new(), Vec::new()));
+        }
+        let rf = row_format_text(&def.row_format, def.key_block_size);
+        if !rf.is_empty() {
+            items.push(opt_item("opt:rowFormat", "ROW_FORMAT", DiffStatus::Create, rf, String::new(), Vec::new()));
+        }
+        if !def.options.trim().is_empty() {
+            items.push(opt_item("opt:options", "OPTIONS", DiffStatus::Create, def.options.trim().to_string(), String::new(), Vec::new()));
+        }
+        if def.unlogged {
+            items.push(opt_item("opt:unlogged", "UNLOGGED", DiffStatus::Create, "UNLOGGED".into(), String::new(), Vec::new()));
+        }
+        if !def.tablespace.is_empty() {
+            items.push(opt_item("opt:tablespace", "TABLESPACE", DiffStatus::Create, def.tablespace.clone(), String::new(), Vec::new()));
+        }
+        if !def.storage.is_empty() {
+            items.push(opt_item("opt:storage", "STORAGE", DiffStatus::Create, def.storage.join(", "), String::new(), Vec::new()));
+        }
+        if def.partition_of.is_empty() && !def.partition_by.trim().is_empty() {
+            items.push(opt_item(
+                "opt:partition",
+                "PARTITION",
+                DiffStatus::Create,
+                format!("PARTITION BY {}", def.partition_by.trim()),
+                String::new(),
+                expr_req(&def.partition_by),
+            ));
+        }
+        if !def.inherits.is_empty() {
+            items.push(opt_item("opt:inherits", "INHERITS", DiffStatus::Create, def.inherits.join(", "), String::new(), Vec::new()));
+        }
+        items
+    }
+
     /// 修改表；第二个值表示是否删除了列或改了列的类型（PostgreSQL 依赖它的视图要重建）。
-    fn alter_table(&self, s: &TableDef, t: &TableDef, order: u32) -> (ObjectDiff, bool) {
+    fn alter_table_picked(&self, s: &TableDef, t: &TableDef, order: u32, pick: Option<&HashSet<&str>>) -> (ObjectDiff, bool) {
         let mut d = ObjectDiff::new(ObjectKind::Table, &s.name, DiffStatus::Same);
         d.source_ddl = self.table_ddl(s);
         d.target_ddl = self.table_ddl(t);
         let ts = self.tscope();
-        let (new, notes, map) = self.merge(s, t);
-        d.notes = notes;
+        let (merged, _, full_map) = self.merge(s, t);
         let old = t;
-        let mapc = |n: &String| map.get(n).cloned().unwrap_or_else(|| n.clone());
+        let full_mapc = |n: &String| full_map.get(n).cloned().unwrap_or_else(|| n.clone());
+
+        let analysis = self.analyze_alter(old, &merged, &full_mapc);
+        let on = |id: &str| pick.map_or(true, |p| p.contains(id));
+
+        let (new, notes) = if pick.is_none() {
+            let notes = analysis
+                .renamed_cols
+                .iter()
+                .map(|(_, from, to)| msg!("sync.note.renameColumn", "列 {from} 改名为 {to}", from, to))
+                .collect();
+            (merged.clone(), notes)
+        } else {
+            self.build_selective_new(old, &merged, &analysis, &on)
+        };
+        d.items = analysis.items;
+        d.notes = notes;
+
+        let active_map: HashMap<String, String> = new
+            .columns
+            .iter()
+            .filter(|c| !c.orig.is_empty())
+            .map(|c| (c.orig.clone(), c.name.clone()))
+            .collect();
+        let mapc = |n: &String| active_map.get(n).cloned().unwrap_or_else(|| n.clone());
 
         // MySQL、PostgreSQL 的外键单独删除和添加，排在所有表修改的前后，避免引用顺序的问题。
         let split_fk = self.kind != DbKind::Sqlite;
@@ -489,12 +998,21 @@ impl Ctx<'_> {
                 d.step(ADD_FK, order, &design::add_foreign_key(ts, &new.name, f));
             }
         }
+        if d.steps.is_empty() && pick.is_none() {
+            d.items.clear();
+            return (d, false);
+        }
+        if !d.steps.is_empty() || !d.items.is_empty() {
+            d.status = DiffStatus::Alter;
+        }
         if d.steps.is_empty() {
             return (d, false);
         }
-        d.status = DiffStatus::Alter;
         let mut destructive = false;
         for c in &old.columns {
+            if self.kind == DbKind::Postgres && c.inherited {
+                continue;
+            }
             match new.columns.iter().find(|n| n.orig == c.name) {
                 None => {
                     destructive = true;
@@ -521,6 +1039,941 @@ impl Ctx<'_> {
             }
         }
         (d, destructive && !stmts.is_empty())
+    }
+
+    fn analyze_alter(
+        &self,
+        old: &TableDef,
+        merged: &TableDef,
+        full_mapc: &dyn Fn(&String) -> String,
+    ) -> AlterAnalysis {
+        let pg = self.kind == DbKind::Postgres;
+        let inline_old = self.kind == DbKind::Sqlite
+            && old.primary_key.len() == 1
+            && old.columns.iter().any(|c| c.name == old.primary_key[0] && c.auto_increment);
+        let inline_new = self.kind == DbKind::Sqlite
+            && merged.primary_key.len() == 1
+            && merged.columns.iter().any(|c| c.name == merged.primary_key[0] && c.auto_increment);
+
+        // 模拟列的相对顺序，找出位置变动的已有列（PostgreSQL 不调整列顺序）。
+        let mut moved_origs: HashSet<String> = HashSet::new();
+        if !pg {
+            let mut order: Vec<String> = old
+                .columns
+                .iter()
+                .filter(|c| merged.columns.iter().any(|n| n.orig == c.name))
+                .map(|c| c.name.clone())
+                .collect();
+            for (i, c) in merged.columns.iter().enumerate() {
+                if c.orig.is_empty() {
+                    order.insert(i.min(order.len()), format!("\0{i}"));
+                } else if order.get(i) != Some(&c.orig) {
+                    moved_origs.insert(c.orig.clone());
+                    order.retain(|x| x != &c.orig);
+                    order.insert(i.min(order.len()), c.orig.clone());
+                }
+            }
+        }
+
+        let mut items = Vec::new();
+        let mut created_cols: Vec<(String, String)> = Vec::new();
+        let mut dropped_cols: Vec<(String, String)> = Vec::new();
+        let mut renamed_cols: Vec<(String, String, String)> = Vec::new();
+        let mut altered_origs: HashSet<String> = HashSet::new();
+
+        for mc in &merged.columns {
+            if mc.orig.is_empty() {
+                if pg && mc.inherited && merged.has_parent() {
+                    continue;
+                }
+                let id = format!("col:+:{}", mc.name);
+                created_cols.push((mc.name.clone(), id.clone()));
+                items.push(TableItemDiff {
+                    id,
+                    kind: TableItemKind::Column,
+                    name: mc.name.clone(),
+                    status: DiffStatus::Create,
+                    source_def: design::column_spec(self.kind, mc, inline_new && mc.name == merged.primary_key[0]),
+                    target_def: String::new(),
+                    data_loss: None,
+                    requires: Vec::new(),
+                });
+                continue;
+            }
+            let Some(oc) = old.columns.iter().find(|o| o.name == mc.orig) else {
+                continue;
+            };
+            let moved = moved_origs.contains(&oc.name);
+            let def_changed = if pg && oc.inherited && mc.inherited {
+                let adjusted = ColumnDef {
+                    data_type: oc.data_type.clone(),
+                    collation: oc.collation.clone(),
+                    ..mc.clone()
+                };
+                oc.name != mc.name || design::column_changed(oc, &adjusted)
+            } else {
+                oc.name != mc.name || design::column_changed(oc, mc)
+            };
+            if !def_changed && !moved {
+                continue;
+            }
+            let id = format!("col:~:{}", oc.name);
+            altered_origs.insert(oc.name.clone());
+            let renamed = !self.same_name(&oc.name, &mc.name);
+            if renamed {
+                renamed_cols.push((id.clone(), oc.name.clone(), mc.name.clone()));
+            }
+            let loss = if !(pg && oc.inherited && mc.inherited)
+                && mc.generated.is_empty()
+                && type_narrows(self.kind, &oc.data_type, &mc.data_type)
+            {
+                Some(msg!(
+                    "sync.loss.changeType",
+                    "列 {column} 的类型从 {from} 改为 {to}，可能截断或丢失数据",
+                    column = &mc.name,
+                    from = &oc.data_type,
+                    to = &mc.data_type
+                ))
+            } else {
+                None
+            };
+            let label = if renamed { format!("{} → {}", oc.name, mc.name) } else { mc.name.clone() };
+            items.push(TableItemDiff {
+                id,
+                kind: TableItemKind::Column,
+                name: label,
+                status: DiffStatus::Alter,
+                source_def: design::column_spec(self.kind, mc, inline_new && mc.name == merged.primary_key[0]),
+                target_def: design::column_spec(self.kind, oc, inline_old && oc.name == old.primary_key[0]),
+                data_loss: loss,
+                requires: Vec::new(),
+            });
+        }
+        for oc in &old.columns {
+            if pg && oc.inherited {
+                continue;
+            }
+            if merged.columns.iter().any(|n| n.orig == oc.name) {
+                continue;
+            }
+            let id = format!("col:-:{}", oc.name);
+            dropped_cols.push((oc.name.clone(), id.clone()));
+            items.push(TableItemDiff {
+                id,
+                kind: TableItemKind::Column,
+                name: oc.name.clone(),
+                status: DiffStatus::Drop,
+                source_def: String::new(),
+                target_def: design::column_spec(self.kind, oc, inline_old && oc.name == old.primary_key[0]),
+                data_loss: Some(msg!(
+                    "sync.loss.dropColumn",
+                    "删除列 {column}，这一列的数据会丢失",
+                    column = &oc.name
+                )),
+                requires: Vec::new(),
+            });
+        }
+
+        let new_col_req = |names: &[String]| -> Vec<String> {
+            let mut r = Vec::new();
+            for n in names {
+                if let Some((_, id)) = created_cols.iter().find(|(cn, _)| self.same_name(cn, n)) {
+                    dedup_push(&mut r, id.clone());
+                }
+            }
+            r
+        };
+        let expr_req = |expr: &str| -> Vec<String> {
+            let mut r = Vec::new();
+            for (cn, id) in &created_cols {
+                if mentions(expr, cn) {
+                    dedup_push(&mut r, id.clone());
+                }
+            }
+            for (id, _, to) in &renamed_cols {
+                if mentions(expr, to) {
+                    dedup_push(&mut r, id.clone());
+                }
+            }
+            r
+        };
+        let mut drop_col_reqs: HashMap<String, Vec<String>> = HashMap::new();
+        let mut add_drop_req = |col_id: &str, dep_id: &str| {
+            dedup_push(drop_col_reqs.entry(col_id.to_string()).or_default(), dep_id.to_string());
+        };
+
+        // 主键
+        let old_pk_mapped: Vec<String> = old.primary_key.iter().map(full_mapc).collect();
+        let pk_changed = old_pk_mapped != merged.primary_key || (pg && old.primary_key_name != merged.primary_key_name);
+        if pk_changed {
+            let status = match (old.primary_key.is_empty(), merged.primary_key.is_empty()) {
+                (true, false) => DiffStatus::Create,
+                (false, true) => DiffStatus::Drop,
+                _ => DiffStatus::Alter,
+            };
+            for (oc_name, oc_id) in &dropped_cols {
+                if old.primary_key.iter().any(|p| self.same_name(p, oc_name)) {
+                    add_drop_req(oc_id, "pk");
+                }
+            }
+            items.push(TableItemDiff {
+                id: "pk".into(),
+                kind: TableItemKind::PrimaryKey,
+                name: if !merged.primary_key.is_empty() { pk_label(self.kind, merged) } else { pk_label(self.kind, old) },
+                status,
+                source_def: design::pk_spec(self.kind, merged),
+                target_def: design::pk_spec(self.kind, old),
+                data_loss: None,
+                requires: new_col_req(&merged.primary_key),
+            });
+        }
+
+        // 索引
+        let idx_pairs = self.pair_indexes(old, merged, full_mapc);
+        for p in &idx_pairs {
+            match p {
+                ItemPair::Same(..) => {}
+                ItemPair::Create { id, ni } => {
+                    let si = &merged.indexes[*ni];
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Index,
+                        name: index_label(si),
+                        status: DiffStatus::Create,
+                        source_def: design::index_spec(self.kind, &merged.name, si),
+                        target_def: String::new(),
+                        data_loss: None,
+                        requires: self.index_reqs(si, &new_col_req, &expr_req),
+                    });
+                }
+                ItemPair::Alter { id, oj, ni } => {
+                    let ti = &old.indexes[*oj];
+                    let si = &merged.indexes[*ni];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if self.index_uses_col(ti, oc_name) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Index,
+                        name: index_label(si),
+                        status: DiffStatus::Alter,
+                        source_def: design::index_spec(self.kind, &merged.name, si),
+                        target_def: design::index_spec(self.kind, &old.name, ti),
+                        data_loss: None,
+                        requires: self.index_reqs(si, &new_col_req, &expr_req),
+                    });
+                }
+                ItemPair::Drop { id, oj } => {
+                    let ti = &old.indexes[*oj];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if self.index_uses_col(ti, oc_name) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Index,
+                        name: index_label(ti),
+                        status: DiffStatus::Drop,
+                        source_def: String::new(),
+                        target_def: design::index_spec(self.kind, &old.name, ti),
+                        data_loss: None,
+                        requires: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // 外键
+        let fk_pairs = self.pair_fks(old, merged, full_mapc);
+        for p in &fk_pairs {
+            match p {
+                ItemPair::Same(..) => {}
+                ItemPair::Create { id, ni } => {
+                    let sf = &merged.foreign_keys[*ni];
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::ForeignKey,
+                        name: fk_label(sf),
+                        status: DiffStatus::Create,
+                        source_def: design::fk_spec(self.kind, sf),
+                        target_def: String::new(),
+                        data_loss: None,
+                        requires: new_col_req(&sf.columns),
+                    });
+                }
+                ItemPair::Alter { id, oj, ni } => {
+                    let tf = &old.foreign_keys[*oj];
+                    let sf = &merged.foreign_keys[*ni];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if tf.columns.iter().any(|c| self.same_name(c, oc_name)) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::ForeignKey,
+                        name: fk_label(sf),
+                        status: DiffStatus::Alter,
+                        source_def: design::fk_spec(self.kind, sf),
+                        target_def: design::fk_spec(self.kind, tf),
+                        data_loss: None,
+                        requires: new_col_req(&sf.columns),
+                    });
+                }
+                ItemPair::Drop { id, oj } => {
+                    let tf = &old.foreign_keys[*oj];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if tf.columns.iter().any(|c| self.same_name(c, oc_name)) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::ForeignKey,
+                        name: fk_label(tf),
+                        status: DiffStatus::Drop,
+                        source_def: String::new(),
+                        target_def: design::fk_spec(self.kind, tf),
+                        data_loss: None,
+                        requires: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // 检查约束与排除约束
+        let chk_pairs = self.pair_checks("chk", &old.checks, &merged.checks);
+        for p in &chk_pairs {
+            match p {
+                ItemPair::Same(..) => {}
+                ItemPair::Create { id, ni } => {
+                    let sc = &merged.checks[*ni];
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Check,
+                        name: check_label("CHECK", sc),
+                        status: DiffStatus::Create,
+                        source_def: design::check_spec(self.kind, sc),
+                        target_def: String::new(),
+                        data_loss: None,
+                        requires: expr_req(&sc.expr),
+                    });
+                }
+                ItemPair::Alter { id, oj, ni } => {
+                    let tc = &old.checks[*oj];
+                    let sc = &merged.checks[*ni];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if mentions(&tc.expr, oc_name) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Check,
+                        name: check_label("CHECK", sc),
+                        status: DiffStatus::Alter,
+                        source_def: design::check_spec(self.kind, sc),
+                        target_def: design::check_spec(self.kind, tc),
+                        data_loss: None,
+                        requires: expr_req(&sc.expr),
+                    });
+                }
+                ItemPair::Drop { id, oj } => {
+                    let tc = &old.checks[*oj];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if mentions(&tc.expr, oc_name) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Check,
+                        name: check_label("CHECK", tc),
+                        status: DiffStatus::Drop,
+                        source_def: String::new(),
+                        target_def: design::check_spec(self.kind, tc),
+                        data_loss: None,
+                        requires: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        let excl_pairs = self.pair_checks("excl", &old.exclusions, &merged.exclusions);
+        for p in &excl_pairs {
+            match p {
+                ItemPair::Same(..) => {}
+                ItemPair::Create { id, ni } => {
+                    let sx = &merged.exclusions[*ni];
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Check,
+                        name: check_label("EXCLUDE", sx),
+                        status: DiffStatus::Create,
+                        source_def: design::exclusion_spec(self.kind, sx),
+                        target_def: String::new(),
+                        data_loss: None,
+                        requires: expr_req(&sx.expr),
+                    });
+                }
+                ItemPair::Alter { id, oj, ni } => {
+                    let tx = &old.exclusions[*oj];
+                    let sx = &merged.exclusions[*ni];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if mentions(&tx.expr, oc_name) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Check,
+                        name: check_label("EXCLUDE", sx),
+                        status: DiffStatus::Alter,
+                        source_def: design::exclusion_spec(self.kind, sx),
+                        target_def: design::exclusion_spec(self.kind, tx),
+                        data_loss: None,
+                        requires: expr_req(&sx.expr),
+                    });
+                }
+                ItemPair::Drop { id, oj } => {
+                    let tx = &old.exclusions[*oj];
+                    for (oc_name, oc_id) in &dropped_cols {
+                        if mentions(&tx.expr, oc_name) {
+                            add_drop_req(oc_id, id);
+                        }
+                    }
+                    items.push(TableItemDiff {
+                        id: id.clone(),
+                        kind: TableItemKind::Check,
+                        name: check_label("EXCLUDE", tx),
+                        status: DiffStatus::Drop,
+                        source_def: String::new(),
+                        target_def: design::exclusion_spec(self.kind, tx),
+                        data_loss: None,
+                        requires: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // 表属性与选项
+        if old.comment != merged.comment {
+            items.push(opt_item("opt:comment", "COMMENT", prop_status(&old.comment, &merged.comment), merged.comment.clone(), old.comment.clone(), Vec::new()));
+        }
+        if old.engine != merged.engine && !merged.engine.is_empty() {
+            items.push(opt_item("opt:engine", "ENGINE", DiffStatus::Alter, merged.engine.clone(), old.engine.clone(), Vec::new()));
+        }
+        let charset_changed = (old.charset != merged.charset && !merged.charset.is_empty())
+            || (old.collation != merged.collation && !merged.collation.is_empty());
+        if charset_changed {
+            items.push(opt_item(
+                "opt:charset",
+                "CHARSET",
+                DiffStatus::Alter,
+                charset_text(&merged.charset, &merged.collation),
+                charset_text(&old.charset, &old.collation),
+                Vec::new(),
+            ));
+        }
+        if merged.auto_increment.is_some() && merged.auto_increment != old.auto_increment {
+            items.push(opt_item(
+                "opt:autoIncrement",
+                "AUTO_INCREMENT",
+                DiffStatus::Alter,
+                merged.auto_increment.map_or(String::new(), |n| n.to_string()),
+                old.auto_increment.map_or(String::new(), |n| n.to_string()),
+                Vec::new(),
+            ));
+        }
+        if old.row_format != merged.row_format || old.key_block_size != merged.key_block_size {
+            let s_rf = row_format_text(&merged.row_format, merged.key_block_size);
+            let t_rf = row_format_text(&old.row_format, old.key_block_size);
+            items.push(opt_item("opt:rowFormat", "ROW_FORMAT", prop_status(&t_rf, &s_rf), s_rf, t_rf, Vec::new()));
+        }
+        if design::sqlite_options(&old.options) != design::sqlite_options(&merged.options) {
+            items.push(opt_item(
+                "opt:options",
+                "OPTIONS",
+                prop_status(&old.options, &merged.options),
+                merged.options.trim().to_string(),
+                old.options.trim().to_string(),
+                Vec::new(),
+            ));
+        }
+        if old.unlogged != merged.unlogged {
+            items.push(opt_item(
+                "opt:unlogged",
+                "LOGGED",
+                DiffStatus::Alter,
+                if merged.unlogged { "UNLOGGED" } else { "LOGGED" }.into(),
+                if old.unlogged { "UNLOGGED" } else { "LOGGED" }.into(),
+                Vec::new(),
+            ));
+        }
+        if old.tablespace != merged.tablespace {
+            items.push(opt_item(
+                "opt:tablespace",
+                "TABLESPACE",
+                DiffStatus::Alter,
+                if merged.tablespace.is_empty() { "pg_default".into() } else { merged.tablespace.clone() },
+                if old.tablespace.is_empty() { "pg_default".into() } else { old.tablespace.clone() },
+                Vec::new(),
+            ));
+        }
+        if old.storage != merged.storage {
+            let s_st = merged.storage.join(", ");
+            let t_st = old.storage.join(", ");
+            items.push(opt_item("opt:storage", "STORAGE", prop_status(&t_st, &s_st), s_st, t_st, Vec::new()));
+        }
+        let part_changed = !design::same_text(&old.partition_by, &merged.partition_by)
+            || old.partition_of != merged.partition_of
+            || (!merged.partition_of.is_empty() && !design::same_text(&old.partition_bound, &merged.partition_bound));
+        if part_changed {
+            for (oc_name, oc_id) in &dropped_cols {
+                if mentions(&old.partition_by, oc_name) {
+                    add_drop_req(oc_id, "opt:partition");
+                }
+            }
+            let s_p = partition_text(merged);
+            let t_p = partition_text(old);
+            items.push(opt_item(
+                "opt:partition",
+                "PARTITION",
+                prop_status(&t_p, &s_p),
+                s_p,
+                t_p,
+                expr_req(&merged.partition_by),
+            ));
+        }
+        if old.inherits != merged.inherits {
+            let s_in = merged.inherits.join(", ");
+            let t_in = old.inherits.join(", ");
+            items.push(opt_item("opt:inherits", "INHERITS", prop_status(&t_in, &s_in), s_in, t_in, Vec::new()));
+        }
+
+        for it in &mut items {
+            if let Some(reqs) = drop_col_reqs.remove(&it.id) {
+                it.requires = reqs;
+            }
+        }
+
+        AlterAnalysis {
+            items,
+            moved_origs,
+            altered_origs,
+            renamed_cols,
+            pk_changed,
+            idx_pairs,
+            fk_pairs,
+            chk_pairs,
+            excl_pairs,
+            part_changed,
+        }
+    }
+
+    fn build_selective_new(
+        &self,
+        old: &TableDef,
+        merged: &TableDef,
+        a: &AlterAnalysis,
+        on: &dyn Fn(&str) -> bool,
+    ) -> (TableDef, Vec<Msg>) {
+        let mut new = merged.clone();
+
+        // 1. 字段：未选中的删除列保留在原相对位置，未选中的修改列还原为旧定义与原位置，选中的新增列和移动列插入目标相对位置。
+        let mut cols: Vec<ColumnDef> = Vec::new();
+        for oc in &old.columns {
+            match merged.columns.iter().find(|n| n.orig == oc.name) {
+                None => {
+                    let drop_id = format!("col:-:{}", oc.name);
+                    if !on(&drop_id) {
+                        cols.push(ColumnDef { orig: oc.name.clone(), ..oc.clone() });
+                    }
+                }
+                Some(mc) => {
+                    let alt_id = format!("col:~:{}", oc.name);
+                    let is_alt = a.altered_origs.contains(&oc.name);
+                    if is_alt && !on(&alt_id) {
+                        cols.push(ColumnDef { orig: oc.name.clone(), ..oc.clone() });
+                    } else if !(is_alt && on(&alt_id) && a.moved_origs.contains(&oc.name)) {
+                        cols.push(mc.clone());
+                    }
+                }
+            }
+        }
+        for (mi, mc) in merged.columns.iter().enumerate() {
+            let should_insert = if mc.orig.is_empty() {
+                !(self.kind == DbKind::Postgres && mc.inherited && merged.has_parent()) && on(&format!("col:+:{}", mc.name))
+            } else {
+                a.altered_origs.contains(&mc.orig) && a.moved_origs.contains(&mc.orig) && on(&format!("col:~:{}", mc.orig))
+            };
+            if !should_insert {
+                continue;
+            }
+            let mut insert_at = 0;
+            for prev in merged.columns[..mi].iter().rev() {
+                let found = if prev.orig.is_empty() {
+                    cols.iter().position(|c| c.orig.is_empty() && self.same_name(&c.name, &prev.name))
+                } else {
+                    cols.iter().position(|c| c.orig == prev.orig)
+                };
+                if let Some(pos) = found {
+                    insert_at = pos + 1;
+                    break;
+                }
+            }
+            cols.insert(insert_at.min(cols.len()), mc.clone());
+        }
+        new.columns = cols;
+
+        let notes = a
+            .renamed_cols
+            .iter()
+            .filter(|(id, _, _)| on(id))
+            .map(|(_, from, to)| msg!("sync.note.renameColumn", "列 {from} 改名为 {to}", from, to))
+            .collect();
+
+        // 目标列名 -> 当前列名；源列名 -> 当前列名（列改名未勾选时回到旧名）。
+        let mut old_to_cur: HashMap<String, String> = HashMap::new();
+        let mut src_to_cur: HashMap<String, String> = HashMap::new();
+        for c in &new.columns {
+            if !c.orig.is_empty() {
+                old_to_cur.insert(c.orig.clone(), c.name.clone());
+                if let Some(mc) = merged.columns.iter().find(|m| m.orig == c.orig) {
+                    src_to_cur.insert(mc.name.clone(), c.name.clone());
+                }
+            }
+        }
+        let resolve_col = |raw: &str, m: &HashMap<String, String>| -> Option<String> {
+            let mapped = m.get(raw).map(String::as_str).unwrap_or(raw);
+            new.columns.iter().find(|c| self.same_name(&c.name, mapped)).map(|c| c.name.clone())
+        };
+        let missing_cols: Vec<String> = old
+            .columns
+            .iter()
+            .filter(|oc| !new.columns.iter().any(|nc| nc.orig == oc.name))
+            .map(|oc| oc.name.clone())
+            .chain(
+                merged
+                    .columns
+                    .iter()
+                    .filter(|mc| mc.orig.is_empty() && !new.columns.iter().any(|nc| self.same_name(&nc.name, &mc.name)))
+                    .map(|mc| mc.name.clone()),
+            )
+            .collect();
+        let expr_ok = |expr: &str| !missing_cols.iter().any(|mc| mentions(expr, mc));
+
+        // 2. 主键
+        let apply_pk = a.pk_changed && on("pk");
+        if apply_pk {
+            let mapped: Option<Vec<String>> = merged.primary_key.iter().map(|c| resolve_col(c, &src_to_cur)).collect();
+            if let Some(pk) = mapped {
+                new.primary_key = pk;
+                new.primary_key_name = merged.primary_key_name.clone();
+            } else {
+                new.primary_key.clear();
+                new.primary_key_name.clear();
+            }
+        } else {
+            let mapped: Option<Vec<String>> = old.primary_key.iter().map(|c| resolve_col(c, &old_to_cur)).collect();
+            if let Some(pk) = mapped {
+                new.primary_key = pk;
+                new.primary_key_name = old.primary_key_name.clone();
+            } else {
+                new.primary_key.clear();
+                new.primary_key_name.clear();
+            }
+        }
+
+        // 3. 索引
+        let adapt_index = |idx: &IndexDef, m: &HashMap<String, String>, unrenamed_src: bool| -> Option<IndexDef> {
+            let mut out = idx.clone();
+            let mut col_renamed_back = false;
+            for p in &mut out.columns {
+                if p.expr.is_empty() {
+                    let resolved = resolve_col(&p.column, m)?;
+                    if unrenamed_src && resolved != p.column {
+                        col_renamed_back = true;
+                    }
+                    p.column = resolved;
+                } else if !expr_ok(&p.expr) {
+                    return None;
+                }
+            }
+            if !expr_ok(&design::index_tail(self.kind, &out.sql)) {
+                return None;
+            }
+            if col_renamed_back && design::index_tail(self.kind, &out.sql).is_empty() && !design::index_only(&out.sql) {
+                out.sql.clear();
+            }
+            Some(out)
+        };
+        let mut indexes = Vec::new();
+        for p in &a.idx_pairs {
+            let picked = match p {
+                ItemPair::Same(oj) => adapt_index(&old.indexes[*oj], &old_to_cur, false),
+                ItemPair::Create { id, ni } => {
+                    if on(id) { adapt_index(&merged.indexes[*ni], &src_to_cur, true) } else { None }
+                }
+                ItemPair::Alter { id, oj, ni } => {
+                    if on(id) {
+                        adapt_index(&merged.indexes[*ni], &src_to_cur, true)
+                    } else {
+                        adapt_index(&old.indexes[*oj], &old_to_cur, false)
+                    }
+                }
+                ItemPair::Drop { id, oj } => {
+                    if !on(id) { adapt_index(&old.indexes[*oj], &old_to_cur, false) } else { None }
+                }
+            };
+            if let Some(x) = picked {
+                indexes.push(x);
+            }
+        }
+        new.indexes = indexes;
+
+        // 4. 外键
+        let adapt_fk = |fk: &ForeignKeyDef, m: &HashMap<String, String>| -> Option<ForeignKeyDef> {
+            let cols: Option<Vec<String>> = fk.columns.iter().map(|c| resolve_col(c, m)).collect();
+            Some(ForeignKeyDef { columns: cols?, ..fk.clone() })
+        };
+        let mut fks = Vec::new();
+        for p in &a.fk_pairs {
+            let picked = match p {
+                ItemPair::Same(oj) => adapt_fk(&old.foreign_keys[*oj], &old_to_cur),
+                ItemPair::Create { id, ni } => {
+                    if on(id) { adapt_fk(&merged.foreign_keys[*ni], &src_to_cur) } else { None }
+                }
+                ItemPair::Alter { id, oj, ni } => {
+                    if on(id) {
+                        adapt_fk(&merged.foreign_keys[*ni], &src_to_cur)
+                    } else {
+                        adapt_fk(&old.foreign_keys[*oj], &old_to_cur)
+                    }
+                }
+                ItemPair::Drop { id, oj } => {
+                    if !on(id) { adapt_fk(&old.foreign_keys[*oj], &old_to_cur) } else { None }
+                }
+            };
+            if let Some(x) = picked {
+                fks.push(x);
+            }
+        }
+        new.foreign_keys = fks;
+
+        // 5. 检查约束与排除约束
+        let pick_checks = |pairs: &[ItemPair], old_l: &[CheckDef], new_l: &[CheckDef]| -> Vec<CheckDef> {
+            let mut out = Vec::new();
+            for p in pairs {
+                let picked = match p {
+                    ItemPair::Same(oj) => Some(&old_l[*oj]),
+                    ItemPair::Create { id, ni } => on(id).then(|| &new_l[*ni]),
+                    ItemPair::Alter { id, oj, ni } => Some(if on(id) { &new_l[*ni] } else { &old_l[*oj] }),
+                    ItemPair::Drop { id, oj } => (!on(id)).then(|| &old_l[*oj]),
+                };
+                if let Some(ck) = picked.filter(|ck| expr_ok(&ck.expr)) {
+                    out.push(ck.clone());
+                }
+            }
+            out
+        };
+        new.checks = pick_checks(&a.chk_pairs, &old.checks, &merged.checks);
+        new.exclusions = pick_checks(&a.excl_pairs, &old.exclusions, &merged.exclusions);
+
+        // 6. 表属性与选项
+        if !on("opt:comment") {
+            new.comment = old.comment.clone();
+        }
+        if !on("opt:engine") {
+            new.engine = old.engine.clone();
+        }
+        if !on("opt:charset") {
+            new.charset = old.charset.clone();
+            new.collation = old.collation.clone();
+        }
+        if !on("opt:autoIncrement") {
+            new.auto_increment = old.auto_increment;
+        }
+        if !on("opt:rowFormat") {
+            new.row_format = old.row_format.clone();
+            new.key_block_size = old.key_block_size;
+        }
+        if !on("opt:options") {
+            new.options = old.options.clone();
+        }
+        if !on("opt:unlogged") {
+            new.unlogged = old.unlogged;
+        }
+        if !on("opt:tablespace") {
+            new.tablespace = old.tablespace.clone();
+        }
+        if !on("opt:storage") {
+            new.storage = old.storage.clone();
+        }
+        if a.part_changed && (!on("opt:partition") || !expr_ok(&new.partition_by)) {
+            if expr_ok(&old.partition_by) {
+                new.partition_by = old.partition_by.clone();
+            } else {
+                new.partition_by.clear();
+            }
+            new.partition_of = old.partition_of.clone();
+            new.partition_bound = old.partition_bound.clone();
+        }
+        if !on("opt:inherits") {
+            new.inherits = old.inherits.clone();
+        }
+
+        (new, notes)
+    }
+
+    fn index_reqs(
+        &self,
+        idx: &IndexDef,
+        new_col_req: &dyn Fn(&[String]) -> Vec<String>,
+        expr_req: &dyn Fn(&str) -> Vec<String>,
+    ) -> Vec<String> {
+        let mut r = Vec::new();
+        for p in &idx.columns {
+            if p.expr.is_empty() {
+                for id in new_col_req(std::slice::from_ref(&p.column)) {
+                    dedup_push(&mut r, id);
+                }
+            } else {
+                for id in expr_req(&p.expr) {
+                    dedup_push(&mut r, id);
+                }
+            }
+        }
+        for id in expr_req(&design::index_tail(self.kind, &idx.sql)) {
+            dedup_push(&mut r, id);
+        }
+        r
+    }
+
+    fn index_uses_col(&self, idx: &IndexDef, col: &str) -> bool {
+        idx.columns.iter().any(|p| {
+            if p.expr.is_empty() {
+                self.same_name(&p.column, col)
+            } else {
+                mentions(&p.expr, col)
+            }
+        }) || mentions(&design::index_tail(self.kind, &idx.sql), col)
+    }
+
+    fn pair_indexes(&self, old: &TableDef, merged: &TableDef, full_mapc: &dyn Fn(&String) -> String) -> Vec<ItemPair> {
+        let mut old_used = vec![false; old.indexes.len()];
+        let mut new_used = vec![false; merged.indexes.len()];
+        let mut out = Vec::new();
+        for (ni, si) in merged.indexes.iter().enumerate() {
+            if let Some(oj) = (0..old.indexes.len()).find(|&oj| {
+                !old_used[oj] && self.same_name(&old.indexes[oj].name, &si.name) && self.same_index(si, &old.indexes[oj], full_mapc)
+            }) {
+                old_used[oj] = true;
+                new_used[ni] = true;
+                out.push(ItemPair::Same(oj));
+            }
+        }
+        for (ni, si) in merged.indexes.iter().enumerate() {
+            if new_used[ni] || si.name.is_empty() {
+                continue;
+            }
+            if let Some(oj) = (0..old.indexes.len()).find(|&oj| {
+                !old_used[oj] && !old.indexes[oj].name.is_empty() && self.same_name(&old.indexes[oj].name, &si.name)
+            }) {
+                old_used[oj] = true;
+                new_used[ni] = true;
+                out.push(ItemPair::Alter { id: format!("idx:~:{oj}:{}", old.indexes[oj].name), oj, ni });
+            }
+        }
+        for (oj, ti) in old.indexes.iter().enumerate() {
+            if !old_used[oj] {
+                out.push(ItemPair::Drop { id: format!("idx:-:{oj}:{}", ti.name), oj });
+            }
+        }
+        for (ni, si) in merged.indexes.iter().enumerate() {
+            if !new_used[ni] {
+                out.push(ItemPair::Create { id: format!("idx:+:{ni}:{}", si.name), ni });
+            }
+        }
+        out
+    }
+
+    fn pair_fks(&self, old: &TableDef, merged: &TableDef, full_mapc: &dyn Fn(&String) -> String) -> Vec<ItemPair> {
+        let mut old_used = vec![false; old.foreign_keys.len()];
+        let mut new_used = vec![false; merged.foreign_keys.len()];
+        let mut out = Vec::new();
+        for (ni, sf) in merged.foreign_keys.iter().enumerate() {
+            if let Some(oj) = (0..old.foreign_keys.len()).find(|&oj| {
+                let tf = &old.foreign_keys[oj];
+                !old_used[oj] && ForeignKeyDef { columns: tf.columns.iter().map(full_mapc).collect(), ..tf.clone() } == *sf
+            }) {
+                old_used[oj] = true;
+                new_used[ni] = true;
+                out.push(ItemPair::Same(oj));
+            }
+        }
+        for (ni, sf) in merged.foreign_keys.iter().enumerate() {
+            if new_used[ni] || sf.name.is_empty() {
+                continue;
+            }
+            if let Some(oj) = (0..old.foreign_keys.len()).find(|&oj| {
+                !old_used[oj] && !old.foreign_keys[oj].name.is_empty() && self.same_name(&old.foreign_keys[oj].name, &sf.name)
+            }) {
+                old_used[oj] = true;
+                new_used[ni] = true;
+                out.push(ItemPair::Alter { id: format!("fk:~:{oj}:{}", old.foreign_keys[oj].name), oj, ni });
+            }
+        }
+        for (oj, tf) in old.foreign_keys.iter().enumerate() {
+            if !old_used[oj] {
+                out.push(ItemPair::Drop { id: format!("fk:-:{oj}:{}", tf.name), oj });
+            }
+        }
+        for (ni, sf) in merged.foreign_keys.iter().enumerate() {
+            if !new_used[ni] {
+                out.push(ItemPair::Create { id: format!("fk:+:{ni}:{}", sf.name), ni });
+            }
+        }
+        out
+    }
+
+    fn pair_checks(&self, prefix: &str, old_l: &[CheckDef], new_l: &[CheckDef]) -> Vec<ItemPair> {
+        let mut old_used = vec![false; old_l.len()];
+        let mut new_used = vec![false; new_l.len()];
+        let mut out = Vec::new();
+        for (ni, sc) in new_l.iter().enumerate() {
+            if let Some(oj) = (0..old_l.len()).find(|&oj| !old_used[oj] && old_l[oj] == *sc) {
+                old_used[oj] = true;
+                new_used[ni] = true;
+                out.push(ItemPair::Same(oj));
+            }
+        }
+        for (ni, sc) in new_l.iter().enumerate() {
+            if new_used[ni] || sc.name.is_empty() {
+                continue;
+            }
+            if let Some(oj) = (0..old_l.len()).find(|&oj| {
+                !old_used[oj] && !old_l[oj].name.is_empty() && self.same_name(&old_l[oj].name, &sc.name)
+            }) {
+                old_used[oj] = true;
+                new_used[ni] = true;
+                out.push(ItemPair::Alter { id: format!("{prefix}:~:{oj}:{}", old_l[oj].name), oj, ni });
+            }
+        }
+        for (oj, tc) in old_l.iter().enumerate() {
+            if !old_used[oj] {
+                out.push(ItemPair::Drop { id: format!("{prefix}:-:{oj}:{}", tc.name), oj });
+            }
+        }
+        for (ni, sc) in new_l.iter().enumerate() {
+            if !new_used[ni] {
+                out.push(ItemPair::Create { id: format!("{prefix}:+:{ni}:{}", sc.name), ni });
+            }
+        }
+        out
     }
 
     /// 以源表为准、按比较选项向目标表看齐的定义：可以忽略的差异都取目标的值，
@@ -560,6 +2013,13 @@ impl Ctx<'_> {
         for (c, m) in new.columns.iter_mut().zip(&matched) {
             let Some(j) = *m else {
                 c.orig = String::new();
+                if !o.comments {
+                    c.comment.clear();
+                }
+                if !o.charset {
+                    c.charset.clear();
+                    c.collation.clear();
+                }
                 continue;
             };
             let tc = &t.columns[j];
@@ -590,63 +2050,151 @@ impl Ctx<'_> {
                 c.on_update = tc.on_update.clone();
             }
         }
-        let mapc = |n: &String| map.get(n).cloned().unwrap_or_else(|| n.clone());
+        let fix_col = |n: &str| -> String {
+            new.columns
+                .iter()
+                .find(|c| self.same_name(&c.name, n))
+                .map_or_else(|| n.to_string(), |c| c.name.clone())
+        };
+        let mapc = |n: &String| map.get(n).cloned().unwrap_or_else(|| fix_col(n));
+        let has_new_col = |n: &str| new.columns.iter().any(|c| self.same_name(&c.name, n));
+        let dropped_cols: Vec<&str> = t
+            .columns
+            .iter()
+            .filter(|tc| !new.columns.iter().any(|nc| nc.orig == tc.name))
+            .map(|tc| tc.name.as_str())
+            .collect();
+        let mentions_dropped = |expr: &str| dropped_cols.iter().any(|dc| mentions(expr, dc));
         let same_cols = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.same_name(x, &mapc(y)));
 
-        if same_cols(&s.primary_key, &t.primary_key) {
+        if !o.primary_key {
+            let pk: Vec<String> = t.primary_key.iter().map(mapc).collect();
+            if pk.iter().all(|c| has_new_col(c)) {
+                new.primary_key = pk;
+                new.primary_key_name = t.primary_key_name.clone();
+            } else {
+                new.primary_key.clear();
+                new.primary_key_name.clear();
+            }
+        } else if same_cols(&s.primary_key, &t.primary_key) {
             new.primary_key = t.primary_key.iter().map(mapc).collect();
             new.primary_key_name = t.primary_key_name.clone();
+        } else {
+            new.primary_key = s.primary_key.iter().map(|c| fix_col(c)).collect();
         }
-        new.indexes = s
-            .indexes
-            .iter()
-            .map(|si| {
-                t.indexes
-                    .iter()
-                    .find(|ti| self.same_name(&ti.name, &si.name) && self.same_index(si, ti, &mapc))
-                    .map_or_else(
-                        || si.clone(),
-                        |ti| {
-                            let mut x = ti.clone();
-                            for p in x.columns.iter_mut().filter(|p| p.expr.is_empty()) {
-                                p.column = mapc(&p.column);
+
+        if !o.indexes {
+            new.indexes = t
+                .indexes
+                .iter()
+                .filter_map(|ti| {
+                    let mut x = ti.clone();
+                    for p in &mut x.columns {
+                        if p.expr.is_empty() {
+                            p.column = mapc(&p.column);
+                            if !has_new_col(&p.column) {
+                                return None;
                             }
-                            x
-                        },
-                    )
-            })
-            .collect();
+                        } else if mentions_dropped(&p.expr) {
+                            return None;
+                        }
+                    }
+                    if mentions_dropped(&design::index_tail(self.kind, &x.sql)) {
+                        return None;
+                    }
+                    Some(x)
+                })
+                .collect();
+        } else {
+            new.indexes = s
+                .indexes
+                .iter()
+                .map(|si| {
+                    t.indexes
+                        .iter()
+                        .find(|ti| self.same_name(&ti.name, &si.name) && self.same_index(si, ti, &mapc))
+                        .map_or_else(
+                            || {
+                                let mut x = si.clone();
+                                for p in x.columns.iter_mut().filter(|p| p.expr.is_empty()) {
+                                    p.column = fix_col(&p.column);
+                                }
+                                x
+                            },
+                            |ti| {
+                                let mut x = ti.clone();
+                                for p in x.columns.iter_mut().filter(|p| p.expr.is_empty()) {
+                                    p.column = mapc(&p.column);
+                                }
+                                x
+                            },
+                        )
+                })
+                .collect();
+        }
+
         let rule = |r: &str| if r.is_empty() { "NO ACTION".to_string() } else { r.to_ascii_uppercase() };
-        new.foreign_keys = s
-            .foreign_keys
-            .iter()
-            .map(|sf| {
-                t.foreign_keys
-                    .iter()
-                    .find(|tf| {
-                        self.same_name(&tf.name, &sf.name)
-                            && same_cols(&sf.columns, &tf.columns)
-                            && self.same_name(&sf.ref_schema, &tf.ref_schema)
-                            && self.same_name(&sf.ref_table, &tf.ref_table)
-                            && sf.ref_columns.len() == tf.ref_columns.len()
-                            && sf.ref_columns.iter().zip(&tf.ref_columns).all(|(a, b)| self.same_name(a, b))
-                            && rule(&sf.on_update) == rule(&tf.on_update)
-                            && rule(&sf.on_delete) == rule(&tf.on_delete)
-                    })
-                    .map_or_else(|| sf.clone(), |tf| ForeignKeyDef { columns: tf.columns.iter().map(mapc).collect(), ..tf.clone() })
-            })
-            .collect();
-        new.checks = s
-            .checks
-            .iter()
-            .map(|sc| {
-                t.checks
-                    .iter()
-                    .find(|tc| self.same_name(&tc.name, &sc.name) && self.eq_expr(&sc.expr, &tc.expr))
-                    .unwrap_or(sc)
-                    .clone()
-            })
-            .collect();
+        if !o.foreign_keys {
+            new.foreign_keys = t
+                .foreign_keys
+                .iter()
+                .filter_map(|tf| {
+                    let cols: Vec<String> = tf.columns.iter().map(mapc).collect();
+                    cols.iter().all(|c| has_new_col(c)).then(|| ForeignKeyDef { columns: cols, ..tf.clone() })
+                })
+                .collect();
+        } else {
+            new.foreign_keys = s
+                .foreign_keys
+                .iter()
+                .map(|sf| {
+                    t.foreign_keys
+                        .iter()
+                        .find(|tf| {
+                            self.same_name(&tf.name, &sf.name)
+                                && same_cols(&sf.columns, &tf.columns)
+                                && self.same_name(&sf.ref_schema, &tf.ref_schema)
+                                && self.same_name(&sf.ref_table, &tf.ref_table)
+                                && sf.ref_columns.len() == tf.ref_columns.len()
+                                && sf.ref_columns.iter().zip(&tf.ref_columns).all(|(a, b)| self.same_name(a, b))
+                                && rule(&sf.on_update) == rule(&tf.on_update)
+                                && rule(&sf.on_delete) == rule(&tf.on_delete)
+                        })
+                        .map_or_else(
+                            || ForeignKeyDef { columns: sf.columns.iter().map(|c| fix_col(c)).collect(), ..sf.clone() },
+                            |tf| ForeignKeyDef { columns: tf.columns.iter().map(mapc).collect(), ..tf.clone() },
+                        )
+                })
+                .collect();
+        }
+
+        if !o.checks {
+            new.checks = t.checks.iter().filter(|tc| !mentions_dropped(&tc.expr)).cloned().collect();
+            new.exclusions = t.exclusions.iter().filter(|tx| !mentions_dropped(&tx.expr)).cloned().collect();
+        } else {
+            new.checks = s
+                .checks
+                .iter()
+                .map(|sc| {
+                    t.checks
+                        .iter()
+                        .find(|tc| self.same_name(&tc.name, &sc.name) && self.eq_expr(&sc.expr, &tc.expr))
+                        .unwrap_or(sc)
+                        .clone()
+                })
+                .collect();
+            new.exclusions = s
+                .exclusions
+                .iter()
+                .map(|sx| {
+                    t.exclusions
+                        .iter()
+                        .find(|tx| self.same_name(&tx.name, &sx.name) && self.eq_expr(&sx.expr, &tx.expr))
+                        .unwrap_or(sx)
+                        .clone()
+                })
+                .collect();
+        }
 
         if !o.comments {
             new.comment = t.comment.clone();
@@ -675,30 +2223,29 @@ impl Ctx<'_> {
             new.tablespace = t.tablespace.clone();
             new.storage = t.storage.clone();
         }
-        // 分区和继承是结构的一部分，总是比较；写法上的空白差异不算。
-        if collapse(&new.partition_by) == collapse(&t.partition_by) {
-            new.partition_by = t.partition_by.clone();
-        }
-        if collapse(&new.partition_bound) == collapse(&t.partition_bound) {
-            new.partition_bound = t.partition_bound.clone();
-        }
-        if self.same_name(&new.partition_of, &t.partition_of) {
+        if !o.partitions {
+            if !mentions_dropped(&t.partition_by) {
+                new.partition_by = t.partition_by.clone();
+            } else {
+                new.partition_by.clear();
+            }
             new.partition_of = t.partition_of.clone();
-        }
-        if new.inherits.len() == t.inherits.len() && new.inherits.iter().zip(&t.inherits).all(|(a, b)| self.same_name(a, b)) {
+            new.partition_bound = t.partition_bound.clone();
             new.inherits = t.inherits.clone();
+        } else {
+            if collapse(&new.partition_by) == collapse(&t.partition_by) {
+                new.partition_by = t.partition_by.clone();
+            }
+            if collapse(&new.partition_bound) == collapse(&t.partition_bound) {
+                new.partition_bound = t.partition_bound.clone();
+            }
+            if self.same_name(&new.partition_of, &t.partition_of) {
+                new.partition_of = t.partition_of.clone();
+            }
+            if new.inherits.len() == t.inherits.len() && new.inherits.iter().zip(&t.inherits).all(|(a, b)| self.same_name(a, b)) {
+                new.inherits = t.inherits.clone();
+            }
         }
-        new.exclusions = s
-            .exclusions
-            .iter()
-            .map(|sx| {
-                t.exclusions
-                    .iter()
-                    .find(|tx| self.same_name(&tx.name, &sx.name) && self.eq_expr(&sx.expr, &tx.expr))
-                    .unwrap_or(sx)
-                    .clone()
-            })
-            .collect();
         (new, notes, map)
     }
 
@@ -816,18 +2363,34 @@ impl Ctx<'_> {
     }
 
     fn objects(&self, views: &ViewOrders, out: &mut Vec<ObjectDiff>, roots: &mut Vec<(usize, String)>) {
+        self.objects_filtered(views, out, roots, &|_| true);
+    }
+
+    fn objects_filtered(
+        &self,
+        views: &ViewOrders,
+        out: &mut Vec<ObjectDiff>,
+        roots: &mut Vec<(usize, String)>,
+        keep: &dyn Fn(&ObjectDef) -> bool,
+    ) {
         let src: Vec<&ObjectDef> = self.src.def.objects.iter().filter(|o| self.compared(o.kind)).collect();
         let tgt: Vec<&ObjectDef> = self.tgt.def.objects.iter().filter(|o| self.compared(o.kind)).collect();
         let create_order = |o: &ObjectDef| if is_view(o.kind) { views.create.get(&self.key(&o.name)).copied().unwrap_or(0) } else { 0 };
         let drop_order = |o: &ObjectDef| if is_view(o.kind) { views.drop.get(&self.key(&o.name)).copied().unwrap_or(0) } else { 0 };
         for s in &src {
             let Some(t) = tgt.iter().find(|t| self.same_obj(s, t)) else {
+                if !keep(s) {
+                    continue;
+                }
                 let mut d = ObjectDiff::of(s, DiffStatus::Create);
                 d.source_ddl = self.display(s, self.src);
                 d.step(Self::create_phase(s.kind), create_order(s), &self.create_sql(s));
                 out.push(d);
                 continue;
             };
+            if !keep(s) && !keep(t) {
+                continue;
+            }
             let mut d = ObjectDiff::of(s, DiffStatus::Same);
             d.source_ddl = self.display(s, self.src);
             d.target_ddl = self.display(t, self.tgt);
@@ -886,7 +2449,7 @@ impl Ctx<'_> {
             out.push(d);
         }
         for t in &tgt {
-            if src.iter().any(|s| self.same_obj(s, t)) {
+            if src.iter().any(|s| self.same_obj(s, t)) || !keep(t) {
                 continue;
             }
             let mut d = ObjectDiff::of(t, DiffStatus::Drop);
@@ -897,7 +2460,13 @@ impl Ctx<'_> {
     }
 
     /// PostgreSQL 删除列、改列类型或重建视图时，依赖它的视图会阻止修改：先删除这些视图，修改后再按定义重建。
-    fn rebuild_views(&self, views: &ViewOrders, out: &mut [ObjectDiff], roots: &[(usize, String)]) {
+    fn rebuild_views(
+        &self,
+        views: &ViewOrders,
+        out: &mut [ObjectDiff],
+        roots: &[(usize, String)],
+        use_source: &dyn Fn(&ObjectDef) -> bool,
+    ) {
         let tviews = self.target_views();
         let sviews = self.source_views();
         for (di, root) in roots {
@@ -918,7 +2487,7 @@ impl Ctx<'_> {
             for vi in found {
                 let v = tviews[vi];
                 let k = self.key(&v.name);
-                let create = match sviews.iter().find(|s| self.same_obj(s, v)) {
+                let create = match sviews.iter().find(|s| use_source(v) && self.same_obj(s, v)) {
                     Some(s) => self.create_sql(s),
                     None => terminate(&v.ddl),
                 };
@@ -927,6 +2496,127 @@ impl Ctx<'_> {
                 d.notes.push(msg!("sync.note.rebuildView", "重建依赖它的视图 {name}", name = &v.name));
             }
         }
+    }
+}
+
+enum ItemPair {
+    Same(usize),
+    Create { id: String, ni: usize },
+    Alter { id: String, oj: usize, ni: usize },
+    Drop { id: String, oj: usize },
+}
+
+struct AlterAnalysis {
+    items: Vec<TableItemDiff>,
+    moved_origs: HashSet<String>,
+    altered_origs: HashSet<String>,
+    renamed_cols: Vec<(String, String, String)>,
+    pk_changed: bool,
+    idx_pairs: Vec<ItemPair>,
+    fk_pairs: Vec<ItemPair>,
+    chk_pairs: Vec<ItemPair>,
+    excl_pairs: Vec<ItemPair>,
+    part_changed: bool,
+}
+
+fn dedup_push(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn opt_item(
+    id: &str,
+    name: &str,
+    status: DiffStatus,
+    source_def: String,
+    target_def: String,
+    requires: Vec<String>,
+) -> TableItemDiff {
+    TableItemDiff {
+        id: id.into(),
+        kind: TableItemKind::Option,
+        name: name.into(),
+        status,
+        source_def,
+        target_def,
+        data_loss: None,
+        requires,
+    }
+}
+
+fn prop_status(old_v: &str, new_v: &str) -> DiffStatus {
+    match (old_v.trim().is_empty(), new_v.trim().is_empty()) {
+        (true, false) => DiffStatus::Create,
+        (false, true) => DiffStatus::Drop,
+        _ => DiffStatus::Alter,
+    }
+}
+
+fn pk_label(kind: DbKind, t: &TableDef) -> String {
+    if kind != DbKind::Mysql && !t.primary_key_name.trim().is_empty() {
+        t.primary_key_name.clone()
+    } else {
+        "PRIMARY KEY".into()
+    }
+}
+
+fn index_label(idx: &IndexDef) -> String {
+    if !idx.name.trim().is_empty() {
+        return idx.name.clone();
+    }
+    let cols: Vec<&str> = idx
+        .columns
+        .iter()
+        .map(|p| if p.expr.is_empty() { p.column.as_str() } else { p.expr.as_str() })
+        .collect();
+    format!("UNIQUE ({})", cols.join(", "))
+}
+
+fn fk_label(fk: &ForeignKeyDef) -> String {
+    if !fk.name.trim().is_empty() {
+        fk.name.clone()
+    } else {
+        format!("({}) → {}", fk.columns.join(", "), fk.ref_table)
+    }
+}
+
+fn check_label(prefix: &str, ck: &CheckDef) -> String {
+    if !ck.name.trim().is_empty() {
+        ck.name.clone()
+    } else {
+        format!("{prefix} ({})", ck.expr.trim())
+    }
+}
+
+fn charset_text(charset: &str, collation: &str) -> String {
+    match (!charset.is_empty(), !collation.is_empty()) {
+        (true, true) => format!("{charset} / {collation}"),
+        (true, false) => charset.to_string(),
+        (false, true) => collation.to_string(),
+        (false, false) => String::new(),
+    }
+}
+
+fn row_format_text(row_format: &str, key_block_size: Option<u32>) -> String {
+    let mut parts = Vec::new();
+    if !row_format.is_empty() {
+        parts.push(format!("ROW_FORMAT={row_format}"));
+    }
+    if let Some(n) = key_block_size {
+        parts.push(format!("KEY_BLOCK_SIZE={n}"));
+    }
+    parts.join(" ")
+}
+
+fn partition_text(t: &TableDef) -> String {
+    if !t.partition_of.is_empty() {
+        let bound = if t.partition_bound.trim().is_empty() { "DEFAULT" } else { t.partition_bound.trim() };
+        format!("PARTITION OF {} {bound}", t.partition_of)
+    } else if !t.partition_by.trim().is_empty() {
+        format!("PARTITION BY {}", collapse(&t.partition_by))
+    } else {
+        String::new()
     }
 }
 
@@ -1393,5 +3083,113 @@ mod tests {
         assert!(!type_narrows(DbKind::Postgres, "integer", "numeric"));
         assert!(!type_narrows(DbKind::Sqlite, "INTEGER", "TEXT"));
         assert!(type_narrows(DbKind::Sqlite, "TEXT", "INTEGER"));
+    }
+
+    #[test]
+    fn selective_table_items_mysql_postgres_sqlite() {
+        let mut src_t = table("orders", &[("id", "int"), ("customer_id", "int"), ("email", "varchar(100)"), ("note", "varchar(50)")]);
+        src_t.indexes.push(index("idx_email", &["email"]));
+        src_t.indexes.push(index("idx_note", &["note"]));
+        src_t.foreign_keys.push(ForeignKeyDef {
+            name: "fk_customer".into(),
+            columns: vec!["customer_id".into()],
+            ref_table: "customer".into(),
+            ref_columns: vec!["id".into()],
+            ..Default::default()
+        });
+        src_t.comment = "订单".into();
+
+        let mut tgt_t = table("orders", &[("id", "int"), ("customer_id", "int"), ("note", "varchar(100)"), ("legacy", "int")]);
+        tgt_t.indexes.push(index("idx_legacy", &["legacy"]));
+        tgt_t.comment = "旧".into();
+
+        let src = SchemaDef { tables: vec![src_t], objects: Vec::new() };
+        let tgt = SchemaDef { tables: vec![tgt_t], objects: Vec::new() };
+        let o = CompareOptions::default();
+
+        // MySQL：展开细项包含字段、索引、外键、表属性，且依赖关系正确。
+        let s_side = Side { def: &src, database: "shop", schema: "" };
+        let t_side = Side { def: &tgt, database: "shop2", schema: "" };
+        let diffs = compare(DbKind::Mysql, &s_side, &t_side, &o, &all_kinds());
+        let ord = find(&diffs, "orders");
+        assert!(ord.items.iter().any(|x| x.id == "col:+:email" && x.status == DiffStatus::Create));
+        assert!(ord.items.iter().any(|x| x.id == "col:~:note" && x.status == DiffStatus::Alter && x.data_loss.is_some()));
+        let drop_legacy = ord.items.iter().find(|x| x.id == "col:-:legacy").unwrap();
+        assert!(drop_legacy.requires.iter().any(|r| r.starts_with("idx:-:")));
+        let add_idx_email = ord.items.iter().find(|x| x.name == "idx_email").unwrap();
+        assert_eq!(add_idx_email.requires, vec!["col:+:email".to_string()]);
+
+        // 只同步新增列 email 与它的索引 idx_email，跳过删列 legacy、跳过缩窄列 note、跳过外键与注释。
+        let partial = plan(
+            DbKind::Mysql,
+            &s_side,
+            &t_side,
+            &o,
+            &all_kinds(),
+            &[ObjectSelection {
+                kind: ObjectKind::Table,
+                name: "orders".into(),
+                items: Some(vec!["col:+:email".into(), add_idx_email.id.clone()]),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(partial.losses, 0);
+        assert!(partial.script.contains("ADD COLUMN `email` varchar(100)"));
+        assert!(partial.script.contains("ADD INDEX `idx_email` (`email`)"));
+        assert!(!partial.script.contains("legacy"));
+        assert!(!partial.script.contains("note"));
+        assert!(!partial.script.contains("fk_customer"));
+        assert!(!partial.script.contains("COMMENT="));
+
+        // SQLite：只勾选独立索引变化时不重建表。
+        let add_idx_note = ord.items.iter().find(|x| x.name == "idx_note").unwrap();
+        let sqlite_plan = plan(
+            DbKind::Sqlite,
+            &Side { def: &src, database: "main", schema: "" },
+            &Side { def: &tgt, database: "main", schema: "" },
+            &o,
+            &all_kinds(),
+            &[ObjectSelection {
+                kind: ObjectKind::Table,
+                name: "orders".into(),
+                items: Some(vec![add_idx_note.id.clone()]),
+                ..Default::default()
+            }],
+        );
+        assert!(sqlite_plan.script.contains("CREATE INDEX \"idx_note\" ON \"orders\" (\"note\")"));
+        assert!(!sqlite_plan.script.contains("_rd_new_"));
+
+        // PostgreSQL：未勾选删列时不删除重建依赖它的视图。
+        let pg_src = SchemaDef {
+            tables: src.tables.clone(),
+            objects: vec![obj(ObjectKind::View, "v1", "CREATE OR REPLACE VIEW public.v1 AS SELECT orders.id FROM orders;")],
+        };
+        let pg_tgt = SchemaDef {
+            tables: tgt.tables.clone(),
+            objects: vec![obj(ObjectKind::View, "v1", "CREATE OR REPLACE VIEW tgt.v1 AS SELECT orders.id FROM orders;")],
+        };
+        let pg_plan = plan(
+            DbKind::Postgres,
+            &Side { def: &pg_src, database: "main", schema: "public" },
+            &Side { def: &pg_tgt, database: "main", schema: "tgt" },
+            &o,
+            &all_kinds(),
+            &[ObjectSelection {
+                kind: ObjectKind::Table,
+                name: "orders".into(),
+                items: Some(vec!["col:+:email".into()]),
+                ..Default::default()
+            }],
+        );
+        assert!(pg_plan.script.contains("ADD COLUMN \"email\" varchar(100)"));
+        assert!(!pg_plan.script.contains("DROP VIEW"));
+
+        // 比较选项关闭索引和外键比较时，即使同时删列也不产生悬空索引引用。
+        let no_idx_fk = CompareOptions { indexes: false, foreign_keys: false, ..Default::default() };
+        let d2 = compare(DbKind::Mysql, &s_side, &t_side, &no_idx_fk, &all_kinds());
+        let o2 = find(&d2, "orders");
+        assert!(o2.error.is_none(), "{:?}", o2.error);
+        let sql2 = script(DbKind::Mysql, "shop2", "", &o2.steps);
+        assert!(!sql2.contains("idx_email") && !sql2.contains("fk_customer"));
     }
 }

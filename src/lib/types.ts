@@ -939,6 +939,11 @@ export interface SchemaCompareOptions {
   charset: boolean;
   autoIncrement: boolean;
   tableOptions: boolean;
+  primaryKey: boolean;
+  indexes: boolean;
+  foreignKeys: boolean;
+  checks: boolean;
+  partitions: boolean;
   ignoreCase: boolean;
   ignoreWhitespace: boolean;
 }
@@ -956,6 +961,20 @@ export interface SchemaCompareReq {
 }
 
 export type DiffStatus = "create" | "drop" | "alter" | "same";
+
+export type TableItemKind = "column" | "primaryKey" | "index" | "foreignKey" | "check" | "option";
+
+/** 表内可单独勾选同步的细项差异。 */
+export interface TableItemDiff {
+  id: string;
+  kind: TableItemKind;
+  name: string;
+  status: Exclude<DiffStatus, "same">;
+  sourceDef: string;
+  targetDef: string;
+  dataLoss: I18nMsg | null;
+  requires: string[];
+}
 
 /** 部署脚本里的一段，后端按 phase、order 排序。 */
 export interface SyncStep {
@@ -976,6 +995,27 @@ export interface ObjectDiff {
   dataLoss: I18nMsg[];
   error: I18nMsg | null;
   steps: SyncStep[];
+  items: TableItemDiff[];
+}
+
+export interface SchemaObjectSelection {
+  kind: ObjectKind;
+  name: string;
+  table: string;
+  args: string;
+  /** null 表示全选该对象的全部变更；字符串数组表示只同步选中的表内细项 ID。 */
+  items: string[] | null;
+}
+
+export interface SchemaPlanResult {
+  script: string;
+  preview: string;
+  statements: number;
+  notes: I18nMsg[];
+  dataLoss: I18nMsg[];
+  error: I18nMsg | null;
+  drops: number;
+  losses: number;
 }
 
 export interface SchemaReadProgress {
@@ -986,6 +1026,7 @@ export interface SchemaReadProgress {
 }
 
 export interface SchemaCompareResult {
+  id: string;
   kind: DbKind;
   diffs: ObjectDiff[];
   elapsedMs: number;

@@ -474,6 +474,70 @@ pub fn drop_foreign_key(scope: Scope, table: &str, fk: &ForeignKeyDef) -> String
     format!("ALTER TABLE {} DROP {what} {}", scope.name(table), scope.kind.quote_ident(&fk.name))
 }
 
+/// 用于结构同步明细显示的列定义片段（不含列名；PostgreSQL 额外附带列注释）。
+pub fn column_spec(kind: DbKind, c: &ColumnDef, inline_pk: bool) -> String {
+    let scope = Scope { kind, database: "", schema: "" };
+    let g = Gen { scope, index_sql: true };
+    let full = g.column(c, inline_pk);
+    let q = g.q(c.name.trim());
+    let mut s = full.strip_prefix(&q).unwrap_or(&full).trim().to_string();
+    if kind == DbKind::Postgres && !c.comment.is_empty() {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(&format!("COMMENT {}", literal(DbKind::Postgres, &c.comment)));
+    }
+    s
+}
+
+/// 用于结构同步明细显示的主键定义片段。
+pub fn pk_spec(kind: DbKind, t: &TableDef) -> String {
+    if t.primary_key.is_empty() {
+        return String::new();
+    }
+    let scope = Scope { kind, database: "", schema: "" };
+    Gen { scope, index_sql: true }.primary_key(t)
+}
+
+/// 用于结构同步明细显示的索引定义片段。
+pub fn index_spec(kind: DbKind, table: &str, idx: &IndexDef) -> String {
+    let scope = Scope { kind, database: "", schema: "" };
+    let g = Gen { scope, index_sql: true };
+    match kind {
+        DbKind::Mysql => g.mysql_index(idx),
+        _ if idx.constraint && idx.columns.iter().all(|p| p.expr.is_empty() && !p.desc) => {
+            let cols: Vec<String> = idx.columns.iter().map(|p| p.column.clone()).collect();
+            format!("{}UNIQUE ({})", g.named(&idx.name), g.list(&cols))
+        }
+        _ => {
+            let mut s = g.new_index(table, idx);
+            if let Some(att) = g.attach_index(idx) {
+                s.push_str("; ");
+                s.push_str(&att);
+            }
+            s
+        }
+    }
+}
+
+/// 用于结构同步明细显示的外键定义片段。
+pub fn fk_spec(kind: DbKind, fk: &ForeignKeyDef) -> String {
+    let scope = Scope { kind, database: "", schema: "" };
+    Gen { scope, index_sql: true }.foreign_key(fk)
+}
+
+/// 用于结构同步明细显示的检查约束定义片段。
+pub fn check_spec(kind: DbKind, ck: &CheckDef) -> String {
+    let scope = Scope { kind, database: "", schema: "" };
+    Gen { scope, index_sql: true }.check(ck)
+}
+
+/// 用于结构同步明细显示的排除约束定义片段。
+pub fn exclusion_spec(kind: DbKind, x: &CheckDef) -> String {
+    let scope = Scope { kind, database: "", schema: "" };
+    Gen { scope, index_sql: true }.exclusion(x)
+}
+
 /// PostgreSQL 标识列的 GENERATED 后面的写法。
 fn identity(c: &ColumnDef) -> &'static str {
     if c.always { "ALWAYS" } else { "BY DEFAULT" }
@@ -496,7 +560,7 @@ pub fn index_only(sql: &str) -> bool {
     sql.split_once(" USING ").is_some_and(|(head, _)| head.contains(" ON ONLY "))
 }
 
-fn same_text(a: &str, b: &str) -> bool {
+pub(crate) fn same_text(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
 
@@ -598,7 +662,7 @@ fn normalized(t: &TableDef) -> TableDef {
 }
 
 /// 列在修改前后是否不同（不看 orig）。
-fn column_changed(a: &ColumnDef, b: &ColumnDef) -> bool {
+pub(crate) fn column_changed(a: &ColumnDef, b: &ColumnDef) -> bool {
     let strip = |c: &ColumnDef| ColumnDef { orig: String::new(), ..c.clone() };
     strip(a) != strip(b)
 }
@@ -906,7 +970,7 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
 }
 
 /// SQLite 的表选项（WITHOUT ROWID、STRICT），不看大小写、空白和顺序。
-fn sqlite_options(s: &str) -> Vec<String> {
+pub(crate) fn sqlite_options(s: &str) -> Vec<String> {
     let mut v: Vec<String> = s
         .split(',')
         .map(|o| o.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase())

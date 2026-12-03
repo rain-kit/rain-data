@@ -6,7 +6,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use super::file::pick_save;
 use crate::app::AppState;
-use crate::core::sync::diff::Step;
+use crate::core::sync::diff::{ObjectSelection, PlanOut, Step};
 use crate::error::{self, ApiResult};
 use crate::i18n::pick;
 use crate::service::data_sync::{self, ExecReq, Op, RowsPage, ScriptPreview, TableProgress};
@@ -75,7 +75,20 @@ pub async fn schema_compare(
     channel: Channel<ReadProgress>,
 ) -> ApiResult<CompareResult> {
     let guard = s.tasks.start(&task)?;
-    schema_sync::compare(&s.pool, &guard.ctl, &req, channel).await
+    schema_sync::compare_stored(&s.schema_syncs, &task, &s.pool, &guard.ctl, &req, channel).await
+}
+
+/// 按勾选的对象和表内细项生成同步脚本与预览。
+#[tauri::command]
+pub async fn schema_plan(s: S<'_>, id: String, selections: Vec<ObjectSelection>) -> ApiResult<PlanOut> {
+    schema_sync::plan(&s.schema_syncs, &id, &selections)
+}
+
+/// 释放结构比较结果缓存。
+#[tauri::command]
+pub async fn schema_sync_close(s: S<'_>, id: String) -> ApiResult<()> {
+    s.schema_syncs.close(&id);
+    Ok(())
 }
 
 /// 把选中对象的部署语句拼成脚本。

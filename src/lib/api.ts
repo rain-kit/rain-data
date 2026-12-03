@@ -88,6 +88,8 @@ import type {
   ViewReq,
   SchemaCompareReq,
   SchemaCompareResult,
+  SchemaObjectSelection,
+  SchemaPlanResult,
   SchemaReadProgress,
   SchemaRunEvent,
   SchemaRunReq,
@@ -327,6 +329,11 @@ export const syncApi = {
 export const schemaSyncApi = {
   compare: (task: string, req: SchemaCompareReq, onProgress: (p: SchemaReadProgress) => void) =>
     invoke<SchemaCompareResult>("schema_compare", { task, req, channel: channel(onProgress) }),
+  /** 按勾选的对象与表内细项生成同步计划与脚本。 */
+  plan: (id: string, selections: SchemaObjectSelection[]) =>
+    invoke<SchemaPlanResult>("schema_plan", { id, selections }),
+  /** 释放结构比较缓存。 */
+  close: (id: string) => invoke<void>("schema_sync_close", { id }),
   /** 把选中对象的语句排好顺序拼成脚本，没有语句时返回空字符串。 */
   script: (target: TransferEndpoint, steps: SyncStep[]) => invoke<string>("schema_script", { target, steps }),
   run: (task: string, req: SchemaRunReq, onEvent: (e: SchemaRunEvent) => void) =>
