@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowUpCircle, Database, Globe, Keyboard, Monitor, Moon, RefreshCw, Settings2, Sun } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import FontSelect from "../components/FontSelect";
 import KeymapSettings from "../components/KeymapSettings";
 import PageHeader from "../components/PageHeader";
@@ -226,6 +226,7 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
   const toast = useToast();
   const { info: updateInfo, checking, check, setDialogOpen } = useUpdate();
   const [currentId, setCurrentId] = useState<Section>(section ?? lastSection);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const newVersion = updateInfo?.hasUpdate ? updateInfo.latest : undefined;
   // 从欢迎页等入口指定分类时，进来就停在那一页，离开后再回来也还在。
   useEffect(() => {
@@ -233,6 +234,9 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
     lastSection = section;
     setCurrentId(section);
   }, [section]);
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [currentId]);
   const header = (
     <PageHeader
       title={t("nav.settings")}
@@ -360,28 +364,28 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
   return (
     <>
       {header}
-      <div className="flex min-h-0 flex-1 gap-6 px-6">
-        <nav className="flex w-48 shrink-0 flex-col gap-0.5">
-          {sections.map((x) => (
-            <button
-              key={x.id}
-              onClick={() => {
-                lastSection = x.id;
-                setCurrentId(x.id);
-              }}
-              className={cx(
-                "flex h-8 items-center gap-2 rounded-lg px-2.5 text-left text-sm transition-colors",
-                x.id === current.id ? "bg-subtle font-medium text-ink" : "text-muted hover:bg-subtle hover:text-ink",
-              )}
-            >
-              {x.icon}
-              <span className="min-w-0 flex-1 truncate">{x.label}</span>
-              {x.badge && <span className="size-2 shrink-0 rounded-full bg-red-500" />}
-            </button>
-          ))}
-        </nav>
-        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pb-8">
-          <div className="flex max-w-2xl flex-col gap-6">{current.content}</div>
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 [scrollbar-gutter:stable_both-edges]">
+        <div className="mx-auto flex max-w-4xl gap-6">
+          <nav className="sticky top-0 flex w-48 shrink-0 flex-col gap-0.5 self-start">
+            {sections.map((x) => (
+              <button
+                key={x.id}
+                onClick={() => {
+                  lastSection = x.id;
+                  setCurrentId(x.id);
+                }}
+                className={cx(
+                  "flex h-8 items-center gap-2 rounded-lg px-2.5 text-left text-sm transition-colors",
+                  x.id === current.id ? "bg-subtle font-medium text-ink" : "text-muted hover:bg-subtle hover:text-ink",
+                )}
+              >
+                {x.icon}
+                <span className="min-w-0 flex-1 truncate">{x.label}</span>
+                {x.badge && <span className="size-2 shrink-0 rounded-full bg-red-500" />}
+              </button>
+            ))}
+          </nav>
+          <div className="flex min-w-0 flex-1 flex-col gap-6">{current.content}</div>
         </div>
       </div>
     </>

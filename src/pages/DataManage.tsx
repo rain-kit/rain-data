@@ -245,7 +245,7 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
           </>
         }
       />
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-8">
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 [scrollbar-gutter:stable_both-edges]">
         <div className="mx-auto flex max-w-4xl flex-col gap-6">
           <p className="text-sm leading-relaxed text-muted">{tool ? t(TOOL[tool].desc) : t("dataManage.runsDesc")}</p>
 
