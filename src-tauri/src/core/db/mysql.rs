@@ -15,7 +15,7 @@ use mysql_async::{
 
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbObject,
-    DbResult, Collect, Grid, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, Variable, parse_u64,
+    DbResult, Collect, Grid, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, Variable, parse_u64,
     query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
@@ -1319,6 +1319,32 @@ impl Session for MysqlSession {
             if status { "STATUS" } else { "VARIABLES" }
         );
         query_variables(self, &sql).await
+    }
+
+    async fn lint_info(&mut self, database: &str) -> DbResult<LintInfo> {
+        let row = self
+            .rows("SELECT CONCAT(VERSION(), ' ', @@version_comment), @@lower_case_table_names", vec![])
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let mut it = row.into_iter().map(Option::unwrap_or_default);
+        let version = it.next().unwrap_or_default();
+        let case_sensitive = it.next().is_some_and(|v| v.trim() == "0");
+        if database.is_empty() {
+            return Ok(LintInfo { version, case_sensitive, ..LintInfo::default() });
+        }
+        let relations = self
+            .rows(
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+                vec![database.into()],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .map(|t| (database.to_string(), t))
+            .collect();
+        Ok(LintInfo { version, case_sensitive, search: vec![database.to_string()], relations })
     }
 
     async fn close(self: Box<Self>) {

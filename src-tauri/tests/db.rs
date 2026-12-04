@@ -34,6 +34,8 @@ use rain_data::service::edit::{self, CellReq, EditReq, RowsReq};
 use rain_data::service::export::{self, ExportReq};
 use rain_data::service::hostkey::HostKeyService;
 use rain_data::service::import::{self, ImportReq, ImportResult};
+use rain_data::core::sql::lint::LintMode;
+use rain_data::service::lint::{LintReq, LintService};
 use rain_data::service::kv::{BatchAction, BatchReq, MemberRef, ScanReq, ZsetQuery};
 use rain_data::service::object::{self, ObjectReq};
 use rain_data::service::pool::{DbPool, Tab};
@@ -1705,6 +1707,39 @@ fn last_value(ev: &[Value]) -> Value {
     let rows = of_type(ev, "rows");
     assert!(!rows.is_empty(), "{ev:?}");
     rows.last().unwrap()["rows"][0][0].clone()
+}
+
+/// 实时语法检查：从服务器读取的版本、表的查找范围和表，再用它们离线检查表和列。需要 exercise 建的 item 表。
+async fn lint(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let info = f.pool.lint_info(id, database).await.unwrap();
+    assert!(!info.version.is_empty());
+    let home = if schema.is_empty() { database } else { schema };
+    assert!(info.search.iter().any(|s| s == home), "{:?}", info.search);
+    assert!(info.relations.iter().any(|(s, t)| s == home && t == "item"), "{:?}", info.search);
+    let svc = LintService::default();
+    svc.set(id, database, kind, &info);
+    let keys = |sql: &str| -> Vec<&'static str> {
+        let req = LintReq {
+            kind,
+            sql: sql.into(),
+            conn_id: Some(id.into()),
+            database: database.into(),
+            mode: LintMode::Full,
+            columns: [("item".to_string(), ["id", "name", "price", "data"].map(String::from).to_vec())].into(),
+            columns_schema: home.into(),
+            loose: false,
+        };
+        svc.lint(&req).into_iter().map(|d| d.message.i18n).collect()
+    };
+    assert!(keys("SELECT i.id, name FROM item i WHERE price > 1 ORDER BY 1").is_empty());
+    assert_eq!(keys("SELECT nme FROM item; SELECT * FROM no_such_table"), ["lint.unknownColumnBare", "lint.unknownTable"]);
+    let builtin = match kind {
+        DbKind::Postgres => "pg_class",
+        DbKind::Sqlite => "sqlite_master",
+        _ => "item",
+    };
+    assert!(keys(&format!("SELECT * FROM {builtin}")).is_empty(), "{builtin}");
 }
 
 /// 执行计划、视图编辑、函数和存储过程的编辑和调用。
@@ -3774,6 +3809,7 @@ async fn sqlite_end_to_end() {
     };
     let id = f.save(conn.clone());
     exercise(&f, &id, DbKind::Sqlite, "main", "").await;
+    lint(&f, &id, DbKind::Sqlite, "main", "").await;
     manual_tx(&f, &id, "main").await;
     export_data(&f, &id, DbKind::Sqlite, "main", "").await;
     binary_cell(&f, &id, "main", "").await;
@@ -3968,6 +4004,7 @@ async fn servers_body() {
         "rootpw",
     ));
     exercise(&f, &my, DbKind::Mysql, "shop", "").await;
+    lint(&f, &my, DbKind::Mysql, "shop", "").await;
     manual_tx(&f, &my, "shop").await;
     export_data(&f, &my, DbKind::Mysql, "shop", "").await;
     binary_cell(&f, &my, "shop", "").await;
@@ -4027,6 +4064,7 @@ async fn servers_body() {
         "pgpw",
     ));
     exercise(&f, &pg, DbKind::Postgres, "shop", "public").await;
+    lint(&f, &pg, DbKind::Postgres, "shop", "public").await;
     manual_tx(&f, &pg, "shop").await;
     export_data(&f, &pg, DbKind::Postgres, "shop", "public").await;
     binary_cell(&f, &pg, "shop", "public").await;

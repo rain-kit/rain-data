@@ -1,0 +1,310 @@
+//! 语法检查：用 sqlparser 按方言解析一条语句，只报第一个错误。
+
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::parser::{Parser, ParserError};
+
+use super::token::{Scan, T};
+use super::{Diag, Severity};
+use crate::core::db::DbKind;
+
+/// 检查的语句类型（开头的关键字）。DDL、存储过程等写法 sqlparser 覆盖不全，暂不检查。
+pub(super) fn checked(first: &str, kind: DbKind) -> bool {
+    match first {
+        "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" => true,
+        "REPLACE" => kind != DbKind::Postgres,
+        _ => false,
+    }
+}
+
+/// MySQL（含 MariaDB）可以作为语句开头的关键字。没用 DELIMITER 时存储过程体会按分号拆开，
+/// 拆出来的 DECLARE、IF、END 等片段也算。
+const MYSQL_STARTS: &[&str] = &[
+    "ALTER", "ANALYZE", "BACKUP", "BEGIN", "BINLOG", "CACHE", "CALL", "CASE", "CHANGE", "CHECK", "CHECKSUM", "CLONE",
+    "CLOSE", "COMMIT", "CREATE", "DEALLOCATE", "DECLARE", "DELETE", "DESC", "DESCRIBE", "DO", "DROP", "ELSE", "ELSEIF",
+    "END", "EXECUTE", "EXPLAIN", "FETCH", "FLUSH", "FOR", "GET", "GRANT", "HANDLER", "HELP", "IF", "IMPORT", "INSERT",
+    "INSTALL", "ITERATE", "KILL", "LEAVE", "LOAD", "LOCK", "LOOP", "OPEN", "OPTIMIZE", "PREPARE", "PURGE", "RELEASE",
+    "RENAME", "REPAIR", "REPEAT", "REPLACE", "RESET", "RESIGNAL", "RESTART", "RETURN", "REVOKE", "ROLLBACK",
+    "SAVEPOINT", "SELECT", "SET", "SHOW", "SHUTDOWN", "SIGNAL", "START", "STOP", "TABLE", "TRUNCATE", "UNINSTALL",
+    "UNLOCK", "UNTIL", "UPDATE", "USE", "VALUES", "WHEN", "WHILE", "WITH", "XA",
+];
+
+/// PostgreSQL 可以作为语句开头的关键字（PL/pgSQL 的过程体在 $$ 字符串里，不会被拆开）。
+const POSTGRES_STARTS: &[&str] = &[
+    "ABORT", "ALTER", "ANALYZE", "BEGIN", "CALL", "CHECKPOINT", "CLOSE", "CLUSTER", "COMMENT", "COMMIT", "COPY",
+    "CREATE", "DEALLOCATE", "DECLARE", "DELETE", "DISCARD", "DO", "DROP", "END", "EXECUTE", "EXPLAIN", "FETCH", "GRANT",
+    "IMPORT", "INSERT", "LISTEN", "LOAD", "LOCK", "MERGE", "MOVE", "NOTIFY", "PREPARE", "REASSIGN", "REFRESH",
+    "REINDEX", "RELEASE", "RESET", "REVOKE", "ROLLBACK", "SAVEPOINT", "SECURITY", "SELECT", "SET", "SHOW", "START",
+    "TABLE", "TRUNCATE", "UNLISTEN", "UPDATE", "VACUUM", "VALUES", "WITH",
+];
+
+/// SQLite 可以作为语句开头的关键字（触发器整段是一条语句）。
+const SQLITE_STARTS: &[&str] = &[
+    "ALTER", "ANALYZE", "ATTACH", "BEGIN", "COMMIT", "CREATE", "DELETE", "DETACH", "DROP", "END", "EXPLAIN", "INSERT",
+    "PRAGMA", "REINDEX", "RELEASE", "REPLACE", "ROLLBACK", "SAVEPOINT", "SELECT", "UPDATE", "VACUUM", "VALUES", "WITH",
+];
+
+/// 拼写建议里同样接近时优先的常用语句。
+const COMMON_STARTS: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "WITH", "SHOW", "SET", "EXPLAIN", "TRUNCATE",
+];
+
+fn statement_starts(kind: DbKind) -> &'static [&'static str] {
+    match kind {
+        DbKind::Mysql => MYSQL_STARTS,
+        DbKind::Postgres => POSTGRES_STARTS,
+        DbKind::Sqlite => SQLITE_STARTS,
+        DbKind::Redis => &[],
+    }
+}
+
+/// 编辑距离。
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// 语句开头的单词不是当前数据库任何语句的开头（如把 SELECT 写成 seL）：标在这个单词上，拼写接近时给出建议。
+/// 以数字、字符串或参数开头的语句也不合法。
+pub(super) fn unknown_start(scan: &Scan, kind: DbKind) -> Option<Diag> {
+    let starts = statement_starts(kind);
+    let t = *scan.toks.first()?;
+    if starts.is_empty() {
+        return None;
+    }
+    if matches!(t.t, T::Num | T::Str | T::Param) {
+        let token: String = scan.text(0).chars().take(40).collect();
+        let m = msg!("lint.badStart", "语法错误：语句不能以 {token} 开头", token);
+        return Some(Diag::new(t.start, t.end, Severity::Error, m));
+    }
+    // MySQL 存储过程里的标签 `lbl: LOOP`。
+    if t.t != T::Word || (kind == DbKind::Mysql && scan.punct(1, ':')) {
+        return None;
+    }
+    let word = scan.text(0).to_ascii_uppercase();
+    if starts.contains(&word.as_str()) {
+        return None;
+    }
+    let token: String = scan.text(0).chars().take(40).collect();
+    let suggest = starts
+        .iter()
+        .map(|k| {
+            let d = if word.len() >= 2 && k.starts_with(&word) { 1 } else { distance(&word, k) };
+            let rank = COMMON_STARTS.iter().position(|c| c == k).unwrap_or(COMMON_STARTS.len());
+            (d, rank, *k)
+        })
+        .filter(|&(d, _, _)| d <= 2 && word.len() >= 2 && d < word.len())
+        .min_by_key(|&(d, rank, _)| (d, rank))
+        .map(|(_, _, k)| k);
+    let m = match suggest {
+        Some(suggest) => msg!("lint.unknownStatementHint", "语法错误：不认识的语句开头 {token}，是不是 {suggest}？", token, suggest),
+        None => msg!("lint.unknownStatement", "语法错误：不认识的语句开头 {token}", token),
+    };
+    Some(Diag::new(t.start, t.end, Severity::Error, m))
+}
+
+/// sqlparser 不认识但数据库支持的写法，含有它们的语句不检查。
+fn unsupported(scan: &Scan, kind: DbKind) -> bool {
+    if scan.special_comment {
+        return true;
+    }
+    let n = scan.toks.len();
+    (0..n).any(|i| match kind {
+        DbKind::Mysql => {
+            (scan.is(i, "MOD") && !scan.punct(i + 1, '('))
+                || (scan.is(i, "LOCK") && scan.is(i + 1, "IN"))
+                || (scan.is(i, "CHAR") && scan.punct(i + 1, '(') && (i + 2..scan.matching(i + 1)).any(|j| scan.is(j, "USING")))
+        }
+        DbKind::Postgres => scan.is(i, "SYMMETRIC"),
+        _ => false,
+    })
+}
+
+/// 解析结果：Ok 表示通过或不检查，Err 是第一个语法错误（语句内的字节偏移）。
+pub(super) fn check(text: &str, scan: &Scan, kind: DbKind) -> Result<(), Diag> {
+    if unsupported(scan, kind) {
+        return Ok(());
+    }
+    let dialect: &dyn Dialect = match kind {
+        DbKind::Mysql => &MySqlDialect {},
+        DbKind::Postgres => &PostgreSqlDialect {},
+        DbKind::Sqlite => &SQLiteDialect {},
+        DbKind::Redis => return Ok(()),
+    };
+    let msg = match Parser::parse_sql(dialect, text) {
+        Ok(_) => return Ok(()),
+        Err(ParserError::ParserError(m)) => m,
+        // 记号切分出错和嵌套太深都不算语法错误，交给执行时处理。
+        Err(_) => return Ok(()),
+    };
+    Err(locate(text, scan, &msg))
+}
+
+/// 从报错里取出错的记号和行列号，对应到我们自己切出的记号上。
+/// sqlparser 的列号遇到非 ASCII 字符时不准，所以按行号和记号原文匹配，列号只用来挑最近的一个。
+fn locate(text: &str, scan: &Scan, msg: &str) -> Diag {
+    let (body, line, col) = match msg.rfind(" at Line: ") {
+        Some(p) => {
+            let loc = &msg[p + " at Line: ".len()..];
+            let mut it = loc.split(", Column: ");
+            let line = it.next().and_then(|s| s.trim().parse::<usize>().ok());
+            let col = it.next().and_then(|s| s.trim().parse::<usize>().ok());
+            (&msg[..p], line, col)
+        }
+        None => (msg, None, None),
+    };
+    let found = body.find("found: ").map(|p| &body[p + "found: ".len()..]);
+    let n = scan.toks.len();
+    let at_end = found.is_none_or(|f| f == "EOF") || line.is_none();
+    let idx = if at_end || n == 0 {
+        n.checked_sub(1)
+    } else {
+        let (line, col) = (line.unwrap_or(1), col.unwrap_or(1));
+        let found = found.unwrap_or_default();
+        let pos = |i: usize| {
+            let start = scan.toks[i].start;
+            let before = &text[..start];
+            let l = before.matches('\n').count() + 1;
+            let c = before[before.rfind('\n').map_or(0, |p| p + 1)..].chars().count() + 1;
+            (l, c)
+        };
+        let distance = |i: usize| {
+            let (l, c) = pos(i);
+            (l.abs_diff(line), c.abs_diff(col))
+        };
+        let same: Vec<usize> = (0..n).filter(|&i| scan.text(i).eq_ignore_ascii_case(found)).collect();
+        let pool: Vec<usize> = if same.is_empty() { (0..n).collect() } else { same };
+        pool.into_iter().min_by_key(|&i| distance(i))
+    };
+    let cause = body.to_string();
+    let m = match (idx, at_end) {
+        (Some(_), false) => {
+            let i = idx.unwrap_or_default();
+            let token: String = scan.text(i).chars().take(40).collect();
+            msg!("lint.unexpected", "语法错误：这里不能出现 {token}", token)
+        }
+        _ => msg!("lint.incomplete", "语法错误：语句不完整"),
+    };
+    let (from, to) = match idx {
+        Some(i) => (scan.toks[i].start, scan.toks[i].end),
+        None => (0, text.len()),
+    };
+    let mut d = Diag::new(from, to, Severity::Error, m);
+    d.cause = Some(cause);
+    d
+}
+
+/// 记号是不是关键字以外的名称：用于引用检查跳过关键字。
+pub(super) fn is_keyword(word: &str) -> bool {
+    let upper = word.to_ascii_uppercase();
+    sqlparser::keywords::ALL_KEYWORDS.binary_search(&upper.as_str()).is_ok()
+}
+
+/// 第 i 个记号是不带引号的关键字。
+pub(super) fn keyword_at(scan: &Scan, i: usize) -> bool {
+    scan.toks.get(i).is_some_and(|t| t.t == T::Word) && is_keyword(scan.text(i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::token::scan;
+    use super::*;
+
+    fn err(sql: &str, kind: DbKind) -> Option<(&'static str, String)> {
+        let s = scan(sql, kind);
+        check(sql, &s, kind).err().map(|d| (d.message.i18n, sql[d.from..d.to].to_string()))
+    }
+
+    #[test]
+    fn reports_first_error_token() {
+        let sql = "SELECT customer_id,\n       first_name\nFROM customer c\nORDER BY total_spend DESCENDING\nLIMIT 1";
+        assert_eq!(err(sql, DbKind::Mysql), Some(("lint.unexpected", "DESCENDING".into())));
+        assert_eq!(err("SELECT a,, b FROM t", DbKind::Postgres), Some(("lint.unexpected", ",".into())));
+        assert_eq!(err("SELECT '中文' , FROM t", DbKind::Mysql), Some(("lint.unexpected", "FROM".into())));
+        assert_eq!(err("SELECT a FROM t WHERE", DbKind::Sqlite), Some(("lint.incomplete", "WHERE".into())));
+        assert_eq!(err("UPDATE t SET WHERE a = 1", DbKind::Mysql).map(|e| e.0), Some("lint.unexpected"));
+    }
+
+    #[test]
+    fn accepts_dialect_syntax() {
+        for sql in [
+            "SELECT SQL_CALC_FOUND_ROWS * FROM t USE INDEX (i) WHERE a = 1 LIMIT 1, 10",
+            "INSERT INTO t (a) VALUES (1) ON DUPLICATE KEY UPDATE a = VALUES(a)",
+            "SELECT a FROM t LOCK IN SHARE MODE",
+            "SELECT a MOD 3 FROM t",
+            "SELECT /*+ BKA(t) */ a FROM t",
+            "DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id WHERE t2.x = 1",
+        ] {
+            assert_eq!(err(sql, DbKind::Mysql), None, "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = EXCLUDED.a RETURNING *",
+            "SELECT DISTINCT ON (a) a::text FROM ONLY t WHERE a ILIKE 'x%' AND b BETWEEN SYMMETRIC 1 AND 2",
+            "SELECT * FROM t ORDER BY a FETCH FIRST 5 ROWS WITH TIES",
+        ] {
+            assert_eq!(err(sql, DbKind::Postgres), None, "{sql}");
+        }
+        for sql in [
+            "INSERT OR REPLACE INTO t (a) VALUES (1)",
+            "SELECT [a b], ?1, :name FROM t INDEXED BY idx",
+            "SELECT * FROM pragma_table_info('t')",
+        ] {
+            assert_eq!(err(sql, DbKind::Sqlite), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn unknown_statement_start() {
+        let hit_in = |sql: &str, kind: DbKind| {
+            unknown_start(&scan(sql, kind), kind).map(|d| {
+                let suggest = d.message.params.get("suggest").map(|p| p.to_string());
+                (d.message.i18n, sql[d.from..d.to].to_string(), suggest)
+            })
+        };
+        let hit = |sql: &str| hit_in(sql, DbKind::Mysql);
+        assert_eq!(hit("seL * FROM AA"), Some(("lint.unknownStatementHint", "seL".into(), Some("SELECT".into()))));
+        assert_eq!(hit("slect 1"), Some(("lint.unknownStatementHint", "slect".into(), Some("SELECT".into()))));
+        assert_eq!(hit("updte t set a = 1"), Some(("lint.unknownStatementHint", "updte".into(), Some("UPDATE".into()))));
+        assert_eq!(hit("foobarbaz 1").map(|h| h.0), Some("lint.unknownStatement"));
+        assert_eq!(hit("123 SELECT 1"), Some(("lint.badStart", "123".into(), None)));
+        assert_eq!(hit("1.5e3").map(|h| h.1), Some("1.5e3".into()));
+        assert_eq!(hit("'abc' SELECT").map(|h| (h.0, h.1)), Some(("lint.badStart", "'abc'".into())));
+        assert_eq!(hit("? SELECT").map(|h| h.0), Some("lint.badStart"));
+        for sql in ["select 1", "SHOW TABLES", "USE shop", "lbl: LOOP", "`t`", "(SELECT 1)", "DESC t"] {
+            assert_eq!(hit(sql), None, "{sql}");
+        }
+        // 每种数据库只认自己的语句。
+        let kinds = [DbKind::Mysql, DbKind::Postgres, DbKind::Sqlite];
+        for (sql, ok) in [
+            ("PRAGMA foreign_keys = ON", [false, false, true]),
+            ("ATTACH 'a.db' AS a", [false, false, true]),
+            ("VACUUM", [false, true, true]),
+            ("COPY t FROM STDIN", [false, true, false]),
+            ("SHOW TABLES", [true, true, false]),
+            ("USE shop", [true, false, false]),
+            ("DESC t", [true, false, false]),
+            ("lbl: LOOP", [true, false, false]),
+        ] {
+            for (kind, ok) in kinds.into_iter().zip(ok) {
+                assert_eq!(hit_in(sql, kind).is_none(), ok, "{sql} {kind:?}");
+            }
+        }
+        assert_eq!(hit_in("pragm x", DbKind::Sqlite).and_then(|h| h.2), Some("PRAGMA".into()));
+        assert_eq!(hit_in("pragm x", DbKind::Mysql).and_then(|h| h.2), None);
+    }
+
+    #[test]
+    fn keywords_sorted() {
+        assert!(is_keyword("select") && is_keyword("Status"));
+        assert!(!is_keyword("customer_id"));
+    }
+}

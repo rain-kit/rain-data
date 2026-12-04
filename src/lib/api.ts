@@ -50,6 +50,8 @@ import type {
   ExportResult,
   HistoryEntry,
   HostKeyPrompt,
+  LintDiagnostic,
+  LintReq,
   Maintain,
   MaintainResult,
   ObjectKind,
@@ -182,6 +184,10 @@ export const dbApi = {
     invoke<TableMeta>("data_meta", { id, database, schema, table }),
   /** 拆分语句，返回 UTF-16 偏移。 */
   split: (kind: DbKind, sql: string) => invoke<Stmt[]>("sql_split", { kind, sql }),
+  /** 读取实时语法检查用的服务器信息并缓存在后端。 */
+  lintRefresh: (id: string, database: string) => invoke<void>("lint_refresh", { id, database }),
+  /** 实时语法检查，只用本地缓存，不访问数据库。 */
+  lint: (req: LintReq) => invoke<LintDiagnostic[]>("sql_lint", { req }),
   /** 对象列表页：表和视图的行数、大小等。 */
   tableStats: (id: string, database: string, schema: string) => invoke<TableStat[]>("db_table_stats", { id, database, schema }),
   /** 信息面板：一张表或视图的统计信息，不存在时为 null。 */

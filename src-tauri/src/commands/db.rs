@@ -7,9 +7,11 @@ use crate::core::db::explain::Plan;
 use crate::core::db::{Cell, ColumnInfo, DbKind, DbObject, Grid, Relation, Variable};
 use crate::core::redis::server::SlowEntry;
 use crate::core::sql::classify;
+use crate::core::sql::lint::Diagnostic;
 use crate::core::sql::split::{Stmt, split};
-use crate::error::ApiResult;
+use crate::error::{self, ApiResult};
 use crate::service::edit::{self, ApplyResult, EditReq, RowsReq};
+use crate::service::lint::LintReq;
 use crate::service::pool::{OpenInfo, TableMeta};
 use crate::service::query::{PageReq, PageResult, QueryEvent};
 
@@ -24,6 +26,7 @@ pub async fn db_open(s: S<'_>, id: String, password: Option<String>) -> ApiResul
 #[tauri::command]
 pub async fn db_close(s: S<'_>, id: String) -> ApiResult<()> {
     s.pool.close(&id);
+    s.lint.forget(&id);
     Ok(())
 }
 
@@ -275,4 +278,25 @@ pub async fn sql_split(kind: DbKind, sql: String) -> ApiResult<Vec<StmtInfo>> {
             }
         })
         .collect())
+}
+
+/// 读取实时语法检查用的服务器信息并缓存，之后的检查不再访问数据库。
+#[tauri::command]
+pub async fn lint_refresh(s: S<'_>, id: String, database: String) -> ApiResult<()> {
+    let kind = s.pool.conn(&id)?.kind;
+    if !kind.is_sql() {
+        return Ok(());
+    }
+    let info = s.pool.lint_info(&id, &database).await?;
+    s.lint.set(&id, &database, kind, &info);
+    Ok(())
+}
+
+/// 实时语法检查。
+#[tauri::command]
+pub async fn sql_lint(s: S<'_>, req: LintReq) -> ApiResult<Vec<Diagnostic>> {
+    let lint = s.lint.clone();
+    tokio::task::spawn_blocking(move || lint.lint(&req))
+        .await
+        .map_err(|e| error::SERVICE_ERROR.cause(e))
 }

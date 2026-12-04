@@ -101,6 +101,8 @@ pub fn run() {
             commands::file::data_cell,
             commands::file::data_cell_save,
             commands::db::sql_split,
+            commands::db::lint_refresh,
+            commands::db::sql_lint,
             commands::kv::kv_keyspace,
             commands::kv::kv_scan,
             commands::kv::kv_key_info,

@@ -7,6 +7,7 @@
 ## 约定
 
 - SQL 类（SQL Server、Oracle、ClickHouse）实现 `Session`，差异放在 `Dialect` 和能力声明里。能读出统一结构模型并补上类型映射的，自动支持数据传输、数据同步和结构同步。
+- 实时语法检查：在 `core/sql/lint` 里补上 sqlparser 方言、要检查的语句范围和版本规则，并实现 `Session::lint_info`（版本、表名大小写、不带前缀的表名的查找范围和范围内的表）。没实现时只做结构检查，不检查表和列。
 - MongoDB 新增 `DocSession`，单独的对象树、数据视图和查询编辑器，共用连接管理、SSH 隧道、密码存储、标签框架、导入导出任务框架。
 - Elasticsearch 和 OpenSearch 共用一套 HTTP 客户端，对象是索引和文档。文档的表格、JSON 展示与 MongoDB 同一套交互，查询用 Query DSL，不实现 `Session`。连接类型分开选，也可以根据根路径返回的版本信息识别。
 
@@ -130,6 +131,13 @@ HTTP 接口。约 3 周：全部 P0，加上表设计和导入导出的 P1。`UP
 - [ ] P2 生成 Node.js / Python / Java 代码
 - [ ] P2 `currentOp`、服务器状态、用户和角色
 - [ ] P2 与关系型数据库互传
+
+## 实时语法检查
+
+已支持查询编辑器里 SELECT、WITH 和增删改语句的结构检查、语法检查、版本规则和表列引用检查，代码在 `src-tauri/src/core/sql/lint/`。
+
+- [ ] P1 DDL：CREATE、ALTER、DROP 的语法检查和对象是否存在
+- [ ] P2 视图、函数、存储过程编辑器里的实时检查
 
 ## 测试
 

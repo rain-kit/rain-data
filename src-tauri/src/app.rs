@@ -12,6 +12,7 @@ use crate::service::conn::ConnService;
 use crate::service::data_sync::DataSyncs;
 use crate::service::history::History;
 use crate::service::hostkey::HostKeyService;
+use crate::service::lint::LintService;
 use crate::service::tunnel::TunnelService;
 use crate::service::pool::DbPool;
 use crate::service::profile::Profiles;
@@ -29,6 +30,7 @@ pub struct AppState {
     pub conns: Arc<ConnService>,
     pub pool: Arc<DbPool>,
     pub queries: Arc<QueryService>,
+    pub lint: Arc<LintService>,
     pub history: Arc<History>,
     pub host_keys: Arc<HostKeyService>,
     pub tasks: Arc<Tasks>,
@@ -86,6 +88,7 @@ pub fn setup(
         conns,
         pool,
         queries: Arc::new(QueryService::with_history(history.clone())),
+        lint: Arc::new(LintService::default()),
         history,
         host_keys,
         tasks: Arc::new(Tasks::default()),

@@ -35,6 +35,7 @@ pub async fn conn_save(s: S<'_>, req: SaveConnReq) -> ApiResult<ConnView> {
     let v = s.conns.save(req)?;
     if !id.is_empty() {
         s.pool.close(&id);
+        s.lint.forget(&id);
     }
     Ok(v)
 }
@@ -48,6 +49,7 @@ pub async fn conn_duplicate(s: S<'_>, id: String) -> ApiResult<ConnView> {
 pub async fn conn_delete(s: S<'_>, id: String) -> ApiResult<()> {
     s.conns.delete(&id)?;
     s.pool.close(&id);
+    s.lint.forget(&id);
     Ok(())
 }
 

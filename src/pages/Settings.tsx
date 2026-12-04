@@ -7,7 +7,7 @@ import { Button, Card, Confirm, cx, Field, Input, PasswordInput, Segmented, Sele
 import { errorMessage, settingsApi } from "../lib/api";
 import { useI18n, type Language } from "../lib/i18n";
 import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
-import type { DataSettings, EditorSettings, ProxyInput, ProxyKind, ProxySettings, SettingsInput, ThemeMode } from "../lib/types";
+import type { DataSettings, EditorSettings, LintMode, ProxyInput, ProxyKind, ProxySettings, SettingsInput, ThemeMode } from "../lib/types";
 
 /** 与后端 config.rs 的范围一致。 */
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
@@ -296,6 +296,18 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
         </Row>
         <Row title={t("settings.restoreTabs")} desc={t("settings.restoreTabsDesc")}>
           <Switch checked={s.editor.restoreTabs} label={t("settings.restoreTabs")} onChange={(restoreTabs) => updateEditor({ restoreTabs })} />
+        </Row>
+        <Row title={t("settings.lint")} desc={t("settings.lintDesc")}>
+          <Select<LintMode>
+            className="w-44"
+            value={s.editor.lint}
+            onChange={(lint) => updateEditor({ lint })}
+            options={[
+              { value: "full", label: t("settings.lint.full") },
+              { value: "syntax", label: t("settings.lint.syntax") },
+              { value: "off", label: t("settings.lint.off") },
+            ]}
+          />
         </Row>
       </Group>
 

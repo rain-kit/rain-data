@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError,
-    DbObject, DbResult, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, TableStat, Variable,
+    DbObject, DbResult, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, TableStat, Variable,
     query_scalar, terminate,
 };
 use crate::core::schema::{
@@ -665,6 +665,32 @@ impl Session for SqliteSession {
             });
         }
         Ok(out)
+    }
+
+    async fn lint_info(&mut self, _database: &str) -> DbResult<LintInfo> {
+        self.with(|c| {
+            let version: String = c.query_row("SELECT sqlite_version()", [], |r| r.get(0))?;
+            let mut dbs: Vec<String> = c
+                .prepare("PRAGMA database_list")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            dbs.retain(|d| d != "temp");
+            dbs.insert(0, "temp".into());
+            let mut relations = Vec::new();
+            for db in &dbs {
+                let master = if db == "temp" { "sqlite_temp_master".to_string() } else { format!("{}.sqlite_master", quote(db)) };
+                let sql = format!("SELECT name FROM {master} WHERE type IN ('table', 'view')");
+                let mut stmt = c.prepare(&sql)?;
+                for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                    relations.push((db.clone(), name?));
+                }
+                let builtin: &[&str] =
+                    if db == "temp" { &["sqlite_temp_master", "sqlite_temp_schema"] } else { &["sqlite_master", "sqlite_schema"] };
+                relations.extend(builtin.iter().map(|t| (db.clone(), t.to_string())));
+            }
+            Ok(LintInfo { version, case_sensitive: false, search: dbs, relations })
+        })
+        .await
     }
 
     async fn close(self: Box<Self>) {}

@@ -13,6 +13,7 @@ pub mod history;
 pub mod hostkey;
 pub mod import;
 pub mod kv;
+pub mod lint;
 pub mod navicat;
 pub mod object;
 pub mod pool;

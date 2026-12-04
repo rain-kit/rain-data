@@ -21,7 +21,7 @@ import HistoryDialog from "../components/HistoryDialog";
 import PlanView from "../components/PlanView";
 import EditableResult from "../components/EditableResult";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
-import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
+import SqlEditor, { type LintItem, type SqlEditorHandle } from "../components/SqlEditor";
 import ConnFlags from "../components/ConnFlags";
 import KindIcon from "../components/KindIcon";
 import ExportDialog from "../components/ExportDialog";
@@ -109,8 +109,17 @@ const preview = (sql: string) => {
   return s.length > 120 ? s.slice(0, 120) + "…" : s;
 };
 
-/** 会改变对象树的语句（跳过开头的注释）。 */
-const isDdl = (sql: string) => /^\s*(create|drop|alter|rename)\b/i.test(sql.replace(/^(\s*(--[^\n]*(\n|$)|#[^\n]*(\n|$)|\/\*[\s\S]*?\*\/))*/, ""));
+/** 去掉开头的注释。 */
+const stripLeading = (sql: string) => sql.replace(/^(\s*(--[^\n]*(\n|$)|#[^\n]*(\n|$)|\/\*[\s\S]*?\*\/))*/, "");
+
+/** 会改变对象树的语句。 */
+const isDdl = (sql: string) => /^\s*(create|drop|alter|rename)\b/i.test(stripLeading(sql));
+
+/** 会改变不带前缀的表名查找范围的语句：之后语法检查不再判断这类表是否存在。 */
+const changesScope = (sql: string) =>
+  /^\s*(set\s+(session\s+|local\s+)?(search_path|schema)\b|attach\b|detach\b|create\s+(global\s+|local\s+)?temp(orary)?\s+(table|view)\b)/i.test(
+    stripLeading(sql),
+  );
 
 /** 出错位置标到所在的单词结尾。 */
 function wordEnd(doc: string, from: number) {
@@ -189,10 +198,11 @@ export default function QueryTab({
   const [columns, setColumns] = useState<Record<string, string[]>>({});
   const [referenced, setReferenced] = useState<string[]>([]);
   const fetching = useRef(new Set<string>());
+  // 对象列表重新读取后（如执行了 ALTER TABLE）列也重新取。
   useEffect(() => {
     setColumns({});
     fetching.current.clear();
-  }, [objKey]);
+  }, [objKey, allObjects]);
   useEffect(() => {
     if (!objects) return;
     const known = new Map(objects.map((o) => [o.name.toLowerCase(), o.name]));
@@ -205,13 +215,43 @@ export default function QueryTab({
         .then((cols) => setColumns((c) => ({ ...c, [table]: cols.map((x) => x.name) })))
         .catch(() => fetching.current.delete(table));
     }
-  }, [referenced, objects]);
+  }, [referenced, objects, columns]);
   const tables = useMemo(() => Object.fromEntries((objects ?? []).map((o) => [o.name, columns[o.name] ?? []])), [objects, columns]);
   // 只引用了一张表时，不带表名前缀也能补全它的列。
   const defaultTable = useMemo(() => {
     const hits = referenced.filter((r) => columns[r] || objects?.some((o) => o.name === r));
     return hits.length === 1 ? (objects?.find((o) => o.name.toLowerCase() === hits[0].toLowerCase())?.name ?? undefined) : undefined;
   }, [referenced, columns, objects]);
+
+  // 实时语法检查：连接后读一次服务器信息缓存在后端，之后只在本地检查。
+  const lintMode = settings?.editor.lint ?? "full";
+  const [lintVer, setLintVer] = useState(0);
+  const [loose, setLoose] = useState(false);
+  useEffect(() => {
+    if (!info || lintMode === "off") return;
+    let stale = false;
+    dbApi
+      .lintRefresh(conn.id, database)
+      .catch(() => {})
+      .finally(() => !stale && setLintVer((n) => n + 1));
+    return () => {
+      stale = true;
+    };
+  }, [!!info, conn.id, database, allObjects, lintMode]);
+  const lint = (sql: string): Promise<LintItem[]> =>
+    dbApi
+      .lint({
+        kind: conn.kind,
+        sql,
+        connId: info ? conn.id : undefined,
+        database,
+        mode: lintMode === "syntax" ? "syntax" : "full",
+        columns,
+        columnsSchema: schema || objectsDb,
+        loose,
+      })
+      .then((list) => list.map((d) => ({ from: d.from, to: d.to, severity: d.severity, message: tm(d.message), cause: d.cause })));
+  const lintKey = `${lintMode}|${database}|${lintVer}|${loose}|${Object.keys(columns).length}`;
 
   const [manual, setManual] = useState(false);
   const [inTx, setInTx] = useState(false);
@@ -243,6 +283,7 @@ export default function QueryTab({
     setView("messages");
     onEditPending(0);
     editor.current?.markError(null);
+    setLoose(false);
   }, [conn.id]);
 
   const scanTimer = useRef(0);
@@ -409,6 +450,7 @@ export default function QueryTab({
             setInTx(e.inTx);
             if (e.database) session.setDatabase(e.database);
             if (live.current.some((r) => !r.error && isDdl(r.sql))) db.reloadObjects(conn.id);
+            if (live.current.some((r) => !r.error && changesScope(r.sql))) setLoose(true);
             if (failed || e.cancelled) setView("messages");
             finish();
             return;
@@ -716,6 +758,8 @@ export default function QueryTab({
           onFormat={formatSql}
           onExplain={running ? undefined : explain}
           onStop={running && !cancelling ? cancel : undefined}
+          lint={lintMode === "off" ? undefined : lint}
+          lintKey={lintKey}
         />
       </div>
 

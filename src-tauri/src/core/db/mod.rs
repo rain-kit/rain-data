@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::core::forward::Forwarder;
 use crate::core::schema::{DesignInfo, ForeignKeyDef, RoutineDef, TableDef, ViewDef};
+pub use crate::core::sql::lint::LintInfo;
 
 /// 结果按批推送，每批的行数。
 pub const BATCH_ROWS: usize = 500;
@@ -817,6 +818,10 @@ pub trait Session: Send {
     }
     /// 服务器变量（status 为 true 时是状态值），global 选择全局还是当前会话的值。
     async fn variables(&mut self, status: bool, global: bool) -> DbResult<Vec<Variable>>;
+    /// 实时语法检查用的信息：版本、表名大小写规则、不带前缀的表名的查找范围和范围内的表。
+    async fn lint_info(&mut self, _database: &str) -> DbResult<LintInfo> {
+        Ok(LintInfo::default())
+    }
     async fn close(self: Box<Self>);
 }
 

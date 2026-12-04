@@ -28,6 +28,33 @@ export interface EditorSettings {
   fontSize: number;
   /** 启动时恢复上次打开的标签和查询内容。 */
   restoreTabs: boolean;
+  /** 实时语法检查：关闭、只检查语法、同时检查表和列。 */
+  lint: LintMode;
+}
+
+export type LintMode = "off" | "syntax" | "full";
+
+/** 实时语法检查的一条结果（src-tauri/src/core/sql/lint），位置是 UTF-16 偏移。 */
+export interface LintDiagnostic {
+  from: number;
+  to: number;
+  severity: "error" | "warning";
+  message: I18nMsg;
+  /** 解析器给出的原文，不翻译。 */
+  cause?: string;
+}
+
+export interface LintReq {
+  kind: DbKind;
+  sql: string;
+  connId?: string;
+  database: string;
+  mode: "syntax" | "full";
+  /** 已加载的列：表名 → 列名，表都在 columnsSchema 里。 */
+  columns: Record<string, string[]>;
+  columnsSchema: string;
+  /** 执行过改变表查找范围的语句，不检查不带前缀的表是否存在。 */
+  loose: boolean;
 }
 
 export interface DataSettings {

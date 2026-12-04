@@ -10,6 +10,7 @@ import {
 import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, toggleComment } from "@codemirror/commands";
 import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, indentOnInput, LanguageSupport, StreamLanguage, syntaxHighlighting, type StringStream } from "@codemirror/language";
+import { forceLinting, linter, type Diagnostic } from "@codemirror/lint";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
 import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
 import {
@@ -260,7 +261,60 @@ const theme = EditorView.theme({
   ".cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, #f59e0b 55%, transparent)" },
   ".cm-sql-error": { textDecoration: "underline wavy #ef4444", textUnderlineOffset: "3px", backgroundColor: "rgb(239 68 68 / 0.08)" },
   ".cm-sql-running": { backgroundColor: "color-mix(in srgb, var(--color-accent) 7%, transparent)" },
+  ".cm-lintRange": { backgroundImage: "none", paddingBottom: "0", textUnderlineOffset: "3px" },
+  ".cm-lintRange-error": { textDecoration: "underline wavy #ef4444" },
+  ".cm-lintRange-warning": { textDecoration: "underline wavy #f59e0b" },
+  ".cm-tooltip.cm-tooltip-lint": { maxWidth: "560px" },
+  ".cm-diagnostic": { padding: "4px 10px", fontSize: "12px", whiteSpace: "pre-wrap" },
+  ".cm-diagnostic-error": { borderLeft: "3px solid #ef4444" },
+  ".cm-diagnostic-warning": { borderLeft: "3px solid #f59e0b" },
+  ".cm-diagnostic-cause": { display: "block", marginTop: "2px", color: "var(--color-muted)", fontFamily: "var(--font-mono, monospace)" },
 });
+
+/** 实时检查的一条结果，位置是 UTF-16 偏移，message 已经翻译。 */
+export interface LintItem {
+  from: number;
+  to: number;
+  severity: "error" | "warning";
+  message: string;
+  /** 解析器给出的原文，显示在第二行。 */
+  cause?: string;
+}
+
+type LintRun = (doc: string) => Promise<LintItem[]>;
+
+const lintExt = (get: () => LintRun | undefined) =>
+  get()
+    ? linter(
+        async (v) => {
+          const run = get();
+          if (!run) return [];
+          const len = v.state.doc.length;
+          const items = await run(v.state.doc.toString()).catch(() => [] as LintItem[]);
+          return items.map((d): Diagnostic => {
+            const from = Math.min(d.from, len);
+            return {
+              from,
+              to: Math.min(Math.max(d.to, from), len),
+              severity: d.severity,
+              message: d.message,
+              renderMessage: () => {
+                const el = document.createElement("span");
+                el.textContent = d.message;
+                if (d.cause) {
+                  const c = document.createElement("span");
+                  c.className = "cm-diagnostic-cause";
+                  c.textContent = d.cause;
+                  el.append(c);
+                }
+                return el;
+              },
+            };
+          });
+        },
+        { delay: 400 },
+      )
+    : [];
 
 const setMarks = StateEffect.define<{ error?: { from: number; to: number } | null; running?: { from: number; to: number } | null }>();
 
@@ -351,6 +405,10 @@ interface Props {
   redis?: RedisCompleter;
   /** 光标移动或内容改变时，回报光标所在行光标之前的文本。 */
   onCursor?: (before: string) => void;
+  /** 实时检查，停止输入一会儿后调用；不传时不检查。 */
+  lint?: LintRun;
+  /** 检查用的上下文（数据库、已加载的列等）变化时改变它，立即重新检查。 */
+  lintKey?: string;
 }
 
 /** SQL 编辑器：语法高亮、关键字和表名补全、Ctrl+Enter 执行。 */
@@ -365,6 +423,8 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
   const lang = useRef(new Compartment());
   const font = useRef(new Compartment());
   const keys = useRef(new Compartment());
+  const lintC = useRef(new Compartment());
+  const getLint = () => latest.current.lint;
 
   const langExt = (p: Props) => {
     if (p.language === "redis")
@@ -439,6 +499,7 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
           marks,
           lang.current.of(langExt(p)),
           font.current.of(fontExt(p)),
+          lintC.current.of(lintExt(getLint)),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) latest.current.onChange(u.state.doc.toString());
             if ((u.docChanged || u.selectionSet) && latest.current.onCursor) {
@@ -468,6 +529,16 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
   useEffect(() => {
     view.current?.dispatch({ effects: keys.current.reconfigure(keysExt(km)) });
   }, [km]);
+
+  const linting = !!props.lint;
+  useEffect(() => {
+    view.current?.dispatch({ effects: lintC.current.reconfigure(lintExt(getLint)) });
+  }, [linting]);
+
+  useEffect(() => {
+    const v = view.current;
+    if (v && linting) forceLinting(v);
+  }, [props.lintKey]);
 
   useImperativeHandle(
     ref,

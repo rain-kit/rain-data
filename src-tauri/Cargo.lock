@@ -4323,7 +4323,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rain-data"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aes",
  "async-trait",
@@ -4353,6 +4353,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha1 0.11.0",
+ "sqlparser",
  "sys-locale",
  "tauri",
  "tauri-build",
@@ -5386,6 +5387,15 @@ checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
  "rsqlite-vfs",
+]
+
+[[package]]
+name = "sqlparser"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e0d273b4f8ddd14a35ed36862acbc9cc96cec578e36ee1881a9d42e0e0f2c8"
+dependencies = [
+ "log",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ use super::conn::{ConnService, open_session};
 use super::kv::KvPool;
 use crate::core::db::{
     Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbKind, DbObject, DbResult, Grid,
-    ObjRef, Relation, Session, TableStat, Variable,
+    LintInfo, ObjRef, Relation, Session, TableStat, Variable,
 };
 use crate::core::redis::ServerInfo;
 use crate::core::redis::server::SlowEntry;
@@ -493,6 +493,16 @@ impl DbPool {
             }
         }
         Ok(out)
+    }
+
+    /// 实时语法检查用的信息。
+    pub async fn lint_info(&self, conn_id: &str, database: &str) -> ApiResult<LintInfo> {
+        let db = database.to_string();
+        self.with_meta(conn_id, database, move |s| {
+            let db = db.clone();
+            Box::pin(async move { s.lint_info(&db).await })
+        })
+        .await
     }
 
     pub async fn columns(

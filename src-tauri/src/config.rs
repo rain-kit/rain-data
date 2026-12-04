@@ -54,6 +54,8 @@ pub struct EditorConfig {
     pub font_size: u32,
     /// 启动时恢复上次打开的标签和查询内容
     pub restore_tabs: bool,
+    /// 实时语法检查 off/syntax/full：full 同时检查表和列是否存在
+    pub lint: String,
 }
 
 impl Default for EditorConfig {
@@ -62,6 +64,7 @@ impl Default for EditorConfig {
             font_family: String::new(),
             font_size: 13,
             restore_tabs: true,
+            lint: "full".into(),
         }
     }
 }
@@ -165,6 +168,7 @@ pub const PROXY_KINDS: [&str; 3] = ["none", "socks5", "http"];
 /// SOCKS5 的用户名和密码最长 255 字节（RFC 1929）。
 pub const MAX_PROXY_CREDENTIAL: usize = 255;
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
+pub const LINT_MODES: [&str; 3] = ["off", "syntax", "full"];
 pub const FONT_SIZES: RangeInclusive<u32> = 8..=32;
 pub const PAGE_SIZES: RangeInclusive<u32> = 10..=100_000;
 pub const MAX_ROWS: RangeInclusive<u32> = 100..=1_000_000;
@@ -230,6 +234,13 @@ impl AppConfig {
                 max = NULL_TEXT_MAX
             ));
         }
+        if !LINT_MODES.contains(&self.editor.lint.as_str()) {
+            return Err(msg!(
+                "err.config.lintInvalid",
+                "语法检查设置无效: {value}",
+                value = self.editor.lint
+            ));
+        }
         check_range("editor.fontSize", self.editor.font_size, FONT_SIZES)?;
         check_range("data.pageSize", self.data.page_size, PAGE_SIZES)?;
         check_range("data.maxRows", self.data.max_rows, MAX_ROWS)?;
@@ -253,6 +264,9 @@ impl AppConfig {
         }
         if self.data.null_text.chars().count() > NULL_TEXT_MAX {
             self.data.null_text = def.data.null_text;
+        }
+        if !LINT_MODES.contains(&self.editor.lint.as_str()) {
+            self.editor.lint = def.editor.lint;
         }
         let fix = |v: &mut u32, range: RangeInclusive<u32>, default: u32| {
             if !range.contains(v) {

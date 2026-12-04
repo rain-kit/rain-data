@@ -13,7 +13,7 @@ use tokio_postgres::{CancelToken, Client, SimpleQueryMessage};
 
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbKind,
-    DbObject, Collect, DbResult, Grid, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslConfig, SslMode, TableStat,
+    DbObject, Collect, DbResult, Grid, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslConfig, SslMode, TableStat,
     Variable, query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
@@ -1405,6 +1405,38 @@ impl Session for PgSession {
                 group: String::new(),
             })
             .collect())
+    }
+
+    async fn lint_info(&mut self, _database: &str) -> DbResult<LintInfo> {
+        let version = self
+            .strings("SELECT version()", &[])
+            .await?
+            .first()
+            .map(|r| r.get::<_, String>(0))
+            .unwrap_or_default();
+        let search = self
+            .strings(
+                "SELECT s::text FROM unnest(current_schemas(true)) WITH ORDINALITY AS t(s, i) \
+                 WHERE s NOT LIKE 'pg\\_temp%' ORDER BY i",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+        let relations = self
+            .strings(
+                "SELECT n.nspname::text, c.relname::text FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r', 'v', 'm', 'f', 'p') AND n.nspname = ANY (current_schemas(true)) \
+                 AND n.nspname NOT LIKE 'pg\\_temp%'",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect();
+        Ok(LintInfo { version, case_sensitive: false, search, relations })
     }
 
     async fn close(self: Box<Self>) {

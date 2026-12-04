@@ -3,6 +3,7 @@ pub mod ddl;
 pub mod design;
 pub mod dml;
 pub(crate) mod lexer;
+pub mod lint;
 pub mod routine;
 pub mod split;
 pub mod view;
