@@ -1,6 +1,7 @@
 import { FolderOpen, Plus, Trash2 } from "lucide-react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { connApi } from "../lib/api";
+import { proxyLabel } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useSettings, useToast } from "../lib/store";
 import type { ConnView, DbKind, ProxyKind, ProxyMode, SaveConnReq, SshAuth, SshHost, SslMode } from "../lib/types";
@@ -386,7 +387,7 @@ export function ProxyFields({ net, onChange, errors, saved, onEnter }: PanelProp
   const { settings } = useSettings();
   const p = net.proxy;
   const set = <K extends keyof NetForm["proxy"]>(k: K, v: NetForm["proxy"][K]) => onChange({ ...net, proxy: { ...p, [k]: v } }, `proxy.${k}`);
-  const def = settings?.proxy;
+  const def = proxyLabel(settings?.proxy);
   const hint = p.mode === "none" ? undefined : t(net.ssh.enabled ? "proxy.hintSsh" : "proxy.hint");
   return (
     <>
@@ -403,10 +404,8 @@ export function ProxyFields({ net, onChange, errors, saved, onEnter }: PanelProp
         />
       </Field>
       {p.mode === "default" &&
-        (def && def.kind !== "none" ? (
-          <p className="text-xs text-muted">
-            {t("proxy.defaultUses", { proxy: `${def.kind === "http" ? "HTTP" : "SOCKS5"} ${def.host}:${def.port}` })}
-          </p>
+        (def ? (
+          <p className="text-xs text-muted">{t("proxy.defaultUses", { proxy: def })}</p>
         ) : (
           <p className="text-xs text-amber-600 dark:text-amber-400">{t("proxy.defaultMissing")}</p>
         ))}

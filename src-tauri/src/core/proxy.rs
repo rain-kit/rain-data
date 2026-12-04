@@ -52,6 +52,34 @@ impl ProxyConfig {
     pub fn addr(&self) -> String {
         join_host_port(&self.host, self.port)
     }
+
+    /// 给 reqwest 用的代理地址：socks5h://（由代理解析域名）或 http://，用户名密码做百分号编码。没有启用时返回 None。
+    pub fn url(&self) -> Option<String> {
+        let scheme = match self.kind {
+            ProxyKind::None => return None,
+            ProxyKind::Http => "http",
+            ProxyKind::Socks5 => "socks5h",
+        };
+        let auth = if self.user.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{}@", encode_userinfo(&self.user), encode_userinfo(&self.password))
+        };
+        Some(format!("{scheme}://{auth}{}", self.addr()))
+    }
+}
+
+/// 百分号编码 URL 里的用户名或密码，只保留 RFC 3986 的非保留字符。
+fn encode_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// 连接 host:port；proxy 不为空时经代理连接。整个过程（含代理握手）不超过 timeout。
@@ -315,5 +343,15 @@ mod tests {
         assert_eq!(e.i18n, "err.proxy.rejected");
         assert!(e.text().contains("connection refused"));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn url_encodes_credentials() {
+        assert_eq!(proxy(ProxyKind::Socks5, 1080, "").url().as_deref(), Some("socks5h://127.0.0.1:1080"));
+        let mut p = proxy(ProxyKind::Http, 1080, "a@b");
+        p.password = "p:w/%".into();
+        p.host = "::1".into();
+        assert_eq!(p.url().as_deref(), Some("http://a%40b:p%3Aw%2F%25@[::1]:1080"));
+        assert_eq!(proxy(ProxyKind::None, 1080, "").url(), None);
     }
 }

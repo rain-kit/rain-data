@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use chrono::{DateTime, Local, Utc};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
@@ -74,12 +75,16 @@ impl Updater {
         self.info.lock().unwrap().clone()
     }
 
-    async fn fetch_latest(&self) -> Result<Release, reqwest::Error> {
+    async fn fetch_latest(&self, proxy: Option<&Url>) -> Result<Release, reqwest::Error> {
         let current = self.info.lock().unwrap().current.clone();
-        reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             // GitHub API 要求带 User-Agent。
             .user_agent(format!("rain-data/{current}"))
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(15));
+        if let Some(p) = proxy {
+            client = client.proxy(reqwest::Proxy::all(p.as_str())?);
+        }
+        client
             .build()?
             .get(LATEST_API)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -90,9 +95,9 @@ impl Updater {
             .await
     }
 
-    async fn check(&self) -> ApiResult<UpdateInfo> {
+    async fn check(&self, proxy: Option<&Url>) -> ApiResult<UpdateInfo> {
         let rel = self
-            .fetch_latest()
+            .fetch_latest(proxy)
             .await
             .map_err(|e| error::UPDATE_CHECK_FAILED.cause(e))?;
         let latest = rel.tag_name.trim_start_matches('v').to_string();
@@ -128,23 +133,86 @@ fn pubkey(app: &AppHandle) -> String {
         .to_string()
 }
 
+/// 检查、更新时访问 GitHub 的方式：直接访问，或经设置里的默认代理。
+pub enum Route {
+    Direct,
+    Proxy { addr: String, url: Url },
+}
+
+impl Route {
+    /// via_proxy 为 true 时经设置里的默认代理，设置里没有配置代理时返回错误。
+    pub fn open(app: &AppHandle, via_proxy: bool) -> ApiResult<Route> {
+        if !via_proxy {
+            return Ok(Route::Direct);
+        }
+        Route::proxy(app)?.ok_or_else(|| {
+            error::UPDATE_PROXY_FAILED.msg(msg!(
+                "err.update.proxyNotConfigured",
+                "设置里还没有配置代理"
+            ))
+        })
+    }
+
+    /// 经设置里的默认代理访问，没有配置代理时返回 None。
+    fn proxy(app: &AppHandle) -> ApiResult<Option<Route>> {
+        let Some(p) = app.state::<AppState>().conns.proxy().current()? else {
+            return Ok(None);
+        };
+        let url = Url::parse(&p.url().unwrap_or_default())
+            .map_err(|e| error::UPDATE_PROXY_FAILED.cause(e))?;
+        info!(proxy = %p.addr(), "经代理访问 GitHub");
+        Ok(Some(Route::Proxy { addr: p.addr(), url }))
+    }
+
+    fn url(&self) -> Option<Url> {
+        match self {
+            Route::Direct => None,
+            Route::Proxy { url, .. } => Some(url.clone()),
+        }
+    }
+
+    /// 经代理失败时说明是经哪个代理。
+    fn explain(&self, e: ApiError) -> ApiError {
+        let Route::Proxy { addr, .. } = self else {
+            return e;
+        };
+        let (proxy, reason) = (addr, e.msg);
+        error::UPDATE_PROXY_FAILED.msg(msg!(
+            "err.update.proxyFailed",
+            "经代理 {proxy} 访问 GitHub 失败: {reason}",
+            proxy,
+            reason
+        ))
+    }
+}
+
 /// 下载安装包可能很久，只给检查设置超时。
 fn updater(
     app: &AppHandle,
+    proxy: Option<Url>,
     timeout: Option<Duration>,
 ) -> tauri_plugin_updater::Result<tauri_plugin_updater::Updater> {
     let mut b = app.updater_builder();
     if let Some(t) = timeout {
         b = b.timeout(t);
     }
+    if let Some(p) = proxy {
+        b = b.proxy(p);
+    }
     b.build()
 }
 
 /// 不下载安装包，先用 latest.json 预检能否直接更新。完整验签要等下载完才能做，失败时由 install 关掉直接更新。
 /// 连不上时返回 None，不当作签名错误，保留之前的判断。
-async fn precheck(app: &AppHandle, latest: &str) -> Option<bool> {
+async fn precheck(app: &AppHandle, latest: &str, proxy: Option<Url>) -> Option<bool> {
     use tauri_plugin_updater::Error::{Network, Reqwest};
-    let reason = match async { updater(app, Some(Duration::from_secs(15)))?.check().await }.await {
+    let reason = match async {
+        updater(app, proxy, Some(Duration::from_secs(15)))?
+            .check()
+            .await
+    }
+    .await
+    {
         Err(e @ (Reqwest(_) | Network(_))) => {
             warn!(latest, err = %e, "获取 latest.json 失败，暂不判断能否直接更新");
             return None;
@@ -227,13 +295,15 @@ fn extract_notes(body: &str) -> Option<String> {
 }
 
 /// 检查一次，把结果推送给界面。
-pub async fn check_now(app: &AppHandle) -> Result<UpdateInfo, ApiError> {
+pub async fn check_now(app: &AppHandle, route: &Route) -> Result<UpdateInfo, ApiError> {
     let st = app.state::<AppState>();
     let before = st.updater.info().latest;
-    match st.updater.check().await {
+    let proxy = route.url();
+    match st.updater.check(proxy.as_ref()).await {
         Ok(mut info) => {
             if info.has_update
-                && let Some(can) = precheck(app, info.latest.as_deref().unwrap_or_default()).await
+                && let Some(can) =
+                    precheck(app, info.latest.as_deref().unwrap_or_default(), proxy).await
             {
                 info = st.updater.set_can_install(can);
             }
@@ -244,6 +314,7 @@ pub async fn check_now(app: &AppHandle) -> Result<UpdateInfo, ApiError> {
             Ok(info)
         }
         Err(e) => {
+            let e = route.explain(e);
             warn!(err = %e, "检查更新失败");
             Err(e)
         }
@@ -252,13 +323,13 @@ pub async fn check_now(app: &AppHandle) -> Result<UpdateInfo, ApiError> {
 
 /// 下载并安装新版本（安装包来自 release 中的 latest.json，经 tauri.conf.json 里的公钥验签）。
 /// Windows 由安装程序退出并重新启动应用，其他系统安装后重启；程序退出时所有数据库连接随之断开。
-pub async fn install(app: &AppHandle) -> ApiResult<()> {
+pub async fn install(app: &AppHandle, route: &Route) -> ApiResult<()> {
     let fail = |e: tauri_plugin_updater::Error| error::UPDATE_INSTALL_FAILED.cause(e);
-    let update = updater(app, None)
+    let update = updater(app, route.url(), None)
         .map_err(fail)?
         .check()
         .await
-        .map_err(fail)?;
+        .map_err(|e| route.explain(fail(e)))?;
     let Some(update) =
         update.filter(|u| check_signature(&u.signature, &pubkey(app), &u.version).is_ok())
     else {
@@ -289,8 +360,9 @@ pub async fn install(app: &AppHandle) -> ApiResult<()> {
                     .lock()
                     .unwrap() = Some(update.signature.clone());
                 disable_install(app);
+                return fail(e);
             }
-            fail(e)
+            route.explain(fail(e))
         })?;
 
     info!(version = %update.version, "安装更新");
@@ -302,7 +374,16 @@ pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_DELAY).await;
         loop {
-            let _ = check_now(&app).await;
+            // 后台检查先直接访问，连不上且设置里配置了代理时再经代理试一次。
+            if check_now(&app, &Route::Direct).await.is_err() {
+                match Route::proxy(&app) {
+                    Ok(Some(route)) => {
+                        let _ = check_now(&app, &route).await;
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(err = %e, "检查更新失败"),
+                }
+            }
             tokio::time::sleep(INTERVAL).await;
         }
     });

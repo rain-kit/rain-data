@@ -205,12 +205,12 @@ function ConnsProvider({ children }: { children: ReactNode }) {
 interface UpdateCtx {
   info: UpdateInfo | null;
   checking: boolean;
-  /** 主动检查，结果用提示告知。 */
-  check: () => Promise<void>;
+  /** 主动检查，结果用提示告知。proxy 为 true 时经设置里的默认代理访问 GitHub。 */
+  check: (proxy?: boolean) => Promise<void>;
   installing: boolean;
   /** 下载进度百分比，大小未知时为 null。 */
   progress: number | null;
-  install: () => Promise<void>;
+  install: (proxy?: boolean) => Promise<void>;
   /** 更新窗口（新版本的更新内容和更新按钮） */
   dialogOpen: boolean;
   setDialogOpen: (open: boolean) => void;
@@ -243,11 +243,11 @@ function UpdateProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const check = useCallback(async () => {
+  const check = useCallback(async (proxy?: boolean) => {
     manual.current = true;
     setChecking(true);
     try {
-      const u = await updateApi.check();
+      const u = await updateApi.check(proxy);
       setInfo(u);
       if (u.hasUpdate) setDialogOpen(true);
       else toast.success(t("update.upToDate"));
@@ -263,11 +263,11 @@ function UpdateProvider({ children }: { children: ReactNode }) {
   const [progress, setProgress] = useState<number | null>(null);
   useEffect(() => events.onUpdateProgress((p) => setProgress(p.total ? Math.floor((p.downloaded / p.total) * 100) : null)), []);
 
-  const install = useCallback(async () => {
+  const install = useCallback(async (proxy?: boolean) => {
     setInstalling(true);
     setProgress(0);
     try {
-      await updateApi.install();
+      await updateApi.install(proxy);
     } catch (e) {
       toast.error(e);
     } finally {

@@ -1,4 +1,4 @@
-import type { Cell, Connection, DbKind } from "./types";
+import type { Cell, Connection, DbKind, ProxySettings } from "./types";
 
 export const isMac = navigator.userAgent.includes("Mac");
 export const isWindows = navigator.userAgent.includes("Windows");
@@ -40,6 +40,10 @@ export const colorClass = (c?: string) => (c && c in CONN_COLORS ? CONN_COLORS[c
 export function hostPort(host: string, port: number) {
   return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
 }
+
+/** 设置里的默认代理：SOCKS5 127.0.0.1:1080；没有配置时为 undefined。 */
+export const proxyLabel = (p?: ProxySettings) =>
+  p && p.kind !== "none" ? `${p.kind === "http" ? "HTTP" : "SOCKS5"} ${hostPort(p.host, p.port)}` : undefined;
 
 /** 列表中连接名下面的一行：用户@主机，端口不是默认端口时带上端口；SQLite 显示文件名。 */
 export function connAddress(c: Connection): string {

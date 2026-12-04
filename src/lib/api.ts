@@ -443,9 +443,10 @@ export const connFileApi = {
 
 export const updateApi = {
   status: () => invoke<UpdateInfo>("update_status"),
-  check: () => invoke<UpdateInfo>("update_check"),
+  /** proxy 为 true 时经设置里的默认代理访问 GitHub，否则直接访问。 */
+  check: (proxy = false) => invoke<UpdateInfo>("update_check", { proxy }),
   /** 下载并安装，成功后程序会重启，不会正常返回。 */
-  install: () => invoke<void>("update_install"),
+  install: (proxy = false) => invoke<void>("update_install", { proxy }),
   openReleasePage: () => invoke<void>("open_release_page"),
 };
 

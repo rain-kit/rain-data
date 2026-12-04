@@ -112,6 +112,8 @@ pub const HOST_KEY_EXPIRED: Code = Code(
 );
 pub const TUNNEL_FAILED: Code = Code(200004, "err.tunnelFailed", "经隧道连接数据库失败");
 pub const PROXY_FAILED: Code = Code(200005, "err.proxyFailed", "代理不可用");
+pub const UPDATE_PROXY_FAILED: Code =
+    Code(200006, "err.updateProxyFailed", "经代理访问 GitHub 失败");
 
 // -------------------- 数据库连接 300000 -------------------- //
 pub const DB_CONNECT_FAILED: Code = Code(300001, "err.dbConnectFailed", "连接数据库失败");
