@@ -47,6 +47,7 @@ Go to the [Release page](https://github.com/rain-kit/rain-data/releases) to down
 - **Transfer and sync**: data transfer between different databases; schema sync (choose columns, primary keys, indexes, foreign keys, constraints and table options per table) and data sync (even million-row tables use little memory).
 - **Server monitoring**: process list, server variables and status.
 - **Redis**: browse keys by prefix, view and edit values of every type, a command console, Lua, pub/sub, big key analysis and server monitoring. Supports ACL, Sentinel, Cluster and TLS. Redis is not part of data transfer, schema sync or data sync.
+- **Tools**: the wrench button at the top right opens a tools window with a JSON formatter, Base64 / URL / Unicode encoding, a JWT decoder, QR code generation and scanning, text compare, hashes (text and files), UUIDs, random passwords, timestamp conversion and number base conversion. Everything runs locally.
 - **Shortcuts**: view and change every shortcut in settings; `Ctrl+P` quickly opens tables, views and SQL files.
 - **Security**: passwords are stored encrypted on your device, separate from connection configs; you can also choose not to save them.
 

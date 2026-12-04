@@ -1,6 +1,6 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ArrowRightLeft, ChevronDown, Copy, Minus, PanelRight, ScrollText, Settings, Square, X } from "lucide-react";
+import { ArrowRightLeft, ChevronDown, Copy, Minus, PanelRight, ScrollText, Settings, Square, Wrench, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { isMac, isWindows } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -127,7 +127,7 @@ function DataMenu({ view, dataKind, onOpenData }: { view: View; dataKind: DataPa
 }
 
 /**
- * 窗口顶栏，同时作为拖动区域：左侧是名称（点击回到主界面）和数据管理，右侧是设置（再点一次回到主界面）和 Windows 的窗口按钮。
+ * 窗口顶栏，同时作为拖动区域：左侧是名称（点击回到主界面）和数据管理，右侧是工具（打开工具窗口）、设置（再点一次回到主界面）和 Windows 的窗口按钮。
  * macOS 的数据管理在屏幕顶部菜单栏里，顶栏右侧只在有任务时显示任务数和进度。
  */
 export default function TopBar({
@@ -135,6 +135,7 @@ export default function TopBar({
   dataKind,
   onChange,
   onOpenData,
+  onOpenTools,
   infoOpen,
   onToggleInfo,
 }: {
@@ -142,6 +143,7 @@ export default function TopBar({
   dataKind: DataPage;
   onChange: (v: View) => void;
   onOpenData: (kind: DataPage) => void;
+  onOpenTools: () => void;
   /** 主界面右侧的信息面板是否显示，按钮只在主界面出现。 */
   infoOpen: boolean;
   onToggleInfo: () => void;
@@ -185,6 +187,9 @@ export default function TopBar({
             <PanelRight size={iconSize} />
           </IconButton>
         )}
+        <IconButton size={isMac ? "sm" : "md"} label={t("nav.tools")} onClick={onOpenTools}>
+          <Wrench size={iconSize} />
+        </IconButton>
         <IconButton
           size={isMac ? "sm" : "md"}
           label={

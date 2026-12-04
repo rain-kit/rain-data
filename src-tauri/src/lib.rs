@@ -95,6 +95,7 @@ pub fn run() {
             commands::file::sql_file_read,
             commands::file::sql_file_save,
             commands::file::text_file_save,
+            commands::file::bytes_file_save,
             commands::file::export_pick,
             commands::file::export_run,
             commands::file::bin_file_pick,

@@ -189,14 +189,24 @@ pub async fn data_cell_save(
 /// 返回保存的路径，取消时返回 None。
 #[tauri::command]
 pub async fn text_file_save(app: AppHandle, name: String, content: String) -> ApiResult<Option<String>> {
+    save_named(&app, &name, content.as_bytes()).await
+}
+
+/// 与 text_file_save 相同，内容是字节（工具页生成的图片等）。
+#[tauri::command]
+pub async fn bytes_file_save(app: AppHandle, name: String, data: Vec<u8>) -> ApiResult<Option<String>> {
+    save_named(&app, &name, &data).await
+}
+
+async fn save_named(app: &AppHandle, name: &str, data: &[u8]) -> ApiResult<Option<String>> {
     let mut dlg = app.dialog().file().set_title(pick(["保存", "儲存", "Save"]));
     if let Some((_, ext)) = name.rsplit_once('.').filter(|(b, e)| !b.is_empty() && !e.is_empty()) {
         dlg = dlg.add_filter(ext.to_uppercase(), &[ext]);
     }
-    let Some(path) = pick_save(dlg, &name).await else {
+    let Some(path) = pick_save(dlg, name).await else {
         return Ok(None);
     };
-    write_file_atomic(&path, content.as_bytes()).map_err(|e| error::FILE_IO.cause(e))?;
+    write_file_atomic(&path, data).map_err(|e| error::FILE_IO.cause(e))?;
     Ok(Some(path.display().to_string()))
 }
 

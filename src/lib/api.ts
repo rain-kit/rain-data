@@ -285,6 +285,8 @@ export const fileApi = {
   saveSql: (path: string | null, name: string, content: string) => invoke<string | null>("sql_file_save", { path, name, content }),
   /** 选择位置保存文本，name 是建议的文件名；返回保存的路径，取消时返回 null。 */
   saveText: (name: string, content: string) => invoke<string | null>("text_file_save", { name, content }),
+  /** 与 saveText 相同，内容是字节。 */
+  saveBytes: (name: string, data: Uint8Array) => invoke<string | null>("bytes_file_save", { name, data: Array.from(data) }),
   /** 选择要载入到单元格的文件，取消时返回 null。 */
   pickBinary: () => invoke<BinFile | null>("bin_file_pick"),
   /** 选择导出位置，取消时返回 null。 */

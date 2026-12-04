@@ -7,6 +7,7 @@ import UpdateDialog from "./components/UpdateDialog";
 import { events } from "./lib/api";
 import { RunHub } from "./lib/runs";
 import type { DataPage } from "./pages/DataManage";
+import ToolsDialog from "./components/ToolsDialog";
 import Settings, { type SettingsSection } from "./pages/Settings";
 import Workbench from "./pages/Workbench";
 
@@ -19,6 +20,7 @@ export default function App() {
   /** 打开设置时直接进入的分类；不指定则停在上次看的分类。 */
   const [section, setSection] = useState<SettingsSection | null>(null);
   const [infoOpen, setInfoOpen] = useState(() => localStorage.getItem(INFO_KEY) !== "0");
+  const [toolsOpen, setToolsOpen] = useState(false);
   const toggleInfo = (open: boolean) => {
     setInfoOpen(open);
     localStorage.setItem(INFO_KEY, open ? "1" : "0");
@@ -59,6 +61,7 @@ export default function App() {
           setView(v);
         }}
         onOpenData={openData}
+        onOpenTools={() => setToolsOpen(true)}
         infoOpen={infoOpen}
         onToggleInfo={() => toggleInfo(!infoOpen)}
       />
@@ -69,6 +72,7 @@ export default function App() {
           <Settings section={section} onBack={() => setView("main")} />
         </main>
       )}
+      <ToolsDialog open={toolsOpen} onClose={() => setToolsOpen(false)} />
       <PasswordDialog />
       <HostKeyDialog />
       <UpdateDialog />

@@ -11,6 +11,7 @@ import {
   type InputHTMLAttributes,
   type ReactNode,
   type RefObject,
+  type TextareaHTMLAttributes,
 } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../lib/i18n";
@@ -158,6 +159,27 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       {input}
       <div className="absolute inset-y-0 right-1 flex items-center">{suffix}</div>
     </div>
+  );
+});
+
+interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
+  invalid?: boolean;
+}
+
+export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(function TextArea({ invalid, className, ...rest }, ref) {
+  return (
+    <textarea
+      ref={ref}
+      spellCheck={false}
+      autoComplete="off"
+      className={cx(
+        fieldBase,
+        "min-h-0 resize-none px-2.5 py-2 font-mono text-[13px] leading-relaxed focus:border-accent focus:ring-3 focus:ring-accent/15",
+        invalid ? "border-red-500 focus:border-red-500 focus:ring-red-500/15" : "border-line",
+        className,
+      )}
+      {...rest}
+    />
   );
 });
 
