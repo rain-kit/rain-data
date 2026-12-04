@@ -90,6 +90,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
 }
 
 #[cfg(target_os = "macos")]
-fn named(name: &str, zh: &str, tw: &str, en: &str) -> String {
+fn named(name: &str, zh: &'static str, tw: &'static str, en: &'static str) -> String {
     format!("{} {name}", crate::i18n::pick([zh, tw, en]))
 }
