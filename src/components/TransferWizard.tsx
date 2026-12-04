@@ -21,7 +21,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage, profileApi, runLogApi, syncApi, transferApi } from "../lib/api";
 import { roundProgress, useRunSlot } from "../lib/runs";
 import { useDb } from "../lib/db";
-import { fileName, fileStamp, formatClock, formatDuration, formatNumber, KIND_LABEL, KINDS } from "../lib/format";
+import { fileName, fileStamp, formatClock, formatDuration, formatNumber, KIND_LABEL } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, objRef } from "../lib/objects";
 import { useSqlConns, useToast } from "../lib/store";
@@ -46,7 +46,7 @@ import type {
 import KindIcon from "./KindIcon";
 import type { ObjTarget } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
-import { FilePicker, ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
+import { ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
 import { Button, Confirm, cx, Dialog, Field, Input, Menu, Segmented, Select, SwitchRow, Tag } from "./ui";
 
 /** 与后端 TransferOptions 的默认值一致。 */
@@ -267,13 +267,12 @@ export function TransferWizard({
 
   const [step, setStep] = useState(0);
   const [source, setSource] = useState<TransferEndpoint>(() => endpointOf(initial));
-  const [mode, setMode] = useState<"db" | "file">(() => (writable.length ? "db" : "file"));
   const [dest, setDest] = useState<TransferTarget>(() => ({
     connId: "",
     database: "",
     schema: "",
     path: "",
-    kind: initial?.conn.kind ?? "mysql",
+    kind: null,
   }));
   const [list, setList] = useState<DbObject[] | null>(null);
   const [checked, setChecked] = useState<Set<string>>(new Set());
@@ -302,12 +301,12 @@ export function TransferWizard({
   hiddenRef.current = hidden;
 
   const srcConn = conns.find((c) => c.id === source.connId);
-  const dstConn = mode === "db" ? conns.find((c) => c.id === dest.connId) : undefined;
-  const targetKind: DbKind | null = mode === "file" ? dest.kind : (dstConn?.kind ?? null);
+  const dstConn = conns.find((c) => c.id === dest.connId);
+  const targetKind: DbKind | null = dstConn?.kind ?? null;
   const crossKind = !!srcConn && !!targetKind && srcConn.kind !== targetKind;
   const endReady = (c: ConnView | undefined, e: TransferEndpoint) => !!c && !!e.database && (!c.caps.schemas || !!e.schema);
   const srcReady = endReady(srcConn, source);
-  const dstReady = mode === "db" ? endReady(dstConn, dest) : !!dest.path && !!dest.kind;
+  const dstReady = endReady(dstConn, dest);
   const dstTarget: ObjTarget | null = dstConn ? { conn: dstConn, database: dest.database, schema: dest.schema } : null;
   const structure = options.content !== "data";
   const data = options.content !== "structure";
@@ -368,7 +367,7 @@ export function TransferWizard({
   // 字段映射取决于源、目标类型和影响转换的选项，这些变化后重新读取。
   const mapKey =
     step >= 1 && srcReady && targetKind
-      ? JSON.stringify([source, targetKind, mode === "db" ? dest.schema : "", options.nameCase, options.indexes, options.foreignKeys])
+      ? JSON.stringify([source, targetKind, dest.schema, options.nameCase, options.indexes, options.foreignKeys])
       : "";
   const mapKeyRef = useRef(mapKey);
   mapKeyRef.current = mapKey;
@@ -385,7 +384,7 @@ export function TransferWizard({
     if (!key || !targetKind || !todo.length) return;
     todo.forEach((n) => requested.current.add(n));
     syncApi
-      .map({ source, targetKind, targetSchema: mode === "db" ? dest.schema : "", tables: todo.map(emptyOpt), options })
+      .map({ source, targetKind, targetSchema: dest.schema, tables: todo.map(emptyOpt), options })
       .then((l) => mapKeyRef.current === key && setMaps((m) => ({ ...m, ...Object.fromEntries(l.map((x) => [x.name, x])) })))
       .catch((e) => mapKeyRef.current === key && setMapError(errorMessage(e)));
   };
@@ -412,10 +411,7 @@ export function TransferWizard({
 
   const buildReq = (): TransferReq => ({
     source,
-    target:
-      mode === "db"
-        ? { connId: dest.connId, database: dest.database, schema: dest.schema, path: "", kind: null }
-        : { connId: "", database: "", schema: "", path: dest.path, kind: dest.kind },
+    target: { connId: dest.connId, database: dest.database, schema: dest.schema, path: "", kind: null },
     objects: selected.map(objRef),
     tables: selected.filter((o) => o.kind === "table").map((o) => opt(o.name)).filter(customized),
     options: { ...options, batchRows: Math.min(100_000, Math.max(1, Math.round(options.batchRows) || DEFAULT_OPTIONS.batchRows)) },
@@ -440,7 +436,7 @@ export function TransferWizard({
         kind: "transfer",
         profileName: profile?.name ?? "",
         source: endpointText(source, conns),
-        target: mode === "db" ? endpointText(dest, conns) : `${fileName(dest.path)} (${KIND_LABEL[dest.kind ?? "mysql"]})`,
+        target: endpointText(dest, conns),
         result: status,
         rows: rowsN,
         errors,
@@ -456,7 +452,7 @@ export function TransferWizard({
   const run = async () => {
     setConfirm(false);
     if (!(await db.open(source.connId))) return;
-    if (mode === "db" && !(await db.open(dest.connId))) return;
+    if (!(await db.open(dest.connId))) return;
     const id = transferApi.newTask();
     task.current = id;
     const startedAt = Date.now();
@@ -495,25 +491,15 @@ export function TransferWizard({
     }
   };
 
-  const pickFile = async () => {
-    try {
-      const p = await syncApi.pickFile(source.database && source.database !== "main" ? source.database : (srcConn?.name ?? "transfer"));
-      if (p) setDest((d) => ({ ...d, path: p }));
-    } catch (e) {
-      toast.error(e);
-    }
-  };
-
   const loadProfile = (p: Profile<TransferReq>, quiet = false) => {
     const c = p.config;
     const src = keepConn(c.source, conns);
-    const dst = keepConn(c.target, conns);
+    const dst = c.target.connId ? keepConn(c.target, conns) : { connId: "", database: "", schema: "", path: "", kind: null };
     const same = src.connId === source.connId && src.database === source.database && src.schema === source.schema;
     if (same && list) applyChecked(list, c.objects);
     else wanted.current = c.objects;
     setSource(src);
-    setMode(c.target.connId ? "db" : "file");
-    setDest({ ...dst, kind: dst.kind ?? dest.kind });
+    setDest(dst);
     setTableOpts(Object.fromEntries(c.tables.map((x) => [x.name, { ...emptyOpt(x.name), ...x }])));
     setOptions({ ...DEFAULT_OPTIONS, ...c.options });
     setProfile(p);
@@ -572,37 +558,16 @@ export function TransferWizard({
     body = (
       <div className="grid grid-cols-[1fr_auto_1fr] gap-4">
         <section className="flex flex-col gap-3">
-          <div className="text-sm font-medium">{t("transfer.source")}</div>
+          <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.source")}</div>
           <EndPicker value={source} conns={conns} peer={dest} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
         </section>
         <ArrowRight size={16} className="mt-9 text-muted" />
         <section className="flex flex-col gap-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-medium">{t("transfer.target")}</span>
-            <Segmented
-              value={mode}
-              onChange={setMode}
-              options={[
-                { value: "db", label: t("transfer.targetDb") },
-                { value: "file", label: t("transfer.targetFile") },
-              ]}
-            />
-          </div>
-          {mode === "db" ? (
-            writable.length ? (
-              <EndPicker value={dest} conns={writable} peer={source} follow onChange={(p) => setDest((d) => ({ ...d, ...p }))} />
-            ) : (
-              <div className="text-xs text-muted">{t("transfer.noWritable")}</div>
-            )
+          <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.target")}</div>
+          {writable.length ? (
+            <EndPicker value={dest} conns={writable} peer={source} follow onChange={(p) => setDest((d) => ({ ...d, ...p }))} />
           ) : (
-            <>
-              <Field label={t("transfer.dialect")}>
-                <Segmented value={dest.kind ?? "mysql"} onChange={(kind: DbKind) => setDest((d) => ({ ...d, kind }))} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
-              </Field>
-              <Field label={t("transfer.file")}>
-                <FilePicker path={dest.path} onPick={pickFile} />
-              </Field>
-            </>
+            <div className="text-xs text-muted">{t("transfer.noWritable")}</div>
           )}
         </section>
       </div>
@@ -794,14 +759,8 @@ export function TransferWizard({
             disabled={!structure || !data}
             onChange={(v) => setOpt("indexesAfterData", v)}
           />
-          <SwitchRow title={t("transfer.emptyTarget")} desc={t("transfer.emptyTargetDesc")} checked={options.empty} disabled={!data || mode === "file"} onChange={(v) => setOpt("empty", v)} />
-          <SwitchRow
-            title={t("transfer.transaction")}
-            desc={t("transfer.transactionDesc")}
-            checked={options.transaction}
-            disabled={!data || mode === "file"}
-            onChange={(v) => setOpt("transaction", v)}
-          />
+          <SwitchRow title={t("transfer.emptyTarget")} desc={t("transfer.emptyTargetDesc")} checked={options.empty} disabled={!data} onChange={(v) => setOpt("empty", v)} />
+          <SwitchRow title={t("transfer.transaction")} desc={t("transfer.transactionDesc")} checked={options.transaction} disabled={!data} onChange={(v) => setOpt("transaction", v)} />
           <SwitchRow
             title={t("transfer.disableFkChecks")}
             desc={t("transfer.disableFkChecksDesc")}
@@ -826,10 +785,7 @@ export function TransferWizard({
           {t("transfer.summary", {
             n: selected.length,
             source: [srcConn?.name, srcConn?.caps.databases ? source.database : "", source.schema].filter(Boolean).join(" · "),
-            target:
-              mode === "db"
-                ? [dstConn?.name, dstConn?.caps.databases ? dest.database : "", dest.schema].filter(Boolean).join(" · ")
-                : `${fileName(dest.path)} (${KIND_LABEL[dest.kind ?? "mysql"]})`,
+            target: [dstConn?.name, dstConn?.caps.databases ? dest.database : "", dest.schema].filter(Boolean).join(" · "),
           })}
         </div>
         {dstTarget && <ProductionWarning target={dstTarget} />}

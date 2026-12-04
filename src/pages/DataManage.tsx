@@ -5,7 +5,7 @@ import PageHeader from "../components/PageHeader";
 import { endpointText } from "../components/TransferWizard";
 import { Button, Card, Confirm, Dialog, Empty, Field, IconButton, Input, Menu } from "../components/ui";
 import { profileApi, runLogApi, syncApi } from "../lib/api";
-import { fileName, fileStamp, formatDateTime, formatDuration, formatNumber, KIND_LABEL } from "../lib/format";
+import { fileName, fileStamp, formatDateTime, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
 import type { ConnView, DataSyncConfig, Profile, RunLog, SchemaSyncConfig, TransferEndpoint, TransferReq } from "../lib/types";
@@ -34,8 +34,7 @@ function endLabel(e: TransferEndpoint, conns: ConnView[]): string | null {
 function ends(p: Profile, conns: ConnView[]): [string | null, string | null] {
   if (p.kind === "transfer") {
     const c = p.config as TransferReq;
-    const target = c.target.connId ? endLabel(c.target, conns) : `${fileName(c.target.path)} (${KIND_LABEL[c.target.kind ?? "mysql"]})`;
-    return [endLabel(c.source, conns), target];
+    return [endLabel(c.source, conns), endLabel(c.target, conns)];
   }
   if (p.kind === "structureSync") {
     const c = p.config as SchemaSyncConfig;

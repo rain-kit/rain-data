@@ -161,7 +161,7 @@ interface Props {
   onClear: () => void;
 }
 
-/** 表数据筛选与排序面板（参考 Navicat 布局并美化）：支持创建工具 / 文本切换、条件与括号组勾选、多列排序及实时 SQL 预览。 */
+/** 表数据筛选与排序面板：支持可视化 / SQL 切换、条件与括号组勾选、多列排序及实时 SQL 预览。 */
 export default function FilterBuilder({
   columns,
   sqlMode,

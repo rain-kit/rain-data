@@ -77,7 +77,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const pageSize = settings?.data.pageSize ?? 1000;
   const [page, setPage] = useState(0);
   const [panelOpen, setPanelOpen] = useState(() => !!filterRequest?.text.trim() || localStorage.getItem(FILTER_OPEN_KEY) !== "0");
-  /** 直接编写 WHERE；默认用创建工具按列筛选，从外键跳转打开时带了过滤条件就显示文本模式。 */
+  /** 直接编写 WHERE；默认用可视化按列筛选，从外键跳转打开时带了过滤条件就显示 SQL 模式。 */
   const [sqlMode, setSqlMode] = useState(!!filterRequest?.text.trim());
   const [nodes, setNodes] = useState<FilterNode[]>([]);
   const [rawFilter, setRawFilter] = useState(filterRequest?.text ?? "");
