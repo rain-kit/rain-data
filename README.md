@@ -11,11 +11,11 @@ Languages: English · [简体中文](./docs/README_zh-CN.md) · [繁體中文](.
 
 ## Screenshots
 
-![Query and results](./docs/images/query.png)
+![Query and results](./docs/images/query-en.png)
 
-![Table data](./docs/images/table.png)
+![Table data](./docs/images/table-en.png)
 
-![Shortcuts](./docs/images/shortcuts.png)
+![Shortcuts](./docs/images/shortcuts-en.png)
 
 ## Install
 

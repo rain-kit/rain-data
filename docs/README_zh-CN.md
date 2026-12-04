@@ -11,11 +11,11 @@ Languages: [English](../README.md) · 简体中文 · [繁體中文](./README_zh
 
 ## 界面
 
-![查询和结果](./images/query.png)
+![查询和结果](./images/query-zh-CN.png)
 
-![表数据](./images/table.png)
+![表数据](./images/table-zh-CN.png)
 
-![快捷键](./images/shortcuts.png)
+![快捷键](./images/shortcuts-zh-CN.png)
 
 ## 安装
 
