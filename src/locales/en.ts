@@ -663,6 +663,7 @@ const en: Messages = {
   "transfer.stepTransfer": "Transfer",
   "transfer.source": "Source",
   "transfer.target": "Target",
+  "transfer.notPicked": "Not selected",
   "transfer.connection": "Connection",
   "transfer.pickConn": "Select a connection",
   "transfer.noConn": "No connections to choose from",

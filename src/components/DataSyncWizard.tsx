@@ -1164,7 +1164,12 @@ export function DataSyncWizard({
         )
       }
     >
-      <Steps steps={steps} step={step} />
+      <Steps
+        steps={steps}
+        step={step}
+        source={{ label: endpointText(source, conns), kind: srcConn?.kind }}
+        target={{ label: endpointText(target, conns), kind: dstConn?.kind }}
+      />
       {body}
       <Confirm
         open={confirm === "delete"}

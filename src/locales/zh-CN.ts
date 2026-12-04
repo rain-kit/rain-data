@@ -649,6 +649,7 @@ const zhCN = {
   "transfer.stepTransfer": "传输",
   "transfer.source": "源",
   "transfer.target": "目标",
+  "transfer.notPicked": "未选择",
   "transfer.connection": "连接",
   "transfer.pickConn": "选择连接",
   "transfer.noConn": "没有可选的连接",

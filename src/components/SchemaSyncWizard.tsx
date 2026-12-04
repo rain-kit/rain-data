@@ -2317,22 +2317,7 @@ export function SchemaSyncWizard({
         )
       }
     >
-      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="[&>div]:mb-0">
-          <Steps steps={steps} step={step} />
-        </div>
-        {step > 0 && sourceLabel && targetLabel && (
-          <div className="flex max-w-md items-center gap-1.5 truncate rounded-lg border border-line bg-subtle/35 px-2.5 py-1 text-xs text-muted">
-            <span className="truncate font-mono text-ink" title={sourceLabel}>
-              {sourceLabel}
-            </span>
-            <ArrowRight size={12} className="shrink-0" />
-            <span className="truncate font-mono text-ink" title={targetLabel}>
-              {targetLabel}
-            </span>
-          </div>
-        )}
-      </div>
+      <Steps steps={steps} step={step} source={{ label: sourceLabel, kind: srcKind }} target={{ label: targetLabel, kind: dstConn?.kind }} />
       {body}
       <Confirm
         open={confirm === "loss"}

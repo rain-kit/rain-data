@@ -8,6 +8,7 @@ import { objId, objLabel, objRef } from "../lib/objects";
 import { useToast } from "../lib/store";
 import type {
   ColumnInfo,
+  DbKind,
   DbObject,
   DumpContent,
   DumpProgress,
@@ -21,6 +22,7 @@ import type {
   RunFileResult,
   SourceOptions,
 } from "../lib/types";
+import KindIcon from "./KindIcon";
 import type { ObjTarget } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { Button, Confirm, cx, Dialog, Field, Input, Segmented, Select, SwitchRow } from "./ui";
@@ -55,24 +57,53 @@ export function ProgressBar({ value }: { value: number | null }) {
   );
 }
 
-/** 向导顶部的步骤条。 */
-export function Steps({ steps, step }: { steps: string[]; step: number }) {
+/** 步骤条右侧显示的一端：连接 · 数据库 · 模式（或快照文件名），还没选时 label 为空。 */
+export interface StepEnd {
+  label: string;
+  kind?: DbKind;
+}
+
+function EndLabel({ side, end }: { side: string; end: StepEnd }) {
+  const { t } = useI18n();
   return (
-    <div className="mb-4 flex items-center gap-2 text-xs">
-      {steps.map((s, i) => (
-        <div key={i} className="flex items-center gap-2">
-          {i > 0 && <span className="h-px w-6 bg-line" />}
-          <span
-            className={cx(
-              "flex size-5 items-center justify-center rounded-full text-[11px] font-medium",
-              i === step ? "bg-accent text-white" : i < step ? "bg-accent/15 text-accent" : "bg-subtle text-muted",
-            )}
-          >
-            {i + 1}
-          </span>
-          <span className={i === step ? "font-medium" : "text-muted"}>{s}</span>
+    <span className="flex min-w-0 items-center gap-1.5">
+      <span className="shrink-0 text-muted">{side}</span>
+      {end.label && end.kind && <KindIcon kind={end.kind} size={12} className="shrink-0" />}
+      <span className={cx("max-w-[16rem] truncate", end.label ? "font-mono text-ink" : "text-muted")} title={end.label || undefined}>
+        {end.label || t("transfer.notPicked")}
+      </span>
+    </span>
+  );
+}
+
+/** 向导顶部的步骤条。传入 source 和 target 时在右侧显示两端。 */
+export function Steps({ steps, step, source, target }: { steps: string[]; step: number; source?: StepEnd; target?: StepEnd }) {
+  const { t } = useI18n();
+  return (
+    <div className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+      <div className="flex items-center gap-2 text-xs">
+        {steps.map((s, i) => (
+          <div key={i} className="flex items-center gap-2">
+            {i > 0 && <span className="h-px w-6 bg-line" />}
+            <span
+              className={cx(
+                "flex size-5 items-center justify-center rounded-full text-[11px] font-medium",
+                i === step ? "bg-accent text-white" : i < step ? "bg-accent/15 text-accent" : "bg-subtle text-muted",
+              )}
+            >
+              {i + 1}
+            </span>
+            <span className={i === step ? "font-medium" : "text-muted"}>{s}</span>
+          </div>
+        ))}
+      </div>
+      {source && target && (
+        <div className="flex max-w-full min-w-0 items-center gap-2 rounded-lg border border-line bg-subtle/35 px-2.5 py-1 text-xs">
+          <EndLabel side={t("transfer.source")} end={source} />
+          <ArrowRight size={12} className="shrink-0 text-muted" />
+          <EndLabel side={t("transfer.target")} end={target} />
         </div>
-      ))}
+      )}
     </div>
   );
 }

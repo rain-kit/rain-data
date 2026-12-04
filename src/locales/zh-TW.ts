@@ -650,6 +650,7 @@ const zhTW: Messages = {
   "transfer.stepTransfer": "傳輸",
   "transfer.source": "來源",
   "transfer.target": "目標",
+  "transfer.notPicked": "未選擇",
   "transfer.connection": "連線",
   "transfer.pickConn": "選擇連線",
   "transfer.noConn": "沒有可選的連線",
