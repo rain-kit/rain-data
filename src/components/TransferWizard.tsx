@@ -134,8 +134,8 @@ export function EndPicker({
   value: TransferEndpoint;
   conns: ConnView[];
   onChange: (patch: Partial<TransferEndpoint>) => void;
-  /** 另一端。传入后不再套用数据传输的默认数据库。数据传输不传。 */
-  peer?: TransferEndpoint;
+  /** 另一端。 */
+  peer: TransferEndpoint;
   /** 目标端：源已选数据库时标出同名；还没选、且不是同一个连接时默认选中。源还没选则不标记。 */
   follow?: boolean;
 }) {
@@ -148,7 +148,7 @@ export function EndPicker({
   const [schemas, setSchemas] = useState<string[]>([]);
   const databaseRef = useRef(value.database);
   databaseRef.current = value.database;
-  const sameName = follow && peer?.database && databases.includes(peer.database) ? peer.database : "";
+  const sameName = follow && peer.database && databases.includes(peer.database) ? peer.database : "";
 
   useEffect(() => {
     if (!conn) return;
@@ -159,14 +159,6 @@ export function EndPicker({
         if (databaseRef.current !== "main") onChange({ database: "main", schema: "" });
         return;
       }
-      if (!peer) {
-        if (!databaseRef.current) {
-          const preferred = conn.database && info.databases.includes(conn.database) ? conn.database : info.database;
-          const database = preferred || info.databases[0] || "";
-          if (database) onChange({ database, schema: "" });
-        }
-        return;
-      }
       // 只跟随源已选的库。源没选、这一端已经选了，或两边是同一个连接时，不自动选。
       if (!follow || !peer.database || peer.connId === conn.id || databaseRef.current) return;
       if (info.databases.includes(peer.database)) onChange({ database: peer.database, schema: "" });
@@ -174,7 +166,7 @@ export function EndPicker({
     return () => {
       stale = true;
     };
-  }, [conn?.id, peer?.connId, peer?.database, peer !== undefined, follow]);
+  }, [conn?.id, peer.connId, peer.database, follow]);
 
   useEffect(() => {
     if (!conn?.caps.schemas || !value.database) return setSchemas([]);
@@ -277,7 +269,7 @@ export function TransferWizard({
   const [source, setSource] = useState<TransferEndpoint>(() => endpointOf(initial));
   const [mode, setMode] = useState<"db" | "file">(() => (writable.length ? "db" : "file"));
   const [dest, setDest] = useState<TransferTarget>(() => ({
-    connId: initial ? ((writable.find((c) => c.id !== initial.conn.id) ?? writable[0])?.id ?? "") : "",
+    connId: "",
     database: "",
     schema: "",
     path: "",
@@ -581,7 +573,7 @@ export function TransferWizard({
       <div className="grid grid-cols-[1fr_auto_1fr] gap-4">
         <section className="flex flex-col gap-3">
           <div className="text-sm font-medium">{t("transfer.source")}</div>
-          <EndPicker value={source} conns={conns} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
+          <EndPicker value={source} conns={conns} peer={dest} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
         </section>
         <ArrowRight size={16} className="mt-9 text-muted" />
         <section className="flex flex-col gap-3">
@@ -598,7 +590,7 @@ export function TransferWizard({
           </div>
           {mode === "db" ? (
             writable.length ? (
-              <EndPicker value={dest} conns={writable} onChange={(p) => setDest((d) => ({ ...d, ...p }))} />
+              <EndPicker value={dest} conns={writable} peer={source} follow onChange={(p) => setDest((d) => ({ ...d, ...p }))} />
             ) : (
               <div className="text-xs text-muted">{t("transfer.noWritable")}</div>
             )
