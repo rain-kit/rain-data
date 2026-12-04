@@ -1173,7 +1173,6 @@ const zhCN = {
   "settings.nullTextDesc": "表格中 NULL 值显示的文字",
   "settings.about": "关于",
   "settings.aboutDesc": "数据库客户端：MySQL、PostgreSQL、SQLite",
-  "settings.dataDir": "数据目录",
   "settings.proxy": "代理",
   "settings.proxyDesc": "默认代理：连接的“高级”页选择“使用默认代理”时经过这里的代理。修改后新打开的会话生效，已经打开的会话不受影响。测试时经代理连接 github.com。",
   "settings.proxy.kind": "类型",

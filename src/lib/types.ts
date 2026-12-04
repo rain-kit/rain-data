@@ -46,7 +46,6 @@ export interface Settings {
   keymap: Record<string, string[]>;
   proxy: ProxySettings;
   version: string;
-  dataDir: string;
 }
 
 /** 设置里的默认代理，kind 为 none 时没有默认代理。 */

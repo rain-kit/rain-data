@@ -1174,7 +1174,6 @@ const zhTW: Messages = {
   "settings.nullTextDesc": "表格中 NULL 值顯示的文字",
   "settings.about": "關於",
   "settings.aboutDesc": "資料庫用戶端：MySQL、PostgreSQL、SQLite",
-  "settings.dataDir": "資料目錄",
   "settings.proxy": "代理",
   "settings.proxyDesc": "預設代理：連線的「進階」頁選擇「使用預設代理」時經過這裡的代理。修改後新開啟的工作階段生效，已經開啟的工作階段不受影響。測試時經代理連線 github.com。",
   "settings.proxy.kind": "類型",

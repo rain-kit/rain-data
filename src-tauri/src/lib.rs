@@ -7,6 +7,7 @@ pub mod core;
 pub mod error;
 pub mod events;
 pub mod logging;
+pub mod menu;
 pub mod model;
 pub mod secrets;
 pub mod service;
@@ -31,7 +32,7 @@ pub fn run() {
     }
     info!(version = env!("CARGO_PKG_VERSION"), data_dir = %data_dir.display(), "程序启动");
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // 必须最先注册：重复启动时把已运行实例的窗口显示出来。
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             window::show_main(app)
@@ -211,7 +212,11 @@ pub fn run() {
             commands::update::update_install,
             commands::update::open_release_page,
         ])
-        .setup(move |app| app::setup(app, data_dir, cfg))
+        .setup(move |app| app::setup(app, data_dir, cfg));
+    // 只在 macOS 替换系统默认菜单：去掉 File、View、Help，其余按应用语言显示。
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(menu::build);
+    builder
         .build(tauri::generate_context!())
         .expect("启动失败")
         .run(app::on_run_event);

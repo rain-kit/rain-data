@@ -322,9 +322,6 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
             )}
           </div>
         </Row>
-        <Row title={t("settings.dataDir")} desc={<span className="font-mono">{s.dataDir}</span>}>
-          <span />
-        </Row>
       </Group>
     </>
   );

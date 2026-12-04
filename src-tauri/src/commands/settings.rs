@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::app::AppState;
 use crate::config::{self, AppConfig, DataConfig, EditorConfig, Keymap, ProxySettings};
@@ -24,7 +24,6 @@ pub struct SettingsView {
     keymap: Keymap,
     proxy: ProxyView,
     version: String,
-    data_dir: String,
 }
 
 /// 设置里的默认代理，不含密码。
@@ -78,7 +77,6 @@ fn settings_view(app: &AppHandle, s: &AppState) -> SettingsView {
             has_password: s.conns.proxy().has_password(),
         },
         version: app.package_info().version.to_string(),
-        data_dir: s.data_dir.display().to_string(),
     }
 }
 
@@ -110,6 +108,9 @@ pub async fn settings_save(
 
     window::apply_theme(&app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
+    if let Err(e) = crate::menu::apply(&app) {
+        warn!(err = %e, "更新菜单失败");
+    }
     info!(theme = %cfg.ui.theme, language = %cfg.ui.language, "设置已保存");
     *s.config.lock().unwrap() = cfg;
     Ok(settings_view(&app, &s))
@@ -173,6 +174,9 @@ pub(super) fn import_settings(app: &AppHandle, s: &AppState, mut settings: Setti
     s.conns.proxy().set_config(cfg.proxy.clone());
     window::apply_theme(app, &cfg.ui.theme);
     i18n::set(&cfg.ui.language);
+    if let Err(e) = crate::menu::apply(app) {
+        warn!(err = %e, "更新菜单失败");
+    }
     *s.config.lock().unwrap() = cfg;
     info!("已导入设置");
     let _ = app.emit(events::SETTINGS_CHANGED, ());

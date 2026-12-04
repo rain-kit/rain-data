@@ -1201,7 +1201,6 @@ const en: Messages = {
   "settings.nullTextDesc": "Text shown for NULL values in the grid",
   "settings.about": "About",
   "settings.aboutDesc": "Database client for MySQL, PostgreSQL and SQLite",
-  "settings.dataDir": "Data directory",
   "settings.proxy": "Proxy",
   "settings.proxyDesc": "Default proxy: used by connections that choose \"Default proxy\" on the Advanced tab. Changes apply to newly opened sessions; sessions already open are not affected. Testing connects to github.com through the proxy.",
   "settings.proxy.kind": "Type",
