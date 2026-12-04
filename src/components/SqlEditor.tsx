@@ -8,7 +8,7 @@ import {
   type CompletionContext,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, toggleComment } from "@codemirror/commands";
-import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite } from "@codemirror/lang-sql";
+import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite, type SQLNamespace } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, indentOnInput, LanguageSupport, StreamLanguage, syntaxHighlighting, type StringStream } from "@codemirror/language";
 import { forceLinting, linter, type Diagnostic } from "@codemirror/lint";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
@@ -386,8 +386,10 @@ interface Props {
   /** 编辑的内容：SQL（默认）、Redis 命令或 Lua 脚本。 */
   language?: "sql" | "redis" | "lua";
   initial: string;
-  /** 补全用的表名和它们的列。 */
-  tables: Record<string, string[]>;
+  /** 补全用的表名和它们的列；也可以是「库或模式 → 表 → 列」三层，配合 defaultSchema。 */
+  tables: SQLNamespace;
+  /** 不带前缀时可以直接补全这个库或模式里的表。 */
+  defaultSchema?: string;
   defaultTable?: string;
   fontSize: number;
   fontFamily?: string;
@@ -433,7 +435,9 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
     const dialect = DIALECT[p.kind];
     const keywords = keywordCompletionSource(dialect, true);
     return new LanguageSupport(dialect.language, [
-      dialect.language.data.of({ autocomplete: schemaCompletionSource({ dialect, schema: p.tables, defaultTable: p.defaultTable }) }),
+      dialect.language.data.of({
+        autocomplete: schemaCompletionSource({ dialect, schema: p.tables, defaultSchema: p.defaultSchema, defaultTable: p.defaultTable }),
+      }),
       // 点号后面只补全列名或表名，不出关键字。
       dialect.language.data.of({ autocomplete: (ctx: CompletionContext) => (ctx.matchBefore(/\.\w*$/) ? null : keywords(ctx)) }),
     ]);
@@ -520,7 +524,7 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
 
   useEffect(() => {
     view.current?.dispatch({ effects: lang.current.reconfigure(langExt(props)) });
-  }, [props.kind, props.tables, props.defaultTable]);
+  }, [props.kind, props.tables, props.defaultSchema, props.defaultTable]);
 
   useEffect(() => {
     view.current?.dispatch({ effects: font.current.reconfigure(fontExt(props)) });

@@ -512,6 +512,8 @@ const en: Messages = {
   "lint.versionTooLow": "{product} {version} does not support {feature}; {required} or later is required",
   "lint.unsupported": "{product} does not support {feature}",
   "lint.unknownTable": "Table {table} does not exist",
+  "lint.unknownDatabase": "Database {database} does not exist",
+  "lint.unknownSchema": "Schema {schema} does not exist",
   "lint.unknownColumn": "Table {table} has no column {column}",
   "lint.unknownColumnBare": "Column {column} not found",
   "lint.undefinedAlias": "Table or alias {name} is not defined",

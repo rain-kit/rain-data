@@ -25,6 +25,9 @@ pub struct LintReq {
     pub columns: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub columns_schema: String,
+    /// 其他库或模式里已加载的列：（库或模式，表名，列名）。
+    #[serde(default)]
+    pub other_columns: Vec<(String, String, Vec<String>)>,
     /// 标签里执行过改变表查找范围的语句，不检查不带前缀的表是否存在。
     #[serde(default)]
     pub loose: bool,
@@ -52,7 +55,7 @@ impl LintService {
             .conn_id
             .as_ref()
             .and_then(|c| self.indexes.lock().unwrap().get(&(c.clone(), req.database.clone())).cloned());
-        let columns = lint::columns_map(req.kind, index.as_deref(), &req.columns);
+        let columns = lint::columns_map(req.kind, index.as_deref(), &req.columns, &req.columns_schema, &req.other_columns);
         let ctx = LintContext::new(req.kind, req.mode, index.as_deref(), &columns, &req.columns_schema, req.loose);
         let mut cache = self.syntax.lock().unwrap();
         lint::lint(&req.sql, req.kind, &ctx, &mut cache)

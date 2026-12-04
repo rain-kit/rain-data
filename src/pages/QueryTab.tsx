@@ -34,7 +34,7 @@ import { hotkey, useKeymap, withHotkey } from "../lib/keys";
 import { isRelation } from "../lib/objects";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useConns, useSettings, useToast } from "../lib/store";
-import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent } from "../lib/types";
+import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent, Relation } from "../lib/types";
 
 const RESULTS: SizeSpec = { key: "query.results", initial: 0.45, min: 0.15, max: 0.85 };
 
@@ -92,16 +92,24 @@ interface Props {
 
 const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite" } as const;
 
-/** 语句里引用的表名（FROM、JOIN、UPDATE、INTO 后面），去掉引号和库名前缀。 */
-function referencedTables(sql: string): string[] {
-  const out = new Set<string>();
-  const re = /\b(?:from|join|update|into)\s+((?:[`"[]?[\w$]+[`"\]]?\s*\.\s*)?[`"[]?[\w$]+[`"\]]?)/gi;
+const unquote = (name: string) => name.trim().replace(/^[`"[]|[`"\]]$/g, "");
+
+/** 语句里引用的表（FROM、JOIN、UPDATE、INTO 后面）：[库名或模式名前缀, 表名]，去掉引号，没有前缀时前缀为空。 */
+function tableRefs(sql: string): [string, string][] {
+  const out = new Map<string, [string, string]>();
+  const re = /\b(?:from|join|update|into)\s+(?:([`"[]?[\w$]+[`"\]]?)\s*\.\s*)?([`"[]?[\w$]+[`"\]]?)/gi;
   for (const m of sql.matchAll(re)) {
-    const last = m[1].split(".").pop()!.trim().replace(/^[`"[]|[`"\]]$/g, "");
-    out.add(last);
+    const ref: [string, string] = [m[1] ? unquote(m[1]) : "", unquote(m[2])];
+    out.set(ref.join("\u0000"), ref);
   }
-  return [...out];
+  return [...out.values()];
 }
+
+/** 语句里引用的表名，去掉引号和库名前缀。 */
+const referencedTables = (sql: string) => [...new Set(tableRefs(sql).map((r) => r[1]))];
+
+/** 带库名或模式名前缀的表。 */
+const prefixedTables = (sql: string) => tableRefs(sql).filter((r) => r[0]);
 
 /** 预览用：去掉多余空白，最多 120 个字符。 */
 const preview = (sql: string) => {
@@ -197,10 +205,14 @@ export default function QueryTab({
   // 列名补全：语句里引用到的表才去取列，结果按表名缓存。
   const [columns, setColumns] = useState<Record<string, string[]>>({});
   const [referenced, setReferenced] = useState<string[]>([]);
+  // 带前缀的其他库（PostgreSQL 是其他模式）的表的列，补全和语法检查用，键是 cacheKey(库或模式, 表名)。
+  const [prefixed, setPrefixed] = useState<[string, string][]>([]);
+  const [otherColumns, setOtherColumns] = useState<Record<string, [string, string, string[]]>>({});
   const fetching = useRef(new Set<string>());
   // 对象列表重新读取后（如执行了 ALTER TABLE）列也重新取。
   useEffect(() => {
     setColumns({});
+    setOtherColumns({});
     fetching.current.clear();
   }, [objKey, allObjects]);
   useEffect(() => {
@@ -216,7 +228,69 @@ export default function QueryTab({
         .catch(() => fetching.current.delete(table));
     }
   }, [referenced, objects, columns]);
-  const tables = useMemo(() => Object.fromEntries((objects ?? []).map((o) => [o.name, columns[o.name] ?? []])), [objects, columns]);
+
+  // 同一连接下的库（PostgreSQL 是当前库的模式），home 是不带前缀的表所在的那个。
+  const home = schema || objectsDb;
+  const scopes = conn.caps.schemas ? db.schemas[cacheKey(conn.id, database)] : conn.caps.databases ? databases : undefined;
+  useEffect(() => {
+    if (info && conn.caps.schemas && database) db.loadSchemas(conn.id, database);
+  }, [!!info, database]);
+  useEffect(() => {
+    if (!info || !scopes) return;
+    const find = <T,>(list: T[], name: string, key: (x: T) => string) =>
+      list.find((x) => key(x) === name) ?? list.find((x) => key(x).toLowerCase() === name.toLowerCase());
+    for (const [prefix, name] of prefixed) {
+      const scope = find(scopes, prefix, (s) => s);
+      if (!scope || scope === home) continue;
+      const [dbName, sc] = conn.caps.schemas ? [database, scope] : [scope, ""];
+      const list = db.objects[cacheKey(conn.id, dbName, sc)];
+      if (!list) {
+        db.loadObjects(conn.id, dbName, sc, false, true);
+        continue;
+      }
+      const table = find(list.filter((o) => isRelation(o.kind)), name, (o) => o.name)?.name;
+      const key = table && cacheKey(scope, table);
+      if (!table || !key || otherColumns[key] || fetching.current.has(key)) continue;
+      fetching.current.add(key);
+      dbApi
+        .columns(conn.id, dbName, sc, table)
+        .then((cols) => setOtherColumns((c) => ({ ...c, [key]: [scope, table, cols.map((x) => x.name)] })))
+        .catch(() => fetching.current.delete(key));
+    }
+  }, [prefixed, scopes, db.objects, otherColumns]);
+
+  // 补全用的同一连接下全部库（PostgreSQL 是当前库的全部模式）的表，对象列表重新读取后（如执行了 DDL）也重新读取。
+  const [relations, setRelations] = useState<Relation[]>([]);
+  useEffect(() => {
+    if (!info) return;
+    let stale = false;
+    const dbs = conn.caps.schemas ? (database ? [database] : []) : databases;
+    dbApi
+      .relations(conn.id, dbs)
+      .then((list) => !stale && setRelations(list.filter((r) => !conn.caps.schemas || r.database === database)))
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [info, conn.id, database, allObjects]);
+
+  // 补全：库或模式 → 表 → 列，当前库或模式的表不带前缀也能补全。名称里的点要转义，否则会被当成层级。
+  const tables = useMemo(() => {
+    const esc = (name: string) => name.replace(/\./g, "\\.");
+    const ns: Record<string, Record<string, string[]>> = {};
+    for (const s of scopes ?? []) ns[esc(s)] ??= {};
+    for (const r of relations) {
+      const scope = conn.caps.schemas ? r.schema : r.database;
+      const cols = scope === home ? columns[r.name] : otherColumns[cacheKey(scope, r.name)]?.[2];
+      (ns[esc(scope)] ??= {})[esc(r.name)] = cols ?? [];
+    }
+    if (home) {
+      const own = (ns[esc(home)] ??= {});
+      for (const o of objects ?? []) own[esc(o.name)] = columns[o.name] ?? [];
+    }
+    return ns;
+  }, [scopes, relations, objects, columns, otherColumns, home]);
+  const defaultSchema = home || undefined;
   // 只引用了一张表时，不带表名前缀也能补全它的列。
   const defaultTable = useMemo(() => {
     const hits = referenced.filter((r) => columns[r] || objects?.some((o) => o.name === r));
@@ -247,11 +321,12 @@ export default function QueryTab({
         database,
         mode: lintMode === "syntax" ? "syntax" : "full",
         columns,
-        columnsSchema: schema || objectsDb,
+        columnsSchema: home,
+        otherColumns: Object.values(otherColumns),
         loose,
       })
       .then((list) => list.map((d) => ({ from: d.from, to: d.to, severity: d.severity, message: tm(d.message), cause: d.cause })));
-  const lintKey = `${lintMode}|${database}|${lintVer}|${loose}|${Object.keys(columns).length}`;
+  const lintKey = `${lintMode}|${database}|${lintVer}|${loose}|${Object.keys(columns).length}|${Object.keys(otherColumns).length}`;
 
   const [manual, setManual] = useState(false);
   const [inTx, setInTx] = useState(false);
@@ -302,10 +377,13 @@ export default function QueryTab({
     scanTimer.current = window.setTimeout(() => {
       const next = referencedTables(v);
       setReferenced((cur) => (cur.join("\n") === next.join("\n") ? cur : next));
+      const pre = prefixedTables(v);
+      setPrefixed((cur) => (cur.join("\n") === pre.join("\n") ? cur : pre));
     }, 400);
   };
   useEffect(() => {
     setReferenced(referencedTables(doc.current));
+    setPrefixed(prefixedTables(doc.current));
     return () => clearTimeout(scanTimer.current);
   }, []);
 
@@ -743,6 +821,7 @@ export default function QueryTab({
           kind={conn.kind}
           initial={doc.current}
           tables={tables}
+          defaultSchema={defaultSchema}
           defaultTable={defaultTable}
           fontSize={settings?.editor.fontSize ?? 13}
           fontFamily={settings?.editor.fontFamily}

@@ -688,7 +688,7 @@ impl Session for SqliteSession {
                     if db == "temp" { &["sqlite_temp_master", "sqlite_temp_schema"] } else { &["sqlite_master", "sqlite_schema"] };
                 relations.extend(builtin.iter().map(|t| (db.clone(), t.to_string())));
             }
-            Ok(LintInfo { version, case_sensitive: false, search: dbs, relations })
+            Ok(LintInfo { version, case_sensitive: false, search: dbs, scopes: Vec::new(), all_scopes: true, relations })
         })
         .await
     }

@@ -53,6 +53,8 @@ export interface LintReq {
   /** 已加载的列：表名 → 列名，表都在 columnsSchema 里。 */
   columns: Record<string, string[]>;
   columnsSchema: string;
+  /** 其他库或模式里已加载的列：[库或模式, 表名, 列名]。 */
+  otherColumns: [string, string, string[]][];
   /** 执行过改变表查找范围的语句，不检查不带前缀的表是否存在。 */
   loose: boolean;
 }

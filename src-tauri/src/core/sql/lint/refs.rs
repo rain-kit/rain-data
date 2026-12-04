@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::syntax::keyword_at;
 use super::token::{Scan, T};
-use super::{Diag, LintContext, Script, Severity, cte_list};
+use super::{Diag, LintContext, LintIndex, Script, Severity, cte_list};
 use crate::core::db::DbKind;
 
 /// 当前所在的子句。
@@ -460,24 +460,29 @@ impl<'s, 'a> Walker<'s, 'a> {
         if self.kind == DbKind::Mysql && parts.len() == 1 && lower == "dual" {
             return None;
         }
-        let norm = names.table(&name, quoted);
         let schema = (parts.len() == 2).then(|| {
             let (sc, q) = s.name(parts[0]);
-            names.table(&sc, q)
+            (names.scope(&sc, q), sc)
         });
+        let norm = match &schema {
+            Some((sc, _)) if names.fold_schema(sc) => lower.clone(),
+            _ => names.table(&name, quoted),
+        };
         let Some(index) = ctx.index else {
-            let current = schema.as_deref().is_none_or(|sc| sc == ctx.columns_schema);
-            return if current { ctx.columns.get(&norm) } else { None };
+            let sc = schema.map_or_else(|| ctx.columns_schema.clone(), |(sc, _)| sc);
+            return ctx.columns.get(&(sc, norm));
         };
         let found = match &schema {
-            Some(sc) if !index.search.contains(sc) => return None,
-            Some(sc) => index.tables.contains(&(sc.clone(), norm.clone())).then(|| sc.clone()),
+            Some((sc, raw)) if !index.scopes.contains(sc) => {
+                self.unknown_scope(index, parts[0], raw);
+                return None;
+            }
+            Some((sc, _)) => index.tables.contains(&(sc.clone(), norm.clone())).then(|| sc.clone()),
             None if ctx.loose || self.script.scope_changed || index.search.is_empty() => return None,
             None => index.search.iter().find(|sc| index.tables.contains(&((*sc).clone(), norm.clone()))).cloned(),
         };
         match found {
-            Some(sc) if sc == ctx.columns_schema => ctx.columns.get(&norm),
-            Some(_) => None,
+            Some(sc) => ctx.columns.get(&(sc, norm)),
             None if self.script.scope_changed => None,
             None => {
                 let t = s.toks[last];
@@ -485,6 +490,23 @@ impl<'s, 'a> Walker<'s, 'a> {
                 None
             }
         }
+    }
+
+    /// 表名前缀不是服务器上的库或模式。只在知道全部库或模式、标签和脚本里也没有新建或挂载时报。
+    fn unknown_scope(&mut self, index: &LintIndex, tok: usize, name: &str) {
+        let lower = name.to_lowercase();
+        // PostgreSQL 的临时模式（pg_temp、pg_temp_N）不在列表里。
+        let temp = self.kind == DbKind::Postgres && (lower.starts_with("pg_temp") || lower.starts_with("pg_toast_temp"));
+        if !index.all_scopes || self.ctx.loose || self.script.scope_changed || self.script.created_scopes.contains(&lower) || temp {
+            return;
+        }
+        let t = self.scan.toks[tok];
+        let message = if self.kind == DbKind::Postgres {
+            msg!("lint.unknownSchema", "模式 {schema} 不存在", schema = name)
+        } else {
+            msg!("lint.unknownDatabase", "数据库 {database} 不存在", database = name)
+        };
+        self.out.push(Diag::new(t.start, t.end, Severity::Warning, message));
     }
 
     /// 前一个记号说明当前名称不是列引用（类型转换、别名定义、排序规则等）。

@@ -9,7 +9,7 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
 - `core/`：数据库驱动（`core/db`）、Redis（`core/redis`）和 SQL 处理（`core/sql`），不依赖 Tauri，方便单独测试。
 - 普通请求用 `invoke`；查询结果这类连续数据用 `tauri::ipc::Channel`，前端每处理完一批调用 `query_ack`，后端未确认的批次过多时暂停读取；列表和状态变化用 `emit` 事件通知前端刷新。
 - 新增 SQL 数据库时实现 `core/db` 的 `Session` 并在 `Capabilities` 里声明能力（有没有模式、切换数据库是否要重连等）。键值数据库实现 `core/redis` 的 `KvSession`，数据模型标成 `KeyValue`。前端按能力显示，不按数据库类型写分支。
-- 实时语法检查在 `core/sql/lint`（结构检查、sqlparser 语法检查、版本规则、表列引用检查），只用本地数据，不访问数据库。驱动通过 `Session::lint_info` 提供版本、表名大小写和表的查找范围，由 `service/lint` 按「连接 + 数据库」缓存；新增 SQL 数据库时一并实现，并在 `core/sql/lint` 里补上方言和版本规则。
+- 实时语法检查在 `core/sql/lint`（结构检查、sqlparser 语法检查、版本规则、表列引用检查），只用本地数据，不访问数据库。驱动通过 `Session::lint_info` 提供版本、表名大小写、表的查找范围和同一连接下各库或模式的表（超过 `MAX_LINT_RELATIONS` 时只给查找范围内的），由 `service/lint` 按「连接 + 数据库」缓存；新增 SQL 数据库时一并实现，并在 `core/sql/lint` 里补上方言和版本规则。
 
 ## 文档（必须）
 

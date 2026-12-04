@@ -15,7 +15,7 @@ use mysql_async::{
 
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbObject,
-    DbResult, Collect, Grid, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, Variable, parse_u64,
+    DbResult, Collect, Grid, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, Variable, parse_u64,
     query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
@@ -1331,6 +1331,29 @@ impl Session for MysqlSession {
         let mut it = row.into_iter().map(Option::unwrap_or_default);
         let version = it.next().unwrap_or_default();
         let case_sensitive = it.next().is_some_and(|v| v.trim() == "0");
+        let search: Vec<String> = if database.is_empty() { Vec::new() } else { vec![database.to_string()] };
+        let all = self
+            .rows(
+                &format!("SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES LIMIT {}", MAX_LINT_RELATIONS + 1),
+                vec![],
+            )
+            .await?;
+        if all.len() <= MAX_LINT_RELATIONS {
+            let scopes = self
+                .rows("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA", vec![])
+                .await?
+                .into_iter()
+                .filter_map(|r| r.into_iter().next().flatten())
+                .collect();
+            let relations = all
+                .into_iter()
+                .filter_map(|r| {
+                    let mut it = r.into_iter();
+                    Some((it.next().flatten()?, it.next().flatten()?))
+                })
+                .collect();
+            return Ok(LintInfo { version, case_sensitive, search, scopes, all_scopes: true, relations });
+        }
         if database.is_empty() {
             return Ok(LintInfo { version, case_sensitive, ..LintInfo::default() });
         }
@@ -1344,7 +1367,7 @@ impl Session for MysqlSession {
             .filter_map(|r| r.into_iter().next().flatten())
             .map(|t| (database.to_string(), t))
             .collect();
-        Ok(LintInfo { version, case_sensitive, search: vec![database.to_string()], relations })
+        Ok(LintInfo { version, case_sensitive, search, relations, ..LintInfo::default() })
     }
 
     async fn close(self: Box<Self>) {

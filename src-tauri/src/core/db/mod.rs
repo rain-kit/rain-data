@@ -627,6 +627,9 @@ impl DbObject {
 /// [`Session::relations`] 每次最多返回的个数。
 pub const MAX_RELATIONS: usize = 20_000;
 
+/// [`Session::lint_info`] 读取全部库或模式的表时最多这么多个，超过时只读不带前缀的表名的查找范围。
+pub const MAX_LINT_RELATIONS: usize = 200_000;
+
 /// 快速打开里的一个表或视图。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -818,7 +821,7 @@ pub trait Session: Send {
     }
     /// 服务器变量（status 为 true 时是状态值），global 选择全局还是当前会话的值。
     async fn variables(&mut self, status: bool, global: bool) -> DbResult<Vec<Variable>>;
-    /// 实时语法检查用的信息：版本、表名大小写规则、不带前缀的表名的查找范围和范围内的表。
+    /// 实时语法检查用的信息：版本、表名大小写规则、不带前缀的表名的查找范围，以及同一连接下各库或模式的表。
     async fn lint_info(&mut self, _database: &str) -> DbResult<LintInfo> {
         Ok(LintInfo::default())
     }

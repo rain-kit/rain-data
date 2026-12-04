@@ -502,6 +502,8 @@ const zhCN = {
   "lint.versionTooLow": "{product} {version} 不支持 {feature}，需要 {required} 或更高版本",
   "lint.unsupported": "{product} 不支持 {feature}",
   "lint.unknownTable": "表 {table} 不存在",
+  "lint.unknownDatabase": "数据库 {database} 不存在",
+  "lint.unknownSchema": "模式 {schema} 不存在",
   "lint.unknownColumn": "表 {table} 没有列 {column}",
   "lint.unknownColumnBare": "找不到列 {column}",
   "lint.undefinedAlias": "没有定义表或别名 {name}",

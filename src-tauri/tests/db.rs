@@ -1728,6 +1728,7 @@ async fn lint(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str)
             mode: LintMode::Full,
             columns: [("item".to_string(), ["id", "name", "price", "data"].map(String::from).to_vec())].into(),
             columns_schema: home.into(),
+            other_columns: Vec::new(),
             loose: false,
         };
         svc.lint(&req).into_iter().map(|d| d.message.i18n).collect()
@@ -1740,6 +1741,16 @@ async fn lint(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str)
         _ => "item",
     };
     assert!(keys(&format!("SELECT * FROM {builtin}")).is_empty(), "{builtin}");
+    // 同一连接下其他库或模式的表。
+    let (other, unknown) = match kind {
+        DbKind::Postgres => ("information_schema.tables", "lint.unknownSchema"),
+        DbKind::Sqlite => ("temp.sqlite_temp_master", "lint.unknownDatabase"),
+        _ => ("information_schema.TABLES", "lint.unknownDatabase"),
+    };
+    let prefix = other.split('.').next().unwrap();
+    assert!(keys(&format!("SELECT * FROM {other}, {home}.item")).is_empty(), "{other}");
+    assert_eq!(keys(&format!("SELECT * FROM {prefix}.no_such_table")), ["lint.unknownTable"]);
+    assert_eq!(keys("SELECT * FROM no_such_scope.item"), [unknown]);
 }
 
 /// 执行计划、视图编辑、函数和存储过程的编辑和调用。

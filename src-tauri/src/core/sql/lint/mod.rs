@@ -76,7 +76,13 @@ pub struct LintInfo {
     pub case_sensitive: bool,
     /// 不带前缀的表名按顺序在这些库或模式里查找。
     pub search: Vec<String>,
-    /// search 里各库或模式的表和视图：（库或模式，名称）。
+    /// 带前缀的表名在这些库或模式里检查（search 里的也算），其他前缀不检查。
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// scopes 是服务器上全部的库或模式，前缀不在里面时报不存在。
+    #[serde(default)]
+    pub all_scopes: bool,
+    /// search 和 scopes 里各库或模式的表和视图：（库或模式，名称）。
     pub relations: Vec<(String, String)>,
 }
 
@@ -110,6 +116,26 @@ impl Names {
         }
     }
 
+    /// MySQL 的 information_schema 库名和表名总是不区分大小写。
+    fn fold_schema(&self, name: &str) -> bool {
+        self.kind == DbKind::Mysql && name.eq_ignore_ascii_case("information_schema")
+    }
+
+    /// 语句里写的库名或模式名。
+    fn scope(&self, name: &str, quoted: bool) -> String {
+        if self.fold_schema(name) { name.to_lowercase() } else { self.table(name, quoted) }
+    }
+
+    fn stored_scope(&self, name: &str) -> String {
+        if self.fold_schema(name) { name.to_lowercase() } else { self.stored_table(name) }
+    }
+
+    /// 服务器上的（库或模式，表名）。
+    fn stored_relation(&self, schema: &str, table: &str) -> (String, String) {
+        let table = if self.fold_schema(schema) { table.to_lowercase() } else { self.stored_table(table) };
+        (self.stored_scope(schema), table)
+    }
+
     /// 语句里写的列名：只有 PostgreSQL 加了引号时区分大小写。
     fn column(&self, name: &str, quoted: bool) -> String {
         match self.kind {
@@ -132,39 +158,55 @@ pub struct LintIndex {
     names: Names,
     product: Option<(version::Product, version::Ver)>,
     search: Vec<String>,
+    scopes: HashSet<String>,
+    all_scopes: bool,
     tables: HashSet<(String, String)>,
 }
 
 impl LintIndex {
     pub fn new(kind: DbKind, info: &LintInfo) -> Self {
         let names = Names::new(kind, info.case_sensitive);
+        let search: Vec<String> = info.search.iter().map(|s| names.stored_scope(s)).collect();
         LintIndex {
             names,
             product: version::detect(kind, &info.version),
-            search: info.search.iter().map(|s| names.stored_table(s)).collect(),
-            tables: info.relations.iter().map(|(s, t)| (names.stored_table(s), names.stored_table(t))).collect(),
+            scopes: info.scopes.iter().map(|s| names.stored_scope(s)).chain(search.iter().cloned()).collect(),
+            search,
+            all_scopes: info.all_scopes,
+            tables: info.relations.iter().map(|(s, t)| names.stored_relation(s, t)).collect(),
         }
     }
 }
+
+/// 已加载的列：（库或模式，表名）→ 列名，都已规范化。
+pub type ColumnsMap = HashMap<(String, String), HashSet<String>>;
 
 /// 一次检查用到的上下文。
 pub struct LintContext<'a> {
     pub mode: LintMode,
     names: Names,
     index: Option<&'a LintIndex>,
-    /// 已加载的列：表名 → 列名（都已规范化），表都在 columns_schema 里。
-    columns: &'a HashMap<String, HashSet<String>>,
+    columns: &'a ColumnsMap,
+    /// 没有服务器信息时，不带前缀的表当作在这个库或模式里。
     columns_schema: String,
     /// 标签里执行过改变表查找范围的语句（SET search_path、ATTACH、临时表），不检查不带前缀的表是否存在。
     loose: bool,
 }
 
-/// 前端传来的已加载的列，按比较规则整理。
-pub fn columns_map(kind: DbKind, index: Option<&LintIndex>, columns: &HashMap<String, Vec<String>>) -> HashMap<String, HashSet<String>> {
+/// 前端传来的已加载的列，按比较规则整理：columns 里的表都在 columns_schema 里，other 是（库或模式，表名，列名）。
+pub fn columns_map(
+    kind: DbKind,
+    index: Option<&LintIndex>,
+    columns: &HashMap<String, Vec<String>>,
+    columns_schema: &str,
+    other: &[(String, String, Vec<String>)],
+) -> ColumnsMap {
     let names = index.map_or(Names::new(kind, false), |x| x.names);
+    let cols = |list: &[String]| list.iter().map(|c| names.stored_column(c)).collect::<HashSet<_>>();
     columns
         .iter()
-        .map(|(t, cols)| (names.stored_table(t), cols.iter().map(|c| names.stored_column(c)).collect()))
+        .map(|(t, c)| (names.stored_relation(columns_schema, t), cols(c)))
+        .chain(other.iter().map(|(s, t, c)| (names.stored_relation(s, t), cols(c))))
         .collect()
 }
 
@@ -173,7 +215,7 @@ impl<'a> LintContext<'a> {
         kind: DbKind,
         mode: LintMode,
         index: Option<&'a LintIndex>,
-        columns: &'a HashMap<String, HashSet<String>>,
+        columns: &'a ColumnsMap,
         columns_schema: &str,
         loose: bool,
     ) -> Self {
@@ -183,7 +225,7 @@ impl<'a> LintContext<'a> {
             names,
             index,
             columns,
-            columns_schema: names.stored_table(columns_schema),
+            columns_schema: names.stored_scope(columns_schema),
             loose,
         }
     }
@@ -194,6 +236,8 @@ impl<'a> LintContext<'a> {
 struct Script {
     /// 前面创建过（或改名得到）的表和视图（小写）。
     created: HashSet<String>,
+    /// 前面创建过的库或模式（小写）。
+    created_scopes: HashSet<String>,
     /// 前面切换过数据库或表的查找范围。
     scope_changed: bool,
 }
@@ -207,12 +251,19 @@ impl Script {
             }
             "CREATE" => {
                 let n = scan.toks.len().min(12);
-                if let Some(i) = (0..n).find(|&i| scan.is(i, "TABLE") || scan.is(i, "VIEW")) {
+                let kinds = ["TABLE", "VIEW", "DATABASE", "SCHEMA"];
+                if let Some(i) = (0..n).find(|&i| kinds.iter().any(|k| scan.is(i, k))) {
                     let mut j = i + 1;
                     while scan.is(j, "IF") || scan.is(j, "NOT") || scan.is(j, "EXISTS") {
                         j += 1;
                     }
-                    self.add_name(scan, j);
+                    if scan.is(i, "DATABASE") || scan.is(i, "SCHEMA") {
+                        if scan.is_name(j) {
+                            self.created_scopes.insert(scan.name(j).0.to_lowercase());
+                        }
+                    } else {
+                        self.add_name(scan, j);
+                    }
                 }
             }
             "ALTER" | "RENAME" => {
@@ -383,10 +434,23 @@ mod tests {
     use super::*;
 
     fn run_with(sql: &str, kind: DbKind, mode: LintMode, info: Option<&LintInfo>, columns: &[(&str, &[&str])], schema: &str) -> Vec<(String, &'static str, Severity)> {
+        run_other(sql, kind, mode, info, columns, schema, &[])
+    }
+
+    fn run_other(
+        sql: &str,
+        kind: DbKind,
+        mode: LintMode,
+        info: Option<&LintInfo>,
+        columns: &[(&str, &[&str])],
+        schema: &str,
+        other: &[(&str, &str, &[&str])],
+    ) -> Vec<(String, &'static str, Severity)> {
         let index = info.map(|i| LintIndex::new(kind, i));
-        let raw: HashMap<String, Vec<String>> =
-            columns.iter().map(|(t, c)| (t.to_string(), c.iter().map(|x| x.to_string()).collect())).collect();
-        let cols = columns_map(kind, index.as_ref(), &raw);
+        let strings = |c: &[&str]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let raw: HashMap<String, Vec<String>> = columns.iter().map(|(t, c)| (t.to_string(), strings(c))).collect();
+        let other: Vec<(String, String, Vec<String>)> = other.iter().map(|(s, t, c)| (s.to_string(), t.to_string(), strings(c))).collect();
+        let cols = columns_map(kind, index.as_ref(), &raw, schema, &other);
         let ctx = LintContext::new(kind, mode, index.as_ref(), &cols, schema, false);
         let units: Vec<u16> = sql.encode_utf16().collect();
         lint(sql, kind, &ctx, &mut SyntaxCache::default())
@@ -409,7 +473,18 @@ mod tests {
             case_sensitive: false,
             search: vec!["sakila".into()],
             relations: vec![("sakila".into(), "customer".into()), ("sakila".into(), "payment".into())],
+            ..LintInfo::default()
         }
+    }
+
+    /// 读到了服务器上全部数据库的表。
+    fn server() -> LintInfo {
+        let mut info = sakila();
+        info.scopes = vec!["sakila".into(), "shop".into(), "information_schema".into()];
+        info.all_scopes = true;
+        info.relations.push(("shop".into(), "orders".into()));
+        info.relations.push(("information_schema".into(), "TABLES".into()));
+        info
     }
 
     const CUSTOMER: (&str, &[&str]) = ("customer", &["customer_id", "first_name", "last_name"]);
@@ -468,6 +543,41 @@ mod tests {
     }
 
     #[test]
+    fn other_databases() {
+        const ORDERS: (&str, &str, &[&str]) = ("shop", "orders", &["id", "total"]);
+        let r = |sql: &str, info: &LintInfo| {
+            keys(&run_other(sql, DbKind::Mysql, LintMode::Full, Some(info), &[CUSTOMER, PAYMENT], "sakila", &[ORDERS]))
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let one = |t: &str, k: &str| vec![(t.to_string(), k.to_string())];
+        let info = server();
+        assert!(r("select o.id, o.total, c.first_name from shop.orders o join sakila.customer c on c.customer_id = o.id", &info).is_empty());
+        assert_eq!(r("select * from shop.order", &info), one("order", "lint.unknownTable"));
+        assert_eq!(r("select * from shp.orders", &info), one("shp", "lint.unknownDatabase"));
+        assert_eq!(r("select o.totl from shop.orders o", &info), one("totl", "lint.unknownColumn"));
+        assert_eq!(r("select totl from shop.orders", &info), one("totl", "lint.unknownColumnBare"));
+        assert_eq!(r("insert into shop.orders (id, totl) values (1, 2)", &info), one("totl", "lint.unknownColumn"));
+        assert!(r("select * from information_schema.tables, INFORMATION_SCHEMA.TABLES", &info).is_empty());
+        assert!(r("create database shp; select * from shp.t", &info).is_empty(), "前面刚建的库");
+        // 不知道全部数据库时，其他前缀不检查。
+        assert!(r("select * from shp.orders", &sakila()).is_empty());
+
+        // 没有选数据库：不带前缀的表不检查，带前缀的照常检查。
+        let mut none = server();
+        none.search.clear();
+        assert!(r("select * from whatever", &none).is_empty());
+        assert_eq!(r("select * from sakila.custmer", &none), one("custmer", "lint.unknownTable"));
+
+        // 区分大小写时 information_schema 也不区分。
+        let mut cs = server();
+        cs.case_sensitive = true;
+        assert!(r("select * from information_schema.tables; select * from INFORMATION_SCHEMA.TABLES", &cs).is_empty());
+        assert_eq!(r("select * from Shop.orders", &cs), one("Shop", "lint.unknownDatabase"));
+    }
+
+    #[test]
     fn case_sensitive_mysql() {
         let mut info = sakila();
         info.case_sensitive = true;
@@ -481,12 +591,22 @@ mod tests {
             version: "PostgreSQL 16.4".into(),
             case_sensitive: false,
             search: vec!["public".into(), "app".into(), "pg_catalog".into()],
-            relations: vec![("public".into(), "users".into()), ("app".into(), "orders".into()), ("pg_catalog".into(), "pg_class".into())],
+            relations: vec![
+                ("public".into(), "users".into()),
+                ("app".into(), "orders".into()),
+                ("pg_catalog".into(), "pg_class".into()),
+                ("audit".into(), "log".into()),
+            ],
+            scopes: vec!["audit".into()],
+            all_scopes: true,
         };
         let r = |sql: &str| run_with(sql, DbKind::Postgres, LintMode::Full, Some(&info), &[("users", &["id", "Title"])], "public");
         assert!(r("select * from users u join orders o on o.user_id = u.id, pg_class").is_empty());
-        assert!(r("select * from app.orders, other.t").is_empty());
+        assert!(r("select * from app.orders, audit.log, pg_temp.t, pg_temp_3.t").is_empty());
         assert_eq!(keys(&r("select * from app.users")), [("users", "lint.unknownTable")]);
+        assert_eq!(keys(&r("select * from audit.logs")), [("logs", "lint.unknownTable")]);
+        assert_eq!(keys(&r("select * from other.t")), [("other", "lint.unknownSchema")]);
+        assert!(r("create schema other; select * from other.t").is_empty());
         assert_eq!(keys(&r("select * from \"Users\"")), [("\"Users\"", "lint.unknownTable")]);
         assert!(r("select \"Title\" from users").is_empty());
         assert_eq!(keys(&r("select title from users")), [("title", "lint.unknownColumnBare")]);
@@ -500,6 +620,7 @@ mod tests {
             case_sensitive: false,
             search: vec!["temp".into(), "main".into(), "aux".into()],
             relations: vec![("main".into(), "t".into()), ("aux".into(), "logs".into()), ("main".into(), "sqlite_master".into())],
+            ..LintInfo::default()
         };
         let r = |sql: &str| run_with(sql, DbKind::Sqlite, LintMode::Full, Some(&info), &[("t", &["a", "b"])], "main");
         assert!(r("select rowid, a, \"zzz\" from t join logs; select * from aux.logs, sqlite_master").is_empty());

@@ -13,7 +13,7 @@ use tokio_postgres::{CancelToken, Client, SimpleQueryMessage};
 
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbKind,
-    DbObject, Collect, DbResult, Grid, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslConfig, SslMode, TableStat,
+    DbObject, Collect, DbResult, Grid, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslConfig, SslMode, TableStat,
     Variable, query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
@@ -1424,6 +1424,33 @@ impl Session for PgSession {
             .iter()
             .map(|r| r.get::<_, String>(0))
             .collect();
+        // 临时模式（pg_temp_N、pg_toast_temp_N）属于各个会话，不检查。
+        let all = self
+            .strings(
+                &format!(
+                    "SELECT n.nspname::text, c.relname::text FROM pg_class c \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE c.relkind IN ('r', 'v', 'm', 'f', 'p', 't') \
+                     AND n.nspname NOT LIKE 'pg\\_temp%' AND n.nspname NOT LIKE 'pg\\_toast\\_temp%' LIMIT {}",
+                    MAX_LINT_RELATIONS + 1
+                ),
+                &[],
+            )
+            .await?;
+        if all.len() <= MAX_LINT_RELATIONS {
+            let scopes = self
+                .strings(
+                    "SELECT nspname::text FROM pg_namespace \
+                     WHERE nspname NOT LIKE 'pg\\_temp%' AND nspname NOT LIKE 'pg\\_toast\\_temp%'",
+                    &[],
+                )
+                .await?
+                .iter()
+                .map(|r| r.get::<_, String>(0))
+                .collect();
+            let relations = all.iter().map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))).collect();
+            return Ok(LintInfo { version, case_sensitive: false, search, scopes, all_scopes: true, relations });
+        }
         let relations = self
             .strings(
                 "SELECT n.nspname::text, c.relname::text FROM pg_class c \
@@ -1436,7 +1463,7 @@ impl Session for PgSession {
             .iter()
             .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
             .collect();
-        Ok(LintInfo { version, case_sensitive: false, search, relations })
+        Ok(LintInfo { version, case_sensitive: false, search, relations, ..LintInfo::default() })
     }
 
     async fn close(self: Box<Self>) {

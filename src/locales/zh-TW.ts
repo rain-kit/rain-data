@@ -503,6 +503,8 @@ const zhTW: Messages = {
   "lint.versionTooLow": "{product} {version} 不支援 {feature}，需要 {required} 或更新版本",
   "lint.unsupported": "{product} 不支援 {feature}",
   "lint.unknownTable": "資料表 {table} 不存在",
+  "lint.unknownDatabase": "資料庫 {database} 不存在",
+  "lint.unknownSchema": "結構描述 {schema} 不存在",
   "lint.unknownColumn": "資料表 {table} 沒有欄位 {column}",
   "lint.unknownColumnBare": "找不到欄位 {column}",
   "lint.undefinedAlias": "沒有定義資料表或別名 {name}",
