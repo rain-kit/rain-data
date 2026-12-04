@@ -696,7 +696,6 @@ export function SchemaSyncWizard({
   const [runTotal, setRunTotal] = useState(0);
   const [runRows, setRunRows] = useState<Extract<SchemaRunEvent, { type: "stmt" }>[]>([]);
   const [runResult, setRunResult] = useState<SchemaRunResult | null>(null);
-  const [after, setAfter] = useState<SchemaCompareResult | null>(null);
   const [confirm, setConfirm] = useState<"loss" | "production" | null>(null);
   const [snapSaving, setSnapSaving] = useState(false);
   const task = useRef<string | null>(null);
@@ -1023,10 +1022,10 @@ export function SchemaSyncWizard({
   };
 
   const compare = async () => {
-    setAfter(null);
+    if (!(await compareNow())) return;
     setRunResult(null);
     setRunRows([]);
-    if (await compareNow()) setStep(1);
+    setStep(1);
   };
 
   const toScript = async () => {
@@ -1045,7 +1044,6 @@ export function SchemaSyncWizard({
       setScriptVersion((v) => v + 1);
       setRunResult(null);
       setRunRows([]);
-      setAfter(null);
       setStep(2);
     } catch (e) {
       toast.error(e);
@@ -1096,7 +1094,6 @@ export function SchemaSyncWizard({
     stmtRef.current = [];
     setRunRows([]);
     setRunResult(null);
-    setAfter(null);
     try {
       const r = await schemaSyncApi.run(id, { ...target, script, continueOnError: goOn }, (e) => {
         if (e.type === "plan") setRunTotal(e.total);
@@ -1118,10 +1115,6 @@ export function SchemaSyncWizard({
         false,
       );
       if (dstTarget) onDone(dstTarget);
-      if (r.cancelled) return;
-      task.current = null;
-      setRunning(false);
-      setAfter(await compareNow());
     } catch (e) {
       toast.error(e);
       remember(startedAt, "failed", stmtRef.current.length, 1, Date.now() - startedAt, scriptLog(stmtRef.current) || errorMessage(e), true);
@@ -1200,6 +1193,8 @@ export function SchemaSyncWizard({
     setKinds(c.kinds.length ? c.kinds : OBJECT_KINDS);
     setProfile(p);
     setResult(null);
+    setRunResult(null);
+    setRunRows([]);
     setStep(0);
     pendingDirect.current = direct && quiet && !missing && snapshotOk;
   };
@@ -1228,7 +1223,6 @@ export function SchemaSyncWizard({
         setScriptVersion((v) => v + 1);
         setRunResult(null);
         setRunRows([]);
-        setAfter(null);
         setStep(2);
       } catch (e) {
         toast.error(e);
@@ -2118,7 +2112,6 @@ export function SchemaSyncWizard({
     );
   } else {
     const failed = runRows.filter((r) => r.error);
-    const remaining = after ? after.diffs.filter((d) => d.status !== "same").length : 0;
     const modified = script !== initialScript;
     body = (
       <div className="flex flex-col gap-3">
@@ -2197,22 +2190,6 @@ export function SchemaSyncWizard({
             </div>
           </div>
         )}
-        {after && (
-          <div
-            className={cx(
-              "flex items-center gap-2 text-xs",
-              remaining ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400",
-            )}
-          >
-            {remaining ? <TriangleAlert size={13} /> : <CircleCheck size={13} />}
-            <span className="flex-1">{remaining ? t("sync.afterDiff", { n: remaining }) : t("sync.afterSame")}</span>
-            {remaining > 0 && (
-              <Button size="sm" variant="ghost" onClick={() => setStep(1)}>
-                {t("sync.viewResult")}
-              </Button>
-            )}
-          </div>
-        )}
       </div>
     );
   }
@@ -2276,8 +2253,22 @@ export function SchemaSyncWizard({
                 ]}
               />
             </div>
-            <Button onClick={onClose}>{t(runResult ? "common.close" : "common.cancel")}</Button>
-            {step > 0 && (
+            {runResult ? (
+              <>
+                <Button icon={<RefreshCw size={14} />} disabled={!canCompare} onClick={compare}>
+                  {t("sync.recompare")}
+                </Button>
+                <Button icon={<Save size={14} />} disabled={!script.trim()} onClick={saveScript}>
+                  {t("sync.saveScript")}
+                </Button>
+                <Button variant="primary" icon={<CircleCheck size={14} />} onClick={onClose}>
+                  {t("common.done")}
+                </Button>
+              </>
+            ) : (
+              <Button onClick={onClose}>{t("common.cancel")}</Button>
+            )}
+            {!runResult && step > 0 && (
               <Button icon={<ArrowLeft size={14} />} onClick={() => setStep(step - 1)}>
                 {t("transfer.back")}
               </Button>
@@ -2298,7 +2289,7 @@ export function SchemaSyncWizard({
                 </Button>
               </>
             )}
-            {step === 2 && (
+            {!runResult && step === 2 && (
               <>
                 <Button icon={<Save size={14} />} disabled={!script.trim()} onClick={saveScript}>
                   {t("sync.saveScript")}

@@ -159,7 +159,6 @@ export function DataSyncWizard({
   const [done, setDone] = useState<Record<DataSyncOp, number> & { errors: number }>({ insert: 0, update: 0, delete: 0, errors: 0 });
   const [runErrors, setRunErrors] = useState<Extract<DataRunEvent, { type: "error" }>[]>([]);
   const [runResult, setRunResult] = useState<DataRunResult | null>(null);
-  const [after, setAfter] = useState<DataCompareResult | null>(null);
   const [confirm, setConfirm] = useState<"delete" | "production" | null>(null);
   const [saving, setSaving] = useState(false);
   const task = useRef<string | null>(null);
@@ -301,10 +300,10 @@ export function DataSyncWizard({
   };
 
   const compare = async () => {
-    setAfter(null);
+    if (!(await compareNow())) return;
     setRunResult(null);
     setRunErrors([]);
-    if (await compareNow()) setStep(2);
+    setStep(2);
   };
 
   const tables = result?.tables ?? [];
@@ -445,7 +444,6 @@ export function DataSyncWizard({
     errRef.current = [];
     setRunErrors([]);
     setRunResult(null);
-    setAfter(null);
     try {
       const r = await dataSyncApi.run(id, resultId, execReq(), (e) => {
         if (e.type === "plan") setPlan({ insert: e.insert, update: e.update, delete: e.delete });
@@ -469,11 +467,6 @@ export function DataSyncWizard({
         false,
       );
       if (dstTarget) onDone(dstTarget);
-      if (r.cancelled) return;
-      task.current = null;
-      setRunning(false);
-      const again = await compareNow();
-      setAfter(again);
     } catch (e) {
       toast.error(e);
       remember(startedAt, "failed", 0, 1, Date.now() - startedAt, diffLog(errRef.current) || errorMessage(e), true);
@@ -501,6 +494,8 @@ export function DataSyncWizard({
     setOptions({ ...DEFAULT_OPTIONS, ...c.options });
     setProfile(p);
     setResult(null);
+    setRunResult(null);
+    setRunErrors([]);
     setStep(0);
     const missing = src !== c.source || dst !== c.target;
     if (missing) toast.error(t("profile.connMissing"));
@@ -953,8 +948,6 @@ export function DataSyncWizard({
   } else {
     const planned = plan ? plan.insert + plan.update + plan.delete : 0;
     const finished = done.insert + done.update + done.delete;
-    const remaining = after ? after.tables.reduce((n, s) => n + s.insert + s.update + s.delete, 0) : 0;
-    const afterFailed = after ? after.tables.filter((s) => s.error).length : 0;
     body = (
       <div className="flex flex-col gap-3">
         <div className="text-xs text-muted">
@@ -1039,17 +1032,6 @@ export function DataSyncWizard({
             )}
           </div>
         )}
-        {after && (
-          <div className={cx("flex items-center gap-2 text-xs", remaining || afterFailed ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400")}>
-            {remaining || afterFailed ? <TriangleAlert size={13} /> : <CircleCheck size={13} />}
-            <span className="flex-1">{remaining || afterFailed ? t("dataSync.afterDiff", { n: formatNumber(remaining) }) : t("dataSync.afterSame")}</span>
-            {(remaining > 0 || afterFailed > 0) && (
-              <Button size="sm" variant="ghost" onClick={() => setStep(2)}>
-                {t("sync.viewResult")}
-              </Button>
-            )}
-          </div>
-        )}
       </div>
     );
   }
@@ -1117,8 +1099,22 @@ export function DataSyncWizard({
                 ]}
               />
             </div>
-            <Button onClick={onClose}>{t(runResult ? "common.close" : "common.cancel")}</Button>
-            {step > 0 && (
+            {runResult ? (
+              <>
+                <Button icon={<RefreshCw size={14} />} disabled={!canCompare} onClick={compare}>
+                  {t("sync.recompare")}
+                </Button>
+                <Button icon={<Save size={14} />} disabled={!totalPending} onClick={saveScript}>
+                  {t("sync.saveScript")}
+                </Button>
+                <Button variant="primary" icon={<CircleCheck size={14} />} onClick={onClose}>
+                  {t("common.done")}
+                </Button>
+              </>
+            ) : (
+              <Button onClick={onClose}>{t("common.cancel")}</Button>
+            )}
+            {!runResult && step > 0 && (
               <Button icon={<ArrowLeft size={14} />} onClick={() => setStep(step - 1)}>
                 {t("transfer.back")}
               </Button>
@@ -1145,7 +1141,7 @@ export function DataSyncWizard({
                 </Button>
               </>
             )}
-            {step === 3 && (
+            {!runResult && step === 3 && (
               <>
                 <Button icon={<Save size={14} />} disabled={!totalPending} onClick={saveScript}>
                   {t("sync.saveScript")}

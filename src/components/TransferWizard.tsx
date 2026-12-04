@@ -917,13 +917,19 @@ export function TransferWizard({
                 ]}
               />
             </div>
-            <Button onClick={onClose}>{t(result ? "common.close" : "common.cancel")}</Button>
-            {step > 0 && (
+            {result ? (
+              <Button variant="primary" icon={<CircleCheck size={14} />} onClick={onClose}>
+                {t("common.done")}
+              </Button>
+            ) : (
+              <Button onClick={onClose}>{t("common.cancel")}</Button>
+            )}
+            {!result && step > 0 && (
               <Button icon={<ArrowLeft size={14} />} onClick={() => setStep(step - 1)}>
                 {t("transfer.back")}
               </Button>
             )}
-            {step < 3 ? (
+            {result ? null : step < 3 ? (
               <Button variant="primary" disabled={!canNext} onClick={() => setStep(step + 1)}>
                 {t("transfer.next")}
                 <ArrowRight size={14} />
