@@ -620,7 +620,7 @@ pub fn index_tail(kind: DbKind, sql: &str) -> String {
 /// 分开生成的建表语句：先建表、导入数据，再建索引和外键，导入更快，也不受表的先后顺序限制。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableDdl {
-    /// CREATE TABLE 和注释（主键和唯一约束在表里）。
+    /// CREATE TABLE 和注释（主键、唯一约束和 MySQL 自增列所在的索引在表里）。
     pub create: Vec<String>,
     pub indexes: Vec<String>,
     pub foreign_keys: Vec<String>,
@@ -634,11 +634,12 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
     let g = Gen { scope, index_sql: false };
     let kind = scope.kind;
     let table = scope.name(&t.name);
-    let inline_unique = |i: &IndexDef| {
-        kind != DbKind::Mysql && i.constraint && i.columns.iter().all(|p| p.expr.is_empty() && !p.desc)
+    let auto_key = if kind == DbKind::Mysql { mysql_auto_key(&t) } else { None };
+    let inline = |n: usize, i: &IndexDef| {
+        auto_key == Some(n) || (kind != DbKind::Mysql && i.constraint && i.columns.iter().all(|p| p.expr.is_empty() && !p.desc))
     };
     let mut bare = t.clone();
-    bare.indexes.retain(|i| inline_unique(i));
+    bare.indexes = t.indexes.iter().enumerate().filter(|(n, i)| inline(*n, i)).map(|(_, i)| i.clone()).collect();
     if kind != DbKind::Sqlite {
         bare.foreign_keys.clear();
     }
@@ -646,8 +647,9 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
     let indexes = t
         .indexes
         .iter()
-        .filter(|i| !inline_unique(i))
-        .flat_map(|i| {
+        .enumerate()
+        .filter(|(n, i)| !inline(*n, i))
+        .flat_map(|(_, i)| {
             let create = match kind {
                 _ if !i.sql.trim().is_empty() && kind != DbKind::Mysql => g.stored_index(&t.name, i),
                 DbKind::Mysql => format!("ALTER TABLE {table} ADD {}", g.mysql_index(i)),
@@ -662,6 +664,17 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
         t.foreign_keys.iter().map(|f| format!("ALTER TABLE {table} ADD {}", g.foreign_key(f))).collect()
     };
     Ok(TableDdl { create, indexes, foreign_keys })
+}
+
+/// MySQL 的自增列必须是某个键的第一列。它不是主键的第一列时，返回以它开头的索引（优先唯一索引），
+/// 这个索引要写在 CREATE TABLE 里，不能等建表后再加。
+fn mysql_auto_key(t: &TableDef) -> Option<usize> {
+    let col = t.columns.iter().find(|c| c.auto_increment)?;
+    if t.primary_key.first() == Some(&col.name) {
+        return None;
+    }
+    let leads = |i: &IndexDef| i.columns.first().is_some_and(|p| p.expr.is_empty() && p.column == col.name);
+    t.indexes.iter().position(|i| i.unique && leads(i)).or_else(|| t.indexes.iter().position(leads))
 }
 
 /// 去掉名称两端的空白，方便比较。
@@ -1120,6 +1133,34 @@ mod tests {
                  INDEX `idx_name` (`name`)\n) ENGINE=InnoDB COMMENT='it''s'"
             ]
         );
+    }
+
+    #[test]
+    fn create_parts_keeps_mysql_auto_key() {
+        let part = |name: &str| IndexPart { column: name.into(), ..Default::default() };
+        let mut t = sample();
+        t.columns[0].auto_increment = false;
+        t.columns.push(ColumnDef { not_null: true, auto_increment: true, ..col("seq", "bigint") });
+        t.indexes.push(IndexDef { name: "idx_seq".into(), columns: vec![part("seq")], ..Default::default() });
+        t.indexes.push(IndexDef { name: "uk_seq".into(), columns: vec![part("seq"), part("name")], unique: true, ..Default::default() });
+        let ddl = create_table_parts(scope(DbKind::Mysql), &t).unwrap();
+        assert_eq!(
+            ddl.create,
+            vec![
+                "CREATE TABLE `shop`.`t` (\n  `id` int NOT NULL,\n  \
+                 `name` varchar(20) NULL DEFAULT 'a' COMMENT '名称',\n  `seq` bigint NOT NULL AUTO_INCREMENT,\n  \
+                 PRIMARY KEY (`id`),\n  UNIQUE INDEX `uk_seq` (`seq`, `name`)\n)"
+            ]
+        );
+        assert_eq!(
+            ddl.indexes,
+            vec!["ALTER TABLE `shop`.`t` ADD INDEX `idx_name` (`name`)", "ALTER TABLE `shop`.`t` ADD INDEX `idx_seq` (`seq`)"]
+        );
+        // 没有唯一索引时用普通索引；自增列是主键的第一列时索引都放到后面。
+        t.indexes.pop();
+        assert!(create_table_parts(scope(DbKind::Mysql), &t).unwrap().create[0].contains("INDEX `idx_seq` (`seq`)"));
+        t.primary_key = vec!["seq".into()];
+        assert!(create_table_parts(scope(DbKind::Mysql), &t).unwrap().create[0].ends_with("PRIMARY KEY (`seq`)\n)"));
     }
 
     #[test]
