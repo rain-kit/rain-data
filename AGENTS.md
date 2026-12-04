@@ -15,7 +15,7 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
 
 新增或去掉一种数据库客户端，或新增、删除一个功能模块时，同一批改动里更新下面这些说明，不要留着已经没有的数据库或功能：
 
-- [README.md](./README.md)：开头的支持列表和功能说明。这种数据库或功能有集成测试、示例数据或性能测试时，开发一节的命令和说明一起改。
+- [README.md](./README.md)（英文，默认）以及 [docs/README_zh-CN.md](./docs/README_zh-CN.md)、[docs/README_zh-TW.md](./docs/README_zh-TW.md)：开头的支持列表和功能说明，三份内容保持一致，只是语言不同。这种数据库或功能有集成测试、示例数据或性能测试时，开发一节的命令和说明一起改。
 - [docs/todolist.md](./docs/todolist.md)：已支持的数据库，以及对应待办的勾选状态。功能写在待办里时，做完或取消也要改这一份。
 - [AGENTS.md](./AGENTS.md)：驱动放在哪一层、能力怎么声明、功能落在哪一层。集成测试或性能测试的范围变了，就改下面的检查一节。
 - [ChangeLog.md](./ChangeLog.md)：按下一节写用户能看到的变化。
@@ -28,6 +28,7 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
 - 后端新增的错误和提示用 `error.rs` 的错误码或 `msg!` 宏定义国际化 key，并在三个语言文件里补上翻译。
 - 数据库返回的错误原文作为 `cause` 附在后面，不翻译。
 - 日期、文件大小、耗时等格式化放在 `src/lib/format.ts`。
+- 新增一种界面语言时，同一批改动里在 `docs/` 下新建这种语言的 README（如 `README_ja.md`），内容和英文版保持一致；所有 README 开头的 `Languages:` 一行都加上它的链接，上面“文档”一节和这里列出的语言也一起改。
 
 ## 位置和偏移
 

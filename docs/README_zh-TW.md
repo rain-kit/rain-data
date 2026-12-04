@@ -1,0 +1,88 @@
+![Rain Data](../public/logo.svg)
+
+# Rain Data
+
+以 Tauri 打造的輕量資料庫用戶端，支援 MySQL（含 MariaDB）、PostgreSQL、SQLite 和 Redis。
+
+Languages: [English](../README.md) · [简体中文](./README_zh-CN.md) · 繁體中文
+
+[![Release](https://img.shields.io/github/v/release/rain-kit/rain-data?style=flat-square)](https://github.com/rain-kit/rain-data/releases)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)
+
+## 介面
+
+![查詢和結果](./images/query.png)
+
+![資料表資料](./images/table.png)
+
+![快捷鍵](./images/shortcuts.png)
+
+## 安裝
+
+前往 [Release 頁面](https://github.com/rain-kit/rain-data/releases) 下載對應平台的安裝檔。
+
+> [!NOTE]
+> 安裝檔目前尚未簽署。
+>
+> - **Windows**：SmartScreen 攔截時點選「其他資訊」，再點「仍要執行」。
+> - **macOS**：提示「已損毀，無法打開」時，在終端機執行一次：
+>
+>   ```shell
+>   xattr -cr "/Applications/Rain Data.app"
+>   ```
+
+## 功能
+
+- **連線管理**：MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis，群組（可以新增空群組，拖曳調整連線和群組的順序）、顏色標記、備註、複製連線，儲存前測試連線；SSH 通道（含多層跳板）、SSL、HTTP / SOCKS5 代理（每個連線可以不用代理、使用設定裡的預設代理或另外填寫）；正式環境和唯讀標記；匯入匯出連線，可以從其他用戶端匯入（Navicat 匯出的 `.ncx` 檔案、DBeaver 工作區的 `data-sources.json`、Another Redis Desktop Manager 匯出的 `.ano` 檔案）。
+- **物件樹**：連線 → 資料庫 → 結構描述 → 物件，資料表、檢視、函式、預存程序、觸發程序、事件、序列；檢視 DDL，重新命名、複製、清空、刪除；點選資料表或資料庫時，中間的物件清單顯示整個資料庫的資料表及列數、大小等資訊；右側資訊面板顯示所選連線的狀態、位址、SSH 通道和代理等連線資訊，所選資料庫的字元集、大小和物件數量，或所選資料表的列數、大小、引擎和 DDL。
+- **SQL 查詢**
+  - 語法醒目提示，關鍵字、資料庫名稱（結構描述名稱）、資料表名稱、欄位名稱自動完成（含同一連線下其他資料庫的資料表），格式化，查詢記錄，開啟和儲存 SQL 檔案。
+  - 即時語法檢查：輸入時在本機檢查，中斷連線也能用；標出語法錯誤、未閉合的引號和括號、目前伺服器版本不支援的寫法，以及不存在的資料庫、資料表和欄位（同一連線下其他資料庫的資料表也會檢查）、未定義的別名和有歧義的欄位。
+  - `Ctrl+Enter` 執行游標所在陳述式或選取的部分，`Ctrl+Shift+Enter` 執行全部，執行中隨時停止；多個陳述式的結果分別顯示，出錯時在編輯器裡標出位置。
+  - 執行計畫、手動交易，危險陳述式執行前確認。
+- **結果表格**：虛擬捲動，十萬列結果也流暢；凍結和隱藏欄位、多選、複製為 INSERT / CSV / JSON / Markdown；來自單一資料表的結果可以直接修改。
+- **資料表資料**：分頁，篩選與多欄排序面板（依欄位組合條件、加上括號或手寫 WHERE 條件，多欄遞增或遞減排序）；直接編輯儲存格、新增刪除列，提交前預覽 SQL，失敗時整批復原；外部索引鍵跳轉和選擇參考值。
+- **設計和編輯**：資料表設計工具（欄位、索引、外部索引鍵、條件約束、資料表選項），檢視、函式、預存程序、MySQL 事件編輯。
+- **匯入匯出**：匯出為 CSV、JSON、Excel、SQL、Markdown，匯入精靈，傾印和執行 SQL 檔案（GB 級檔案邊讀邊執行）。
+- **傳輸和同步**：不同資料庫之間的資料傳輸，結構同步（可依資料表內的欄位、主索引鍵、索引、外部索引鍵、條件約束和資料表屬性分別勾選同步）和資料同步（百萬列的資料表也只佔很少記憶體）。
+- **伺服器監控**：處理程序清單、伺服器變數和狀態。
+- **Redis**：依前置詞瀏覽鍵，檢視和編輯各類型的值，命令列、Lua、發佈訂閱、大鍵分析和伺服器監控；支援 ACL、Sentinel、Cluster 和 TLS。不參與資料傳輸、結構同步和資料同步。
+- **快捷鍵**：設定頁可以檢視和修改全部快捷鍵，`Ctrl+P` 快速開啟資料表、檢視和 SQL 檔案。
+- **安全**：密碼加密後儲存在本機，與連線設定分開；也可以選擇不儲存密碼。
+
+之後要接入的資料庫見 [待辦](./todolist.md)（簡體中文），各版本的變化見 [更新日誌](../ChangeLog.md)（簡體中文）。
+
+## 開發
+
+需要 Node.js 22+ 和 Rust（stable）。
+
+```shell
+npm ci
+npm run tauri dev
+```
+
+檢查：
+
+```shell
+npx tsc --noEmit
+cd src-tauri && cargo test
+```
+
+整合測試會用 Docker 啟動 MySQL、PostgreSQL 和 Redis（含 Redis 5、TLS、Cluster 和 Sentinel）；沒有 Docker 時只測試 SQLite，設定 `RAIN_DATA_SKIP_DOCKER=1` 可以略過。
+
+產生一個包含各種物件和型別的 SQLite 範例資料庫，並加入連線清單（`--rows` 是大型資料表的列數，`--tables` 額外產生幾張空資料表）。本機已經有 Redis 時，加上 `--redis 主機:連接埠` 會寫入範例鍵並加入連線：
+
+```shell
+cd src-tauri && cargo run --example dev_db -- --rows 100000
+cd src-tauri && cargo run --example dev_db -- --redis 127.0.0.1:6379 --redis-password redispw
+```
+
+效能測試預設略過，設定 `RAIN_DATA_PERF=1` 執行（`RAIN_DATA_PERF_ROWS`、`RAIN_DATA_PERF_TABLES`、`RAIN_DATA_PERF_SQL_MB` 調整關聯式負載的規模，`RAIN_DATA_PERF_MEMBERS` 調整 Redis 大型 hash 和大型 zset 的成員數）：
+
+```shell
+cd src-tauri && cargo test --release --test perf -- --nocapture
+```
+
+## 授權
+
+[MIT](../LICENSE)

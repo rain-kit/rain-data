@@ -2,85 +2,87 @@
 
 # Rain Data
 
-基于 Tauri 的轻量数据库客户端，支持 MySQL（含 MariaDB）、PostgreSQL、SQLite 和 Redis。
+A lightweight database client built with Tauri, supporting MySQL (including MariaDB), PostgreSQL, SQLite and Redis.
+
+Languages: English · [简体中文](./docs/README_zh-CN.md) · [繁體中文](./docs/README_zh-TW.md)
 
 [![Release](https://img.shields.io/github/v/release/rain-kit/rain-data?style=flat-square)](https://github.com/rain-kit/rain-data/releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)
 
-## 界面
+## Screenshots
 
-![查询和结果](./docs/images/query.png)
+![Query and results](./docs/images/query.png)
 
-![表数据](./docs/images/table.png)
+![Table data](./docs/images/table.png)
 
-![快捷键](./docs/images/shortcuts.png)
+![Shortcuts](./docs/images/shortcuts.png)
 
-## 安装
+## Install
 
-前往 [Release 页面](https://github.com/rain-kit/rain-data/releases) 下载对应平台的安装包。
+Go to the [Release page](https://github.com/rain-kit/rain-data/releases) to download the installer for your platform.
 
 > [!NOTE]
-> 安装包暂未签名。
+> The installers are not code-signed yet.
 >
-> - **Windows**：SmartScreen 拦截时点击“更多信息”，再点“仍要运行”。
-> - **macOS**：提示“已损坏，无法打开”时，在终端执行一次：
+> - **Windows**: if SmartScreen blocks the installer, click "More info", then "Run anyway".
+> - **macOS**: if macOS says the app "is damaged and can't be opened", run this once in Terminal:
 >
 >   ```shell
 >   xattr -cr "/Applications/Rain Data.app"
 >   ```
 
-## 功能
+## Features
 
-- **连接管理**：MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis，分组（可以新建空分组，拖动调整连接和分组的顺序）、颜色标记、备注、复制连接，保存前测试连接；SSH 隧道（含多级跳板）、SSL、HTTP / SOCKS5 代理（每个连接可以不用代理、使用设置里的默认代理或单独填写）；生产环境和只读标记；导入导出连接，可以从其他客户端导入（Navicat 导出的 `.ncx` 文件、DBeaver 工作区的 `data-sources.json`、Another Redis Desktop Manager 导出的 `.ano` 文件）。
-- **对象树**：连接 → 数据库 → 模式 → 对象，表、视图、函数、存储过程、触发器、事件、序列；查看 DDL，重命名、复制、清空、删除；单击表或数据库时中间的对象列表显示整个数据库的表及行数、大小等信息；右侧信息面板显示选中连接的状态、地址、SSH 隧道和代理等连接信息，选中数据库的字符集、大小和对象数量，或选中表的行数、大小、引擎和 DDL。
-- **SQL 查询**
-  - 语法高亮，关键字、数据库名（模式名）、表名、列名补全（含同一连接下其他数据库的表），格式化，查询历史，打开和保存 SQL 文件。
-  - 实时语法检查：输入时在本地检查，断开连接也能用；标出语法错误、未闭合的引号和括号、当前服务器版本不支持的写法，以及不存在的数据库、表和列（同一连接下其他数据库的表也检查）、未定义的别名和有歧义的列。
-  - `Ctrl+Enter` 执行光标所在语句或选中部分，`Ctrl+Shift+Enter` 执行全部，执行中随时停止；多条语句的结果分别显示，出错时在编辑器里标出位置。
-  - 执行计划、手动事务，危险语句执行前确认。
-- **结果表格**：虚拟滚动，十万行结果也流畅；冻结和隐藏列、多选、复制为 INSERT / CSV / JSON / Markdown；来自单表的结果可以直接修改。
-- **表数据**：分页，筛选与多列排序面板（按列组合条件、添加括号或手写 WHERE 条件，多列升序或降序排序）；直接编辑单元格、增删行，提交前预览 SQL，失败整体回滚；外键跳转和选择参考值。
-- **设计和编辑**：表设计器（字段、索引、外键、约束、表选项），视图、函数、存储过程、MySQL 事件编辑。
-- **导入导出**：CSV、JSON、Excel、SQL、Markdown 导出，导入向导，转储和运行 SQL 文件（GB 级文件边读边执行）。
-- **传输和同步**：不同数据库之间的数据传输，结构同步（支持按表内字段、主键、索引、外键、约束和表属性单独勾选同步）和数据同步（百万行的表也只占很少内存）。
-- **服务器监控**：进程列表、服务器变量和状态。
-- **Redis**：键按前缀浏览，查看和编辑各类型的值，命令行、Lua、发布订阅、大键分析和服务器监控；支持 ACL、Sentinel、Cluster 和 TLS。不参与数据传输、结构同步和数据同步。
-- **快捷键**：设置页可以查看和修改全部快捷键，`Ctrl+P` 快速打开表、视图和 SQL 文件。
-- **安全**：密码加密后保存在本机，与连接配置分开；也可以选择不保存密码。
+- **Connection management**: MySQL (including MariaDB), PostgreSQL, SQLite and Redis. Groups (create empty groups, drag to reorder connections and groups), color labels, notes, duplicate, and test a connection before saving. SSH tunnels (including multi-hop jump hosts), SSL, and HTTP / SOCKS5 proxies (each connection uses no proxy, the default proxy from settings, or its own). Production and read-only flags. Import and export connections, including import from other clients (`.ncx` files exported by Navicat, `data-sources.json` from a DBeaver workspace, and `.ano` files exported by Another Redis Desktop Manager).
+- **Object tree**: connection → database → schema → objects, covering tables, views, functions, stored procedures, triggers, events and sequences. View DDL; rename, copy, empty and drop. Clicking a table or database lists every table in that database in the middle object list, with row counts, sizes and more. The info panel on the right shows the selected connection's status, address, SSH tunnel and proxy; the selected database's charset, size and object counts; or the selected table's row count, size, engine and DDL.
+- **SQL queries**
+  - Syntax highlighting; completion for keywords, database names (schema names), tables and columns, including tables in other databases on the same connection; formatting; query history; open and save SQL files.
+  - Live syntax checking runs locally as you type and works while disconnected. It marks syntax errors, unclosed quotes and brackets, syntax the current server version does not support, missing databases, tables and columns (tables in other databases on the same connection are checked too), undefined aliases, and ambiguous columns.
+  - `Ctrl+Enter` runs the statement at the cursor or the selection, and `Ctrl+Shift+Enter` runs everything; stop at any time. Results of multiple statements are shown separately, and errors are marked in the editor.
+  - Execution plans, manual transactions, and confirmation before dangerous statements.
+- **Result grid**: virtual scrolling keeps 100,000-row results smooth. Freeze and hide columns, multi-select, and copy as INSERT / CSV / JSON / Markdown. Results from a single table can be edited in place.
+- **Table data**: pagination, and a filter and multi-column sort panel (combine conditions per column, add parentheses or write a WHERE clause by hand, and sort ascending or descending by several columns). Edit cells and add or delete rows directly, preview the SQL before committing, and roll back everything if anything fails. Follow foreign keys and pick referenced values.
+- **Design and editing**: table designer (columns, indexes, foreign keys, constraints, table options), and editors for views, functions, stored procedures and MySQL events.
+- **Import and export**: export to CSV, JSON, Excel, SQL and Markdown; an import wizard; dump and run SQL files (GB-sized files are executed as they are read).
+- **Transfer and sync**: data transfer between different databases; schema sync (choose columns, primary keys, indexes, foreign keys, constraints and table options per table) and data sync (even million-row tables use little memory).
+- **Server monitoring**: process list, server variables and status.
+- **Redis**: browse keys by prefix, view and edit values of every type, a command console, Lua, pub/sub, big key analysis and server monitoring. Supports ACL, Sentinel, Cluster and TLS. Redis is not part of data transfer, schema sync or data sync.
+- **Shortcuts**: view and change every shortcut in settings; `Ctrl+P` quickly opens tables, views and SQL files.
+- **Security**: passwords are stored encrypted on your device, separate from connection configs; you can also choose not to save them.
 
-后续要接入的数据库见 [待办](./docs/todolist.md)，各版本的变化见 [更新日志](./ChangeLog.md)。
+Databases planned next are listed in the [to-do list](./docs/todolist.md) (in Chinese), and changes in each version are in the [changelog](./ChangeLog.md) (in Chinese).
 
-## 开发
+## Development
 
-需要 Node.js 22+ 和 Rust（stable）。
+Requires Node.js 22+ and Rust (stable).
 
 ```shell
 npm ci
 npm run tauri dev
 ```
 
-检查：
+Checks:
 
 ```shell
 npx tsc --noEmit
 cd src-tauri && cargo test
 ```
 
-集成测试会用 Docker 启动 MySQL、PostgreSQL 和 Redis（含 Redis 5、TLS、Cluster 和 Sentinel）；没有 Docker 时只测试 SQLite，设置 `RAIN_DATA_SKIP_DOCKER=1` 可以跳过。
+Integration tests start MySQL, PostgreSQL and Redis (including Redis 5, TLS, Cluster and Sentinel) in Docker. Without Docker only SQLite is tested; set `RAIN_DATA_SKIP_DOCKER=1` to skip Docker.
 
-生成一个包含各种对象和类型的 SQLite 示例库，并添加到连接列表（`--rows` 是大表的行数，`--tables` 额外生成多少张空表）。本机已经有 Redis 时，加上 `--redis 主机:端口` 会写入示例键并添加连接：
+Generate a SQLite sample database containing all kinds of objects and types, and add it to the connection list (`--rows` is the row count of the large table, `--tables` adds that many extra empty tables). If Redis is already running locally, add `--redis host:port` to write sample keys and add a connection:
 
 ```shell
 cd src-tauri && cargo run --example dev_db -- --rows 100000
 cd src-tauri && cargo run --example dev_db -- --redis 127.0.0.1:6379 --redis-password redispw
 ```
 
-性能测试默认跳过，设置 `RAIN_DATA_PERF=1` 运行（`RAIN_DATA_PERF_ROWS`、`RAIN_DATA_PERF_TABLES`、`RAIN_DATA_PERF_SQL_MB` 调整关系型负载的规模，`RAIN_DATA_PERF_MEMBERS` 调整 Redis 大 hash 和大 zset 的成员数）：
+Performance tests are skipped by default; set `RAIN_DATA_PERF=1` to run them (`RAIN_DATA_PERF_ROWS`, `RAIN_DATA_PERF_TABLES` and `RAIN_DATA_PERF_SQL_MB` adjust the size of the relational workload, and `RAIN_DATA_PERF_MEMBERS` sets the member count of the large Redis hash and zset):
 
 ```shell
 cd src-tauri && cargo test --release --test perf -- --nocapture
 ```
 
-## 许可
+## License
 
 [MIT](./LICENSE)
