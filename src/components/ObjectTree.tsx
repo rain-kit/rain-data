@@ -944,7 +944,7 @@ export default function ObjectTree({
         return (
           <>
             {color && <span className={cx("size-2 shrink-0 rounded-full", color)} />}
-            <span className={cx("truncate", st?.status === "open" && "font-medium", row.conn.production && "text-red-600 dark:text-red-400")}>
+            <span className={cx("min-w-0 truncate", st?.status === "open" && "font-medium", row.conn.production && "text-red-600 dark:text-red-400")}>
               {row.conn.name}
             </span>
             {row.conn.production && (
@@ -958,6 +958,14 @@ export default function ObjectTree({
               </span>
             )}
             {st?.status === "opening" && <Loader2 size={12} className="shrink-0 animate-spin text-muted" />}
+            {st?.status === "open" && (
+              <span
+                title={t("info.status.open")}
+                className="ml-auto flex size-4 shrink-0 items-center justify-center rounded-full bg-emerald-500 text-white"
+              >
+                <Plug size={11} />
+              </span>
+            )}
           </>
         );
       }
