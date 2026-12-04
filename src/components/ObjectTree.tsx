@@ -736,7 +736,7 @@ export default function ObjectTree({
       const target = { conn: c, database: row.database, schema: "" };
       return [
         query,
-        ...(c.caps.schemas ? [] : [objects(row.database, ""), ...actions.newMenu(target)]),
+        ...(c.caps.schemas ? [] : [objects(row.database, "")]),
         reload,
         ...(c.caps.schemas
           ? [
@@ -765,7 +765,6 @@ export default function ObjectTree({
       return [
         query,
         objects(row.database, row.schema),
-        ...actions.newMenu(target),
         reload,
         ...grouped(actions.transferMenu(target, true)),
         {
