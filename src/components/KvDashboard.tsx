@@ -95,7 +95,8 @@ export default function KvDashboard({ conn, active }: { conn: ConnView; active: 
       <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-3 text-xs text-muted">
         <span>{t("server.dashboard.every")}</span>
         <Select
-          className="h-7 w-24 text-xs"
+          size="sm"
+          className="w-[4.75rem] shrink-0"
           value={every}
           options={INTERVALS.map((v) => ({ value: v, label: t("server.seconds", { n: v }) }))}
           onChange={setEvery}

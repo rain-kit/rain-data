@@ -125,8 +125,13 @@ interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   suffix?: ReactNode;
 }
 
-const inputBase =
-  "h-8.5 w-full rounded-lg border bg-surface px-2.5 text-sm text-ink outline-none transition-colors placeholder:text-muted/60 focus:border-accent focus:ring-3 focus:ring-accent/15 disabled:opacity-60";
+const fieldBase =
+  "w-full rounded-lg border bg-surface text-ink outline-none transition-colors placeholder:text-muted/60 disabled:opacity-60";
+
+const inputBase = cx(
+  "h-8.5 px-2.5 text-sm focus:border-accent focus:ring-3 focus:ring-accent/15",
+  fieldBase,
+);
 
 export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   { invalid, mono, suffix, className, ...rest },
@@ -295,10 +300,19 @@ export function Select<T extends string>({
           }
         }}
         className={cx(
-          inputBase,
-          size === "sm" && "h-7.5 rounded-md px-2 text-[13px]",
+          fieldBase,
+          // 高度只写一处：和 h-8.5 写在一起时，样式表里更靠后的那条会赢，小尺寸就缩不下去。
+          size === "sm"
+            ? "h-7.5 rounded-md px-2 text-xs focus:border-accent focus:ring-2 focus:ring-accent/15"
+            : "h-8.5 rounded-lg px-2.5 text-sm focus:border-accent focus:ring-3 focus:ring-accent/15",
           "flex items-center gap-2 pr-7 text-left",
-          invalid ? "border-red-500 focus:border-red-500 focus:ring-red-500/15" : open ? "border-accent ring-3 ring-accent/15" : "border-line",
+          invalid
+            ? "border-red-500 focus:border-red-500 focus:ring-red-500/15"
+            : open
+              ? size === "sm"
+                ? "border-accent ring-2 ring-accent/15"
+                : "border-accent ring-3 ring-accent/15"
+              : "border-line",
         )}
       >
         {current?.icon && <span className="shrink-0 text-muted">{current.icon}</span>}
@@ -562,8 +576,10 @@ export function Segmented<T extends string>({
   onChange: (v: T) => void;
   className?: string;
 }) {
+  // 调用方用 h-* 指定高度时不再带上默认 h-8.5，否则更靠后的默认高度会盖掉它。
+  const customHeight = /(^|\s)h-/.test(className ?? "");
   return (
-    <div className={cx("inline-flex h-8.5 rounded-lg bg-subtle p-0.5", className)}>
+    <div className={cx("inline-flex rounded-lg bg-subtle p-0.5", !customHeight && "h-8.5", className)}>
       {options.map((o) => (
         <button
           key={o.value}

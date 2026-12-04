@@ -134,15 +134,16 @@ function Toolbar({ loading, onRefresh, children }: { loading: boolean; onRefresh
 function AutoRefresh({ every, onChange }: { every: string; onChange: (v: string) => void }) {
   const { t } = useI18n();
   return (
-    <>
-      <span className="ml-4">{t("server.autoRefresh")}</span>
+    <div className="ml-3 flex shrink-0 items-center gap-1.5">
+      <span className="shrink-0">{t("server.autoRefresh")}</span>
       <Select
-        className="h-7 w-24 text-xs"
+        size="sm"
+        className="w-[4.75rem] shrink-0"
         value={every}
         options={INTERVALS.map((v) => ({ value: v, label: v === "0" ? t("server.off") : t("server.seconds", { n: v }) }))}
         onChange={onChange}
       />
-    </>
+    </div>
   );
 }
 
@@ -459,8 +460,8 @@ function SlowLog({ conn, q }: { conn: ConnView; q: string }) {
     <>
       <Toolbar loading={loading} onRefresh={() => load()}>
         <span>{t("server.count", { count: rows.length })}</span>
-        <span className="ml-4">{t("server.slowlogCount")}</span>
-        <Select className="h-7 w-24 text-xs" value={count} options={SLOWLOG_COUNTS.map((v) => ({ value: v, label: v }))} onChange={setCount} />
+        <span className="ml-3 shrink-0">{t("server.slowlogCount")}</span>
+        <Select size="sm" className="w-16 shrink-0" value={count} options={SLOWLOG_COUNTS.map((v) => ({ value: v, label: v }))} onChange={setCount} />
         <IconButton label={t("server.slowlogClear")} size="sm" tone="danger" disabled={!!conn.readOnly || !data?.length} onClick={() => setClearing(true)}>
           <Eraser size={14} />
         </IconButton>
