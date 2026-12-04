@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tauri::utils::config::WindowConfig;
 use tauri::window::Color;
 use tauri::{AppHandle, Manager, Theme, WebviewUrl, WebviewWindowBuilder};
 use tracing::error;
@@ -78,22 +79,37 @@ fn create_main(app: &AppHandle) -> tauri::Result<()> {
         Color(0xf6, 0xf7, 0xf9, 0xff)
     };
 
-    let builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
-        .title(APP_NAME)
-        .inner_size(1360.0, 840.0)
-        .min_inner_size(960.0, 600.0)
-        .center()
-        .theme(theme)
-        .background_color(bg);
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
+    let mut cfg = WindowConfig {
+        label: MAIN.into(),
+        url: WebviewUrl::App("index.html".into()),
+        title: APP_NAME.into(),
+        width: 1360.0,
+        height: 840.0,
+        min_width: Some(960.0),
+        min_height: Some(600.0),
+        center: true,
+        theme,
+        background_color: Some(bg),
+        ..Default::default()
+    };
     #[cfg(windows)]
-    let builder = builder.decorations(false).shadow(true);
+    {
+        cfg.decorations = false;
+        cfg.shadow = true;
+    }
     #[cfg(target_os = "macos")]
-    let builder = builder
-        .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(14.0, 16.0));
+    {
+        // 走 WindowConfig 同时给窗口层（tao）和 WebView 层（wry）写入红绿灯偏移；
+        // 直接调 WebviewWindowBuilder::traffic_light_position 只写 wry，首次渲染与退出全屏时容易落回系统默认高度。
+        cfg.title_bar_style = tauri::TitleBarStyle::Overlay;
+        cfg.hidden_title = true;
+        cfg.traffic_light_position = Some(tauri::utils::config::LogicalPosition { x: 15.0, y: 20.0 });
+    }
 
-    let w = builder.build()?;
+    let w = WebviewWindowBuilder::from_config(app, &cfg)?.build()?;
+    #[cfg(target_os = "macos")]
+    let _ = w.set_title(APP_NAME);
     let _ = w.set_focus();
     Ok(())
 }

@@ -107,18 +107,18 @@ export default function TopBar({
       className={cx("flex shrink-0 items-center border-b border-line bg-surface/60", isMac ? "h-9.5 pr-3" : "h-12 gap-5")}
     >
       {/* macOS 左侧留出红绿灯按钮的位置。 */}
-      <div data-tauri-drag-region className={cx("flex items-center", isMac ? "pl-20" : "pl-4")}>
+      <div data-tauri-drag-region className={cx("flex items-center", isMac ? "pl-22" : "pl-4")}>
         {/* 不能放进拖动区域，否则按下鼠标就开始拖窗口，点击不生效。 */}
         <button
           onClick={() => onChange("main")}
           title={t("nav.backToMain")}
           className={cx(
             "flex items-center rounded-lg transition-colors hover:bg-subtle",
-            isMac ? "-ml-2 h-7 px-2 text-[13px]" : "-ml-1.5 h-8 gap-2.5 px-1.5",
+            isMac ? "-ml-2 h-7 px-2 text-[13px] text-ink/75 hover:text-ink" : "-ml-1.5 h-8 gap-2.5 px-1.5",
           )}
         >
           {!isMac && <img src="/logo.svg" alt="" className="pointer-events-none size-6" />}
-          <span className="font-bold tracking-tight">Rain Data</span>
+          <span className={isMac ? "font-medium leading-none" : "font-bold tracking-tight"}>Rain Data</span>
         </button>
       </div>
 
