@@ -4,6 +4,7 @@ import PasswordDialog from "./components/PasswordDialog";
 import Toaster from "./components/Toaster";
 import TopBar, { type View } from "./components/TopBar";
 import UpdateDialog from "./components/UpdateDialog";
+import { events } from "./lib/api";
 import { RunHub } from "./lib/runs";
 import type { DataPage } from "./pages/DataManage";
 import Settings, { type SettingsSection } from "./pages/Settings";
@@ -26,6 +27,14 @@ export default function App() {
     setSection(id ?? null);
     setView("settings");
   };
+  const openData = (kind: DataPage) => {
+    setSection(null);
+    setDataKind(kind);
+    setView("data");
+  };
+
+  // macOS 的数据管理在屏幕顶部菜单栏里。
+  useEffect(() => events.onDataMenu(openData), []);
 
   // 设置页和数据管理页按 Esc 回到主界面；对话框自己处理 Esc。
   useEffect(() => {
@@ -49,11 +58,7 @@ export default function App() {
           setSection(null);
           setView(v);
         }}
-        onOpenData={(kind) => {
-          setSection(null);
-          setDataKind(kind);
-          setView("data");
-        }}
+        onOpenData={openData}
         infoOpen={infoOpen}
         onToggleInfo={() => toggleInfo(!infoOpen)}
       />

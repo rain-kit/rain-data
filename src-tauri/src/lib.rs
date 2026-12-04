@@ -215,9 +215,9 @@ pub fn run() {
             commands::update::open_release_page,
         ])
         .setup(move |app| app::setup(app, data_dir, cfg));
-    // 只在 macOS 替换系统默认菜单：去掉 File、View、Help，其余按应用语言显示。
+    // 只在 macOS 替换系统默认菜单：去掉 File、View、Help，加上数据管理，其余按应用语言显示。
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(menu::build);
+    let builder = builder.menu(menu::build).on_menu_event(menu::on_event);
     builder
         .build(tauri::generate_context!())
         .expect("启动失败")

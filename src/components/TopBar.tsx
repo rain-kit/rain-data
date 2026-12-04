@@ -81,7 +81,55 @@ function TaskBadge() {
   );
 }
 
-/** 窗口顶栏，同时作为拖动区域：左侧是名称（点击回到主界面），右侧是数据管理（点开后在按钮下方选择工具）、设置（再点一次回到主界面）和 Windows 的窗口按钮。 */
+/** 数据管理按钮，点开后在按钮下方选择工具或运行记录。 */
+function DataMenu({ view, dataKind, onOpenData }: { view: View; dataKind: DataPage; onOpenData: (kind: DataPage) => void }) {
+  const { t } = useI18n();
+  return (
+    <Menu
+      align="start"
+      panelClassName="w-96"
+      trigger={(toggle, isOpen) => (
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={<ArrowRightLeft size={14} />}
+          title={t("dataManage.hint")}
+          onClick={toggle}
+          className={cx("h-8 text-muted hover:text-ink", (view === "data" || isOpen) && "bg-subtle text-ink")}
+        >
+          {t("dataManage.title")}
+          <ChevronDown size={14} className={cx("transition-transform", isOpen && "rotate-180")} />
+          <TaskBadge />
+        </Button>
+      )}
+      items={[
+        ...dataTools.map((tool) => {
+          const Icon = tool.Icon;
+          return {
+            label: t(tool.title),
+            desc: t(tool.desc),
+            icon: <Icon size={15} />,
+            checked: view === "data" && dataKind === tool.kind,
+            onClick: () => onOpenData(tool.kind),
+          };
+        }),
+        {
+          label: t("dataManage.runs"),
+          desc: t("dataManage.runsDesc"),
+          icon: <ScrollText size={15} />,
+          divider: true,
+          checked: view === "data" && dataKind === "runs",
+          onClick: () => onOpenData("runs"),
+        },
+      ]}
+    />
+  );
+}
+
+/**
+ * 窗口顶栏，同时作为拖动区域：左侧是名称（点击回到主界面）和数据管理，右侧是设置（再点一次回到主界面）和 Windows 的窗口按钮。
+ * macOS 的数据管理在屏幕顶部菜单栏里，顶栏右侧只在有任务时显示任务数和进度。
+ */
 export default function TopBar({
   view,
   dataKind,
@@ -107,7 +155,7 @@ export default function TopBar({
       className={cx("flex shrink-0 items-center border-b border-line bg-surface/60", isMac ? "h-9.5 pr-3" : "h-12 gap-5")}
     >
       {/* macOS 左侧留出红绿灯按钮的位置。 */}
-      <div data-tauri-drag-region className={cx("flex items-center", isMac ? "pl-22" : "pl-4")}>
+      <div data-tauri-drag-region className={cx("flex items-center", isMac ? "pl-22" : "gap-3 pl-4")}>
         {/* 不能放进拖动区域，否则按下鼠标就开始拖窗口，点击不生效。 */}
         <button
           onClick={() => onChange("main")}
@@ -120,48 +168,13 @@ export default function TopBar({
           {!isMac && <img src="/logo.svg" alt="" className="pointer-events-none size-6" />}
           <span className={isMac ? "font-medium leading-none" : "font-bold tracking-tight"}>Rain Data</span>
         </button>
+        {!isMac && <DataMenu view={view} dataKind={dataKind} onOpenData={onOpenData} />}
       </div>
 
       <div data-tauri-drag-region className="min-w-5 flex-1 self-stretch" />
 
       <div className="flex items-center gap-1">
-        <Menu
-          panelClassName="w-96"
-          trigger={(toggle, isOpen) => (
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={<ArrowRightLeft size={14} />}
-              title={t("dataManage.hint")}
-              onClick={toggle}
-              className={cx(!isMac && "h-8", "text-muted hover:text-ink", (view === "data" || isOpen) && "bg-subtle text-ink")}
-            >
-              {t("dataManage.title")}
-              <ChevronDown size={14} className={cx("transition-transform", isOpen && "rotate-180")} />
-              <TaskBadge />
-            </Button>
-          )}
-          items={[
-            ...dataTools.map((tool) => {
-              const Icon = tool.Icon;
-              return {
-                label: t(tool.title),
-                desc: t(tool.desc),
-                icon: <Icon size={15} />,
-                checked: view === "data" && dataKind === tool.kind,
-                onClick: () => onOpenData(tool.kind),
-              };
-            }),
-            {
-              label: t("dataManage.runs"),
-              desc: t("dataManage.runsDesc"),
-              icon: <ScrollText size={15} />,
-              divider: true,
-              checked: view === "data" && dataKind === "runs",
-              onClick: () => onOpenData("runs"),
-            },
-          ]}
-        />
+        {isMac && <TaskBadge />}
         {view === "main" && (
           <IconButton
             size={isMac ? "sm" : "md"}

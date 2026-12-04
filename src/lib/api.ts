@@ -460,6 +460,8 @@ export const events = {
   onHostKey: (fn: (p: HostKeyPrompt) => void) => sub<HostKeyPrompt>("hostkey:prompt", fn),
   /** 确认结束（已回答、超时或取消），载荷为请求 ID。 */
   onHostKeyDone: (fn: (requestId: string) => void) => sub<string>("hostkey:done", fn),
+  /** macOS 菜单栏的数据管理里选了一项，载荷为页面名。 */
+  onDataMenu: (fn: (page: Profile["kind"] | "runs") => void) => sub<Profile["kind"] | "runs">("menu:data", fn),
 };
 
 /** 订阅事件，返回同步的取消函数，方便在 useEffect 中直接使用。 */

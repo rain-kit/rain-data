@@ -892,6 +892,7 @@ export function Menu({
   items = [],
   footer,
   panelClassName,
+  align = "end",
 }: {
   trigger: (open: () => void, isOpen: boolean) => ReactNode;
   items?: MenuItem[];
@@ -899,6 +900,8 @@ export function Menu({
   footer?: ReactNode;
   /** 加在浮层上的样式，例如固定宽度。 */
   panelClassName?: string;
+  /** 浮层与按钮的左边（start）还是右边（end）对齐。 */
+  align?: "start" | "end";
 }) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLSpanElement>(null);
@@ -911,9 +914,9 @@ export function Menu({
     const m = menu.current.getBoundingClientRect();
     let top = a.bottom + 4;
     if (top + m.height > window.innerHeight - 8) top = a.top - m.height - 4;
-    const left = Math.max(8, Math.min(a.right - m.width, window.innerWidth - m.width - 8));
+    const left = Math.max(8, Math.min(align === "start" ? a.left : a.right - m.width, window.innerWidth - m.width - 8));
     setPos({ top, left });
-  }, [open]);
+  }, [open, align]);
 
   useDismiss(open, menu, () => setOpen(false), anchor);
 
