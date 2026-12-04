@@ -2,7 +2,7 @@ import { Activity, ChartColumnBig, FileCode2, LayoutList, PencilRuler, Radio, Sc
 import { useEffect, useRef, useState } from "react";
 import KeyTypeIcon from "../components/KeyTypeIcon";
 import InfoPanel, { type InfoTarget } from "../components/InfoPanel";
-import { ObjectActionsProvider, isRoutine, type ObjTarget, type RoutineKind } from "../components/ObjectActions";
+import { NEW_ROUTINE_TITLE, ObjectActionsProvider, isRoutine, type ObjTarget, type RoutineKind } from "../components/ObjectActions";
 import ObjectIcon from "../components/ObjectIcon";
 import ObjectTree, { type TreeTarget } from "../components/ObjectTree";
 import QuickOpen from "../components/QuickOpen";
@@ -470,7 +470,7 @@ export default function Workbench({
     if (x.type === "table") return x.table;
     if (x.type === "design") return x.table || t("design.newTable");
     if (x.type === "view") return x.view || t("view.newView");
-    if (x.type === "routine") return x.obj ? objLabel(x.obj) : t(x.kind === "function" ? "routine.newFunction" : "routine.newProcedure");
+    if (x.type === "routine") return x.obj ? objLabel(x.obj) : t(NEW_ROUTINE_TITLE[x.kind]);
     if (x.type === "objects") {
       const c = byId.get(x.connId);
       return t("objects.title", { name: x.schema || (c?.caps.databases ? x.database : (c?.name ?? "")) });

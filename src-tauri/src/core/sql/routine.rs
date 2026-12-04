@@ -30,7 +30,7 @@ pub fn source_statements(kind: DbKind, src: &str) -> Vec<Stmt> {
     }]
 }
 
-/// `CREATE [OR REPLACE] [DEFINER = ...] [AGGREGATE] FUNCTION | PROCEDURE [IF NOT EXISTS] 名称` 里的种类和名称。
+/// `CREATE [OR REPLACE] [DEFINER = ...] [AGGREGATE] FUNCTION | PROCEDURE | EVENT [IF NOT EXISTS] 名称` 里的种类和名称。
 pub fn parse_name(sql: &str) -> Option<(ObjectKind, String)> {
     parse(sql).map(|(kind, _, _, name)| (kind, name))
 }
@@ -55,6 +55,9 @@ fn parse(sql: &str) -> Option<(ObjectKind, usize, usize, String)> {
         if t.is("PROCEDURE") {
             break ObjectKind::Procedure;
         }
+        if t.is("EVENT") {
+            break ObjectKind::Event;
+        }
         if t.is("DEFINER") {
             if lx.next()?.2 != Tok::Punct('=') {
                 return None;
@@ -76,8 +79,19 @@ fn parse(sql: &str) -> Option<(ObjectKind, usize, usize, String)> {
     Some((kind, start, end, name))
 }
 
-/// 新建函数、存储过程的模板，数据库不支持时返回 None。
+/// 新建函数、存储过程、事件的模板，数据库不支持时返回 None。
 pub fn template(scope: Scope, kind: ObjectKind) -> Option<String> {
+    match (scope.kind, kind) {
+        (DbKind::Mysql, ObjectKind::Event) => {
+            let name = scope.kind.quote_ident("new_event");
+            return Some(format!(
+                "CREATE EVENT {name}\nON SCHEDULE EVERY 1 DAY\nSTARTS CURRENT_TIMESTAMP + INTERVAL 1 DAY\n\
+                 ON COMPLETION PRESERVE\nDO\nBEGIN\n  SELECT 1;\nEND"
+            ));
+        }
+        (_, ObjectKind::Function | ObjectKind::Procedure) => {}
+        _ => return None,
+    }
     let function = kind == ObjectKind::Function;
     let name = if function { "new_function" } else { "new_procedure" };
     Some(match scope.kind {
@@ -204,6 +218,10 @@ mod tests {
             parse_name("create definer = current_user() function if not exists g() returns int return 1"),
             Some((ObjectKind::Function, "g".into()))
         );
+        assert_eq!(
+            parse_name("CREATE DEFINER=`root`@`%` EVENT IF NOT EXISTS shop.`e` ON SCHEDULE EVERY 1 DAY DO SELECT 1"),
+            Some((ObjectKind::Event, "e".into()))
+        );
         assert_eq!(parse_name("CREATE TABLE t (a int)"), None);
         assert_eq!(parse_name("SELECT 1"), None);
         assert_eq!(
@@ -251,5 +269,9 @@ mod tests {
         assert!(call(scope(DbKind::Sqlite), ObjectKind::Function, "f", &[], &[]).is_none());
         assert!(template(scope(DbKind::Mysql), ObjectKind::Function).unwrap().starts_with("CREATE FUNCTION `new_function`"));
         assert!(template(scope(DbKind::Sqlite), ObjectKind::Procedure).is_none());
+        let ev = template(scope(DbKind::Mysql), ObjectKind::Event).unwrap();
+        assert_eq!(parse_name(&ev), Some((ObjectKind::Event, "new_event".into())));
+        assert!(template(scope(DbKind::Postgres), ObjectKind::Event).is_none());
+        assert!(template(scope(DbKind::Mysql), ObjectKind::View).is_none());
     }
 }

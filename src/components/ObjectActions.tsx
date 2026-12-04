@@ -1,6 +1,7 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   ArrowRightLeft,
+  CalendarClock,
   Copy,
   CopyPlus,
   DatabaseZap,
@@ -52,9 +53,19 @@ import { DumpDialog, ImportWizard, RunFileDialog } from "./TransferDialogs";
 import { TransferWizard } from "./TransferWizard";
 import { Button, Dialog, Field, Input, Segmented, SwitchRow, type MenuItem } from "./ui";
 
-export type RoutineKind = "function" | "procedure";
+/** 在编辑器里编辑完整 CREATE 语句的对象。 */
+export type RoutineKind = "function" | "procedure" | "event";
 
-export const isRoutine = (kind: ObjectKind): kind is RoutineKind => kind === "function" || kind === "procedure";
+export const isRoutine = (kind: ObjectKind): kind is RoutineKind => kind === "function" || kind === "procedure" || kind === "event";
+
+/** 新建时编辑器和标签的标题。 */
+export const NEW_ROUTINE_TITLE = { function: "routine.newFunction", procedure: "routine.newProcedure", event: "routine.newEvent" } as const;
+
+/** 能填写参数后执行的函数和存储过程。 */
+export const isCallable = (kind: ObjectKind) => kind === "function" || kind === "procedure";
+
+/** 连接能否编辑这种对象：事件和函数、存储过程分开声明。 */
+export const canEditRoutine = (conn: ConnView, kind: RoutineKind) => (kind === "event" ? conn.caps.events : conn.caps.routines);
 
 /** 对象所在的连接、数据库和模式。 */
 export interface ObjTarget {
@@ -97,11 +108,11 @@ interface Ctx {
   openDesign: (target: ObjTarget, table: string) => void;
   /** 打开视图编辑器，name 为空时新建视图。 */
   openView: (target: ObjTarget, name: string) => void;
-  /** 打开函数或存储过程编辑器，obj 为 null 时新建。 */
+  /** 打开函数、存储过程或事件编辑器，obj 为 null 时新建。 */
   openRoutine: (target: ObjTarget, kind: RoutineKind, obj: ObjRef | null) => void;
   /** 填写参数后在新的查询标签里执行函数或存储过程。 */
   callRoutine: (target: ObjTarget, obj: ObjRef) => void;
-  /** 新建表、视图、函数、存储过程的菜单项，指定 kind 时只返回这一种。 */
+  /** 新建表、视图、函数、存储过程、事件的菜单项，指定 kind 时只返回这一种。 */
   newMenu: (target: ObjTarget, kind?: ObjectKind) => MenuItem[];
   /** 结构修改后刷新对象树并通知监听者。 */
   notify: (target: ObjTarget, op: ObjectOp | null) => void;
@@ -177,6 +188,8 @@ export function ObjectActionsProvider({
           ["function", { label: t("obj.newFunction"), icon: <SquareFunction size={14} />, disabled, onClick: () => openRoutine(target, "function", null) }],
           ["procedure", { label: t("obj.newProcedure"), icon: <Workflow size={14} />, disabled, onClick: () => openRoutine(target, "procedure", null) }],
         );
+      if (target.conn.caps.events)
+        items.push(["event", { label: t("obj.newEvent"), icon: <CalendarClock size={14} />, disabled, onClick: () => openRoutine(target, "event", null) }]);
       return items.filter(([k]) => !kind || k === kind).map(([, item]) => item);
     },
     [openDesign, openView, openRoutine],
@@ -212,12 +225,10 @@ export function ObjectActionsProvider({
       if (onOpenTable && isRelation(obj.kind)) items.push({ label: t("table.open"), icon: <Table2 size={14} />, onClick: onOpenTable });
       if (obj.kind === "table") items.push({ label: t("obj.design"), icon: <PencilRuler size={14} />, onClick: () => openDesign(target, obj.name) });
       if (obj.kind === "view") items.push({ label: t("obj.editView"), icon: <PencilRuler size={14} />, onClick: () => openView(target, obj.name) });
-      if (isRoutine(obj.kind) && conn.caps.routines) {
+      if (isRoutine(obj.kind) && canEditRoutine(conn, obj.kind)) {
         const kind = obj.kind;
-        items.push(
-          { label: t("obj.editRoutine"), icon: <PencilRuler size={14} />, onClick: () => openRoutine(target, kind, obj) },
-          { label: t("obj.callRoutine"), icon: <Play size={14} />, onClick: () => callRoutine(target, obj) },
-        );
+        items.push({ label: t("obj.editRoutine"), icon: <PencilRuler size={14} />, onClick: () => openRoutine(target, kind, obj) });
+        if (isCallable(kind)) items.push({ label: t("obj.callRoutine"), icon: <Play size={14} />, onClick: () => callRoutine(target, obj) });
       }
       items.push(
         { label: t("obj.viewDdl"), icon: <FileText size={14} />, onClick: () => setAction({ type: "ddl", target, obj }) },

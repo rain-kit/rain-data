@@ -154,6 +154,13 @@ function sortByGroup(ids: string[], groupOf: (id: string) => string, groups: str
   return ids.map((id, i) => ({ id, i, r: rank(id) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.id);
 }
 
+/** 没有对象时也显示的分类：能在右键菜单里新建的表、视图、函数、存储过程和事件。 */
+function defaultKind(c: ConnView, kind: ObjectKind) {
+  if (kind === "table" || kind === "view") return true;
+  if (kind === "function" || kind === "procedure") return c.caps.routines;
+  return kind === "event" && c.caps.events;
+}
+
 /** 菜单里的一组：第一项上方加分隔线。 */
 const grouped = (items: MenuItem[]): MenuItem[] => items.map((x, i) => (i === 0 ? { ...x, divider: true } : x));
 
@@ -351,7 +358,7 @@ export default function ObjectTree({
       }
       for (const kind of OBJECT_KINDS) {
         const items = list.filter((o) => o.kind === kind && (all || matchObj(o)));
-        if (kind !== "table" && items.length === 0) continue;
+        if (items.length === 0 && !defaultKind(c, kind)) continue;
         const id = nodeId(`k${c.id}`, database, schema, kind);
         out.push({ type: "cat", id, depth, conn: c, database, schema, kind, count: items.length });
         if (folded.has(id) && !qn) continue;

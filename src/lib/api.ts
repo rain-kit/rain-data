@@ -219,7 +219,7 @@ export const viewApi = {
   save: (id: string, req: ViewReq) => invoke<RunResult>("view_save", { id, req }),
 };
 
-/** 函数和存储过程，见 src-tauri/src/service/routine.rs。 */
+/** 函数、存储过程和事件，见 src-tauri/src/service/routine.rs。 */
 export const routineApi = {
   load: (id: string, database: string, schema: string, obj: ObjRef) => invoke<RoutineDef>("routine_load", { id, database, schema, obj }),
   template: (id: string, database: string, schema: string, kind: ObjectKind) =>

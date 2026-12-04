@@ -1,6 +1,6 @@
 [package]
 name = "rain-data"
-version = "0.1.4"
+version = "0.1.5"
 description = "数据库客户端"
 license = "MIT"
 edition = "2024"

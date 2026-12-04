@@ -1,4 +1,4 @@
-//! 函数和存储过程：读取源码和参数，保存编辑后的定义，生成填好参数的调用语句。
+//! 函数、存储过程和事件：读取源码和参数，保存编辑后的定义，生成填好参数的调用语句。
 
 use std::time::Instant;
 
@@ -61,7 +61,7 @@ pub async fn load(pool: &DbPool, conn_id: &str, database: &str, schema: &str, ob
         .ok_or_else(|| error::DDL_NOT_FOUND.err())
 }
 
-/// 新建函数或存储过程时编辑器里的模板。
+/// 新建函数、存储过程或事件时编辑器里的模板。
 pub fn template(kind: DbKind, database: &str, schema: &str, obj_kind: ObjectKind) -> ApiResult<String> {
     routine::template(Scope { kind, database, schema }, obj_kind).ok_or_else(unsupported)
 }
@@ -84,7 +84,8 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &RoutineReq) -> ApiResult<S
         return Err(error::READ_ONLY.err());
     }
     let kind = conn.kind;
-    if !kind.caps().routines {
+    let caps = kind.caps();
+    if !caps.routines && !caps.events {
         return Err(unsupported());
     }
     let stmts = routine::source_statements(kind, &req.source);
@@ -94,9 +95,12 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &RoutineReq) -> ApiResult<S
     let (obj_kind, name) = routine::parse_name(first.text(&req.source)).ok_or_else(|| {
         error::DEF_INVALID.msg(msg!(
             "err.routine.parse",
-            "第一条语句应当是 CREATE FUNCTION 或 CREATE PROCEDURE"
+            "第一条语句应当是 CREATE FUNCTION、CREATE PROCEDURE 或 CREATE EVENT"
         ))
     })?;
+    if !(if obj_kind == ObjectKind::Event { caps.events } else { caps.routines }) {
+        return Err(unsupported());
+    }
     let scope = Scope {
         kind,
         database: &req.database,
@@ -159,14 +163,17 @@ async fn save_mysql(
         return Ok(());
     };
     // 先用临时名称建一次：语法或权限有问题时，原来的例程还在。
-    let short: String = orig.name.chars().take(48).collect();
-    let tmp = scope.kind.quote_ident(&format!("_rd_tmp_{short}"));
-    let tmp_sql = routine::with_name(stmts[0].text(&req.source), &tmp).ok_or_else(unsupported)?;
-    let what = if obj_kind == ObjectKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
-    let drop_tmp = format!("DROP {what} IF EXISTS {tmp}");
-    exec(s, &drop_tmp).await?;
-    exec(s, &tmp_sql).await?;
-    exec(s, &drop_tmp).await?;
+    // 事件建好后可能马上按计划执行，不建临时的，失败时靠恢复原来的定义。
+    if obj_kind != ObjectKind::Event {
+        let short: String = orig.name.chars().take(48).collect();
+        let tmp = scope.kind.quote_ident(&format!("_rd_tmp_{short}"));
+        let tmp_sql = routine::with_name(stmts[0].text(&req.source), &tmp).ok_or_else(unsupported)?;
+        let what = if obj_kind == ObjectKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
+        let drop_tmp = format!("DROP {what} IF EXISTS {tmp}");
+        exec(s, &drop_tmp).await?;
+        exec(s, &tmp_sql).await?;
+        exec(s, &drop_tmp).await?;
+    }
 
     let backup = s.routine_def(scope.database, scope.schema, orig).await?.map(|d| d.source);
     exec(s, &scope.drop_object(orig).ok_or_else(unsupported)?).await?;

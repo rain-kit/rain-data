@@ -87,6 +87,8 @@ pub struct Capabilities {
     pub on_update: bool,
     /// 有函数和存储过程。
     pub routines: bool,
+    /// 有定时执行的事件（MySQL 的 `CREATE EVENT`）。
+    pub events: bool,
     /// 视图的 ALGORITHM、DEFINER、SQL SECURITY 选项。
     pub view_options: bool,
     /// 视图可以加 WITH CHECK OPTION。
@@ -138,6 +140,7 @@ impl DbKind {
                 column_order: true,
                 on_update: true,
                 routines: true,
+                events: true,
                 view_options: true,
                 check_option: true,
                 processes: true,
@@ -163,6 +166,7 @@ impl DbKind {
                 column_order: false,
                 on_update: false,
                 routines: true,
+                events: false,
                 view_options: false,
                 check_option: true,
                 processes: true,
@@ -188,6 +192,7 @@ impl DbKind {
                 column_order: true,
                 on_update: false,
                 routines: false,
+                events: false,
                 view_options: false,
                 check_option: false,
                 processes: false,
@@ -213,6 +218,7 @@ impl DbKind {
                 column_order: false,
                 on_update: false,
                 routines: false,
+                events: false,
                 view_options: false,
                 check_option: false,
                 processes: true,

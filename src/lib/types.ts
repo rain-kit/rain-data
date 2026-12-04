@@ -106,6 +106,8 @@ export interface Capabilities {
   onUpdate: boolean;
   /** 可以编辑和执行函数、存储过程。 */
   routines: boolean;
+  /** 可以编辑定时执行的事件。 */
+  events: boolean;
   /** 视图选项：ALGORITHM、DEFINER、SQL SECURITY。 */
   viewOptions: boolean;
   /** 视图可以加 WITH CHECK OPTION。 */

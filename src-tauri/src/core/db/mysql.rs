@@ -1250,6 +1250,7 @@ impl Session for MysqlSession {
         let what = match obj.kind {
             ObjectKind::Function => "FUNCTION",
             ObjectKind::Procedure => "PROCEDURE",
+            ObjectKind::Event => "EVENT",
             _ => return Ok(None),
         };
         let name = super::DbKind::Mysql.qualified(database, "", &obj.name);
@@ -1258,14 +1259,18 @@ impl Session for MysqlSession {
             Err(e) if not_found(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
+        let col = if obj.kind == ObjectKind::Event { 3 } else { 2 };
         // 没有权限查看定义时这一列为 NULL。
-        let Some(source) = rows.into_iter().next().and_then(|r| r.into_iter().nth(2).flatten()) else {
+        let Some(source) = rows.into_iter().next().and_then(|r| r.into_iter().nth(col).flatten()) else {
             return Ok(None);
         };
         let mut def = RoutineDef {
             source,
             ..Default::default()
         };
+        if obj.kind == ObjectKind::Event {
+            return Ok(Some(def));
+        }
         for r in self
             .rows(
                 "SELECT ORDINAL_POSITION, PARAMETER_MODE, PARAMETER_NAME, DTD_IDENTIFIER \

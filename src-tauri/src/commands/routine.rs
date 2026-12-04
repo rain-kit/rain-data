@@ -13,7 +13,7 @@ pub async fn routine_load(s: S<'_>, id: String, database: String, schema: String
     routine::load(&s.pool, &id, &database, &schema, &obj).await
 }
 
-/// 新建函数或存储过程的模板。
+/// 新建函数、存储过程或事件的模板。
 #[tauri::command]
 pub async fn routine_template(
     s: S<'_>,

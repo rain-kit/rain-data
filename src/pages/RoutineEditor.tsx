@@ -2,7 +2,7 @@ import { Check, CircleX, Loader2, Lock, Play, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import ConnFlags from "../components/ConnFlags";
 import ObjectIcon from "../components/ObjectIcon";
-import { useObjectActions, type RoutineKind } from "../components/ObjectActions";
+import { isCallable, NEW_ROUTINE_TITLE, useObjectActions, type RoutineKind } from "../components/ObjectActions";
 import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
 import { Button, Confirm, IconButton } from "../components/ui";
 import { errorMessage, routineApi } from "../lib/api";
@@ -32,7 +32,7 @@ function wordEnd(doc: string, from: number) {
   return Math.max(to, from + 1);
 }
 
-/** 函数、存储过程编辑器：编辑完整的 CREATE 语句，保存时替换原来的定义。 */
+/** 函数、存储过程、事件编辑器：编辑完整的 CREATE 语句，保存时替换原来的定义。 */
 export default function RoutineEditor({ conn, database, schema, kind, obj, onDirty, onSaved }: Props) {
   const { t, tm } = useI18n();
   const toast = useToast();
@@ -114,7 +114,7 @@ export default function RoutineEditor({ conn, database, schema, kind, obj, onDir
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
         <ObjectIcon kind={kind} />
         <span className="max-w-72 truncate text-[13px] font-medium" title={obj ? objLabel(obj) : undefined}>
-          {obj ? objLabel(obj) : t(kind === "function" ? "routine.newFunction" : "routine.newProcedure")}
+          {obj ? objLabel(obj) : t(NEW_ROUTINE_TITLE[kind])}
         </span>
         <Button
           size="sm"
@@ -126,15 +126,17 @@ export default function RoutineEditor({ conn, database, schema, kind, obj, onDir
         >
           {t("design.save")}
         </Button>
-        <Button
-          size="sm"
-          icon={<Play size={13} />}
-          disabled={!obj || dirty}
-          onClick={() => obj && actions.callRoutine(target, obj)}
-          title={!obj || dirty ? t("routine.saveFirst") : undefined}
-        >
-          {t("obj.callRoutine")}
-        </Button>
+        {isCallable(kind) && (
+          <Button
+            size="sm"
+            icon={<Play size={13} />}
+            disabled={!obj || dirty}
+            onClick={() => obj && actions.callRoutine(target, obj)}
+            title={!obj || dirty ? t("routine.saveFirst") : undefined}
+          >
+            {t("obj.callRoutine")}
+          </Button>
+        )}
         {ro && (
           <span className="flex min-w-0 items-center gap-1.5 px-1 text-xs text-muted">
             <Lock size={13} className="shrink-0" />
