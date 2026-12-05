@@ -740,17 +740,13 @@ export default function QueryTab({
   useEffect(() => {
     if (!onStatus) return;
     if (view === "plan" && plan) {
-      return onStatus({ sql: plan.sql, state: "done", rows: null, affected: null, truncated: false, elapsedMs: null });
+      return onStatus({ sql: plan.sql, state: "done" });
     }
     const r = shown ?? results.find((x) => x.error) ?? results[results.length - 1];
-    if (!r) return onStatus(running ? { sql: "", state: "running", rows: null, affected: null, truncated: false, elapsedMs: null } : null);
+    if (!r) return onStatus(running ? { sql: "", state: "running" } : null);
     onStatus({
       sql: r.sql,
       state: r.error ? "error" : r.cancelled ? "cancelled" : r.elapsedMs === null ? "running" : "done",
-      rows: r.columns ? r.rows.length : null,
-      affected: r.affected,
-      truncated: r.truncated,
-      elapsedMs: r.elapsedMs,
       error: r.error ? (r.error.i18n ? tm(r.error) : errorMessage(r.error)) : undefined,
     });
   }, [results, view, plan, running]);

@@ -165,14 +165,9 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   useEffect(() => {
     if (!onStatus) return;
     if (!data && !loading && !error) return onStatus(null);
-    const done = !loading && !error;
     onStatus({
       sql: data?.sql ?? "",
       state: loading ? "running" : error ? "error" : "done",
-      rows: done && data ? data.rows.length : null,
-      affected: null,
-      truncated: false,
-      elapsedMs: done && data ? data.elapsedMs : null,
       error: error ?? undefined,
     });
   }, [data, loading, error]);

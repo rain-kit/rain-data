@@ -1,12 +1,12 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { AlertTriangle, Copy, Loader2, PanelLeft, PanelRight } from "lucide-react";
+import { Copy, Loader2, PanelLeft, PanelRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { dbApi, errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
-import { DEFAULT_PORT, formatClock, formatDuration, formatLatency, formatNumber, hostPort } from "../lib/format";
+import { DEFAULT_PORT, formatClock, formatLatency, hostPort } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useRunStatus } from "../lib/runStatus";
-import { useSettings, useToast } from "../lib/store";
+import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
 import { cx, IconButton } from "./ui";
 
@@ -14,8 +14,8 @@ import { cx, IconButton } from "./ui";
 const PING_INTERVAL = 5000;
 /** 连续失败这么多次后显示连接异常。 */
 const PING_FAILS = 3;
-/** 信息面板隐藏时，行数和用时右边留出的宽度（占底部栏的比例）。 */
-const STATS_RIGHT = 0.35;
+/** 信息面板隐藏时，执行状态右边留出的宽度（占连接树右边那部分的比例）。 */
+const STATS_RIGHT = 0.10;
 
 interface Latency {
   /** 最近一次测到的延迟（微秒）。 */
@@ -72,7 +72,7 @@ function useLatency(connId: string | null, enabled: boolean): Latency {
 
 /**
  * 主界面底部栏。左边和连接树一样宽，显示当前连接的状态和延迟；
- * 右边显示当前标签最近执行的语句、行数和用时，行数和用时对齐信息面板的左边（面板隐藏时在右侧 35% 处），
+ * 右边显示当前标签最近执行的语句和执行状态，执行状态对齐信息面板的左边（面板隐藏时在连接树右边那部分靠右 STATS_RIGHT 处），
  * 最右侧是连接树和信息面板的开关。
  */
 export default function StatusBar({
@@ -107,7 +107,6 @@ export default function StatusBar({
   const open = state?.status === "open";
   const lat = useLatency(conn?.id ?? null, active && open);
   const run = useRunStatus(tabKey);
-  const maxRows = useSettings().settings?.data.maxRows ?? 0;
 
   const broken = open && lat.fails >= PING_FAILS;
   const status = !conn ? null : broken ? "broken" : (state?.status ?? "closed");
@@ -163,7 +162,7 @@ export default function StatusBar({
         )}
       </div>
 
-      <div className="flex min-w-0 flex-1 items-center gap-8 px-3">
+      <div className="flex min-w-0 items-center gap-8 px-3" style={{ flex: infoOpen ? "1 1 0%" : `${1 - STATS_RIGHT} 1 0%` }}>
         {run && (
           <>
             {sqlLine && (
@@ -181,36 +180,24 @@ export default function StatusBar({
                 </IconButton>
               </span>
             )}
-            <span className="ml-auto flex shrink-0 items-center gap-3 tabular-nums">
-              {run.state === "running" ? (
-                <span className="flex items-center gap-1.5">
-                  <Loader2 size={12} className="animate-spin" />
-                  {t("status.running")}
-                </span>
-              ) : run.state === "error" ? (
-                <span className="text-red-600 dark:text-red-400" title={run.error}>
-                  {t("status.failed")}
-                </span>
-              ) : run.state === "cancelled" ? (
-                <span className="text-amber-600 dark:text-amber-400">{t("query.cancelled")}</span>
-              ) : run.rows !== null ? (
-                <span>{t("query.rows", { n: formatNumber(run.rows) })}</span>
-              ) : run.affected !== null ? (
-                <span>{t("query.affected", { n: formatNumber(run.affected) })}</span>
-              ) : null}
-              {run.state === "done" && run.truncated && (
-                <span className="text-amber-600 dark:text-amber-400" title={t("query.truncated", { n: maxRows })}>
-                  <AlertTriangle size={12} />
-                </span>
-              )}
-              {run.elapsedMs !== null && <span>{formatDuration(run.elapsedMs)}</span>}
-            </span>
+            {run.state === "running" ? (
+              <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                <Loader2 size={12} className="animate-spin" />
+                {t("status.running")}
+              </span>
+            ) : run.state === "error" ? (
+              <span className="ml-auto shrink-0 text-red-600 dark:text-red-400" title={run.error}>
+                {t("status.failed")}
+              </span>
+            ) : run.state === "cancelled" ? (
+              <span className="ml-auto shrink-0 text-amber-600 dark:text-amber-400">{t("query.cancelled")}</span>
+            ) : null}
           </>
         )}
       </div>
       <div
-        className={cx("flex shrink-0 items-center justify-end pr-1", infoOpen && "border-l border-line")}
-        style={{ width: `${(infoOpen ? infoWidth : STATS_RIGHT) * 100}%` }}
+        className={cx("flex items-center justify-end pr-1", infoOpen && "shrink-0 border-l border-line")}
+        style={infoOpen ? { width: `${infoWidth * 100}%` } : { flex: `${STATS_RIGHT} 1 0%` }}
       >
         <IconButton
           label={t(treeOpen ? "tree.hide" : "tree.show")}

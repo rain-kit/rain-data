@@ -4,11 +4,6 @@ import { useSyncExternalStore } from "react";
 export interface RunStatus {
   sql: string;
   state: "running" | "done" | "cancelled" | "error";
-  /** 结果集的行数，没有结果集时为 null。 */
-  rows: number | null;
-  affected: number | null;
-  truncated: boolean;
-  elapsedMs: number | null;
   error?: string;
 }
 
