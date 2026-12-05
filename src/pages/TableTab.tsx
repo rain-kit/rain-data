@@ -48,6 +48,7 @@ import {
 import { fileName, formatDuration, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
+import type { RunStatus } from "../lib/runStatus";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useSettings, useToast } from "../lib/store";
 import type { Cell, CellReq, Change, Column, ConnView, EditReq, EditValue, ForeignKeyDef, PageReq, PageResult, Sort, TableMeta } from "../lib/types";
@@ -63,6 +64,8 @@ interface Props {
   onDirty: (dirty: boolean) => void;
   /** 打开另一张表并按 filter 过滤。 */
   onOpenTable?: (database: string, schema: string, table: string, filter: string) => void;
+  /** 读取当前页的语句、行数和用时，显示在底部栏。 */
+  onStatus?: (status: RunStatus | null) => void;
 }
 
 const toCell = (v: EditValue): Cell => (v.t === "text" ? v.v : v.t === "file" ? { hex: v.v.hex, len: v.v.len } : null);
@@ -83,7 +86,7 @@ function countActiveConds(nodes: FilterNode[]): number {
 }
 
 /** 表数据标签：分页浏览、排序、过滤，有主键或唯一键时可以编辑，修改先暂存，提交时在一个事务里执行。 */
-export default function TableTab({ conn, database, schema, table, filterRequest, onBusy, onDirty, onOpenTable }: Props) {
+export default function TableTab({ conn, database, schema, table, filterRequest, onBusy, onDirty, onOpenTable, onStatus }: Props) {
   const { t } = useI18n();
   const toast = useToast();
   const km = useKeymap();
@@ -158,6 +161,21 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   useEffect(() => {
     load();
   }, [page, appliedSort, appliedFilter, pageSize]);
+
+  useEffect(() => {
+    if (!onStatus) return;
+    if (!data && !loading && !error) return onStatus(null);
+    const done = !loading && !error;
+    onStatus({
+      sql: data?.sql ?? "",
+      state: loading ? "running" : error ? "error" : "done",
+      rows: done && data ? data.rows.length : null,
+      affected: null,
+      truncated: false,
+      elapsedMs: done && data ? data.elapsedMs : null,
+      error: error ?? undefined,
+    });
+  }, [data, loading, error]);
 
   const loadMeta = () =>
     dbApi
@@ -755,16 +773,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       )}
 
       <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line pr-3 pl-1.5 text-xs text-muted">
-        <div className="flex w-1/2 min-w-0 items-center gap-1">
-          {data && (
-            <IconButton label={t("table.copySql")} size="sm" className="shrink-0" onClick={() => copy(data.sql)}>
-              <Copy size={13} />
-            </IconButton>
-          )}
-          <code className="min-w-0 truncate font-mono selectable" title={data?.sql}>
-            {data?.sql}
-          </code>
-        </div>
         <span className="flex-1" />
         {data && <span className="ml-3 shrink-0 tabular-nums">{t("table.pageInfo", { n, page: page + 1 })}</span>}
         {data && <span className="mr-2 ml-3 shrink-0 tabular-nums">{formatDuration(data.elapsedMs)}</span>}

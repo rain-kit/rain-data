@@ -422,6 +422,59 @@ impl DbPool {
         }
     }
 
+    /// 测量延迟（微秒）：在一个空闲的元数据会话上 ping 一次，没有可用的会话时先重连。
+    /// 会话都在使用中时返回 None，不等待，也不打断正在执行的操作。
+    pub async fn ping(&self, conn_id: &str) -> ApiResult<Option<u64>> {
+        if self.kv.is_open(conn_id) {
+            return self.kv.ping(conn_id).await.map(Some);
+        }
+        let (metas, default_db) = {
+            let map = self.opened.lock().unwrap();
+            let o = map.get(conn_id).ok_or(error::SESSION_NOT_FOUND)?;
+            let default_db = if o.conn.kind.caps().database_per_session {
+                o.conn.database.clone()
+            } else {
+                String::new()
+            };
+            let metas: Vec<(String, Shared)> = o.meta.iter().map(|(k, s)| (k.clone(), s.clone())).collect();
+            (metas, default_db)
+        };
+        let mut busy = false;
+        let mut target = None;
+        for (key, s) in metas {
+            let usable = match s.try_lock() {
+                Err(_) => {
+                    busy = true;
+                    false
+                }
+                Ok(g) => !g.is_closed(),
+            };
+            if usable {
+                target = Some((s, key));
+                break;
+            }
+        }
+        let (s, key) = match target {
+            Some(t) => t,
+            None if busy => return Ok(None),
+            None => self.meta(conn_id, &default_db).await?,
+        };
+        let Ok(mut g) = s.try_lock() else { return Ok(None) };
+        let start = Instant::now();
+        let r = g.ping().await;
+        let us = start.elapsed().as_micros() as u64;
+        drop(g);
+        match r {
+            Ok(()) => Ok(Some(us)),
+            Err(e) => {
+                if e.connection_lost {
+                    self.drop_meta(conn_id, &key, &s);
+                }
+                Err(e.into())
+            }
+        }
+    }
+
     pub async fn databases(&self, conn_id: &str) -> ApiResult<Vec<String>> {
         if self.kv.is_open(conn_id) {
             return self.kv.databases(conn_id).await;

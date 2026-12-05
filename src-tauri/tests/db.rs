@@ -199,6 +199,9 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
             info.databases
         );
     }
+    // 底部栏的延迟：元数据会话空闲时测得到，没打开的连接报会话不存在。
+    assert!(f.pool.ping(id).await.unwrap().is_some());
+    assert_eq!(f.pool.ping("no-such-conn").await.unwrap_err().code, 300002);
     let tab = f.pool.tab_open(id, database).await.unwrap();
 
     let blob = match kind {
@@ -4357,6 +4360,7 @@ async fn redis(f: &Fixture, c: &Containers) {
     assert_eq!(info.databases.len(), 16);
     assert_eq!(info.database, "1");
     assert_eq!(f.pool.databases(&id).await.unwrap().len(), 16);
+    assert!(f.pool.ping(&id).await.unwrap().is_some());
     let kv = f.pool.kv();
 
     // 服务器监控：客户端列表、INFO 按节分组、配置读写、慢查询日志。
@@ -5201,6 +5205,7 @@ async fn redis_cluster(f: &Fixture, c: &Containers) {
     let id = f.save(conn);
     f.pool.open(&id, None).await.unwrap();
     assert_eq!(f.pool.databases(&id).await.unwrap(), ["0"]);
+    assert!(f.pool.ping(&id).await.unwrap().is_some());
     let nodes = f
         .pool
         .kv()

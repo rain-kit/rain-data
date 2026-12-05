@@ -172,6 +172,8 @@ export const dbApi = {
   close: (id: string) => invoke<void>("db_close", { id }),
   /** 页面加载时调用，关掉上一次页面留下的会话。 */
   closeAll: () => invoke<void>("db_close_all"),
+  /** 延迟（微秒）；会话都在使用中时为 null。 */
+  ping: (id: string) => invoke<number | null>("db_ping", { id }),
   databases: (id: string) => invoke<string[]>("db_databases", { id }),
   schemas: (id: string, database: string) => invoke<string[]>("db_schemas", { id, database }),
   objects: (id: string, database: string, schema: string) => invoke<DbObject[]>("db_objects", { id, database, schema }),

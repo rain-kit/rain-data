@@ -37,6 +37,12 @@ pub async fn db_close_all(s: S<'_>) -> ApiResult<()> {
     Ok(())
 }
 
+/// 连接的延迟（微秒），会话都在使用中时返回 null。
+#[tauri::command]
+pub async fn db_ping(s: S<'_>, id: String) -> ApiResult<Option<u64>> {
+    s.pool.ping(&id).await
+}
+
 #[tauri::command]
 pub async fn db_databases(s: S<'_>, id: String) -> ApiResult<Vec<String>> {
     s.pool.databases(&id).await

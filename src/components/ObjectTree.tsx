@@ -57,7 +57,7 @@ import KindIcon from "./KindIcon";
 import KvDialog, { type KvTask } from "./KvDialogs";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
-import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
+import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Menu, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
@@ -87,6 +87,10 @@ interface Props {
   onSelect: (target: TreeTarget | null) => void;
   /** 点击一行后调用，信息面板显示它；没有可以显示的信息时为 null。 */
   onFocus: (target: InfoTarget | null) => void;
+  /** 宽度（TREE_WIDTH），底部栏左侧跟着一起变。 */
+  size: StoredSize;
+  /** 隐藏时不卸载，保留展开状态和滚动位置。 */
+  hidden?: boolean;
 }
 
 type Row =
@@ -125,7 +129,7 @@ function loadKvList(): Set<string> {
 }
 const byName = <T extends { name: string }>(a: T, b: T) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
-const WIDTH: SizeSpec = { key: "tree.width", initial: 0.22, min: 0.1, max: 0.5 };
+export const TREE_WIDTH: SizeSpec = { key: "tree.width", initial: 0.22, min: 0.1, max: 0.5 };
 const EXPANDED_KEY = "tree.expanded";
 
 const nodeId = (...parts: string[]) => parts.join("\u0000");
@@ -187,6 +191,8 @@ export default function ObjectTree({
   onOpenConsole,
   onSelect,
   onFocus,
+  size,
+  hidden,
 }: Props) {
   const { t, tx } = useI18n();
   const toast = useToast();
@@ -232,7 +238,7 @@ export default function ObjectTree({
   const [deleting, setDeleting] = useState<ConnView | null>(null);
   const [backup, setBackup] = useState<BackupTask | null>(null);
   const [importOpen, setImportOpen] = useState(false);
-  const [width, setWidth, commitWidth] = useStoredSize(WIDTH);
+  const [width, setWidth, commitWidth] = size;
   const [storedGroups, setStoredGroups] = useState(loadGroups);
   const [groupOrder, setGroupOrder] = useState(loadGroupOrder);
   const [naming, setNaming] = useState(false);
@@ -1027,8 +1033,11 @@ export default function ObjectTree({
   };
 
   return (
-    <aside className="relative flex min-w-0 shrink-0 flex-col border-r border-line bg-surface/60" style={{ width: `${width * 100}%` }}>
-      <ResizeHandle spec={WIDTH} side="right" size={width} onChange={setWidth} onCommit={commitWidth} />
+    <aside
+      className={cx("relative flex min-w-0 shrink-0 flex-col border-r border-line bg-surface/60", hidden && "hidden")}
+      style={{ width: `${width * 100}%` }}
+    >
+      <ResizeHandle spec={TREE_WIDTH} side="right" size={width} onChange={setWidth} onCommit={commitWidth} />
       <div className="shrink-0 px-3 pt-2.5">
         <Input
           className="h-8 text-[13px]"

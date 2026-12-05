@@ -1,11 +1,13 @@
 import { Activity, ChartColumnBig, FileCode2, LayoutList, PencilRuler, Radio, ScrollText, SquareTerminal, Table2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import KeyTypeIcon from "../components/KeyTypeIcon";
-import InfoPanel, { type InfoTarget } from "../components/InfoPanel";
+import InfoPanel, { INFO_WIDTH, type InfoTarget } from "../components/InfoPanel";
 import { NEW_ROUTINE_TITLE, ObjectActionsProvider, isRoutine, type ObjTarget, type RoutineKind } from "../components/ObjectActions";
 import ObjectIcon from "../components/ObjectIcon";
-import ObjectTree, { type TreeTarget } from "../components/ObjectTree";
+import ObjectTree, { TREE_WIDTH, type TreeTarget } from "../components/ObjectTree";
 import QuickOpen from "../components/QuickOpen";
+import { useStoredSize } from "../components/Resizer";
+import StatusBar from "../components/StatusBar";
 import TabBar, { type TabItem } from "../components/TabBar";
 import type { View } from "../components/TopBar";
 import { Confirm, cx } from "../components/ui";
@@ -18,6 +20,7 @@ import { bytesEq, bytesLabel, type Bytes } from "../lib/kv";
 import { useKv } from "../lib/kvStore";
 import { isRelation, objId, objLabel } from "../lib/objects";
 import { addRecentFile, removeRecentFile, type RecentFile } from "../lib/recent";
+import { setRunStatus } from "../lib/runStatus";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { ConnView, ObjectOp, ObjRef } from "../lib/types";
 import DataManage, { type DataPage } from "./DataManage";
@@ -94,7 +97,9 @@ export default function Workbench({
   onView,
   onSettings,
   infoOpen,
-  onInfoClose,
+  onInfoOpen,
+  treeOpen,
+  onTreeOpen,
 }: {
   view: View;
   dataKind: DataPage;
@@ -102,12 +107,19 @@ export default function Workbench({
   onSettings: (section?: SettingsSection) => void;
   /** 显示右侧的信息面板。 */
   infoOpen: boolean;
-  onInfoClose: () => void;
+  onInfoOpen: (open: boolean) => void;
+  /** 显示左侧的连接树。 */
+  treeOpen: boolean;
+  onTreeOpen: (open: boolean) => void;
 }) {
   const visible = view === "main";
   const { t } = useI18n();
   /** 对象树里选中的位置，在数据管理页新建传输或同步时作为源。 */
   const treeSel = useRef<TreeTarget | null>(null);
+  /** 同 treeSel，没有打开标签时底部栏显示它的连接。 */
+  const [treeTarget, setTreeTarget] = useState<TreeTarget | null>(null);
+  const treeSize = useStoredSize(TREE_WIDTH);
+  const infoSize = useStoredSize(INFO_WIDTH);
   const { conns, loaded } = useConns();
   const { settings } = useSettings();
   const db = useDb();
@@ -209,6 +221,7 @@ export default function Workbench({
     for (const k of keys) {
       delete drafts.current[k];
       mounted.current.delete(k);
+      setRunStatus(k, null);
     }
     const cur = tabsRef.current;
     const left = cur.filter((x) => !gone.has(x.key));
@@ -547,8 +560,11 @@ export default function Workbench({
       onOpenRoutine={openRoutine}
       onChanged={objectChanged}
     >
-    <div className={cx("flex min-h-0 flex-1", !visible && "hidden")}>
+    <div className={cx("flex min-h-0 flex-1 flex-col", !visible && "hidden")}>
+    <div className="flex min-h-0 flex-1">
       <ObjectTree
+        size={treeSize}
+        hidden={!treeOpen}
         onOpenTable={openTable}
         onNewQuery={(c, d) => newQuery(c, d)}
         onOpenObjects={openObjects}
@@ -560,6 +576,7 @@ export default function Workbench({
         onOpenConsole={(c, d, text) => newConsole(c, String(d), text)}
         onSelect={(tg) => {
           treeSel.current = tg;
+          setTreeTarget(tg);
         }}
         onFocus={setInfo}
       />
@@ -608,6 +625,7 @@ export default function Workbench({
                     onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
                     onConn={(id, d) => setQueryTarget(x.key, id, d)}
                     onDatabase={(d) => setQueryTarget(x.key, x.connId, d)}
+                    onStatus={(s) => setRunStatus(x.key, s)}
                   />
                 ) : x.type === "view" ? (
                   <ViewEditor
@@ -694,6 +712,7 @@ export default function Workbench({
                     onBusy={setTabBusy(x.key)}
                     onDirty={setTabDirty(x.key)}
                     onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
+                    onStatus={(s) => setRunStatus(x.key, s)}
                   />
                 )}
               </div>
@@ -729,7 +748,20 @@ export default function Workbench({
           )}
         </div>
       </main>
-      {infoOpen && <InfoPanel target={info} onClose={onInfoClose} onOpenQuery={(c, d, sql) => newQuery(c, d, sql)} />}
+      {infoOpen && <InfoPanel size={infoSize} target={info} onClose={() => onInfoOpen(false)} onOpenQuery={(c, d, sql) => newQuery(c, d, sql)} />}
+    </div>
+      <StatusBar
+        conn={(activeTab ? byId.get(activeTab.connId) : treeTarget && byId.get(treeTarget.connId)) ?? null}
+        database={activeTab?.database ?? treeTarget?.database ?? ""}
+        tabKey={active}
+        active={visible}
+        treeWidth={treeSize[0]}
+        treeOpen={treeOpen}
+        onTreeOpen={onTreeOpen}
+        infoWidth={infoSize[0]}
+        infoOpen={infoOpen}
+        onInfoOpen={onInfoOpen}
+      />
 
       <QuickOpen
         open={quickOpen}

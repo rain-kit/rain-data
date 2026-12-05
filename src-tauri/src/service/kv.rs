@@ -468,6 +468,17 @@ impl KvPool {
         });
     }
 
+    /// 测量延迟（微秒）：在默认数据库的连接上 PING 一次。连接是多路复用的，不会被其他命令阻塞。
+    pub async fn ping(&self, conn_id: &str) -> ApiResult<u64> {
+        let db = self.default_db(conn_id)?;
+        self.with_db(conn_id, db, false, |s| async move {
+            let start = Instant::now();
+            s.ping().await?;
+            Ok(start.elapsed().as_micros() as u64)
+        })
+        .await
+    }
+
     fn opened<T>(&self, conn_id: &str, f: impl FnOnce(&Opened) -> T) -> ApiResult<T> {
         let map = self.opened.lock().unwrap();
         map.get(conn_id).map(f).ok_or_else(|| error::SESSION_NOT_FOUND.err())

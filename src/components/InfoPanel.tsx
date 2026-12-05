@@ -12,7 +12,7 @@ import ConnFlags from "./ConnFlags";
 import KindIcon from "./KindIcon";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
-import { ResizeHandle, useStoredSize, type SizeSpec } from "./Resizer";
+import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import { SqlViewer } from "./SqlEditor";
 import { cx, Empty, IconButton, Segmented } from "./ui";
 
@@ -22,7 +22,7 @@ export type InfoTarget =
   | { type: "database"; connId: string; database: string; schema: string }
   | { type: "object"; connId: string; database: string; schema: string; obj: ObjRef };
 
-const WIDTH: SizeSpec = { key: "info.width", initial: 0.2, min: 0.12, max: 0.45 };
+export const INFO_WIDTH: SizeSpec = { key: "info.width", initial: 0.2, min: 0.12, max: 0.45 };
 const TAB_KEY = "info.tab";
 
 type Tab = "general" | "ddl";
@@ -36,10 +36,13 @@ type Item = [string, ReactNode];
 
 /** 主界面右侧的信息面板：选中连接时显示连接信息，选中数据库时还显示字符集、大小、对象数量等，选中表时显示行数、大小、引擎等和 DDL。 */
 export default function InfoPanel({
+  size,
   target,
   onClose,
   onOpenQuery,
 }: {
+  /** 宽度（INFO_WIDTH），底部栏的行数和用时跟着对齐。 */
+  size: StoredSize;
   target: InfoTarget | null;
   onClose: () => void;
   onOpenQuery?: (conn: ConnView, database: string, sql: string) => void;
@@ -50,7 +53,7 @@ export default function InfoPanel({
   const actions = useObjectActions();
   const { conns } = useConns();
   const { settings } = useSettings();
-  const [width, setWidth, commitWidth] = useStoredSize(WIDTH);
+  const [width, setWidth, commitWidth] = size;
   const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "general" ? "general" : "ddl"));
   const [data, setData] = useState<Result<Loaded> | null>(null);
   const [ddl, setDdl] = useState<Result<string> | null>(null);
@@ -371,7 +374,7 @@ export default function InfoPanel({
 
   return (
     <aside className="relative flex min-w-0 shrink-0 flex-col border-l border-line bg-surface/60" style={{ width: `${width * 100}%` }}>
-      <ResizeHandle spec={WIDTH} side="left" size={width} onChange={setWidth} onCommit={commitWidth} />
+      <ResizeHandle spec={INFO_WIDTH} side="left" size={width} onChange={setWidth} onCommit={commitWidth} />
       <div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-line pr-1.5 pl-2">
         {isObject ? (
           <Segmented

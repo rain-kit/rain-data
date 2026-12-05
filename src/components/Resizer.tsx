@@ -25,6 +25,8 @@ export function useStoredSize(spec: SizeSpec) {
   return [size, setSize, commit] as const;
 }
 
+export type StoredSize = ReturnType<typeof useStoredSize>;
+
 /**
  * 面板边缘的拖动条：按住拖动调整大小，双击恢复默认。
  * 放在面板里作为直接子元素，面板的父元素就是计算比例的容器；side 是拖动条所在的一边，

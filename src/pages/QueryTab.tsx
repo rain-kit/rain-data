@@ -32,6 +32,7 @@ import { formatDuration, quoteIdent } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, useKeymap, withHotkey } from "../lib/keys";
 import { isRelation } from "../lib/objects";
+import type { RunStatus } from "../lib/runStatus";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent, Relation } from "../lib/types";
@@ -88,6 +89,8 @@ interface Props {
   onConn: (connId: string, database: string) => void;
   /** 当前数据库变化，用于标签提示和下次启动时恢复。 */
   onDatabase: (database: string) => void;
+  /** 最近一次执行的语句、行数和用时，显示在底部栏。 */
+  onStatus?: (status: RunStatus | null) => void;
 }
 
 const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite" } as const;
@@ -153,6 +156,7 @@ export default function QueryTab({
   onOpenTable,
   onConn,
   onDatabase,
+  onStatus,
 }: Props) {
   const { t, tm } = useI18n();
   const toast = useToast();
@@ -731,6 +735,25 @@ export default function QueryTab({
   );
   const resultTabs = results.map((r, i) => ({ r, i })).filter(({ r }) => r.columns);
   const maxRows = settings?.data.maxRows ?? 0;
+
+  // 底部栏显示正在看的结果；看消息时显示出错的那条，没有出错时显示最后一条。
+  useEffect(() => {
+    if (!onStatus) return;
+    if (view === "plan" && plan) {
+      return onStatus({ sql: plan.sql, state: "done", rows: null, affected: null, truncated: false, elapsedMs: null });
+    }
+    const r = shown ?? results.find((x) => x.error) ?? results[results.length - 1];
+    if (!r) return onStatus(running ? { sql: "", state: "running", rows: null, affected: null, truncated: false, elapsedMs: null } : null);
+    onStatus({
+      sql: r.sql,
+      state: r.error ? "error" : r.cancelled ? "cancelled" : r.elapsedMs === null ? "running" : "done",
+      rows: r.columns ? r.rows.length : null,
+      affected: r.affected,
+      truncated: r.truncated,
+      elapsedMs: r.elapsedMs,
+      error: r.error ? (r.error.i18n ? tm(r.error) : errorMessage(r.error)) : undefined,
+    });
+  }, [results, view, plan, running]);
 
   const status = () =>
     running && (

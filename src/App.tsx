@@ -13,6 +13,8 @@ import Workbench from "./pages/Workbench";
 
 /** 主界面右侧的信息面板是否显示。 */
 const INFO_KEY = "info.open";
+/** 主界面左侧的连接树是否显示。 */
+const TREE_KEY = "tree.open";
 
 export default function App() {
   const [view, setView] = useState<View>("main");
@@ -24,6 +26,11 @@ export default function App() {
   const toggleInfo = (open: boolean) => {
     setInfoOpen(open);
     localStorage.setItem(INFO_KEY, open ? "1" : "0");
+  };
+  const [treeOpen, setTreeOpen] = useState(() => localStorage.getItem(TREE_KEY) !== "0");
+  const toggleTree = (open: boolean) => {
+    setTreeOpen(open);
+    localStorage.setItem(TREE_KEY, open ? "1" : "0");
   };
   const openSettings = (id?: SettingsSection) => {
     setSection(id ?? null);
@@ -62,11 +69,18 @@ export default function App() {
         }}
         onOpenData={openData}
         onOpenTools={() => setToolsOpen(true)}
-        infoOpen={infoOpen}
-        onToggleInfo={() => toggleInfo(!infoOpen)}
       />
       {/* 打开设置或数据管理时主界面只隐藏不卸载，打开的标签保持不变。 */}
-      <Workbench view={view} dataKind={dataKind} onView={setView} onSettings={openSettings} infoOpen={infoOpen} onInfoClose={() => toggleInfo(false)} />
+      <Workbench
+        view={view}
+        dataKind={dataKind}
+        onView={setView}
+        onSettings={openSettings}
+        infoOpen={infoOpen}
+        onInfoOpen={toggleInfo}
+        treeOpen={treeOpen}
+        onTreeOpen={toggleTree}
+      />
       {view === "settings" && (
         <main className="flex min-h-0 flex-1 flex-col">
           <Settings section={section} onBack={() => setView("main")} />

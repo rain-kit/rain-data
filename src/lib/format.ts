@@ -68,6 +68,12 @@ export function formatMicros(us: number): string {
   return formatDuration(Math.round(us / 1000));
 }
 
+/** 延迟（微秒）：850 → <1 ms，12345 → 12 ms，更长的同 formatDuration。 */
+export function formatLatency(us: number): string {
+  if (us < 1000) return "<1 ms";
+  return formatDuration(Math.round(us / 1000));
+}
+
 /** 剩余的过期时间：90061000 → 1d 1h 1m 1s，省略前面为 0 的单位；不到 1 秒显示毫秒。 */
 export function formatTtl(ms: number): string {
   if (ms < 1000) return `${ms} ms`;
