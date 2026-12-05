@@ -58,7 +58,7 @@ const DEFAULT_OPTIONS: TransferOptions = {
   indexes: true,
   foreignKeys: true,
   nameCase: "keep",
-  batchRows: 1000,
+  batchRows: 10000,
   transaction: true,
   continueOnError: false,
   disableFkChecks: true,

@@ -1,13 +1,15 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, CalendarDays, Check, Clock, Filter, Minimize2, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, Filter, Minimize2, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import {
+  DATE_RANGES,
   dateKind,
-  FILTER_OPS,
+  isDateRange,
   newCond,
   newGroup,
   newSort,
   nextRuleId,
   NO_VALUE_OPS,
+  opsFor,
   TWO_VALUE_OPS,
   type Condition,
   type DateKind,
@@ -16,8 +18,11 @@ import {
   type Join,
   type SortRule,
 } from "../lib/filter";
+import { sqlDateText } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { Column } from "../lib/types";
+import type { Column, ColumnChoice } from "../lib/types";
+import { MultiSelect } from "./ChoiceList";
+import DatePick from "./DatePick";
 import { Button, ContextMenu, cx, IconButton, Input, Select, type MenuItem } from "./ui";
 
 /** 直接对应 SQL 运算符的显示原样写法，不翻译。 */
@@ -40,13 +45,8 @@ const isSqlOp = (op: FilterOp): op is keyof typeof OP_SQL => op in OP_SQL;
 /** 日期时间列上可以用选择器填值的运算符。 */
 const DATE_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween"];
 const DATE_FORMAT: Record<DateKind, string> = { date: "YYYY-MM-DD", datetime: "YYYY-MM-DD HH:MM:SS", time: "HH:MM:SS" };
-
-/** 把选择器的值换成 SQL 里的写法；datetime 列只选日期，补上零点或当天最后一秒。 */
-function pickedValue(kind: DateKind, v: string, endOfDay: boolean): string {
-  if (kind === "date") return v;
-  if (kind === "time") return v.length === 5 ? `${v}:00` : v;
-  return `${v} ${endOfDay ? "23:59:59" : "00:00:00"}`;
-}
+/** 日期范围下拉框里「自定义」的值；选中后 value、value2 换成起止日期。 */
+const CUSTOM_RANGE = "custom";
 
 /** 括号加号图标 ()+，对应添加括号条件组。 */
 function ParenPlusIcon({ className }: { className?: string }) {
@@ -104,47 +104,14 @@ function AddBadgeButton({
   );
 }
 
-/** 日历按钮：打开系统的日期或时间选择器。 */
-function DatePick({ kind, label, onPick }: { kind: DateKind; label: string; onPick: (v: string) => void }) {
-  const ref = useRef<HTMLInputElement>(null);
-  const open = () => {
-    const el = ref.current;
-    if (!el) return;
-    try {
-      el.showPicker();
-    } catch {
-      el.focus();
-    }
-  };
-  return (
-    <span className="relative flex">
-      <IconButton label={label} size="sm" className="size-6" onClick={open}>
-        {kind === "time" ? <Clock size={13} /> : <CalendarDays size={13} />}
-      </IconButton>
-      <input
-        ref={ref}
-        type={kind === "time" ? "time" : "date"}
-        step={kind === "time" ? 1 : undefined}
-        tabIndex={-1}
-        aria-hidden
-        className="pointer-events-none absolute inset-0 opacity-0"
-        onChange={(e) => {
-          const v = e.target.value;
-          // 清空后再选同一天也会触发 change。
-          e.target.value = "";
-          if (v) onPick(v);
-        }}
-      />
-    </span>
-  );
-}
-
 /** 先处理里层再处理本层，对每一层的列表应用 f。 */
 const mapLists = (nodes: FilterNode[], f: (list: FilterNode[]) => FilterNode[]): FilterNode[] =>
   f(nodes.map((n) => (n.type === "group" ? { ...n, children: mapLists(n.children, f) } : n)));
 
 interface Props {
   columns: Column[];
+  /** 枚举、SET、布尔列的固定选项，按列名查找；有选项的列用下拉框填值。 */
+  choices?: Map<string, ColumnChoice>;
   sqlMode: boolean;
   onSqlModeChange: (sqlMode: boolean) => void;
   nodes: FilterNode[];
@@ -159,11 +126,14 @@ interface Props {
   canClear: boolean;
   onApply: () => void;
   onClear: () => void;
+  /** 底部操作栏最右边的按钮（例如导出）。 */
+  actions?: ReactNode;
 }
 
 /** 表数据筛选与排序面板：支持可视化 / SQL 切换、条件与括号组勾选、多列排序及实时 SQL 预览。 */
 export default function FilterBuilder({
   columns,
+  choices,
   sqlMode,
   onSqlModeChange,
   nodes,
@@ -178,6 +148,7 @@ export default function FilterBuilder({
   canClear,
   onApply,
   onClear,
+  actions,
 }: Props) {
   const { t } = useI18n();
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
@@ -187,13 +158,31 @@ export default function FilterBuilder({
   const first = columns[0]?.name ?? "";
   const colOptions = columns.map((c) => ({ value: c.name, label: c.name }));
   const colSearch = columns.length > 8 ? t("grid.columnsSearch") : undefined;
-  const opOptions = FILTER_OPS.map((op) => ({ value: op, label: isSqlOp(op) ? OP_SQL[op] : t(`filter.op.${op}`) }));
+  const colOf = (column: string) => columns.find((c) => c.name === column);
+  const typeOf = (column: string) => colOf(column)?.typeName ?? "";
+  const opsOf = (column: string) => {
+    const col = colOf(column);
+    return col ? opsFor(col.typeName, col.numeric, choices?.get(column)) : opsFor("", false, undefined);
+  };
+  const opOptions = (column: string) => opsOf(column).map((op) => ({ value: op, label: isSqlOp(op) ? OP_SQL[op] : t(`filter.op.${op}`) }));
 
   // ---------- 筛选准则编辑 ----------
 
   const edit = (f: (list: FilterNode[]) => FilterNode[]) => onNodesChange(mapLists(nodes, f));
   const update = (id: number, patch: Partial<Condition> | { join?: Join; enabled?: boolean }) =>
     edit((list) => list.map((n) => (n.id === id ? ({ ...n, ...patch } as FilterNode) : n)));
+  /** 换列后当前运算符不能用时改成这一列的第一个运算符。 */
+  const changeColumn = (n: FilterNode & { type: "cond" }, column: string) => {
+    const ops = opsOf(column);
+    if (ops.includes(n.op)) update(n.id, { column });
+    else changeOp({ ...n, column }, ops[0]);
+  };
+  /** 切换到日期范围时默认选今天；从日期范围切走时清掉预设名。 */
+  const changeOp = (n: FilterNode & { type: "cond" }, op: FilterOp) => {
+    if (op === "dateRange" && n.op !== "dateRange") update(n.id, { column: n.column, op, value: "today", value2: "" });
+    else if (op !== "dateRange" && n.op === "dateRange") update(n.id, { column: n.column, op, value: isDateRange(n.value) ? "" : n.value, value2: isDateRange(n.value) ? "" : n.value2 });
+    else update(n.id, { column: n.column, op });
+  };
   const remove = (id: number) => edit((list) => list.filter((n) => n.id !== id));
 
   const createCond = (column = first) => {
@@ -307,14 +296,83 @@ export default function FilterBuilder({
     );
   };
 
-  const typeOf = (column: string) => columns.find((c) => c.name === column)?.typeName ?? "";
+  /** 自定义日期范围的一端：文本框加日历按钮。 */
+  const dateInput = (value: string, set: (v: string) => void) => (
+    <Input
+      mono
+      className="h-7.5 rounded-md text-[13px]"
+      value={value}
+      placeholder={DATE_FORMAT.date}
+      onChange={(e) => set(e.target.value)}
+      onKeyDown={onValueKey}
+      suffix={<DatePick kind="date" label={t("filter.pickDate")} onPick={set} />}
+    />
+  );
+
+  /** 日期范围：预设下拉框，选「自定义」时再显示起止日期。 */
+  const rangeInput = (n: FilterNode & { type: "cond" }) => {
+    const preset = isDateRange(n.value) ? n.value : CUSTOM_RANGE;
+    const today = sqlDateText(new Date(), "date");
+    return (
+      <div className="flex min-w-0 items-center gap-1.5">
+        <span className="w-36 shrink-0" title={t("filter.rangeTzHint")}>
+          <Select
+            size="sm"
+            value={preset}
+            options={[...DATE_RANGES.map((r) => ({ value: r, label: t(`filter.range.${r}`) })), { value: CUSTOM_RANGE, label: t("filter.range.custom") }]}
+            onChange={(v) => {
+              if (v !== CUSTOM_RANGE) update(n.id, { value: v, value2: "" });
+              else if (preset !== CUSTOM_RANGE) update(n.id, { value: today, value2: today });
+            }}
+          />
+        </span>
+        {preset === CUSTOM_RANGE && (
+          <>
+            <div className="min-w-24 flex-1">{dateInput(n.value, (value) => update(n.id, { value }))}</div>
+            <span className="shrink-0 text-muted">~</span>
+            <div className="min-w-24 flex-1">{dateInput(n.value2, (value2) => update(n.id, { value2 }))}</div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  /** 枚举、布尔、SET 列的值：单选或多选下拉框；返回 null 时用文本框。 */
+  const choiceInput = (n: FilterNode & { type: "cond" }, value: string, set: (v: string) => void): ReactNode => {
+    const choice = choices?.get(n.column);
+    if (!choice) return null;
+    const isSet = choice.kind === "set";
+    // SET 的等于、不等于是一组成员；枚举、布尔的在列表中、不在列表中是几个值。
+    const multi = isSet ? n.op === "eq" || n.op === "ne" : n.op === "in" || n.op === "notIn";
+    if (multi) {
+      const picked = value.split(",").map((s) => s.trim()).filter(Boolean);
+      return <MultiSelect options={choice.options} value={picked} placeholder={t("filter.pickValues")} onChange={(v) => set(v.join(isSet ? "," : ", "))} />;
+    }
+    if (!["eq", "ne", "contains", "notContains"].includes(n.op)) return null;
+    const known = value === "" || choice.options.includes(value);
+    return (
+      <Select
+        size="sm"
+        value={value}
+        searchPlaceholder={choice.options.length > 8 ? t("choice.search") : undefined}
+        emptyText={t("choice.none")}
+        options={[
+          { value: "", label: t("filter.pickValue") },
+          ...(known ? [] : [{ value, label: value }]),
+          ...choice.options.map((o, i) => ({ value: o, label: o, sub: choice.kind === "bool" ? (i === 0 ? "true" : "false") : undefined })),
+        ]}
+        onChange={set}
+      />
+    );
+  };
 
   /** 日期时间列比较大小时值旁边显示选择器；second 是 BETWEEN / NOT BETWEEN 的上限。 */
   const valueInput = (n: FilterNode & { type: "cond" }, second: boolean) => {
-    const kind = DATE_OPS.includes(n.op) ? dateKind(typeOf(n.column)) : null;
+    if (n.op === "dateRange") return rangeInput(n);
     const set = (v: string) => update(n.id, second ? { value2: v } : { value: v });
-    // 只选了日期时，作为上限的一端取当天最后一秒，其余取当天零点。
-    const endOfDay = second || n.op === "le" || n.op === "gt";
+    const choice = choiceInput(n, second ? n.value2 : n.value, set);
+    if (choice) return choice;
+    const kind = DATE_OPS.includes(n.op) ? dateKind(typeOf(n.column)) : null;
     return (
       <Input
         ref={
@@ -338,7 +396,7 @@ export default function FilterBuilder({
             <DatePick
               kind={kind}
               label={t(kind === "time" ? "filter.pickTime" : "filter.pickDate")}
-              onPick={(v) => set(pickedValue(kind, v, endOfDay))}
+              onPick={set}
             />
           )
         }
@@ -369,14 +427,14 @@ export default function FilterBuilder({
               options={colOptions}
               searchPlaceholder={colSearch}
               emptyText={t("grid.columnsNone")}
-              onChange={(column) => update(n.id, { column })}
+              onChange={(column) => changeColumn(n, column)}
             />
             <Select<FilterOp>
               size="sm"
               className="w-34 shrink-0"
               value={n.op}
-              options={opOptions}
-              onChange={(op) => update(n.id, { op })}
+              options={opOptions(n.column)}
+              onChange={(op) => changeOp(n, op)}
             />
             {!noValue && <div className="min-w-24 flex-1">{valueInput(n, false)}</div>}
             {twoValues && (
@@ -700,6 +758,7 @@ export default function FilterBuilder({
             )}
           </code>
         )}
+        {actions}
       </div>
 
       <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />

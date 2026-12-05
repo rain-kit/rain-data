@@ -6,14 +6,15 @@ import PageHeader from "../components/PageHeader";
 import UpdateRouteMenu from "../components/UpdateRouteMenu";
 import { Button, Card, Confirm, cx, Field, Input, PasswordInput, Segmented, Select, Switch } from "../components/ui";
 import { errorMessage, settingsApi } from "../lib/api";
+import { formatNumber } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
 import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
 import type { DataSettings, EditorSettings, LintMode, ProxyInput, ProxyKind, ProxySettings, SettingsInput, ThemeMode } from "../lib/types";
 
 /** 与后端 config.rs 的范围一致。 */
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
-const PAGE_SIZES = [100, 200, 500, 1000, 2000, 5000, 10000];
-const MAX_ROWS = [1000, 10000, 50000, 100000, 500000, 1000000];
+const PAGE_SIZE = { min: 10, max: 100_000 };
+const MAX_ROWS = { min: 100, max: 1_000_000 };
 const NULL_TEXT_MAX = 20;
 
 /** 输入完成（失焦或回车）后才保存。 */
@@ -31,6 +32,40 @@ function TextInput({ value, placeholder, maxLength, mono, onCommit }: { value: s
         onChange={(e) => setV(e.target.value)}
         onBlur={(e) => commit(e.currentTarget.value)}
         onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+      />
+    </div>
+  );
+}
+
+/** 整数输入框：失焦或回车后保存；超出范围或不是整数时标红，不保存，失焦后恢复原值。Esc 放弃这次输入。 */
+function NumberInput({ value, min, max, onCommit }: { value: number; min: number; max: number; onCommit: (v: number) => void }) {
+  const { t } = useI18n();
+  const [v, setV] = useState(String(value));
+  const cancelled = useRef(false);
+  useEffect(() => setV(String(value)), [value]);
+  const n = Number(v.trim());
+  const valid = /^\d+$/.test(v.trim()) && n >= min && n <= max;
+  return (
+    <div className="w-32 shrink-0">
+      <Input
+        mono
+        inputMode="numeric"
+        className="text-right tabular-nums"
+        value={v}
+        invalid={!valid}
+        title={valid ? undefined : t("settings.rangeHint", { min: formatNumber(min), max: formatNumber(max) })}
+        onChange={(e) => setV(e.target.value)}
+        onBlur={() => {
+          if (cancelled.current || !valid) setV(String(value));
+          else if (n !== value) onCommit(n);
+          cancelled.current = false;
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" && e.key !== "Escape") return;
+          e.preventDefault();
+          cancelled.current = e.key === "Escape";
+          e.currentTarget.blur();
+        }}
       />
     </div>
   );
@@ -56,9 +91,6 @@ function Row({ title, desc, children }: { title: string; desc?: ReactNode; child
     </div>
   );
 }
-
-/** 配置文件里手动改成的值不在预设里时也显示出来。 */
-const withValue = (list: number[], v: number) => (list.includes(v) ? list : [...list, v].sort((a, b) => a - b));
 
 const proxyForm = (p: ProxySettings) => ({ kind: p.kind, host: p.host, port: String(p.port), user: p.user });
 
@@ -345,21 +377,11 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
 
   const data = (
     <Group title={t("settings.data")}>
-      <Row title={t("settings.pageSize")} desc={t("settings.pageSizeDesc")}>
-        <Select
-          className="w-32"
-          value={String(s.data.pageSize)}
-          onChange={(v) => updateData({ pageSize: Number(v) })}
-          options={withValue(PAGE_SIZES, s.data.pageSize).map((n) => ({ value: String(n), label: n.toLocaleString() }))}
-        />
+      <Row title={t("settings.pageSize")} desc={t("settings.pageSizeDesc", { min: formatNumber(PAGE_SIZE.min), max: formatNumber(PAGE_SIZE.max) })}>
+        <NumberInput value={s.data.pageSize} {...PAGE_SIZE} onCommit={(pageSize) => updateData({ pageSize })} />
       </Row>
-      <Row title={t("settings.maxRows")} desc={t("settings.maxRowsDesc")}>
-        <Select
-          className="w-32"
-          value={String(s.data.maxRows)}
-          onChange={(v) => updateData({ maxRows: Number(v) })}
-          options={withValue(MAX_ROWS, s.data.maxRows).map((n) => ({ value: String(n), label: n.toLocaleString() }))}
-        />
+      <Row title={t("settings.maxRows")} desc={t("settings.maxRowsDesc", { min: formatNumber(MAX_ROWS.min), max: formatNumber(MAX_ROWS.max) })}>
+        <NumberInput value={s.data.maxRows} {...MAX_ROWS} onCommit={(maxRows) => updateData({ maxRows })} />
       </Row>
       <Row title={t("settings.nullText")} desc={t("settings.nullTextDesc")}>
         <TextInput mono value={s.data.nullText} maxLength={NULL_TEXT_MAX} onCommit={(nullText) => updateData({ nullText })} />

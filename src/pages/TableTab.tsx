@@ -29,7 +29,22 @@ import RecordForm from "../components/RecordForm";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
 import { Button, Confirm, cx, Dialog, IconButton, type MenuItem } from "../components/ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
-import { activeSorts, conditionSql, filterSql, isComplete, newSort, orderSql, type FilterNode, type SortRule } from "../lib/filter";
+import {
+  activeSorts,
+  columnChoices,
+  conditionSql,
+  dateKind,
+  filterSql,
+  isComplete,
+  newCond,
+  newSort,
+  orderSql,
+  type Condition,
+  type FilterColumn,
+  type FilterNode,
+  type FilterOp,
+  type SortRule,
+} from "../lib/filter";
 import { fileName, formatDuration, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -74,7 +89,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const km = useKeymap();
   const { settings } = useSettings();
   const session = useTabSession(conn.id, database);
-  const pageSize = settings?.data.pageSize ?? 1000;
+  const pageSize = settings?.data.pageSize ?? 500;
   const [page, setPage] = useState(0);
   const [panelOpen, setPanelOpen] = useState(() => !!filterRequest?.text.trim() || localStorage.getItem(FILTER_OPEN_KEY) !== "0");
   /** 直接编写 WHERE；默认用可视化按列筛选，从外键跳转打开时带了过滤条件就显示 SQL 模式。 */
@@ -186,8 +201,16 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       [],
     [data, meta],
   );
-  const numericCols = useMemo(() => new Set(columns.filter((c) => c.numeric).map((c) => c.name)), [columns]);
-  const builderWhere = useMemo(() => filterSql(conn.kind, nodes, (c) => numericCols.has(c)), [conn.kind, nodes, numericCols]);
+  /** 枚举、SET、布尔列的固定选项，按列名查找。 */
+  const choices = useMemo(() => columnChoices(meta), [meta]);
+  const filterInfo = useMemo(() => {
+    const byName = new Map(columns.map((c) => [c.name, c]));
+    return (name: string): FilterColumn => {
+      const col = byName.get(name);
+      return { numeric: !!col?.numeric, date: col ? dateKind(col.typeName) : null, set: choices.get(name)?.kind === "set" };
+    };
+  }, [columns, choices]);
+  const builderWhere = useMemo(() => filterSql(conn.kind, nodes, filterInfo), [conn.kind, nodes, filterInfo]);
   const shownRaw = rawDirty ? rawFilter : builderWhere;
   const draftFilter = (sqlMode ? shownRaw : builderWhere).trim();
   const draftSort = useMemo(() => activeSorts(sorts), [sorts]);
@@ -265,15 +288,16 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     });
   }, [filterRequest?.n]);
 
-  /** 点击列头：升序 → 降序 → 不排序，同时同步到排序方式面板。 */
-  const toggleSort = (column: string) =>
+  /** 列头右键菜单：按这一列排序（替换现有排序）或取消排序，同时同步到排序方式面板。 */
+  const applyColumnSort = (column: string, desc: boolean | null) => {
+    const next: Sort[] = desc === null ? [] : [{ column, desc }];
+    if (next.length === appliedSort.length && next.every((s, i) => s.column === appliedSort[i].column && s.desc === appliedSort[i].desc)) return;
     guard(() => {
-      const sole = appliedSort.length === 1 && appliedSort[0].column === column ? appliedSort[0] : null;
-      const next: Sort[] = !sole ? [{ column, desc: false }] : !sole.desc ? [{ column, desc: true }] : [];
       setSorts(next.map((s) => newSort(s.column, s.desc)));
       setPage(0);
       setAppliedSort(next);
     });
+  };
   const keyIdx = useMemo(() => (meta ? meta.key.map((k) => columns.findIndex((c) => c.name === k)) : []), [meta, columns]);
   const editable = !conn.readOnly && !!meta && meta.key.length > 0 && keyIdx.every((i) => i >= 0);
   const readOnlyReason = conn.readOnly ? t("table.readOnlyConn") : (metaError ?? (meta && !editable ? t("table.noKey") : null));
@@ -345,7 +369,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       const c = colIndex(name);
       const v = rows[r]?.[c];
       if (c < 0 || typeof v !== "string") return null;
-      conds.push(conditionSql(conn.kind, { column: fk.refColumns[i], op: "eq", value: v, value2: "" }, columns[c].numeric));
+      conds.push(conditionSql(conn.kind, { column: fk.refColumns[i], op: "eq", value: v, value2: "" }, { numeric: columns[c].numeric }));
     }
     return conds.join(" AND ");
   };
@@ -365,6 +389,61 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           onClick: () => openRef(r, fk),
         }))
       : [];
+  /** 按单元格的值添加筛选条件并立即应用；SQL 模式下接在原来的条件后面。 */
+  const addCellFilter = (conds: Condition[]) =>
+    guard(() => {
+      if (!panelOpen) togglePanel();
+      let nextFilter: string;
+      if (sqlMode) {
+        const extra = conds.map((c) => conditionSql(conn.kind, c, filterInfo(c.column))).join(" AND ");
+        const cur = shownRaw.trim();
+        nextFilter = cur ? `(${cur}) AND ${extra}` : extra;
+        setRawFilter(nextFilter);
+        setRawDirty(true);
+      } else {
+        const nextNodes = [...nodes, ...conds.map((c) => ({ ...newCond(c.column), ...c }) as FilterNode)];
+        nextFilter = filterSql(conn.kind, nextNodes, filterInfo).trim();
+        setNodes(nextNodes);
+        setRawFilter(nextFilter);
+        setRawDirty(false);
+      }
+      const same = page === 0 && nextFilter === appliedFilter;
+      setPage(0);
+      setAppliedFilter(nextFilter);
+      if (same) load(0, nextFilter, appliedSort);
+    });
+  /** 单元格右键的「筛选」子菜单：按数据库里的值（不是暂存的修改）筛选，新增的行和二进制值没有。 */
+  const filterMenu = (r: number, c: number): MenuItem[] => {
+    const col = columns[c];
+    const v = base[r]?.[c];
+    if (!col || r >= n || (v !== null && typeof v === "object")) return [];
+    const column = col.name;
+    const cond = (op: FilterOp, value = ""): Condition => ({ column, op, value, value2: "" });
+    const add = (label: string, op: FilterOp, value?: string, divider?: boolean): MenuItem => ({ label, divider, onClick: () => addCellFilter([cond(op, value)]) });
+    const ordered = col.numeric || !!filterInfo(column).date;
+    const items: MenuItem[] =
+      v === null
+        ? []
+        : [
+            add(t("grid.filterEq"), "eq", v),
+            add(t("grid.filterNe"), "ne", v),
+            ...(!ordered && !choices.has(column) ? [add(t("grid.filterContains"), "contains", v)] : []),
+            ...(ordered ? [add(t("grid.filterGt"), "gt", v), add(t("grid.filterLt"), "lt", v)] : []),
+          ];
+    items.push(add(t("grid.filterNull"), "isNull", undefined, items.length > 0), add(t("grid.filterNotNull"), "notNull"));
+    // 选中同一列的多行时可以按这些值筛选；值里有逗号时没法放进列表，不提供。
+    const values = [
+      ...new Set(
+        (grid.current?.selectedRows(c) ?? [])
+          .filter((i) => i < n)
+          .map((i) => base[i][c])
+          .filter((x): x is string => typeof x === "string"),
+      ),
+    ];
+    if (values.length > 1 && values.every((x) => !x.includes(",")) && choices.get(column)?.kind !== "set")
+      items.push(add(t("grid.filterIn"), "in", values.join(", "), true));
+    return [{ label: t("grid.filterBy"), icon: <Filter size={14} />, divider: true, items }];
+  };
   const fkIcon = (c: number) =>
     colFks[c]?.length ? (
       <span className="flex shrink-0" title={colFks[c].map((fk) => t("fk.column", { table: fk.refTable })).join("\n")}>
@@ -445,6 +524,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         },
         canPick: (c) => !!colFks[c]?.length,
         onPick: startPick,
+        choice: (c) => choices.get(columns[c]?.name) ?? null,
         menu: (r, c): MenuItem[] => [
           ...(cellMark(r, c) && r < n ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
           r < n && deleted.has(r)
@@ -520,6 +600,12 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     else setPageInput(String(page + 1));
   };
 
+  const exportButton = (
+    <Button size="sm" variant="ghost" className="shrink-0" icon={<Download size={13} />} title={t("export.tableHint")} onClick={() => setExporting(true)}>
+      {t("export.title")}
+    </Button>
+  );
+
   return (
     <div ref={box} className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
@@ -576,9 +662,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         )}
         <span className="flex-1" />
         <ConnFlags conn={conn} />
-        <IconButton label={t("export.title")} size="sm" onClick={() => setExporting(true)}>
-          <Download size={15} />
-        </IconButton>
+        {!panelOpen && exportButton}
         <span className="mx-0.5 h-3.5 w-px bg-line" />
         <IconButton label={t("table.gridView")} size="sm" onClick={() => setForm(null)}>
           <Rows3 size={14} className={form === null ? "text-accent" : undefined} />
@@ -596,6 +680,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       {panelOpen && (
         <FilterBuilder
           columns={columns}
+          choices={choices}
           sqlMode={sqlMode}
           onSqlModeChange={onSqlModeChange}
           nodes={nodes}
@@ -610,6 +695,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           canClear={canClear}
           onApply={applyAll}
           onClear={clearAll}
+          actions={exportButton}
         />
       )}
 
@@ -653,11 +739,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           rows={rows}
           rowOffset={from}
           sort={appliedSort}
-          onSort={toggleSort}
+          onSort={applyColumnSort}
           edit={gridEdit}
           sqlTable={sqlTable}
           columnIcon={fkIcon}
-          cellMenu={fkMenu}
+          cellMenu={(r, c) => [...filterMenu(r, c), ...fkMenu(r, c)]}
           layout={gridLayout}
           onLayoutChange={setGridLayout}
         />

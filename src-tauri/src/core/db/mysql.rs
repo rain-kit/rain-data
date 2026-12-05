@@ -16,7 +16,7 @@ use mysql_async::{
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbObject,
     DbResult, Collect, Grid, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, Variable, parse_u64,
-    query_grid, query_variables, read_pem, terminate,
+    ValueKind, query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
@@ -25,6 +25,55 @@ use crate::core::schema::{
 };
 use crate::core::sql::dml::text_literal;
 use crate::core::sql::view::parse_create_view;
+
+/// 按 `COLUMN_TYPE` 判断列是不是枚举、SET 或布尔（`tinyint(1)`），并取出可选的值。
+fn value_options(column_type: &str) -> (ValueKind, Vec<String>) {
+    let lower = column_type.trim().to_ascii_lowercase();
+    if lower.starts_with("tinyint(1)") {
+        return (ValueKind::Bool, vec!["1".into(), "0".into()]);
+    }
+    let kind = if lower.starts_with("enum(") {
+        ValueKind::Enum
+    } else if lower.starts_with("set(") {
+        ValueKind::Set
+    } else {
+        return (ValueKind::Plain, Vec::new());
+    };
+    let open = column_type.find('(').map_or(0, |i| i + 1);
+    (kind, quoted_values(&column_type[open..]))
+}
+
+/// 解析 `'a','b''c','d\\e')` 这样的单引号字符串列表，处理 `''` 和反斜杠转义，遇到列表外的 `)` 结束。
+fn quoted_values(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                let mut v = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\'' if chars.peek() == Some(&'\'') => {
+                            chars.next();
+                            v.push('\'');
+                        }
+                        '\'' => break,
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                v.push(n);
+                            }
+                        }
+                        _ => v.push(c),
+                    }
+                }
+                out.push(v);
+            }
+            ')' => break,
+            _ => {}
+        }
+    }
+    out
+}
 
 /// binary 字符集的编号：二进制列和文本列用同样的类型码，靠字符集区分。
 const BINARY_CHARSET: u16 = 63;
@@ -898,6 +947,7 @@ impl Session for MysqlSession {
                 let primary_key = next().is_some_and(|v| v == "PRI");
                 let extra = next().unwrap_or_default().to_ascii_uppercase();
                 let comment = next().unwrap_or_default();
+                let (value_kind, options) = value_options(&type_name);
                 ColumnInfo {
                     name,
                     type_name,
@@ -910,6 +960,8 @@ impl Session for MysqlSession {
                         .iter()
                         .any(|g| extra.contains(g)),
                     comment,
+                    value_kind,
+                    options,
                 }
             })
             .collect())
@@ -1428,6 +1480,18 @@ fn mysql_default(v: Option<String>, data_type: &str, extra: &str, mariadb: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_value_options() {
+        assert_eq!(
+            value_options("enum('a','it''s','x\\\\y','(b)')"),
+            (ValueKind::Enum, vec!["a".into(), "it's".into(), "x\\y".into(), "(b)".into()])
+        );
+        assert_eq!(value_options("set('r','w')"), (ValueKind::Set, vec!["r".into(), "w".into()]));
+        assert_eq!(value_options("tinyint(1)"), (ValueKind::Bool, vec!["1".into(), "0".into()]));
+        assert_eq!(value_options("tinyint(4)"), (ValueKind::Plain, vec![]));
+        assert_eq!(value_options("varchar(10)"), (ValueKind::Plain, vec![]));
+    }
 
     #[test]
     fn partition_clauses() {

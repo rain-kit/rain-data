@@ -1,7 +1,17 @@
-import { quoteIdent } from "./format";
-import type { DbKind, Sort } from "./types";
+import { quoteIdent, sqlDateText } from "./format";
+import type { ColumnChoice, DbKind, Sort, TableMeta } from "./types";
+
+/** 表里枚举、SET、布尔列的固定选项，按列名查找。 */
+export function columnChoices(meta: TableMeta | null): Map<string, ColumnChoice> {
+  const out = new Map<string, ColumnChoice>();
+  for (const c of meta?.columns ?? [])
+    if (c.valueKind !== "plain" && c.options.length)
+      out.set(c.name, { kind: c.valueKind, options: c.options, nullable: c.nullable, hasDefault: c.default !== null });
+  return out;
+}
 
 export const FILTER_OPS = [
+  "dateRange",
   "eq",
   "ne",
   "gt",
@@ -38,6 +48,54 @@ export interface Condition {
   value2: string;
 }
 
+/** 生成条件时用到的列信息。 */
+export interface FilterColumn {
+  numeric: boolean;
+  /** 日期时间列的类型，日期范围按它决定写日期还是日期时间。 */
+  date?: DateKind | null;
+  /** MySQL SET 列：包含、不包含按成员判断。 */
+  set?: boolean;
+}
+
+/** 日期范围的预设；值不是预设名时是自定义范围，value、value2 是起止日期（都包含在内）。 */
+export const DATE_RANGES = ["today", "yesterday", "thisWeek", "lastWeek", "thisMonth", "lastMonth", "thisYear", "last7", "last30"] as const;
+export type DateRange = (typeof DATE_RANGES)[number];
+export const isDateRange = (v: string): v is DateRange => (DATE_RANGES as readonly string[]).includes(v);
+
+const day = (y: number, m: number, d: number) => new Date(y, m, d);
+
+/** 日期范围的起点（含）和终点（不含），按本机时间计算；一周从周一开始。 */
+export function rangeBounds(value: string, value2: string, now: Date): [Date, Date] | null {
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const d = now.getDate();
+  const monday = d - ((now.getDay() + 6) % 7);
+  switch (value) {
+    case "today":
+      return [day(y, m, d), day(y, m, d + 1)];
+    case "yesterday":
+      return [day(y, m, d - 1), day(y, m, d)];
+    case "thisWeek":
+      return [day(y, m, monday), day(y, m, monday + 7)];
+    case "lastWeek":
+      return [day(y, m, monday - 7), day(y, m, monday)];
+    case "thisMonth":
+      return [day(y, m, 1), day(y, m + 1, 1)];
+    case "lastMonth":
+      return [day(y, m - 1, 1), day(y, m, 1)];
+    case "thisYear":
+      return [day(y, 0, 1), day(y + 1, 0, 1)];
+    case "last7":
+      return [day(y, m, d - 6), day(y, m, d + 1)];
+    case "last30":
+      return [day(y, m, d - 29), day(y, m, d + 1)];
+  }
+  const from = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  const to = /^(\d{4})-(\d{2})-(\d{2})/.exec(value2);
+  if (!from || !to) return null;
+  return [day(+from[1], +from[2] - 1, +from[3]), day(+to[1], +to[2] - 1, +to[3] + 1)];
+}
+
 const NUMBER = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
 
 /** 字符串字面量；MySQL 默认把反斜杠当转义符，要再转义一次。 */
@@ -52,12 +110,13 @@ const literal = (kind: DbKind, numeric: boolean, s: string) => (numeric && NUMBE
 /** LIKE 用 ! 作转义符，三种数据库写法一致。 */
 const likeEscape = (s: string) => s.replace(/[!%_]/g, (m) => `!${m}`);
 
-/** 一个条件对应的 SQL。 */
-export function conditionSql(kind: DbKind, cond: Condition, numeric: boolean): string {
+/** 一个条件对应的 SQL；日期范围按 now 计算具体日期。 */
+export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, now = new Date()): string {
   const col = quoteIdent(kind, cond.column);
   // PostgreSQL 不能对数字、日期等列直接用 LIKE 或和 '' 比较。
   const text = kind === "postgres" ? `CAST(${col} AS TEXT)` : col;
-  const lit = (s: string) => literal(kind, numeric, s);
+  const lit = (s: string) => literal(kind, info.numeric, s);
+  const member = (not: boolean) => `FIND_IN_SET(${sqlString(kind, cond.value)}, ${col}) ${not ? "=" : ">"} 0`;
   const like = (pattern: string, not = false) => `${text} ${not ? "NOT LIKE" : "LIKE"} ${sqlString(kind, pattern)} ESCAPE '!'`;
   const list = () =>
     cond.value
@@ -67,6 +126,12 @@ export function conditionSql(kind: DbKind, cond: Condition, numeric: boolean): s
       .map(lit)
       .join(", ");
   switch (cond.op) {
+    case "dateRange": {
+      const b = rangeBounds(cond.value, cond.value2, now);
+      if (!b) return "";
+      const k = info.date === "date" ? "date" : "datetime";
+      return `(${col} >= ${sqlString(kind, sqlDateText(b[0], k))} AND ${col} < ${sqlString(kind, sqlDateText(b[1], k))})`;
+    }
     case "eq":
       return `${col} = ${lit(cond.value)}`;
     case "ne":
@@ -80,9 +145,9 @@ export function conditionSql(kind: DbKind, cond: Condition, numeric: boolean): s
     case "le":
       return `${col} <= ${lit(cond.value)}`;
     case "contains":
-      return like(`%${likeEscape(cond.value)}%`);
+      return info.set ? member(false) : like(`%${likeEscape(cond.value)}%`);
     case "notContains":
-      return like(`%${likeEscape(cond.value)}%`, true);
+      return info.set ? member(true) : like(`%${likeEscape(cond.value)}%`, true);
     case "startsWith":
       return like(`${likeEscape(cond.value)}%`);
     case "endsWith":
@@ -119,7 +184,26 @@ export function dateKind(typeName: string): DateKind | null {
 
 /** 选了列，并且填好了运算符需要的值。 */
 export const isComplete = (c: Condition) =>
-  !!c.column && (NO_VALUE_OPS.includes(c.op) || (c.value !== "" && (!TWO_VALUE_OPS.includes(c.op) || c.value2 !== "")));
+  !!c.column &&
+  (NO_VALUE_OPS.includes(c.op) ||
+    (c.value !== "" && (c.op === "dateRange" ? isDateRange(c.value) || c.value2 !== "" : !TWO_VALUE_OPS.includes(c.op) || c.value2 !== "")));
+
+const BINARY_TYPE = /blob|binary|bytea|image/i;
+const NUMBER_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween", "in", "notIn", "isNull", "notNull"];
+const CHOICE_OPS: FilterOp[] = ["eq", "ne", "in", "notIn", "isNull", "notNull"];
+const SET_OPS: FilterOp[] = ["eq", "ne", "contains", "notContains", "isNull", "notNull", "isEmpty", "notEmpty"];
+const TIME_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween", "isNull", "notNull"];
+
+/** 列能用的运算符：按枚举、SET、日期时间、数值、二进制区分，其余列可以用除日期范围以外的全部。 */
+export function opsFor(typeName: string, numeric: boolean, choice: ColumnChoice | undefined): FilterOp[] {
+  if (choice?.kind === "set") return SET_OPS;
+  if (choice) return CHOICE_OPS;
+  const date = dateKind(typeName);
+  if (date) return date === "time" ? TIME_OPS : ["dateRange", ...TIME_OPS];
+  if (BINARY_TYPE.test(typeName)) return ["isNull", "notNull"];
+  if (numeric) return NUMBER_OPS;
+  return FILTER_OPS.filter((op) => op !== "dateRange");
+}
 
 export type Join = "and" | "or";
 
@@ -149,15 +233,15 @@ export const newGroup = (column = "", join: Join = "and"): FilterNode => ({
 });
 
 /** 拼成 WHERE 后面的部分；停用的项、没填完的条件和空括号跳过，AND、OR 按 SQL 的优先级计算。 */
-export function filterSql(kind: DbKind, nodes: FilterNode[], isNumeric: (column: string) => boolean): string {
+export function filterSql(kind: DbKind, nodes: FilterNode[], info: (column: string) => FilterColumn, now = new Date()): string {
   let sql = "";
   for (const n of nodes) {
     if (!n.enabled) continue;
     let part = "";
     if (n.type === "cond") {
-      if (isComplete(n)) part = conditionSql(kind, n, isNumeric(n.column));
+      if (isComplete(n)) part = conditionSql(kind, n, info(n.column), now);
     } else {
-      const inner = filterSql(kind, n.children, isNumeric);
+      const inner = filterSql(kind, n.children, info, now);
       if (inner) part = `(${inner})`;
     }
     if (part) sql = sql ? `${sql} ${n.join.toUpperCase()} ${part}` : part;
@@ -195,6 +279,6 @@ export function orderSql(kind: DbKind, sorts: Sort[]): string {
 export function buildWhere(kind: DbKind, conds: Condition[], any: boolean, isNumeric: (column: string) => boolean): string {
   return conds
     .filter((c) => c.column)
-    .map((c) => conditionSql(kind, c, isNumeric(c.column)))
+    .map((c) => conditionSql(kind, c, { numeric: isNumeric(c.column) }))
     .join(any ? " OR " : " AND ");
 }

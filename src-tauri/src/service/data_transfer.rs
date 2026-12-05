@@ -114,7 +114,7 @@ impl Default for TransferOptions {
             indexes: true,
             foreign_keys: true,
             name_case: NameCase::Keep,
-            batch_rows: 1000,
+            batch_rows: 10000,
             transaction: true,
             continue_on_error: false,
             disable_fk_checks: true,

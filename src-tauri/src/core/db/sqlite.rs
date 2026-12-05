@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError,
     DbObject, DbResult, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, TableStat, Variable,
-    query_scalar, terminate,
+    ValueKind, query_scalar, terminate,
 };
 use crate::core::schema::{
     CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, IndexDef, IndexPart,
@@ -381,6 +381,7 @@ impl Session for SqliteSession {
                     let type_name: String = r.get(2)?;
                     let pk: i64 = r.get(5)?;
                     let hidden: i64 = r.get(6)?;
+                    let boolean = matches!(type_name.trim().to_ascii_uppercase().as_str(), "BOOLEAN" | "BOOL");
                     Ok((
                         hidden,
                         ColumnInfo {
@@ -392,6 +393,8 @@ impl Session for SqliteSession {
                             generated: hidden == 2 || hidden == 3,
                             type_name,
                             comment: String::new(),
+                            value_kind: if boolean { ValueKind::Bool } else { ValueKind::Plain },
+                            options: if boolean { vec!["1".into(), "0".into()] } else { Vec::new() },
                         },
                     ))
                 })?

@@ -873,7 +873,7 @@ function MenuItems({ items, onPick }: { items: MenuItem[]; onPick: () => void })
 }
 
 /** 浮层打开时，点击浮层外、按 Esc（拦在捕获阶段避免同时关掉所在对话框）、滚动外部容器、窗口失焦或改变大小都关闭浮层。 */
-function useDismiss(open: boolean, menu: RefObject<HTMLElement | null>, close: () => void, anchor?: RefObject<HTMLElement | null>) {
+export function useDismiss(open: boolean, menu: RefObject<HTMLElement | null>, close: () => void, anchor?: RefObject<HTMLElement | null>) {
   const closeRef = useRef(close);
   closeRef.current = close;
   useEffect(() => {

@@ -14,7 +14,7 @@ use tokio_postgres::{CancelToken, Client, SimpleQueryMessage};
 use super::{
     BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbKind,
     DbObject, Collect, DbResult, Grid, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslConfig, SslMode, TableStat,
-    Variable, query_grid, query_variables, read_pem, terminate,
+    ValueKind, Variable, query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
@@ -977,10 +977,15 @@ impl Session for PgSession {
                  EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary \
                          AND a.attnum = ANY(i.indkey)), \
                  COALESCE(col_description(c.oid, a.attnum), ''), a.attidentity::text, \
-                 a.attgenerated <> '' \
+                 a.attgenerated <> '', \
+                 bt.oid = 'boolean'::regtype, \
+                 ARRAY(SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = bt.oid \
+                       ORDER BY e.enumsortorder) \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_type t ON t.oid = a.atttypid \
+                 JOIN pg_type bt ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END \
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
                  WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attnum",
@@ -996,6 +1001,15 @@ impl Session for PgSession {
                     || default
                         .as_deref()
                         .is_some_and(|d| d.starts_with("nextval("));
+                let labels: Vec<String> = r.get(9);
+                let (value_kind, options) = if r.get(8) {
+                    // 文本协议里布尔值是 t、f。
+                    (ValueKind::Bool, vec!["t".into(), "f".into()])
+                } else if !labels.is_empty() {
+                    (ValueKind::Enum, labels)
+                } else {
+                    (ValueKind::Plain, Vec::new())
+                };
                 ColumnInfo {
                     name: r.get(0),
                     type_name: r.get(1),
@@ -1005,6 +1019,8 @@ impl Session for PgSession {
                     auto_increment,
                     generated: r.get(7),
                     comment: r.get(5),
+                    value_kind,
+                    options,
                 }
             })
             .collect())

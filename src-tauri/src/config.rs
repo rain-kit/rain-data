@@ -83,8 +83,8 @@ pub struct DataConfig {
 impl Default for DataConfig {
     fn default() -> Self {
         DataConfig {
-            page_size: 1000,
-            max_rows: 100_000,
+            page_size: 500,
+            max_rows: 500_000,
             null_text: "(NULL)".into(),
         }
     }
@@ -361,7 +361,8 @@ mod tests {
         assert_eq!(cfg.ui.theme, "dark");
         assert_eq!(cfg.ui.language, "system");
         assert_eq!(cfg.editor.font_size, 16);
-        assert_eq!(cfg.data.page_size, 1000);
+        assert_eq!(cfg.data.page_size, 500);
+        assert_eq!(cfg.data.max_rows, 500_000);
         assert_eq!(cfg.data.null_text, "(NULL)");
     }
 
@@ -383,7 +384,7 @@ mod tests {
         let cfg = load(&dir).unwrap();
         assert_eq!(cfg.ui.theme, "system");
         assert_eq!(cfg.editor.font_size, 13);
-        assert_eq!(cfg.data.page_size, 1000);
+        assert_eq!(cfg.data.page_size, 500);
         assert_eq!(cfg.data.max_rows, 5000, "有效值保持不变");
         let _ = std::fs::remove_dir_all(dir);
     }

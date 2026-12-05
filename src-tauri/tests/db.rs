@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslMode};
+use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslMode, ValueKind};
 use rain_data::core::proxy::{ProxyConfig, ProxyKind};
 use rain_data::core::redis::{Bytes, Expect, KvOp, NewValue};
 use rain_data::core::schema::{
@@ -269,6 +269,47 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     assert_eq!(columns.len(), 4);
     assert!(columns[0].primary_key);
     assert!(!columns[1].nullable);
+    assert!(columns.iter().all(|c| c.value_kind == ValueKind::Plain && c.options.is_empty()));
+
+    // 枚举、SET、布尔列的可选值，按定义顺序。
+    let script = match kind {
+        DbKind::Mysql => "DROP TABLE IF EXISTS opt;\n\
+             CREATE TABLE opt (id INT PRIMARY KEY, mood ENUM('sad','it''s ok','happy'), perm SET('r','w','x'), flag TINYINT(1));",
+        DbKind::Postgres => "DROP TABLE IF EXISTS opt;\n\
+             DROP DOMAIN IF EXISTS mood_d;\n\
+             DROP TYPE IF EXISTS mood;\n\
+             CREATE TYPE mood AS ENUM ('sad', 'it''s ok', 'happy');\n\
+             CREATE DOMAIN mood_d AS mood;\n\
+             CREATE TABLE opt (id INT PRIMARY KEY, mood mood, mood2 mood_d, flag BOOLEAN);",
+        _ => "DROP TABLE IF EXISTS opt;\n\
+             CREATE TABLE opt (id INT PRIMARY KEY, flag BOOLEAN);",
+    };
+    let ev = f.run(&tab.id, script, 1000).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    let opt = f.pool.columns(id, database, schema, "opt").await.unwrap();
+    let col = |name: &str| opt.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("没有列 {name}"));
+    let moods = vec!["sad".to_string(), "it's ok".into(), "happy".into()];
+    assert_eq!(col("id").value_kind, ValueKind::Plain);
+    match kind {
+        DbKind::Mysql => {
+            assert_eq!((col("mood").value_kind, &col("mood").options), (ValueKind::Enum, &moods));
+            assert_eq!(col("perm").value_kind, ValueKind::Set);
+            assert_eq!(col("perm").options, ["r", "w", "x"]);
+            assert_eq!((col("flag").value_kind, col("flag").options.as_slice()), (ValueKind::Bool, ["1", "0"].map(String::from).as_slice()));
+        }
+        DbKind::Postgres => {
+            assert_eq!((col("mood").value_kind, &col("mood").options), (ValueKind::Enum, &moods));
+            assert_eq!((col("mood2").value_kind, &col("mood2").options), (ValueKind::Enum, &moods), "基于枚举的域");
+            assert_eq!(col("flag").value_kind, ValueKind::Bool);
+            assert_eq!(col("flag").options, ["t", "f"]);
+        }
+        _ => {
+            assert_eq!(col("flag").value_kind, ValueKind::Bool);
+            assert_eq!(col("flag").options, ["1", "0"]);
+        }
+    }
+    let cleanup = if kind == DbKind::Postgres { "DROP TABLE opt; DROP DOMAIN mood_d; DROP TYPE mood;" } else { "DROP TABLE opt;" };
+    assert!(of_type(&f.run(&tab.id, cleanup, 1000).await, "error").is_empty());
 
     // 表数据分页。
     let mut req = PageReq {

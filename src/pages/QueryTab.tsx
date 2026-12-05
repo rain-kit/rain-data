@@ -732,21 +732,13 @@ export default function QueryTab({
   const resultTabs = results.map((r, i) => ({ r, i })).filter(({ r }) => r.columns);
   const maxRows = settings?.data.maxRows ?? 0;
 
-  const status = () => {
-    if (running)
-      return (
-        <span className="flex items-center gap-1.5">
-          <Loader2 size={12} className="animate-spin" />
-          {cancelling ? t("query.cancelling") : t("query.running")}
-        </span>
-      );
-    if (!summary) return null;
-    return (
-      <span>
-        {summary.cancelled ? t("query.cancelled") : t("query.finished")} · {formatDuration(summary.elapsedMs)}
+  const status = () =>
+    running && (
+      <span className="flex items-center gap-1.5">
+        <Loader2 size={12} className="animate-spin" />
+        {cancelling ? t("query.cancelling") : t("query.running")}
       </span>
     );
-  };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -844,28 +836,42 @@ export default function QueryTab({
 
       <div className="relative flex shrink-0 flex-col border-t border-line" style={{ height: `${height * 100}%` }}>
         <ResizeHandle spec={RESULTS} side="top" size={height} onChange={setHeight} onCommit={commitHeight} />
-        <div className="flex h-9 shrink-0 items-end gap-0.5 overflow-x-auto border-b border-line bg-subtle/50 px-2">
-          <ResultTab active={view === "messages"} onClick={() => view !== "messages" && guardEdits(() => setView("messages"))}>
-            {t("query.messages")}
-          </ResultTab>
-          {resultTabs.map(({ r, i }, n) => (
-            <ResultTab key={i} active={view === i} onClick={() => view !== i && guardEdits(() => setView(i))} title={preview(r.sql)}>
-              {t("query.result", { n: n + 1 })}
-              {r.truncated && <AlertTriangle size={12} className="text-amber-500" />}
+        <div className="flex h-9 shrink-0 items-center border-b border-line bg-subtle/50 pr-1.5">
+          <div className="flex h-full min-w-0 flex-1 items-end gap-0.5 overflow-x-auto px-2">
+            <ResultTab active={view === "messages"} onClick={() => view !== "messages" && guardEdits(() => setView("messages"))}>
+              {t("query.messages")}
             </ResultTab>
-          ))}
-          {plan && (
-            <ResultTab active={view === "plan"} onClick={() => view !== "plan" && guardEdits(() => setView("plan"))} title={preview(plan.sql)}>
-              {t("query.explain")}
-            </ResultTab>
-          )}
+            {resultTabs.map(({ r, i }, n) => (
+              <ResultTab key={i} active={view === i} onClick={() => view !== i && guardEdits(() => setView(i))} title={preview(r.sql)}>
+                {t("query.result", { n: n + 1 })}
+                {r.truncated && <AlertTriangle size={12} className="text-amber-500" />}
+              </ResultTab>
+            ))}
+            {plan && (
+              <ResultTab active={view === "plan"} onClick={() => view !== "plan" && guardEdits(() => setView("plan"))} title={preview(plan.sql)}>
+                {t("query.explain")}
+              </ResultTab>
+            )}
+          </div>
+          {/* 按钮置灰时收不到鼠标事件，提示放在外层。 */}
+          <span className="shrink-0" title={shown?.columns ? t("export.resultHint") : t("export.needResult")}>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<Download size={13} />}
+              disabled={running || !shown?.columns}
+              onClick={() => shown?.columns && setExportSql(shown.sql)}
+            >
+              {t("export.title")}
+            </Button>
+          </span>
         </div>
 
         {view === "plan" && plan ? (
           <>
             <PlanView plan={plan} />
             <div className="flex h-7 shrink-0 items-center gap-3 border-t border-line px-3 text-xs text-muted">
-              <span className="ml-auto truncate font-mono" title={plan.sql}>
+              <span className="min-w-0 flex-1 truncate font-mono" title={plan.sql}>
                 {preview(plan.sql)}
               </span>
             </div>
@@ -886,26 +892,19 @@ export default function QueryTab({
             onPending={onEditPending}
             onOpenTable={onOpenTable}
           >
-            <span>{t("query.rows", { n: shown.rows.length })}</span>
-            {shown.elapsedMs !== null && <span>{formatDuration(shown.elapsedMs)}</span>}
-            {shown.truncated && (
-              <span className="flex items-center gap-1 text-amber-600 dark:text-amber-400">
-                <AlertTriangle size={12} />
-                {t("query.truncated", { n: maxRows })}
-              </span>
-            )}
-            <span className="ml-auto truncate font-mono" title={shown.sql}>
+            <span className="min-w-0 flex-1 truncate font-mono" title={shown.sql}>
               {preview(shown.sql)}
             </span>
-            <button
-              className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-subtle hover:text-ink disabled:opacity-50"
-              disabled={running}
-              title={t("export.resultHint")}
-              onClick={() => setExportSql(shown.sql)}
-            >
-              <Download size={12} />
-              {t("export.title")}
-            </button>
+            <span className="flex shrink-0 items-center gap-3">
+              <span>{t("query.rows", { n: shown.rows.length })}</span>
+              {shown.elapsedMs !== null && <span>{formatDuration(shown.elapsedMs)}</span>}
+              {shown.truncated && (
+                <span className="flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                  <AlertTriangle size={12} />
+                  {t("query.truncated", { n: maxRows })}
+                </span>
+              )}
+            </span>
           </EditableResult>
         ) : (
           <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[12.5px] selectable">

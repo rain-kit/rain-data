@@ -6,7 +6,7 @@ import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type RowMark
 import { Button, Confirm, Dialog, type MenuItem } from "./ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
 import type { SqlTable } from "../lib/copyAs";
-import { conditionSql } from "../lib/filter";
+import { columnChoices, conditionSql } from "../lib/filter";
 import { fileName, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -214,7 +214,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
       const c = editCols.indexOf(name);
       const v = rows[r]?.[c];
       if (c < 0 || typeof v !== "string") return null;
-      conds.push(conditionSql(conn.kind, { column: fk.refColumns[i], op: "eq", value: v, value2: "" }, columns[c].numeric));
+      conds.push(conditionSql(conn.kind, { column: fk.refColumns[i], op: "eq", value: v, value2: "" }, { numeric: columns[c].numeric }));
     }
     return conds.join(" AND ");
   };
@@ -257,6 +257,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
   const cellReq = (r: number, c: number): CellReq => ({ ...tgt!, key: keyOf(base, r), column: editCols[c]! });
   /** 数据库里的值和表格里一致（不是新增的行，也没有改过）时才能从数据库读取。 */
   const unchanged = (r: number, c: number) => r < n && !!editCols[c] && !edits.get(r)?.has(c);
+  const choices = useMemo(() => columnChoices(meta), [meta]);
 
   const gridEdit: GridEdit | undefined =
     editable && !busy
@@ -286,6 +287,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
           },
           canPick: (c) => !!pickFk(c),
           onPick: startPick,
+          choice: (c) => (editCols[c] ? (choices.get(editCols[c]) ?? null) : null),
           menu: (r, c): MenuItem[] => [
             ...(cellMark(r, c) && r < n ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
             r < n && deleted.has(r)

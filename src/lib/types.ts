@@ -391,6 +391,21 @@ export interface ColumnInfo {
   /** 生成列，值由表达式计算。 */
   generated: boolean;
   comment: string;
+  valueKind: ValueKind;
+  /** 枚举、SET 的成员（按定义顺序），布尔列的真、假两个值；其他列为空。 */
+  options: string[];
+}
+
+/** enum 取一个成员，set 取任意几个（逗号连接），bool 的 options 是真、假两个值。 */
+export type ValueKind = "plain" | "enum" | "set" | "bool";
+
+/** 列的固定选项，用于筛选和编辑时显示下拉框。 */
+export interface ColumnChoice {
+  kind: Exclude<ValueKind, "plain">;
+  options: string[];
+  /** 编辑时可以选 NULL、默认值。 */
+  nullable: boolean;
+  hasDefault: boolean;
 }
 
 /** 结果里的值：null、文本，或二进制（开头部分的十六进制和总长度）。 */

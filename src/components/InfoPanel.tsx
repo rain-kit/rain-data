@@ -228,22 +228,31 @@ export default function InfoPanel({
     ];
   };
 
+  const copyText = (text: string) => writeText(text).then(() => toast.success(t("common.copied")), toast.error);
+  /** 标题区：图标、名称（后面跟复制按钮）和类型。 */
+  const titleBlock = (icon: ReactNode, name: string, copyValue: string, kindLabel: string) => (
+    <div className="flex items-center gap-2.5 px-4 pt-4 pb-3">
+      <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-subtle">{icon}</div>
+      <div className="min-w-0">
+        <div className="flex min-w-0 items-center gap-0.5">
+          <span className="truncate font-semibold select-text" title={name}>
+            {name}
+          </span>
+          <IconButton label={t("table.copyName")} size="sm" className="size-6 shrink-0" onClick={() => copyText(copyValue)}>
+            <Copy size={13} />
+          </IconButton>
+        </div>
+        <div className="text-xs text-muted first-letter:uppercase">{kindLabel}</div>
+      </div>
+    </div>
+  );
+
   const body = (): ReactNode => {
     if (!target || !conn) return <Empty compact icon={<Info size={22} />} title={t("info.empty")} />;
     if (target.type === "conn")
       return (
         <>
-          <div className="flex items-center gap-2.5 px-4 pt-4 pb-3">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-subtle">
-              <KindIcon kind={conn.kind} size={18} />
-            </div>
-            <div className="min-w-0">
-              <div className="truncate font-semibold select-text" title={conn.name}>
-                {conn.name}
-              </div>
-              <div className="text-xs text-muted">{t("info.conn")}</div>
-            </div>
-          </div>
+          {titleBlock(<KindIcon kind={conn.kind} size={18} />, conn.name, conn.name, t("info.conn"))}
           <div className="px-4 pb-4">{list(connItems(conn, false))}</div>
         </>
       );
@@ -251,28 +260,20 @@ export default function InfoPanel({
     const { database, schema } = target;
     let icon: ReactNode;
     let name: string;
+    let copyValue: string;
     let kindLabel: string;
     if (target.type === "database") {
       icon = schema ? <FolderTree size={18} className="text-muted" /> : conn.caps.databases ? <Database size={18} className="text-amber-600 dark:text-amber-400" /> : <KindIcon kind={conn.kind} size={18} />;
-      name = schema || (conn.caps.databases ? database : conn.name);
+      name = copyValue = schema || (conn.caps.databases ? database : conn.name);
       kindLabel = t(schema ? "info.kind.schema" : "info.kind.database");
     } else {
       const kind = ddlKind ?? target.obj.kind;
       icon = <ObjectIcon kind={kind} size={18} />;
       name = objLabel(target.obj);
+      copyValue = target.obj.name;
       kindLabel = t(`obj.kind.${kind}`);
     }
-    const header = (
-      <div className="flex items-center gap-2.5 px-4 pt-4 pb-3">
-        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-subtle">{icon}</div>
-        <div className="min-w-0">
-          <div className="truncate font-semibold select-text" title={name}>
-            {name}
-          </div>
-          <div className="text-xs text-muted first-letter:uppercase">{kindLabel}</div>
-        </div>
-      </div>
-    );
+    const header = titleBlock(icon, name, copyValue, kindLabel);
 
     if (isObject && tab === "ddl")
       return (
@@ -387,7 +388,7 @@ export default function InfoPanel({
         )}
         <div className="flex-1" />
         {isObject && tab === "ddl" && (
-          <IconButton label={t("common.copy")} size="sm" disabled={sql === null} onClick={() => sql !== null && writeText(sql).then(() => toast.success(t("common.copied")), toast.error)}>
+          <IconButton label={t("obj.copyDdl")} size="sm" disabled={sql === null} onClick={() => sql !== null && copyText(sql)}>
             <Copy size={14} />
           </IconButton>
         )}

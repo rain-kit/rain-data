@@ -100,6 +100,13 @@ export function formatClock(ms: number): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
+/** 本地时间写成 SQL 里的日期 2026-11-29、时间 14:03:05 或日期时间 2026-11-29 14:03:05。 */
+export function sqlDateText(d: Date, kind: "date" | "datetime" | "time"): string {
+  const date = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  return kind === "date" ? date : kind === "time" ? time : `${date} ${time}`;
+}
+
 const millis = (ms: number) => String(Math.floor(ms) % 1000).padStart(3, "0");
 
 /** 毫秒时间戳 → 14:03:05.123（本地时间）。 */

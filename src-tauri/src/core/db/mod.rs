@@ -699,6 +699,23 @@ pub struct ColumnInfo {
     /// 生成列：值由表达式计算，不能写入。
     pub generated: bool,
     pub comment: String,
+    pub value_kind: ValueKind,
+    /// 枚举、SET 的成员（按定义顺序），布尔列的真、假两个值（和表格里显示的一致）；其他列为空。
+    pub options: Vec<String>,
+}
+
+/// 列的值从哪些固定选项里取，前端据此用下拉框代替文本框。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ValueKind {
+    #[default]
+    Plain,
+    /// 取 options 中的一个。
+    Enum,
+    /// 取 options 中的任意几个，用逗号连接（MySQL SET）。
+    Set,
+    /// options 是真、假两个值。
+    Bool,
 }
 
 /// 一个数据库会话（一条物理连接）。
