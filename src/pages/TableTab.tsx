@@ -624,13 +624,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
         {editable ? (
           <>
-            <Button size="sm" variant="ghost" icon={<Plus size={14} />} disabled={!data} onClick={addRow}>
-              {t("table.addRow")}
-            </Button>
-            <Button size="sm" variant="ghost" icon={<Minus size={14} />} disabled={!rows.length} onClick={deleteSelected}>
-              {t("table.deleteRow")}
-            </Button>
-            <span className="mx-1 h-3.5 w-px bg-line" />
             <Button size="sm" variant="ghost" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} disabled={!dirty || saving} onClick={requestCommit}>
               {t("table.commit")}
             </Button>
@@ -768,6 +761,16 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       )}
 
       <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line pr-3 pl-1.5 text-xs text-muted">
+        {editable && (
+          <>
+            <Button size="sm" variant="ghost" icon={<Plus size={14} />} disabled={!data} onClick={addRow}>
+              {t("table.addRow")}
+            </Button>
+            <Button size="sm" variant="ghost" icon={<Minus size={14} />} disabled={!rows.length} onClick={deleteSelected}>
+              {t("table.deleteRow")}
+            </Button>
+          </>
+        )}
         <span className="flex-1" />
         {data && <span className="ml-3 shrink-0 tabular-nums">{t("table.pageInfo", { n, page: page + 1 })}</span>}
         {data && <span className="mr-2 ml-3 shrink-0 tabular-nums">{formatDuration(data.elapsedMs)}</span>}
