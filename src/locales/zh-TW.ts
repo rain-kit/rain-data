@@ -1144,6 +1144,7 @@ const zhTW: Messages = {
   "grid.sortDesc": "降冪",
   "grid.clearSort": "取消排序",
   "grid.setNow": "設為目前時間",
+  "grid.cellCount": "{n} 個儲存格",
   "grid.filterBy": "篩選",
   "grid.filterEq": "等於此值",
   "grid.filterNe": "不等於此值",

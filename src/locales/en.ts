@@ -1169,6 +1169,7 @@ const en: Messages = {
   "grid.sortDesc": "Sort descending",
   "grid.clearSort": "Clear sort",
   "grid.setNow": "Set to now",
+  "grid.cellCount": "{n} cells",
   "grid.filterBy": "Filter",
   "grid.filterEq": "Equals this value",
   "grid.filterNe": "Not equal to this value",

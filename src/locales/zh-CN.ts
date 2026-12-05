@@ -1133,6 +1133,7 @@ const zhCN = {
   "grid.sortDesc": "降序",
   "grid.clearSort": "取消排序",
   "grid.setNow": "设为当前时间",
+  "grid.cellCount": "{n} 个单元格",
   "grid.filterBy": "筛选",
   "grid.filterEq": "等于此值",
   "grid.filterNe": "不等于此值",

@@ -95,6 +95,7 @@ function ChoiceCell({
   isDefault,
   query,
   nullText,
+  force,
   style,
   onDone,
 }: {
@@ -103,6 +104,8 @@ function ChoiceCell({
   isDefault: boolean;
   query: string;
   nullText: string;
+  /** 选的值和当前值相同时也写入（选中了多个单元格，其他单元格的值可能不同）。 */
+  force: boolean;
   style: CSSProperties;
   onDone: (v: EditValue | null, move?: [number, number]) => void;
 }) {
@@ -121,7 +124,7 @@ function ChoiceCell({
   ];
   const current = isDefault ? DEFAULT_KEY : text === null ? NULL_KEY : text;
   const pick = (key: string, move?: [number, number]) => {
-    if (key === current) return onDone(null, move);
+    if (key === current && !force) return onDone(null, move);
     onDone(key === NULL_KEY ? { t: "null" } : key === DEFAULT_KEY ? { t: "default" } : { t: "text", v: key }, move);
   };
   return (
@@ -464,6 +467,24 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
 
   const canEdit = (r: number, c: number) => !!edit && edit.rowMark(r) !== "deleted" && !edit.readOnly?.(c);
   const canPick = (r: number, c: number) => canEdit(r, c) && !!edit!.onPick && !!edit!.canPick?.(c);
+  /** 写入的单元格（c 为列下标）：选中多个单元格时是选区里所有能编辑的，否则只有 (r, c)。 */
+  const editTargets = (r: number, c: number): [number, number][] => {
+    if (!multi || !bounds) return [[r, c]];
+    const out: [number, number][] = [];
+    for (let i = bounds.r0; i <= bounds.r1; i++)
+      for (let p = bounds.c0; p <= bounds.c1; p++) if (canEdit(i, order[p])) out.push([i, order[p]]);
+    return out;
+  };
+  /** 把值写入 editTargets；v 是函数时按单元格计算，返回 null 跳过这一格。 */
+  const writeCells = (r: number, c: number, v: EditValue | ((r: number, c: number) => EditValue | null)) => {
+    for (const [i, j] of editTargets(r, c)) {
+      const x = typeof v === "function" ? v(i, j) : v;
+      const cell = rows[i]?.[j];
+      // 选区里其他的二进制值不写入文本。
+      if (!x || (x.t === "text" && (i !== r || j !== c) && cell !== null && typeof cell === "object")) continue;
+      edit!.onEdit(i, j, x);
+    }
+  };
 
   const openViewer = (r: number, c: number) => {
     const v = rows[r][c];
@@ -505,10 +526,11 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     const cur = editRef.current;
     if (!cur) return;
     editRef.current = null;
-    if (v) edit?.onEdit(cur.r, cur.c, v);
+    if (v && edit) writeCells(cur.r, cur.c, v);
     setEditing(null);
     box.current?.focus();
-    if (move) {
+    // 改了多个单元格时保留选区，看得到改了哪些。
+    if (move && !multi) {
       const r = Math.max(0, Math.min(rows.length - 1, cur.r + move[0]));
       const c = Math.max(0, Math.min(order.length - 1, shownPos(cur.c) + move[1]));
       setSel({ r, c });
@@ -643,13 +665,23 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const editItems = (r: number, c: number): MenuItem[] => {
     if (!canEdit(r, c)) return binItems(r, c);
     const dk = dateKind(columns[c]?.typeName ?? "");
+    const targets = editTargets(r, c);
+    const dateOf = (j: number) => dateKind(columns[j]?.typeName ?? "");
+    const count = (n: number) => (multi ? t("grid.cellCount", { n }) : undefined);
+    const setNow = () => {
+      const now = new Date();
+      writeCells(r, c, (_, j) => {
+        const k = dateOf(j);
+        return k ? { t: "text", v: sqlDateText(now, k) } : null;
+      });
+    };
     return [
-      { label: t("grid.editValue"), icon: <PencilLine size={14} />, divider: true, onClick: () => openViewer(r, c) },
+      { label: t("grid.editValue"), icon: <PencilLine size={14} />, divider: true, hint: count(targets.length), onClick: () => openViewer(r, c) },
       ...(canPick(r, c) ? [{ label: t("fk.pick"), icon: <ListChecks size={14} />, hint: hotkey(km, "pickFk"), onClick: () => edit!.onPick!(r, c) }] : []),
-      ...(dk ? [{ label: t("grid.setNow"), icon: <Clock size={14} />, onClick: () => edit!.onEdit(r, c, { t: "text", v: sqlDateText(new Date(), dk) }) }] : []),
-      { label: t("grid.setNull"), icon: <Eraser size={14} />, onClick: () => edit!.onEdit(r, c, { t: "null" }) },
-      { label: t("grid.setEmpty"), onClick: () => edit!.onEdit(r, c, { t: "text", v: "" }) },
-      { label: t("grid.setDefault"), onClick: () => edit!.onEdit(r, c, { t: "default" }) },
+      ...(dk ? [{ label: t("grid.setNow"), icon: <Clock size={14} />, hint: count(targets.filter(([, j]) => dateOf(j)).length), onClick: setNow }] : []),
+      { label: t("grid.setNull"), icon: <Eraser size={14} />, hint: count(targets.length), onClick: () => writeCells(r, c, { t: "null" }) },
+      { label: t("grid.setEmpty"), hint: count(targets.length), onClick: () => writeCells(r, c, { t: "text", v: "" }) },
+      { label: t("grid.setDefault"), hint: count(targets.length), onClick: () => writeCells(r, c, { t: "default" }) },
       ...binItems(r, c),
     ];
   };
@@ -736,12 +768,16 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     ) : (
       node
     );
+  /** 选中多个单元格编辑时，选区里其他单元格跟着显示正在输入的内容，结束编辑时一起写入；下拉框里输入的是搜索文字，不显示。 */
+  const previewText = editing?.dirty && multi && !edit?.choice?.(editing.c) ? editing.text : null;
   /** 第 r 行第 ci 列（显示位置 c）的单元格。 */
   function renderCell(r: number, row: Cell[], ci: number, c: number, selRow: boolean, mark: RowMark) {
     const col = columns[ci];
     const v = row[ci];
     const cm = edit ? edit.cellMark(r, ci) : cellMark?.(r, ci);
-    const text = cm === "default" ? t("grid.default") : cellText(v, nullText);
+    const preview = previewText !== null && inRange(r, c) && canEdit(r, ci) && !(v !== null && typeof v === "object");
+    const changed = !!cm || preview;
+    const text = preview ? previewText : cm === "default" ? t("grid.default") : cellText(v, nullText);
     const active = selRow && sel?.c === c;
     if (editing && editing.r === r && editing.c === ci) {
       const choice = edit!.choice?.(ci);
@@ -754,6 +790,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
             isDefault={cm === "default"}
             query={editing.dirty ? editing.text : ""}
             nullText={nullText}
+            force={multi}
             style={{ width: colWidths[ci], ...font }}
             onDone={closeEdit}
           />
@@ -802,7 +839,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
               className="size-6 rounded-none"
               label={t(dk === "time" ? "filter.pickTime" : "filter.pickDate")}
               // 系统选择器打开时输入框可能已经失焦结束了编辑，这时直接写入。
-              onPick={(picked) => (editRef.current ? closeEdit({ t: "text", v: picked }) : edit!.onEdit(r, ci, { t: "text", v: picked }))}
+              onPick={(picked) => (editRef.current ? closeEdit({ t: "text", v: picked }) : writeCells(r, ci, { t: "text", v: picked }))}
             />
           )}
           {pickable && (
@@ -839,11 +876,11 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
         }}
         className={cx(
           "flex shrink-0 items-center overflow-hidden border-r border-line/70 px-2 whitespace-pre",
-          multi && inRange(r, c) && !cm && "bg-accent/12",
+          multi && inRange(r, c) && !changed && "bg-accent/12",
           col.numeric && "justify-end",
-          (v === null || cm === "default") && "text-muted italic",
+          !preview && (v === null || cm === "default") && "text-muted italic",
           v !== null && typeof v === "object" && "font-mono text-muted",
-          cm && mark !== "new" && "bg-amber-400/20",
+          changed && mark !== "new" && "bg-amber-400/20",
           mark === "deleted" && "text-muted line-through",
           active && "outline-2 -outline-offset-2 outline-accent",
         )}
@@ -904,10 +941,16 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const viewChoice = viewEditable ? edit!.choice?.(viewing!.c) : null;
   const viewOptions = viewChoice && viewChoice.kind !== "set" ? viewChoice.options : null;
   const saveDraft = () => {
-    // 下拉框没改时不写入，免得 NULL 变成空字符串。
-    if (!viewOptions || draft !== (viewValue ?? "")) edit!.onEdit(viewing!.r, viewing!.c, { t: "text", v: draft });
+    // 下拉框没改时不写入，免得 NULL 变成空字符串；选中多个单元格时，选了值就写入，其他单元格的值可能不同。
+    const write = !viewOptions || (multi ? !(viewValue === null && draft === "") : draft !== (viewValue ?? ""));
+    if (write) writeCells(viewing!.r, viewing!.c, { t: "text", v: draft });
     closeViewer();
   };
+  const setViewNull = () => {
+    writeCells(viewing!.r, viewing!.c, { t: "null" });
+    closeViewer();
+  };
+  const viewCount = viewing && multi && canEdit(viewing.r, viewing.c) ? editTargets(viewing.r, viewing.c).length : 0;
   const closeViewer = () => {
     setViewing(null);
     binReq.current = "";
@@ -1027,18 +1070,12 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       <Dialog
         open={!!viewing}
         onClose={closeViewer}
-        title={viewing ? (columns[viewing.c]?.name ?? "") : ""}
+        title={viewing ? `${columns[viewing.c]?.name ?? ""}${viewCount > 1 ? ` · ${t("grid.cellCount", { n: viewCount })}` : ""}` : ""}
         width="max-w-2xl"
         footer={
           viewEditable ? (
             <>
-              <Button
-                icon={<Eraser size={14} />}
-                onClick={() => {
-                  edit!.onEdit(viewing!.r, viewing!.c, { t: "null" });
-                  closeViewer();
-                }}
-              >
+              <Button icon={<Eraser size={14} />} onClick={setViewNull}>
                 {t("grid.setNull")}
               </Button>
               <Button icon={<Braces size={14} />} disabled={!json || json === draft} onClick={() => json && setDraft(json)}>
@@ -1057,13 +1094,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           ) : (
             <>
               {viewBin && canEdit(viewing!.r, viewing!.c) && (
-                <Button
-                  icon={<Eraser size={14} />}
-                  onClick={() => {
-                    edit!.onEdit(viewing!.r, viewing!.c, { t: "null" });
-                    closeViewer();
-                  }}
-                >
+                <Button icon={<Eraser size={14} />} onClick={setViewNull}>
                   {t("grid.setNull")}
                 </Button>
               )}
