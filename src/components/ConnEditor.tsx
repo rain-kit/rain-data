@@ -455,6 +455,26 @@ export default function ConnEditor({
         ) : tab === "general" ? (
           <>
             <div className="flex flex-col gap-3 rounded-xl border border-line bg-subtle/30 p-3.5">
+              <div className="flex items-start gap-3">
+                <Field label={t("editor.name")} className="min-w-0 flex-1">
+                  <Input
+                    autoFocus={!conn}
+                    placeholder={t("editor.namePlaceholder")}
+                    value={f.name}
+                    onChange={(e) => set("name", e.target.value)}
+                    onKeyDown={onEnter}
+                  />
+                </Field>
+                <Field label={t("editor.group")} className="min-w-0 flex-1">
+                  <ComboInput
+                    options={groups}
+                    placeholder={t("editor.groupPlaceholder")}
+                    emptyLabel={t("editor.groupPlaceholder")}
+                    value={f.group}
+                    onChange={(v) => set("group", v)}
+                  />
+                </Field>
+              </div>
               {file ? (
                 <Field label={t("editor.file")} error={errors.file}>
                   <div className="flex gap-2">
@@ -496,7 +516,6 @@ export default function ConnEditor({
                     >
                       <Input
                         mono
-                        autoFocus={!conn}
                         value={f.host}
                         invalid={!!errors.host}
                         onChange={(e) => set("host", e.target.value)}
@@ -617,20 +636,6 @@ export default function ConnEditor({
             </div>
 
             <div className="flex flex-col gap-3 rounded-xl border border-line bg-subtle/30 p-3.5">
-              <div className="flex items-start gap-3">
-                <Field label={t("editor.name")} className="min-w-0 flex-1">
-                  <Input placeholder={t("editor.namePlaceholder")} value={f.name} onChange={(e) => set("name", e.target.value)} onKeyDown={onEnter} />
-                </Field>
-                <Field label={t("editor.group")} className="min-w-0 flex-1">
-                  <ComboInput
-                    options={groups}
-                    placeholder={t("editor.groupPlaceholder")}
-                    emptyLabel={t("editor.groupPlaceholder")}
-                    value={f.group}
-                    onChange={(v) => set("group", v)}
-                  />
-                </Field>
-              </div>
               <div className="flex items-center justify-between gap-3">
                 <span className="text-xs font-medium text-muted">{t("editor.color")}</span>
                 <div className="flex items-center gap-2 py-0.5">
