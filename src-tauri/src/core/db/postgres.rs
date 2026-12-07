@@ -18,8 +18,8 @@ use super::{
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, IndexDef, IndexPart,
-    RoutineDef, RoutineParam, TableDef, ViewDef, strip_parens,
+    CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, IndexDef, IndexPart,
+    RoutineDef, RoutineParam, TableDef, UserDef, UserInfo, UserItem, ViewDef, strip_parens,
 };
 use crate::core::sql::classify;
 
@@ -1480,6 +1480,114 @@ impl Session for PgSession {
             .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
             .collect();
         Ok(LintInfo { version, case_sensitive: false, search, relations, ..LintInfo::default() })
+    }
+
+    async fn user_info(&mut self) -> DbResult<UserInfo> {
+        let version: i32 = self
+            .strings("SELECT current_setting('server_version_num')::int4", &[])
+            .await?
+            .first()
+            .map(|r| r.get(0))
+            .unwrap_or(0);
+        let mut table: Vec<String> = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if version >= 170000 {
+            table.push("MAINTAIN".into());
+        }
+        Ok(UserInfo {
+            role_attrs: true,
+            comment: true,
+            database: ["CONNECT", "CREATE", "TEMPORARY"].iter().map(|s| s.to_string()).collect(),
+            table,
+            per_database: true,
+            ..UserInfo::default()
+        })
+    }
+
+    async fn users(&mut self) -> DbResult<Vec<UserItem>> {
+        Ok(self
+            .strings(
+                "SELECT rolname::text, NOT rolcanlogin, rolname = current_user FROM pg_roles \
+                 WHERE rolname !~ '^pg_' ORDER BY rolname",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .map(|r| UserItem { name: r.get(0), host: String::new(), role: r.get(1), current: r.get(2) })
+            .collect())
+    }
+
+    async fn user_def(&mut self, name: &str, _host: &str, _database: &str) -> DbResult<Option<UserDef>> {
+        let rows = self
+            .strings(
+                "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolreplication, \
+                 rolbypassrls, rolconnlimit, COALESCE(rolvaliduntil::text, ''), \
+                 COALESCE(shobj_description(oid, 'pg_authid'), '') FROM pg_roles WHERE rolname = $1",
+                &[&name],
+            )
+            .await?;
+        let Some(r) = rows.first() else {
+            return Ok(None);
+        };
+        let valid_until: String = r.get(8);
+        let mut def = UserDef {
+            name: name.to_string(),
+            login: r.get(0),
+            superuser: r.get(1),
+            create_db: r.get(2),
+            create_role: r.get(3),
+            inherit: r.get(4),
+            replication: r.get(5),
+            bypass_rls: r.get(6),
+            conn_limit: r.get(7),
+            valid_until: if valid_until == "infinity" { String::new() } else { valid_until },
+            comment: r.get(9),
+            ..UserDef::default()
+        };
+        // 所有者的权限是隐含的，不算授权。
+        let databases = self
+            .strings(
+                "SELECT d.datname::text, a.privilege_type::text, a.is_grantable \
+                 FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a \
+                 JOIN pg_roles r ON r.oid = a.grantee \
+                 WHERE r.rolname = $1 AND a.grantee <> d.datdba ORDER BY 1, 2",
+                &[&name],
+            )
+            .await?;
+        let tables = self
+            .strings(
+                "SELECT current_database()::text, n.nspname::text, c.relname::text, a.privilege_type::text, a.is_grantable \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee \
+                 WHERE r.rolname = $1 AND a.grantee <> c.relowner AND c.relkind IN ('r', 'v', 'm', 'p', 'f') \
+                 ORDER BY 2, 3, 4",
+                &[&name],
+            )
+            .await?;
+        let mut add = |database: String, schema: String, table: String, privilege: String, grantable: bool| {
+            match def.grants.last_mut() {
+                Some(g) if g.database == database && g.schema == schema && g.table == table => {
+                    g.privileges.push(privilege);
+                    g.grant_option &= grantable;
+                }
+                _ => def.grants.push(Grant {
+                    database,
+                    schema,
+                    table,
+                    privileges: vec![privilege],
+                    grant_option: grantable,
+                }),
+            }
+        };
+        for r in &databases {
+            add(r.get(0), String::new(), String::new(), r.get(1), r.get(2));
+        }
+        for r in &tables {
+            add(r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+        }
+        Ok(Some(def))
     }
 
     async fn close(self: Box<Self>) {

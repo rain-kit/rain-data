@@ -202,6 +202,140 @@ pub struct RoutineParam {
     pub data_type: String,
 }
 
+/// 用户列表里的一个账户（PostgreSQL 是角色）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserItem {
+    pub name: String,
+    /// MySQL 账户的主机部分，PostgreSQL 为空。
+    pub host: String,
+    /// MySQL 的角色，PostgreSQL 不能登录的组角色。
+    pub role: bool,
+    /// 当前登录的账户。
+    pub current: bool,
+}
+
+/// 一级授权：整个数据库，或库（模式）下的一张表。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Grant {
+    pub database: String,
+    /// PostgreSQL 表所在的模式，MySQL 为空。
+    pub schema: String,
+    /// 为空表示整个数据库。
+    pub table: String,
+    /// 大写的权限名，如 SELECT、CREATE TEMPORARY TABLES。
+    pub privileges: Vec<String>,
+    /// 可以把这些权限转授给别人（WITH GRANT OPTION）。
+    pub grant_option: bool,
+}
+
+/// 用户和权限页编辑的账户。数据库不支持的项保持默认值。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UserDef {
+    pub name: String,
+    /// MySQL 账户的主机部分，如 `%`、`localhost`。
+    pub host: String,
+    /// MySQL 的认证插件，为空时用服务器默认的。
+    pub plugin: String,
+    /// 要设置的新密码，为空表示不修改。读取时总是空的。
+    pub password: String,
+    /// MySQL 的密码有效期：空字符串跟随服务器设置，`never` 永不过期，`interval` 每 expire_days 天过期。
+    pub expire: String,
+    pub expire_days: u32,
+    /// MySQL 的密码已过期，下次登录要先改密码。
+    pub expired: bool,
+    /// MySQL 的账户已锁定。
+    pub locked: bool,
+    /// PostgreSQL 的角色属性。
+    pub login: bool,
+    pub superuser: bool,
+    pub create_db: bool,
+    pub create_role: bool,
+    pub inherit: bool,
+    pub replication: bool,
+    pub bypass_rls: bool,
+    /// PostgreSQL 的连接数上限，-1 表示不限制。
+    pub conn_limit: i32,
+    /// PostgreSQL 密码的有效期（原文），为空表示一直有效。
+    pub valid_until: String,
+    pub comment: String,
+    /// MySQL 的全局权限（`*.*`）。
+    pub global: Vec<String>,
+    pub global_grant: bool,
+    /// 库和表的授权，按库、模式、表排序。
+    pub grants: Vec<Grant>,
+}
+
+impl Default for UserDef {
+    fn default() -> Self {
+        UserDef {
+            name: String::new(),
+            host: String::new(),
+            plugin: String::new(),
+            password: String::new(),
+            expire: String::new(),
+            expire_days: 0,
+            expired: false,
+            locked: false,
+            login: false,
+            superuser: false,
+            create_db: false,
+            create_role: false,
+            inherit: true,
+            replication: false,
+            bypass_rls: false,
+            conn_limit: -1,
+            valid_until: String::new(),
+            comment: String::new(),
+            global: Vec::new(),
+            global_grant: false,
+            grants: Vec::new(),
+        }
+    }
+}
+
+/// 可以授予的一项权限和数据库给的说明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Privilege {
+    pub name: String,
+    pub comment: String,
+}
+
+/// 用户和权限页的服务器信息：能编辑哪些项、各级可以授予哪些权限。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserInfo {
+    /// 账户由用户名和主机组成（MySQL）。
+    pub host: bool,
+    /// 服务器上可用的认证插件，为空时不能选。
+    pub plugins: Vec<String>,
+    /// 可以设置密码有效期和立即过期。
+    pub password_expire: bool,
+    /// 可以锁定账户。
+    pub lock: bool,
+    /// 有能否登录、超级用户、建库、建角色这些角色属性（PostgreSQL）。
+    pub role_attrs: bool,
+    /// 账户可以写注释。
+    pub comment: bool,
+    /// 全局权限，为空时没有服务器权限这一级。
+    pub global: Vec<Privilege>,
+    /// 整个数据库上可以授予的权限。
+    pub database: Vec<String>,
+    /// 表上可以授予的权限。
+    pub table: Vec<String>,
+    /// 表的授权属于某个数据库，读取时要指定数据库（PostgreSQL）。
+    pub per_database: bool,
+    /// MySQL 语法上是 MariaDB。
+    #[serde(skip)]
+    pub mariadb: bool,
+    /// 字符串里的反斜杠是转义字符（MySQL 没开 NO_BACKSLASH_ESCAPES）。
+    #[serde(skip)]
+    pub backslash_escapes: bool,
+}
+
 /// 外键动作，与 SQL 写法一致。
 pub const FK_RULES: [&str; 5] = ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"];
 

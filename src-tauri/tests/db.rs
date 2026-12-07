@@ -11,7 +11,8 @@ use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslMode, ValueKind};
 use rain_data::core::proxy::{ProxyConfig, ProxyKind};
 use rain_data::core::redis::{Bytes, Expect, KvOp, NewValue};
 use rain_data::core::schema::{
-    CheckDef, ColumnDef, ForeignKeyDef, IndexDef, IndexPart, RoutineParam, TableDef, ViewDef,
+    CheckDef, ColumnDef, ForeignKeyDef, Grant, IndexDef, IndexPart, RoutineParam, TableDef, UserDef,
+    ViewDef,
 };
 use rain_data::core::sql::ddl::Maintain;
 use rain_data::core::sql::dml;
@@ -47,6 +48,7 @@ use rain_data::service::schema_sync::{
 use rain_data::service::sqlfile::{self, RunFileReq, RunFileResult};
 use rain_data::service::task::Tasks;
 use rain_data::service::tunnel::{TunnelService, TunnelSpec};
+use rain_data::service::user::{self, UserReq};
 use rain_data::service::view::{self, ViewReq};
 use rain_data::store::ConnStore;
 use serde_json::Value;
@@ -730,6 +732,103 @@ async fn meta_sessions(f: &Fixture, id: &str, database: &str, schema: &str) {
     };
     let (info, ()) = tokio::join!(info, objects);
     assert!(info.unwrap().size.is_some());
+    f.pool.close(id);
+}
+
+/// 用户和权限：新建账户并授权，新账户能登录；读回后改名、改权限，再删除。预览里不出现密码。
+async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, schema: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let mysql = kind == DbKind::Mysql;
+    let host = if mysql { "%" } else { "" };
+    let info = user::info(&f.pool, id).await.unwrap();
+    assert!(info.table.contains(&"SELECT".to_string()), "{info:?}");
+    assert_eq!(info.host, mysql);
+    if mysql {
+        assert!(info.global.iter().any(|p| p.name == "PROCESS"), "{info:?}");
+        assert!(!info.plugins.is_empty());
+    }
+    let list = user::list(&f.pool, id).await.unwrap();
+    assert!(list.iter().any(|u| u.current), "{list:?}");
+    let req = |original: Option<&UserDef>, u: &UserDef| UserReq {
+        database: database.to_string(),
+        original: original.cloned(),
+        user: u.clone(),
+    };
+
+    let mut u = UserDef {
+        name: "rd_it_user".into(),
+        host: host.into(),
+        password: "Pw_it_1234".into(),
+        login: true,
+        ..UserDef::default()
+    };
+    if mysql {
+        u.global = vec!["PROCESS".into()];
+    }
+    u.grants = vec![
+        Grant {
+            database: database.into(),
+            privileges: vec![if mysql { "SELECT" } else { "CONNECT" }.into()],
+            ..Grant::default()
+        },
+        Grant {
+            database: database.into(),
+            schema: schema.into(),
+            table: "item".into(),
+            privileges: vec!["INSERT".into(), "UPDATE".into()],
+            grant_option: true,
+        },
+    ];
+    let preview = user::statements(&f.pool, id, &req(None, &u)).await.unwrap();
+    assert!(preview.iter().any(|s| s.contains("'******'")), "{preview:?}");
+    assert!(!preview.iter().any(|s| s.contains("Pw_it_1234")), "{preview:?}");
+    user::save(&f.pool, id, &req(None, &u)).await.unwrap();
+
+    let loaded = user::load(&f.pool, id, database, "rd_it_user", host).await.unwrap();
+    assert!(loaded.password.is_empty());
+    assert_eq!(loaded.grants, u.grants);
+    if mysql {
+        assert_eq!(loaded.global, ["PROCESS"]);
+    } else {
+        assert!(loaded.login && !loaded.superuser && loaded.inherit && loaded.conn_limit == -1);
+    }
+    let listed = user::list(&f.pool, id).await.unwrap();
+    assert!(listed.iter().any(|x| x.name == "rd_it_user" && x.host == host && !x.role && !x.current), "{listed:?}");
+    let login = f.save(Connection {
+        name: "rd_it_user".into(),
+        ..server(kind, port, "rd_it_user", "Pw_it_1234")
+    });
+    f.pool.open(&login, None).await.unwrap();
+    f.pool.close(&login);
+    assert!(user::statements(&f.pool, id, &req(Some(&loaded), &loaded)).await.unwrap().is_empty());
+
+    let mut changed = loaded.clone();
+    changed.name = "rd_it_user2".into();
+    changed.grants.truncate(1);
+    changed.grants[0].privileges = if mysql { vec!["INSERT".into(), "SELECT".into()] } else { vec!["CONNECT".into(), "CREATE".into()] };
+    if mysql {
+        changed.global.clear();
+        changed.locked = true;
+        changed.expire = "interval".into();
+        changed.expire_days = 30;
+    } else {
+        changed.conn_limit = 3;
+        changed.create_db = true;
+        changed.comment = "集成测试".into();
+    }
+    user::save(&f.pool, id, &req(Some(&loaded), &changed)).await.unwrap();
+    let again = user::load(&f.pool, id, database, "rd_it_user2", host).await.unwrap();
+    assert_eq!(again, changed);
+    let gone = user::load(&f.pool, id, database, "rd_it_user", host).await.unwrap_err();
+    assert_eq!(gone.code, 600009);
+
+    // PostgreSQL 的角色上还有授权时不能删除，先撤销。
+    let mut bare = again.clone();
+    bare.grants.clear();
+    user::save(&f.pool, id, &req(Some(&again), &bare)).await.unwrap();
+    user::drop(&f.pool, id, &bare).await.unwrap();
+    let after = user::list(&f.pool, id).await.unwrap();
+    assert!(!after.iter().any(|x| x.name.starts_with("rd_it_user")), "{after:?}");
     f.pool.close(id);
 }
 
@@ -4084,6 +4183,7 @@ async fn servers_body() {
     exercise(&f, &my, DbKind::Mysql, "shop", "").await;
     lint(&f, &my, DbKind::Mysql, "shop", "").await;
     manual_tx(&f, &my, "shop").await;
+    users(&f, &my, DbKind::Mysql, c.port("mysql", "3306"), "shop", "").await;
     export_data(&f, &my, DbKind::Mysql, "shop", "").await;
     binary_cell(&f, &my, "shop", "").await;
     type_coverage(&f, &my, DbKind::Mysql, "shop", "").await;
@@ -4145,6 +4245,7 @@ async fn servers_body() {
     lint(&f, &pg, DbKind::Postgres, "shop", "public").await;
     manual_tx(&f, &pg, "shop").await;
     meta_sessions(&f, &pg, "shop", "public").await;
+    users(&f, &pg, DbKind::Postgres, c.port("postgres", "5432"), "shop", "public").await;
     export_data(&f, &pg, DbKind::Postgres, "shop", "public").await;
     binary_cell(&f, &pg, "shop", "public").await;
     type_coverage(&f, &pg, DbKind::Postgres, "shop", "public").await;

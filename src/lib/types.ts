@@ -152,6 +152,8 @@ export interface Capabilities {
   slowlog: boolean;
   /** 连接时可以设置会话的时区。 */
   timeZone: boolean;
+  /** 能管理用户、角色和权限。 */
+  users: boolean;
 }
 
 /** 一种数据库的能力和连接可选的字符集（不支持选择时为空）。 */
@@ -595,6 +597,81 @@ export interface ViewReq {
   /** 修改前的定义，新建视图时为 null。 */
   original: ViewDef | null;
   view: ViewDef;
+}
+
+/** 用户列表里的一个账户，见 src-tauri/src/core/schema.rs。 */
+export interface UserItem {
+  name: string;
+  /** MySQL 账户的主机部分，PostgreSQL 为空。 */
+  host: string;
+  role: boolean;
+  current: boolean;
+}
+
+/** 一级授权：整个数据库（table 为空），或库（模式）下的一张表。 */
+export interface Grant {
+  database: string;
+  schema: string;
+  table: string;
+  privileges: string[];
+  grantOption: boolean;
+}
+
+/** 用户和权限页编辑的账户。数据库不支持的项保持默认值。 */
+export interface UserDef {
+  name: string;
+  host: string;
+  /** 为空时用服务器默认的认证插件。 */
+  plugin: string;
+  /** 新密码，为空表示不修改。 */
+  password: string;
+  /** "" 跟随服务器、"never"、"interval"。 */
+  expire: string;
+  expireDays: number;
+  expired: boolean;
+  locked: boolean;
+  login: boolean;
+  superuser: boolean;
+  createDb: boolean;
+  createRole: boolean;
+  inherit: boolean;
+  replication: boolean;
+  bypassRls: boolean;
+  /** -1 表示不限制。 */
+  connLimit: number;
+  validUntil: string;
+  comment: string;
+  global: string[];
+  globalGrant: boolean;
+  grants: Grant[];
+}
+
+export interface Privilege {
+  name: string;
+  comment: string;
+}
+
+/** 用户和权限页的服务器信息：能编辑哪些项、各级可以授予哪些权限。 */
+export interface UserInfo {
+  host: boolean;
+  plugins: string[];
+  passwordExpire: boolean;
+  lock: boolean;
+  roleAttrs: boolean;
+  comment: boolean;
+  /** 为空时没有服务器权限这一级。 */
+  global: Privilege[];
+  database: string[];
+  table: string[];
+  /** 表的授权属于某个数据库，读取时要指定数据库。 */
+  perDatabase: boolean;
+}
+
+export interface UserReq {
+  database: string;
+  /** 修改前的账户，新建时为 null。 */
+  original: UserDef | null;
+  user: UserDef;
 }
 
 export interface RoutineParam {

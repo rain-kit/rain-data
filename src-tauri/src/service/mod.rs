@@ -26,4 +26,5 @@ pub mod schema_sync;
 pub mod sqlfile;
 pub mod task;
 pub mod tunnel;
+pub mod user;
 pub mod view;

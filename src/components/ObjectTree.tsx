@@ -34,6 +34,7 @@ import {
   Trash2,
   Unplug,
   Upload,
+  UserCog,
   X,
 } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -73,6 +74,8 @@ interface Props {
   /** name：在对象列表里选中这张表或视图。 */
   onOpenObjects: (conn: ConnView, database: string, schema: string, name?: string) => void;
   onOpenServer: (conn: ConnView) => void;
+  /** 打开用户和权限页。 */
+  onOpenUsers: (conn: ConnView) => void;
   /** 打开键值数据库的发布订阅页。 */
   onOpenPubSub: (conn: ConnView) => void;
   /** 打开键值数据库的大键分析。 */
@@ -184,6 +187,7 @@ export default function ObjectTree({
   onNewQuery,
   onOpenObjects,
   onOpenServer,
+  onOpenUsers,
   onOpenPubSub,
   onOpenAnalysis,
   onOpenLua,
@@ -728,6 +732,7 @@ export default function ObjectTree({
           : []),
         ...(open && !isKv(c)
           ? grouped([
+              ...(c.caps.users ? [{ label: t("users.open"), icon: <UserCog size={14} />, onClick: () => onOpenUsers(c) }] : []),
               ...actions.transferMenu({ conn: c, database: c.caps.databases ? "" : "main", schema: "" }, !c.caps.databases),
               { label: t("server.open"), icon: <Activity size={14} />, onClick: () => onOpenServer(c) },
             ])

@@ -20,8 +20,9 @@ use super::{
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    Charset, CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, IndexDef,
-    IndexPart, RoutineDef, RoutineParam, TableDef, ViewDef, strip_parens,
+    Charset, CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, IndexDef,
+    IndexPart, Privilege, RoutineDef, RoutineParam, TableDef, UserDef, UserInfo, UserItem, ViewDef,
+    strip_parens,
 };
 use crate::core::sql::dml::text_literal;
 use crate::core::sql::view::parse_create_view;
@@ -150,6 +151,8 @@ pub struct MysqlSession {
     codec: Codec,
     /// 表信息在数据字典里（MySQL 8.0 起）。没有时查 information_schema.TABLES 要逐张打开表定义。
     dictionary: bool,
+    version: (u16, u16, u16),
+    mariadb: bool,
 }
 
 struct MysqlCanceller {
@@ -252,15 +255,108 @@ impl MysqlSession {
             _forward: o.forward.clone(),
         });
         // MariaDB 的版本号从 10 开始，没有数据字典。
-        let dictionary = (8..10).contains(&conn.server_version().0);
+        let version = conn.server_version();
+        let dictionary = (8..10).contains(&version.0);
         Ok(MysqlSession {
             conn,
             canceller,
             closed: Arc::new(AtomicBool::new(false)),
             codec: Codec(charset_encoding(charset)),
             dictionary,
+            version,
+            mariadb: version.0 >= 10,
         })
     }
+
+    /// 带参数的查询，每行按小写列名取值，NULL 的列不在里面。
+    async fn named_rows(&mut self, sql: &str, params: Vec<Value>) -> DbResult<Vec<HashMap<String, String>>> {
+        let codec = self.codec;
+        let params = params.into_iter().map(|v| codec.param(v)).collect();
+        let r: Result<Vec<Row>, _> =
+            self.conn.exec(codec.encode(sql), Params::Positional(params)).await;
+        let rows = self.check(r)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let names: Vec<String> =
+                    r.columns_ref().iter().map(|c| c.name_str().to_lowercase()).collect();
+                names
+                    .into_iter()
+                    .zip(r.unwrap())
+                    .filter_map(|(n, v)| Some((n, value_text(codec, v)?)))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// 能设置密码有效期和锁定账户（MySQL 5.7.6、MariaDB 10.4.3 起）。
+    fn account_options(&self) -> bool {
+        self.version >= if self.mariadb { (10, 4, 3) } else { (5, 7, 6) }
+    }
+
+    /// mysql.user 里的权限列对应的权限名。
+    async fn static_privileges(&mut self) -> DbResult<Vec<String>> {
+        Ok(self
+            .rows(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user' ORDER BY ORDINAL_POSITION",
+                vec![],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| column_privilege(r.into_iter().next().flatten()?.as_str()))
+            .collect())
+    }
+}
+
+/// 权限表里的 `Xxx_priv` 列对应的权限名，如 `Create_tmp_table_priv` → `CREATE TEMPORARY TABLES`。
+/// `Grant_priv` 是转授权限，不算在内。
+fn column_privilege(column: &str) -> Option<String> {
+    let base = column.to_lowercase();
+    let base = base.strip_suffix("_priv")?;
+    Some(
+        match base {
+            "grant" => return None,
+            "create_tmp_table" => "CREATE TEMPORARY TABLES",
+            "show_db" => "SHOW DATABASES",
+            "repl_slave" => "REPLICATION SLAVE",
+            "repl_client" => "REPLICATION CLIENT",
+            "delete_history" => "DELETE HISTORY",
+            b => return Some(b.replace('_', " ").to_uppercase()),
+        }
+        .to_string(),
+    )
+}
+
+/// tables_priv 的 Table_priv（逗号分隔的 SET）拆成权限名和是否可以转授。
+fn table_privileges(set: &str) -> (Vec<String>, bool) {
+    let mut grant = false;
+    let mut out = Vec::new();
+    for p in set.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match p.to_lowercase().as_str() {
+            "grant" => grant = true,
+            "delete versioning rows" => out.push("DELETE HISTORY".to_string()),
+            p => out.push(p.to_uppercase()),
+        }
+    }
+    out.sort();
+    (out, grant)
+}
+
+/// 库一级可以授予的权限。
+const MYSQL_DB_PRIVILEGES: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "REFERENCES", "INDEX", "ALTER",
+    "CREATE TEMPORARY TABLES", "LOCK TABLES", "CREATE VIEW", "SHOW VIEW", "CREATE ROUTINE",
+    "ALTER ROUTINE", "EXECUTE", "EVENT", "TRIGGER",
+];
+
+/// 表一级可以授予的权限。
+const MYSQL_TABLE_PRIVILEGES: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "REFERENCES", "INDEX", "ALTER",
+    "CREATE VIEW", "SHOW VIEW", "TRIGGER",
+];
+
+impl MysqlSession {
 
     fn check<T>(&self, r: Result<T, mysql_async::Error>) -> DbResult<T> {
         r.map_err(|e| {
@@ -1456,6 +1552,187 @@ impl Session for MysqlSession {
             .map(|t| (database.to_string(), t))
             .collect();
         Ok(LintInfo { version, case_sensitive, search, relations, ..LintInfo::default() })
+    }
+
+    async fn user_info(&mut self) -> DbResult<UserInfo> {
+        let sql_mode = self
+            .rows("SELECT @@SESSION.sql_mode", vec![])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten())
+            .unwrap_or_default();
+        let plugins = self
+            .rows(
+                "SELECT PLUGIN_NAME FROM information_schema.PLUGINS \
+                 WHERE PLUGIN_TYPE = 'AUTHENTICATION' AND PLUGIN_STATUS = 'ACTIVE' ORDER BY PLUGIN_NAME",
+                vec![],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect();
+        let columns = self.static_privileges().await?;
+        // MySQL 8.0 起 SHOW PRIVILEGES 里还有动态权限，它们不在 mysql.user 的列里。
+        let dynamic = !self.mariadb && self.version.0 >= 8;
+        let global = self
+            .text_rows("SHOW PRIVILEGES")
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let mut it = r.into_iter();
+                let name = it.next().flatten()?.to_uppercase();
+                let comment = it.nth(1).flatten().unwrap_or_default();
+                Some(Privilege { name, comment })
+            })
+            .filter(|p| !matches!(p.name.as_str(), "USAGE" | "GRANT OPTION" | "PROXY"))
+            .filter(|p| dynamic || columns.contains(&p.name))
+            .collect();
+        let options = self.account_options();
+        Ok(UserInfo {
+            host: true,
+            plugins,
+            password_expire: options,
+            lock: options,
+            global,
+            database: MYSQL_DB_PRIVILEGES.iter().map(|s| s.to_string()).collect(),
+            table: MYSQL_TABLE_PRIVILEGES.iter().map(|s| s.to_string()).collect(),
+            mariadb: self.mariadb,
+            backslash_escapes: !sql_mode.to_uppercase().contains("NO_BACKSLASH_ESCAPES"),
+            ..UserInfo::default()
+        })
+    }
+
+    async fn users(&mut self) -> DbResult<Vec<UserItem>> {
+        let current = self
+            .rows("SELECT CURRENT_USER()", vec![])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten())
+            .unwrap_or_default();
+        let current = current.rsplit_once('@').map(|(u, h)| (u.to_string(), h.to_string()));
+        let roles_sql = if self.mariadb {
+            Some("SELECT User, Host FROM mysql.user WHERE is_role = 'Y'")
+        } else if self.version.0 >= 8 {
+            Some("SELECT DISTINCT FROM_USER, FROM_HOST FROM mysql.role_edges")
+        } else {
+            None
+        };
+        let pair = |r: Vec<Option<String>>| {
+            let mut it = r.into_iter().map(Option::unwrap_or_default);
+            (it.next().unwrap_or_default(), it.next().unwrap_or_default())
+        };
+        let roles: Vec<(String, String)> = match roles_sql {
+            Some(sql) => self.rows(sql, vec![]).await?.into_iter().map(pair).collect(),
+            None => Vec::new(),
+        };
+        Ok(self
+            .rows("SELECT User, Host FROM mysql.user ORDER BY User, Host", vec![])
+            .await?
+            .into_iter()
+            .map(pair)
+            .map(|(name, host)| {
+                let key = (name, host);
+                UserItem {
+                    role: roles.contains(&key),
+                    current: current.as_ref() == Some(&key),
+                    name: key.0,
+                    host: key.1,
+                }
+            })
+            .collect())
+    }
+
+    async fn user_def(&mut self, name: &str, host: &str, _database: &str) -> DbResult<Option<UserDef>> {
+        let account = || -> Vec<Value> { vec![name.into(), host.into()] };
+        let Some(row) = self
+            .named_rows("SELECT * FROM mysql.user WHERE User = ? AND Host = ?", account())
+            .await?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let yes = |r: &HashMap<String, String>, k: &str| r.get(k).is_some_and(|v| v.eq_ignore_ascii_case("Y"));
+        let mut def = UserDef {
+            name: name.to_string(),
+            host: host.to_string(),
+            plugin: row.get("plugin").cloned().unwrap_or_default(),
+            expired: yes(&row, "password_expired"),
+            locked: yes(&row, "account_locked"),
+            global_grant: yes(&row, "grant_priv"),
+            ..UserDef::default()
+        };
+        let mut lifetime = row.get("password_lifetime").cloned();
+        // MariaDB 的 mysql.user 视图里没有有效期和锁定，在 global_priv 的 JSON 里。
+        if self.mariadb && self.account_options() {
+            let r = self
+                .rows(
+                    "SELECT JSON_VALUE(Priv, '$.password_lifetime'), JSON_VALUE(Priv, '$.account_locked') \
+                     FROM mysql.global_priv WHERE User = ? AND Host = ?",
+                    account(),
+                )
+                .await?
+                .pop()
+                .unwrap_or_default();
+            let mut it = r.into_iter();
+            lifetime = it.next().flatten();
+            def.locked = it.next().flatten().is_some_and(|v| v == "true" || v == "1");
+        }
+        match lifetime.as_deref().map(str::trim) {
+            None | Some("") => {}
+            Some("0") => def.expire = "never".into(),
+            Some(n) => {
+                def.expire = "interval".into();
+                def.expire_days = n.parse().unwrap_or(0);
+            }
+        }
+        def.global = row
+            .iter()
+            .filter(|(_, v)| v.eq_ignore_ascii_case("Y"))
+            .filter_map(|(k, _)| column_privilege(k))
+            .collect();
+        if !self.mariadb && self.version.0 >= 8 {
+            let dynamic = self
+                .rows("SELECT PRIV FROM mysql.global_grants WHERE USER = ? AND HOST = ?", account())
+                .await?;
+            def.global.extend(dynamic.into_iter().filter_map(|r| r.into_iter().next().flatten()).map(|p| p.to_uppercase()));
+        }
+        def.global.sort();
+        def.global.dedup();
+
+        for r in self.named_rows("SELECT * FROM mysql.db WHERE User = ? AND Host = ?", account()).await? {
+            let mut privileges: Vec<String> = r
+                .iter()
+                .filter(|(_, v)| v.eq_ignore_ascii_case("Y"))
+                .filter_map(|(k, _)| column_privilege(k))
+                .collect();
+            privileges.sort();
+            let grant_option = yes(&r, "grant_priv");
+            if privileges.is_empty() && !grant_option {
+                continue;
+            }
+            def.grants.push(Grant {
+                database: r.get("db").cloned().unwrap_or_default(),
+                privileges,
+                grant_option,
+                ..Grant::default()
+            });
+        }
+        for r in self
+            .rows("SELECT Db, Table_name, Table_priv FROM mysql.tables_priv WHERE User = ? AND Host = ?", account())
+            .await?
+        {
+            let mut it = r.into_iter().map(Option::unwrap_or_default);
+            let (database, table, set) = (it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default());
+            let (privileges, grant_option) = table_privileges(&set);
+            if privileges.is_empty() && !grant_option {
+                continue;
+            }
+            def.grants.push(Grant { database, table, privileges, grant_option, ..Grant::default() });
+        }
+        def.grants.sort_by(|a, b| (&a.database, &a.table).cmp(&(&b.database, &b.table)));
+        Ok(Some(def))
     }
 
     async fn close(self: Box<Self>) {

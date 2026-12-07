@@ -1,4 +1,4 @@
-import { Activity, ChartColumnBig, FileCode2, LayoutList, PencilRuler, Radio, ScrollText, SquareTerminal, Table2 } from "lucide-react";
+import { Activity, ChartColumnBig, FileCode2, LayoutList, PencilRuler, Radio, ScrollText, SquareTerminal, Table2, UserCog } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import KeyTypeIcon from "../components/KeyTypeIcon";
 import InfoPanel, { INFO_WIDTH, type InfoTarget } from "../components/InfoPanel";
@@ -36,6 +36,7 @@ import ServerTab from "./ServerTab";
 import type { SettingsSection } from "./Settings";
 import TableDesigner from "./TableDesigner";
 import TableTab from "./TableTab";
+import UsersTab from "./UsersTab";
 import ViewEditor from "./ViewEditor";
 
 type Tab =
@@ -53,6 +54,8 @@ type Tab =
   | { key: string; type: "routine"; connId: string; database: string; schema: string; kind: RoutineKind; obj: ObjRef | null }
   /** 服务器监控，database 总是空的。 */
   | { key: string; type: "server"; connId: string; database: string }
+  /** 用户和权限，database 总是空的。 */
+  | { key: string; type: "users"; connId: string; database: string }
   /** 键值数据库的发布订阅和 MONITOR，database 总是空的。 */
   | { key: string; type: "kvpubsub"; connId: string; database: string }
   /** 键值数据库的 Lua 脚本，draft 是恢复的脚本和参数。 */
@@ -354,6 +357,14 @@ export default function Workbench({
     setActive(tab.key);
   };
 
+  const openUsers = (conn: ConnView) => {
+    const hit = tabsRef.current.find((x) => x.type === "users" && x.connId === conn.id);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "users", connId: conn.id, database: "" };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
   const openPubSub = (conn: ConnView) => {
     const hit = tabsRef.current.find((x) => x.type === "kvpubsub" && x.connId === conn.id);
     if (hit) return setActive(hit.key);
@@ -409,7 +420,7 @@ export default function Workbench({
   const objectChanged = ({ conn, database, schema }: ObjTarget, op: ObjectOp | null) => {
     if (!op) return;
     const gone = tabsRef.current.filter((x) => {
-      if (x.connId !== conn.id || x.type === "query" || x.type === "server" || x.type === "kvcli" || x.type === "kvkey" || x.type === "kvpubsub" || x.type === "kvanalyze" || x.type === "kvlua") return false;
+      if (x.connId !== conn.id || x.type === "query" || x.type === "server" || x.type === "users" || x.type === "kvcli" || x.type === "kvkey" || x.type === "kvpubsub" || x.type === "kvanalyze" || x.type === "kvlua") return false;
       switch (op.type) {
         case "dropDatabase":
           return x.database === op.name;
@@ -489,6 +500,7 @@ export default function Workbench({
       return t("objects.title", { name: x.schema || (c?.caps.databases ? x.database : (c?.name ?? "")) });
     }
     if (x.type === "server") return t("server.title", { name: byId.get(x.connId)?.name ?? "" });
+    if (x.type === "users") return t("users.title", { name: byId.get(x.connId)?.name ?? "" });
     if (x.type === "kvcli") return t("kv.console.title", { n: x.n });
     if (x.type === "kvlua") return t("kv.lua.title", { n: x.n });
     if (x.type === "kvpubsub") return t("kv.pubsub.title", { name: byId.get(x.connId)?.name ?? "" });
@@ -525,6 +537,8 @@ export default function Workbench({
           <LayoutList size={13} className="shrink-0 text-muted" />
         ) : x.type === "server" ? (
           <Activity size={13} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+        ) : x.type === "users" ? (
+          <UserCog size={13} className="shrink-0 text-violet-600 dark:text-violet-400" />
         ) : x.type === "design" ? (
           <PencilRuler size={13} className="shrink-0 text-sky-600 dark:text-sky-400" />
         ) : x.type === "view" ? (
@@ -569,6 +583,7 @@ export default function Workbench({
         onNewQuery={(c, d) => newQuery(c, d)}
         onOpenObjects={openObjects}
         onOpenServer={openServer}
+        onOpenUsers={openUsers}
         onOpenPubSub={openPubSub}
         onOpenAnalysis={openAnalysis}
         onOpenLua={newLua}
@@ -683,6 +698,8 @@ export default function Workbench({
                   />
                 ) : x.type === "server" ? (
                   <ServerTab conn={c} active={visible && x.key === active} />
+                ) : x.type === "users" ? (
+                  <UsersTab conn={c} onDirty={setTabDirty(x.key)} />
                 ) : x.type === "objects" ? (
                   <ObjectsTab
                     conn={c}

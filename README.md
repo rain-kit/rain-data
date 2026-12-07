@@ -46,6 +46,7 @@ Go to the [Release page](https://github.com/rain-kit/rain-data/releases) to down
 - **Import and export**: export to CSV, JSON, Excel, SQL and Markdown; an import wizard; dump and run SQL files (GB-sized files are executed as they are read).
 - **Transfer and sync**: data transfer between different databases; schema sync (choose columns, primary keys, indexes, foreign keys, constraints and table options per table) and data sync (even million-row tables use little memory).
 - **Server monitoring**: process list, server variables and status.
+- **Users and privileges** (MySQL, PostgreSQL): create, edit and delete users; set passwords, authentication plugins, password expiry and account locking (role attributes on PostgreSQL); grant server, database and table privileges, with a preview of the statements before saving.
 - **Redis**: browse keys by prefix, view and edit values of every type, a command console, Lua, pub/sub, big key analysis and server monitoring. Supports ACL, Sentinel, Cluster and TLS. Redis is not part of data transfer, schema sync or data sync.
 - **Tools**: the wrench button at the top right opens a tools window with a JSON formatter, Base64 / URL / Unicode encoding, a JWT decoder, QR code generation and scanning, text compare, hashes (text and files), UUIDs, random passwords, timestamp conversion and number base conversion. Everything runs locally.
 - **Shortcuts**: view and change every shortcut in settings; `Ctrl+P` quickly opens tables, views and SQL files.

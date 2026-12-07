@@ -15,7 +15,9 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::core::forward::Forwarder;
-use crate::core::schema::{DesignInfo, ForeignKeyDef, RoutineDef, TableDef, ViewDef};
+use crate::core::schema::{
+    DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
+};
 pub use crate::core::sql::lint::LintInfo;
 
 /// 结果按批推送，每批的行数。
@@ -106,6 +108,8 @@ pub struct Capabilities {
     pub slowlog: bool,
     /// 连接时可以设置会话的时区。
     pub time_zone: bool,
+    /// 能管理用户、角色和权限。
+    pub users: bool,
 }
 
 impl DbKind {
@@ -150,6 +154,7 @@ impl DbKind {
                 variable_edit: false,
                 slowlog: false,
                 time_zone: true,
+                users: true,
             },
             DbKind::Postgres => Capabilities {
                 model: DataModel::Sql,
@@ -176,6 +181,7 @@ impl DbKind {
                 variable_edit: false,
                 slowlog: false,
                 time_zone: true,
+                users: true,
             },
             DbKind::Sqlite => Capabilities {
                 model: DataModel::Sql,
@@ -202,6 +208,7 @@ impl DbKind {
                 variable_edit: false,
                 slowlog: false,
                 time_zone: false,
+                users: false,
             },
             DbKind::Redis => Capabilities {
                 model: DataModel::KeyValue,
@@ -228,6 +235,7 @@ impl DbKind {
                 variable_edit: true,
                 slowlog: true,
                 time_zone: false,
+                users: false,
             },
         }
     }
@@ -845,6 +853,18 @@ pub trait Session: Send {
     /// 实时语法检查用的信息：版本、表名大小写规则、不带前缀的表名的查找范围，以及同一连接下各库或模式的表。
     async fn lint_info(&mut self, _database: &str) -> DbResult<LintInfo> {
         Ok(LintInfo::default())
+    }
+    /// 用户和权限页的服务器信息：可以编辑的项和各级可以授予的权限。
+    async fn user_info(&mut self) -> DbResult<UserInfo> {
+        Err(DbError::new("unsupported"))
+    }
+    /// 全部账户和角色，按名称排序。
+    async fn users(&mut self) -> DbResult<Vec<UserItem>> {
+        Err(DbError::new("unsupported"))
+    }
+    /// 一个账户的属性和授权，不存在时返回 None。PostgreSQL 的表授权只读 database 这个库里的。
+    async fn user_def(&mut self, _name: &str, _host: &str, _database: &str) -> DbResult<Option<UserDef>> {
+        Err(DbError::new("unsupported"))
     }
     async fn close(self: Box<Self>);
 }

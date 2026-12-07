@@ -167,6 +167,7 @@ pub const OBJECT_FAILED: Code = Code(600005, "err.objectFailed", "执行失败")
 pub const DESIGN_NOT_FOUND: Code = Code(600006, "err.designNotFound", "表不存在，可能已被删除");
 pub const DESIGN_INVALID: Code = Code(600007, "err.designInvalid", "表结构不完整");
 pub const DEF_INVALID: Code = Code(600008, "err.defInvalid", "定义不完整");
+pub const USER_NOT_FOUND: Code = Code(600009, "err.userNotFound", "用户不存在，可能已被删除");
 
 // -------------------- 导入导出、转储 700000 -------------------- //
 pub const EXPORT_NOT_QUERY: Code = Code(700001, "err.exportNotQuery", "只能导出只读查询语句的结果");

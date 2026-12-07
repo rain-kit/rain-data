@@ -16,7 +16,9 @@ use crate::core::db::{
 };
 use crate::core::redis::ServerInfo;
 use crate::core::redis::server::SlowEntry;
-use crate::core::schema::{DesignInfo, ForeignKeyDef, RoutineDef, TableDef, ViewDef};
+use crate::core::schema::{
+    DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
+};
 use crate::error::{self, ApiError, ApiResult};
 use crate::model::Connection;
 use crate::util::new_id;
@@ -765,6 +767,35 @@ impl DbPool {
         self.with_meta(conn_id, database, move |s| {
             let (db, sc, o) = (db.clone(), sc.clone(), o.clone());
             Box::pin(async move { s.routine_def(&db, &sc, &o).await })
+        })
+        .await
+    }
+
+    /// 用户和权限页的服务器信息。
+    pub async fn user_info(&self, conn_id: &str) -> ApiResult<UserInfo> {
+        let db = self.server_database(conn_id)?;
+        self.with_meta(conn_id, &db, |s| Box::pin(s.user_info())).await
+    }
+
+    /// 全部账户和角色。
+    pub async fn users(&self, conn_id: &str) -> ApiResult<Vec<UserItem>> {
+        let db = self.server_database(conn_id)?;
+        self.with_meta(conn_id, &db, |s| Box::pin(s.users())).await
+    }
+
+    /// 一个账户的属性和授权；database 为空时读连接默认库里的表授权。不存在时返回 None。
+    pub async fn user_def(
+        &self,
+        conn_id: &str,
+        database: &str,
+        name: &str,
+        host: &str,
+    ) -> ApiResult<Option<UserDef>> {
+        let db = if database.is_empty() { self.server_database(conn_id)? } else { database.to_string() };
+        let (n, h, d) = (name.to_string(), host.to_string(), db.clone());
+        self.with_meta(conn_id, &db, move |s| {
+            let (n, h, d) = (n.clone(), h.clone(), d.clone());
+            Box::pin(async move { s.user_def(&n, &h, &d).await })
         })
         .await
     }

@@ -6,6 +6,7 @@ pub(crate) mod lexer;
 pub mod lint;
 pub mod routine;
 pub mod split;
+pub mod user;
 pub mod view;
 
 /// 把字节偏移换成 UTF-16 偏移（前端编辑器用 UTF-16 计数）。
