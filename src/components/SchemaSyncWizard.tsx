@@ -1762,6 +1762,18 @@ export function SchemaSyncWizard({
                                   ) : (
                                     <span className="size-4 shrink-0" />
                                   )}
+                                  <input
+                                    type="checkbox"
+                                    className="shrink-0 accent-[var(--color-accent)]"
+                                    disabled={!selectable(d)}
+                                    checked={state === "all"}
+                                    ref={(el) => {
+                                      if (el) el.indeterminate = state === "some";
+                                    }}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onDoubleClick={(e) => e.stopPropagation()}
+                                    onChange={() => toggleObjectList([d], state !== "all")}
+                                  />
                                   {d.status !== "drop" ? (
                                     <>
                                       <ObjectIcon kind={d.kind} />
@@ -1775,21 +1787,11 @@ export function SchemaSyncWizard({
                                   )}
                                 </div>
 
-                                {/* 第 2 列：勾选与同步动作 */}
+                                {/* 第 2 列：同步动作 */}
                                 <div
                                   className="flex items-center justify-center gap-1.5 border-x border-line/50 px-2"
                                   onClick={(e) => e.stopPropagation()}
                                 >
-                                  <input
-                                    type="checkbox"
-                                    className="accent-[var(--color-accent)]"
-                                    disabled={!selectable(d)}
-                                    checked={state === "all"}
-                                    ref={(el) => {
-                                      if (el) el.indeterminate = state === "some";
-                                    }}
-                                    onChange={() => toggleObjectList([d], state !== "all")}
-                                  />
                                   <span
                                     className={cx(
                                       "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] leading-3.5 font-medium whitespace-nowrap",
