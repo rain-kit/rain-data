@@ -891,6 +891,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     );
   }
 
+  /** 数据不满一屏时，在最后一行下面补一段空白，让列的分隔线画到底部。 */
+  const fillHeight = order.length ? Math.max(0, scroll.height - headerHeight - rows.length * rowHeight) : 0;
   const visible = [];
   for (let r = first; r < last; r++) {
     const row = rows[r];
@@ -989,7 +991,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       className="relative min-h-0 flex-1 overflow-auto bg-surface outline-none selectable"
       style={font}
     >
-      <div className="relative" style={{ width: total, height: headerHeight + rows.length * rowHeight }}>
+      <div className="relative" style={{ width: total, height: headerHeight + rows.length * rowHeight + fillHeight }}>
         <div className="sticky top-0 z-[2] flex border-b border-line bg-subtle" style={{ height: headerHeight, width: total }}>
           <div className="sticky left-0 z-[1] flex shrink-0 border-r border-line bg-subtle" style={{ width: rnWidth }}>
             {columns.length > 0 && (
@@ -1055,6 +1057,12 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           })}
         </div>
         {visible}
+        {fillHeight > 0 && (
+          <div className="absolute left-0 flex" style={{ top: headerHeight + rows.length * rowHeight, height: fillHeight, width: total }}>
+            <div className="sticky left-0 z-[1] shrink-0 border-r border-line bg-surface" style={{ width: rnWidth }} />
+            {order.map((ci, c) => freeze(c, <div key={c} className="shrink-0 border-r border-line/70" style={{ width: colWidths[ci] }} />, "bg-surface"))}
+          </div>
+        )}
       </div>
       <ContextMenu at={menu} items={menuItems} onClose={() => setMenu(null)} />
       <ColumnsDialog
