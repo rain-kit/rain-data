@@ -1011,15 +1011,18 @@ export default function ObjectTree({
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
           </>
         );
-      case "obj":
+      case "obj": {
+        const comment =
+          row.obj.comment || (row.obj.kind === "table" ? db.comments[cacheKey(row.conn.id, row.database, row.schema)]?.[row.obj.name] : "");
         return (
           <>
-            <span className="truncate" title={row.obj.comment || undefined}>
+            <span className="truncate" title={comment || undefined}>
               {objLabel(row.obj)}
             </span>
             {row.obj.table && <span className="truncate text-[11px] text-muted">{row.obj.table}</span>}
           </>
         );
+      }
       case "loading":
         return (
           <span className="flex items-center gap-1.5 text-xs text-muted">

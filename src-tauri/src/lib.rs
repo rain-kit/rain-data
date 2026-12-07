@@ -68,6 +68,7 @@ pub fn run() {
             commands::db::db_databases,
             commands::db::db_schemas,
             commands::db::db_objects,
+            commands::db::db_table_comments,
             commands::db::db_relations,
             commands::db::db_columns,
             commands::db::server_processes,

@@ -710,6 +710,29 @@ async fn manual_tx(f: &Fixture, id: &str, database: &str) {
     f.pool.close(id);
 }
 
+/// 元数据会话被慢查询占着时另开一个会话，读取对象列表不用排在后面。
+async fn meta_sessions(f: &Fixture, id: &str, database: &str, schema: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, database).await.unwrap();
+    let ev = f
+        .run_with(&tab.id, "LOCK TABLE item IN ACCESS EXCLUSIVE MODE", true, 10)
+        .await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    // 统计模式大小要等表锁释放。
+    let info = f.pool.database_info(id, database, schema);
+    let objects = async {
+        let list = tokio::time::timeout(Duration::from_secs(10), f.pool.objects(id, database, schema))
+            .await
+            .expect("读取对象列表在等前面的慢查询")
+            .unwrap();
+        assert!(list.iter().any(|o| o.name == "item"), "{list:?}");
+        f.queries.end_tx(&tab, false).await.unwrap();
+    };
+    let (info, ()) = tokio::join!(info, objects);
+    assert!(info.unwrap().size.is_some());
+    f.pool.close(id);
+}
+
 /// 导出：整张表（按筛选）和查询结果，二进制值完整写出；非只读语句不能导出。
 async fn export_data(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str) {
     f.pool.open(id, None).await.unwrap();
@@ -4121,6 +4144,7 @@ async fn servers_body() {
     exercise(&f, &pg, DbKind::Postgres, "shop", "public").await;
     lint(&f, &pg, DbKind::Postgres, "shop", "public").await;
     manual_tx(&f, &pg, "shop").await;
+    meta_sessions(&f, &pg, "shop", "public").await;
     export_data(&f, &pg, DbKind::Postgres, "shop", "public").await;
     binary_cell(&f, &pg, "shop", "public").await;
     type_coverage(&f, &pg, DbKind::Postgres, "shop", "public").await;

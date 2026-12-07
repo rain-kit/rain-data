@@ -28,6 +28,8 @@ interface DbCtx {
   schemas: Record<string, string[]>;
   loadSchemas: (connId: string, database: string, force?: boolean) => Promise<void>;
   objects: Record<string, DbObject[]>;
+  /** objects 里没有带上、在后台补读的表注释：表名 → 注释，键和 objects 相同。 */
+  comments: Record<string, Record<string, string>>;
   /** quiet 时失败不提示（用于补全这类后台读取）。 */
   loadObjects: (connId: string, database: string, schema: string, force?: boolean, quiet?: boolean) => Promise<void>;
   /** 执行 DDL 后重新读取这个连接已经读取过的模式和对象列表。 */
@@ -54,6 +56,7 @@ export function DbProvider({ children }: { children: ReactNode }) {
   statesRef.current = states;
   const [schemas, setSchemas] = useState<Record<string, string[]>>({});
   const [objects, setObjects] = useState<Record<string, DbObject[]>>({});
+  const [comments, setComments] = useState<Record<string, Record<string, string>>>({});
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const [prompt, setPrompt] = useState<PasswordPrompt | null>(null);
   const pending = useRef(new Map<string, Promise<OpenInfo | null>>());
@@ -75,6 +78,7 @@ export function DbProvider({ children }: { children: ReactNode }) {
     const keep = <T,>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([k]) => !k.startsWith(id + "\u0000")));
     setSchemas(keep);
     setObjects(keep);
+    setComments(keep);
   };
 
   const ask = (conn: ConnView, error?: string) =>
@@ -195,6 +199,10 @@ export function DbProvider({ children }: { children: ReactNode }) {
       async () => {
         const list = await dbApi.objects(id, database, schema);
         setObjects((m) => ({ ...m, [key]: list }));
+        dbApi
+          .tableComments(id, database, schema)
+          .then((pairs) => setComments((m) => (pairs.length || m[key] ? { ...m, [key]: Object.fromEntries(pairs) } : m)))
+          .catch(() => {});
       },
       quiet,
     );
@@ -217,8 +225,8 @@ export function DbProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ states, open, close, forget, refresh, schemas, loadSchemas, objects, loadObjects, reloadObjects, loading, onClosed, prompt }),
-    [states, open, close, forget, refresh, schemas, loadSchemas, objects, loadObjects, reloadObjects, loading, onClosed, prompt],
+    () => ({ states, open, close, forget, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, prompt }),
+    [states, open, close, forget, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, prompt],
   );
   return <DbContext.Provider value={value}>{children}</DbContext.Provider>;
 }

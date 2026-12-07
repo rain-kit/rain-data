@@ -739,6 +739,10 @@ pub trait Session: Send {
     async fn schemas(&mut self) -> DbResult<Vec<String>>;
     /// 数据库（或模式）下的全部对象：表、视图、例程、触发器等，各类按名称排序。
     async fn objects(&mut self, database: &str, schema: &str) -> DbResult<Vec<DbObject>>;
+    /// objects 为了快没有带上的表注释（表名、注释），只返回有注释的表；objects 已经带上时返回空列表。
+    async fn table_comments(&mut self, _database: &str, _schema: &str) -> DbResult<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
     /// 快速打开用的表、视图和物化视图，最多 [`MAX_RELATIONS`] 个，按名称排序：MySQL、SQLite 是全部数据库，
     /// PostgreSQL 是当前数据库的全部模式（不含系统模式，database 为空）。
     async fn relations(&mut self) -> DbResult<Vec<Relation>>;

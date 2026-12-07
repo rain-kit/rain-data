@@ -177,6 +177,9 @@ export const dbApi = {
   databases: (id: string) => invoke<string[]>("db_databases", { id }),
   schemas: (id: string, database: string) => invoke<string[]>("db_schemas", { id, database }),
   objects: (id: string, database: string, schema: string) => invoke<DbObject[]>("db_objects", { id, database, schema }),
+  /** objects 为了快没有带上的表注释：[表名, 注释]，只有有注释的表。 */
+  tableComments: (id: string, database: string, schema: string) =>
+    invoke<[string, string][]>("db_table_comments", { id, database, schema }),
   /** 快速打开用的表和视图；databases 是 PostgreSQL 要读取的数据库，其他类型读取全部数据库。 */
   relations: (id: string, databases: string[]) => invoke<Relation[]>("db_relations", { id, databases }),
   columns: (id: string, database: string, schema: string, table: string) =>

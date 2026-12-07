@@ -148,6 +148,8 @@ pub struct MysqlSession {
     canceller: Arc<MysqlCanceller>,
     closed: Arc<AtomicBool>,
     codec: Codec,
+    /// 表信息在数据字典里（MySQL 8.0 起）。没有时查 information_schema.TABLES 要逐张打开表定义。
+    dictionary: bool,
 }
 
 struct MysqlCanceller {
@@ -249,11 +251,14 @@ impl MysqlSession {
             thread_id: conn.id(),
             _forward: o.forward.clone(),
         });
+        // MariaDB 的版本号从 10 开始，没有数据字典。
+        let dictionary = (8..10).contains(&conn.server_version().0);
         Ok(MysqlSession {
             conn,
             canceller,
             closed: Arc::new(AtomicBool::new(false)),
             codec: Codec(charset_encoding(charset)),
+            dictionary,
         })
     }
 
@@ -737,23 +742,35 @@ impl Session for MysqlSession {
     async fn objects(&mut self, database: &str, _schema: &str) -> DbResult<Vec<DbObject>> {
         let text = |v: &mut std::vec::IntoIter<Option<String>>| v.next().flatten().unwrap_or_default();
         let mut out = Vec::new();
-        for r in self
-            .rows(
-                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
-                vec![database.into()],
-            )
-            .await?
-        {
-            let mut it = r.into_iter();
-            let name = text(&mut it);
-            let kind = table_kind(&text(&mut it));
-            let mut comment = text(&mut it);
-            // 视图的 TABLE_COMMENT 固定是 VIEW。
-            if kind != ObjectKind::Table {
-                comment.clear();
+        if self.dictionary {
+            for r in self
+                .rows(
+                    "SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
+                    vec![database.into()],
+                )
+                .await?
+            {
+                let mut it = r.into_iter();
+                let name = text(&mut it);
+                let kind = table_kind(&text(&mut it));
+                let mut comment = text(&mut it);
+                // 视图的 TABLE_COMMENT 固定是 VIEW。
+                if kind != ObjectKind::Table {
+                    comment.clear();
+                }
+                out.push(DbObject::new(name, kind, comment));
             }
-            out.push(DbObject::new(name, kind, comment));
+        } else {
+            // SHOW FULL TABLES 只读表的类型，不打开表定义；注释由 table_comments 补上。
+            let sql = format!("SHOW FULL TABLES FROM {}", super::DbKind::Mysql.quote_ident(database));
+            for r in self.text_rows(&sql).await? {
+                let mut it = r.into_iter();
+                let name = text(&mut it);
+                let kind = table_kind(&text(&mut it));
+                out.push(DbObject::new(name, kind, String::new()));
+            }
+            out.sort_by_cached_key(|o| o.name.to_lowercase());
         }
         for r in self
             .rows(
@@ -797,6 +814,25 @@ impl Session for MysqlSession {
             out.push(DbObject::new(text(&mut it), ObjectKind::Event, text(&mut it)));
         }
         Ok(out)
+    }
+
+    async fn table_comments(&mut self, database: &str, _schema: &str) -> DbResult<Vec<(String, String)>> {
+        if self.dictionary {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .rows(
+                "SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+                vec![database.into()],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let mut it = r.into_iter().map(Option::unwrap_or_default);
+                let (name, kind, comment) = (it.next()?, it.next()?, it.next()?);
+                (table_kind(&kind) == ObjectKind::Table && !comment.is_empty()).then_some((name, comment))
+            })
+            .collect())
     }
 
     async fn relations(&mut self) -> DbResult<Vec<Relation>> {

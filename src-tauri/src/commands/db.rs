@@ -63,6 +63,17 @@ pub async fn db_objects(
     s.pool.objects(&id, &database, &schema).await
 }
 
+/// db_objects 为了快没有带上的表注释（表名、注释），在对象列表显示出来以后读取。
+#[tauri::command]
+pub async fn db_table_comments(
+    s: S<'_>,
+    id: String,
+    database: String,
+    schema: String,
+) -> ApiResult<Vec<(String, String)>> {
+    s.pool.table_comments(&id, &database, &schema).await
+}
+
 /// 快速打开用的表和视图。databases 是 PostgreSQL 要读取的数据库，其他类型读取全部数据库。
 #[tauri::command]
 pub async fn db_relations(

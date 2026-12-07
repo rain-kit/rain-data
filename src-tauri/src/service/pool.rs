@@ -1,4 +1,4 @@
-//! 会话管理：每个打开的连接有元数据会话（对象树用，PostgreSQL 每个数据库一个），
+//! 会话管理：每个打开的连接有几个元数据会话（对象树、补全、统计信息用，PostgreSQL 按数据库分开），
 //! 每个查询标签和表数据标签各有一个独占会话，互不阻塞。
 
 use std::collections::HashMap;
@@ -22,17 +22,45 @@ use crate::model::Connection;
 use crate::util::new_id;
 
 type Shared = Arc<tokio::sync::Mutex<Box<dyn Session>>>;
+type Guard = tokio::sync::OwnedMutexGuard<Box<dyn Session>>;
 
 /// 检查哪些连接到了保活时间的间隔。
 const KEEPALIVE_TICK: Duration = Duration::from_secs(1);
+
+/// 同一个数据库最多同时使用的元数据会话数。已有的会话都在执行时才新建，
+/// 展开对象树不用排在补全、统计信息这类慢查询后面。
+const META_SESSIONS: usize = 3;
+
+#[derive(Default)]
+struct Metas {
+    list: Vec<Shared>,
+    /// 正在新建的会话数，和 list 一起计入上限。
+    opening: usize,
+}
 
 struct Opened {
     conn: Connection,
     opts: ConnectOptions,
     /// 元数据会话，键为数据库名（只有 PostgreSQL 区分，其他数据库都用空字符串）。
-    meta: HashMap<String, Shared>,
+    meta: HashMap<String, Metas>,
     /// 下次保活的时间，不保活时为 None。
     next_ping: Option<Instant>,
+}
+
+/// 新建元数据会话期间占着一个名额，结束（包括请求被取消）时归还。
+struct Opening<'a> {
+    pool: &'a DbPool,
+    conn_id: &'a str,
+    key: &'a str,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        let mut map = self.pool.opened.lock().unwrap();
+        if let Some(m) = map.get_mut(self.conn_id).and_then(|o| o.meta.get_mut(self.key)) {
+            m.opening = m.opening.saturating_sub(1);
+        }
+    }
 }
 
 fn next_ping(conn: &Connection) -> Option<Instant> {
@@ -220,7 +248,7 @@ impl DbPool {
         for (id, o) in self.opened.lock().unwrap().iter_mut() {
             if o.next_ping.is_some_and(|t| t <= now) {
                 o.next_ping = next_ping(&o.conn);
-                metas.extend(o.meta.values().cloned());
+                metas.extend(o.meta.values().flat_map(|m| m.list.iter().cloned()));
                 due.push(id.clone());
             }
         }
@@ -313,11 +341,17 @@ impl DbPool {
                 next_ping: next_ping(&conn),
                 conn,
                 opts,
-                meta: HashMap::from([(key, Arc::new(tokio::sync::Mutex::new(s)))]),
+                meta: HashMap::from([(
+                    key,
+                    Metas {
+                        list: vec![Arc::new(tokio::sync::Mutex::new(s))],
+                        opening: 0,
+                    },
+                )]),
             },
         );
         if let Some(old) = old {
-            close_shared(old.meta.into_values().collect());
+            close_shared(old.meta.into_values().flat_map(|m| m.list).collect());
         }
         Ok(info)
     }
@@ -341,7 +375,7 @@ impl DbPool {
         };
         if let Some(o) = opened {
             info!(conn = %o.conn.name, "连接已关闭");
-            close_shared(o.meta.into_values().collect());
+            close_shared(o.meta.into_values().flat_map(|m| m.list).collect());
         }
         for t in tabs {
             self.spawn_close_tab(t);
@@ -362,36 +396,71 @@ impl DbPool {
         Ok((o.conn.kind, o.opts.clone()))
     }
 
-    /// 取元数据会话，没有或已断开时新建。
-    async fn meta(&self, conn_id: &str, database: &str) -> ApiResult<(Shared, String)> {
+    /// 取一个空闲的元数据会话并锁住。都在使用中时新建一个，到了上限就等最先空出来的那个；
+    /// 新建失败时也去等已有的会话。
+    async fn meta(&self, conn_id: &str, database: &str) -> ApiResult<(Guard, Shared, String)> {
         let (kind, mut opts) = self.opened_opts(conn_id)?;
         let key = Self::meta_key(kind, database);
-        let existing = {
-            let map = self.opened.lock().unwrap();
-            map.get(conn_id).and_then(|o| o.meta.get(&key).cloned())
-        };
-        if let Some(s) = existing {
-            let closed = s.try_lock().is_ok_and(|g| g.is_closed());
-            if !closed {
-                return Ok((s, key));
-            }
-        }
         if !key.is_empty() {
             opts.database = key.clone();
         }
-        let s: Shared = Arc::new(tokio::sync::Mutex::new(open_session(&opts).await?));
-        let mut map = self.opened.lock().unwrap();
-        let o = map.get_mut(conn_id).ok_or(error::SESSION_NOT_FOUND)?;
-        o.meta.insert(key.clone(), s.clone());
-        Ok((s, key))
+        loop {
+            let (ready, busy, open) = {
+                let mut map = self.opened.lock().unwrap();
+                let o = map.get_mut(conn_id).ok_or(error::SESSION_NOT_FOUND)?;
+                let m = o.meta.entry(key.clone()).or_default();
+                let mut ready = None;
+                m.list.retain(|s| match s.clone().try_lock_owned() {
+                    Ok(g) if g.is_closed() => false,
+                    Ok(g) => {
+                        if ready.is_none() {
+                            ready = Some((g, s.clone()));
+                        }
+                        true
+                    }
+                    Err(_) => true,
+                });
+                // 会话都在新建、还没有可等的时候也再新建一个。
+                let open = ready.is_none() && (m.list.len() + m.opening < META_SESSIONS || m.list.is_empty());
+                if open {
+                    m.opening += 1;
+                }
+                (ready, m.list.clone(), open)
+            };
+            if let Some((g, s)) = ready {
+                return Ok((g, s, key));
+            }
+            if open {
+                let opening = Opening { pool: self, conn_id, key: &key };
+                match open_session(&opts).await {
+                    Ok(s) => {
+                        let s: Shared = Arc::new(tokio::sync::Mutex::new(s));
+                        let g = s.clone().lock_owned().await;
+                        let mut map = self.opened.lock().unwrap();
+                        let o = map.get_mut(conn_id).ok_or(error::SESSION_NOT_FOUND)?;
+                        o.meta.entry(key.clone()).or_default().list.push(s.clone());
+                        drop(map);
+                        drop(opening);
+                        return Ok((g, s, key));
+                    }
+                    Err(e) if busy.is_empty() => return Err(e),
+                    Err(e) => warn!(error = ?e, "新建元数据会话失败，等待已有的会话"),
+                }
+            }
+            let waits = busy.iter().map(|s| Box::pin(s.clone().lock_owned()));
+            let (g, i, _) = futures_util::future::select_all(waits).await;
+            if !g.is_closed() {
+                return Ok((g, busy[i].clone(), key));
+            }
+            drop(g);
+            self.drop_meta(conn_id, &key, &busy[i]);
+        }
     }
 
     fn drop_meta(&self, conn_id: &str, key: &str, s: &Shared) {
         let mut map = self.opened.lock().unwrap();
-        if let Some(o) = map.get_mut(conn_id)
-            && o.meta.get(key).is_some_and(|x| Arc::ptr_eq(x, s))
-        {
-            o.meta.remove(key);
+        if let Some(m) = map.get_mut(conn_id).and_then(|o| o.meta.get_mut(key)) {
+            m.list.retain(|x| !Arc::ptr_eq(x, s));
         }
     }
 
@@ -404,11 +473,9 @@ impl DbPool {
     {
         let mut retried = false;
         loop {
-            let (shared, key) = self.meta(conn_id, database).await?;
-            let r = {
-                let mut g = shared.lock().await;
-                f(&mut **g).await
-            };
+            let (mut g, shared, key) = self.meta(conn_id, database).await?;
+            let r = f(&mut **g).await;
+            drop(g);
             match r {
                 Err(e) if e.connection_lost => {
                     self.drop_meta(conn_id, &key, &shared);
@@ -436,30 +503,30 @@ impl DbPool {
             } else {
                 String::new()
             };
-            let metas: Vec<(String, Shared)> = o.meta.iter().map(|(k, s)| (k.clone(), s.clone())).collect();
+            let metas: Vec<(String, Shared)> = o
+                .meta
+                .iter()
+                .flat_map(|(k, m)| m.list.iter().map(move |s| (k.clone(), s.clone())))
+                .collect();
             (metas, default_db)
         };
         let mut busy = false;
         let mut target = None;
         for (key, s) in metas {
-            let usable = match s.try_lock() {
-                Err(_) => {
-                    busy = true;
-                    false
+            match s.clone().try_lock_owned() {
+                Err(_) => busy = true,
+                Ok(g) if !g.is_closed() => {
+                    target = Some((g, s, key));
+                    break;
                 }
-                Ok(g) => !g.is_closed(),
-            };
-            if usable {
-                target = Some((s, key));
-                break;
+                Ok(_) => {}
             }
         }
-        let (s, key) = match target {
+        let (mut g, s, key) = match target {
             Some(t) => t,
             None if busy => return Ok(None),
             None => self.meta(conn_id, &default_db).await?,
         };
-        let Ok(mut g) = s.try_lock() else { return Ok(None) };
         let start = Instant::now();
         let r = g.ping().await;
         let us = start.elapsed().as_micros() as u64;
@@ -512,6 +579,20 @@ impl DbPool {
         self.with_meta(conn_id, database, move |s| {
             let (db, sc) = (db.clone(), sc.clone());
             Box::pin(async move { s.objects(&db, &sc).await })
+        })
+        .await
+    }
+
+    pub async fn table_comments(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+    ) -> ApiResult<Vec<(String, String)>> {
+        let (db, sc) = (database.to_string(), schema.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc) = (db.clone(), sc.clone());
+            Box::pin(async move { s.table_comments(&db, &sc).await })
         })
         .await
     }
@@ -815,7 +896,7 @@ impl DbPool {
         for id in gone {
             self.tab_close(&id);
         }
-        if let Some(m) = meta {
+        for m in meta.map(|m| m.list).unwrap_or_default() {
             // 别的任务还在用时等它用完。
             drop(m.lock().await);
             if let Ok(m) = Arc::try_unwrap(m) {
