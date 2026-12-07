@@ -11,8 +11,8 @@ use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslMode, ValueKind};
 use rain_data::core::proxy::{ProxyConfig, ProxyKind};
 use rain_data::core::redis::{Bytes, Expect, KvOp, NewValue};
 use rain_data::core::schema::{
-    CheckDef, ColumnDef, ForeignKeyDef, Grant, IndexDef, IndexPart, RoutineParam, TableDef, UserDef,
-    ViewDef,
+    CheckDef, ColumnDef, ForeignKeyDef, Grant, GrantLevel, IndexDef, IndexPart, RoleGrant, RoutineParam,
+    TableDef, UserDef, ViewDef,
 };
 use rain_data::core::sql::ddl::Maintain;
 use rain_data::core::sql::dml;
@@ -48,7 +48,7 @@ use rain_data::service::schema_sync::{
 use rain_data::service::sqlfile::{self, RunFileReq, RunFileResult};
 use rain_data::service::task::Tasks;
 use rain_data::service::tunnel::{TunnelService, TunnelSpec};
-use rain_data::service::user::{self, UserReq};
+use rain_data::service::user::{self, DropReq, UserReq};
 use rain_data::service::view::{self, ViewReq};
 use rain_data::store::ConnStore;
 use serde_json::Value;
@@ -741,8 +741,13 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     let mysql = kind == DbKind::Mysql;
     let host = if mysql { "%" } else { "" };
     let info = user::info(&f.pool, id).await.unwrap();
-    assert!(info.table.contains(&"SELECT".to_string()), "{info:?}");
+    let table_level = info.levels.iter().find(|l| l.level == GrantLevel::Table).expect("表一级");
+    assert!(table_level.privileges.contains(&"SELECT".to_string()), "{info:?}");
+    assert!(info.levels.iter().any(|l| l.level == GrantLevel::Column), "{info:?}");
+    assert!(info.roles, "{info:?}");
     assert_eq!(info.host, mysql);
+    assert_eq!(info.members, !mysql);
+    assert_eq!(info.resource_limits, mysql);
     if mysql {
         assert!(info.global.iter().any(|p| p.name == "PROCESS"), "{info:?}");
         assert!(!info.plugins.is_empty());
@@ -754,31 +759,56 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         original: original.cloned(),
         user: u.clone(),
     };
+    let tab = f.pool.tab_open(id, database).await.unwrap();
+    let setup = if mysql {
+        "CREATE PROCEDURE rd_it_p() SELECT 1"
+    } else {
+        "CREATE FUNCTION rd_it_f(a integer, b text) RETURNS integer LANGUAGE sql AS $$ SELECT a $$; \
+         CREATE SEQUENCE rd_it_seq; CREATE TABLE rd_it_owned (id int)"
+    };
+    let ev = f.run(&tab.id, setup, 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
 
+    // 角色：MySQL 8.0 用 CREATE ROLE，PostgreSQL 是不能登录的角色。
+    let role = UserDef { name: "rd_it_role".into(), host: host.into(), role: mysql, ..UserDef::default() };
+    user::save(&f.pool, id, &req(None, &role)).await.unwrap();
+
+    let grant = |level, name: &str, privileges: &[&str]| Grant {
+        level,
+        database: database.into(),
+        schema: if level == GrantLevel::Database { String::new() } else { schema.into() },
+        name: name.into(),
+        privileges: privileges.iter().map(|p| p.to_string()).collect(),
+        ..Grant::default()
+    };
     let mut u = UserDef {
         name: "rd_it_user".into(),
         host: host.into(),
         password: "Pw_it_1234".into(),
         login: true,
+        roles: vec![RoleGrant { name: "rd_it_role".into(), host: host.into(), admin: true, default: mysql }],
         ..UserDef::default()
     };
     if mysql {
         u.global = vec!["PROCESS".into()];
+        u.max_user_connections = 4;
+        u.max_queries = 1000;
+        u.grants = vec![
+            grant(GrantLevel::Database, "", &["SELECT"]),
+            Grant { grant_option: true, ..grant(GrantLevel::Table, "item", &["INSERT", "UPDATE"]) },
+            Grant { column: "name".into(), ..grant(GrantLevel::Column, "item", &["SELECT", "UPDATE"]) },
+            grant(GrantLevel::Procedure, "rd_it_p", &["EXECUTE"]),
+        ];
+    } else {
+        u.grants = vec![
+            grant(GrantLevel::Database, "", &["CONNECT"]),
+            grant(GrantLevel::Schema, "", &["USAGE"]),
+            Grant { grant_option: true, ..grant(GrantLevel::Table, "item", &["INSERT", "UPDATE"]) },
+            Grant { column: "price".into(), ..grant(GrantLevel::Column, "item", &["UPDATE"]) },
+            grant(GrantLevel::Sequence, "rd_it_seq", &["USAGE"]),
+            Grant { args: "a integer, b text".into(), ..grant(GrantLevel::Function, "rd_it_f", &["EXECUTE"]) },
+        ];
     }
-    u.grants = vec![
-        Grant {
-            database: database.into(),
-            privileges: vec![if mysql { "SELECT" } else { "CONNECT" }.into()],
-            ..Grant::default()
-        },
-        Grant {
-            database: database.into(),
-            schema: schema.into(),
-            table: "item".into(),
-            privileges: vec!["INSERT".into(), "UPDATE".into()],
-            grant_option: true,
-        },
-    ];
     let preview = user::statements(&f.pool, id, &req(None, &u)).await.unwrap();
     assert!(preview.iter().any(|s| s.contains("'******'")), "{preview:?}");
     assert!(!preview.iter().any(|s| s.contains("Pw_it_1234")), "{preview:?}");
@@ -787,13 +817,22 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     let loaded = user::load(&f.pool, id, database, "rd_it_user", host).await.unwrap();
     assert!(loaded.password.is_empty());
     assert_eq!(loaded.grants, u.grants);
+    assert_eq!(loaded.roles, u.roles);
     if mysql {
         assert_eq!(loaded.global, ["PROCESS"]);
+        assert_eq!((loaded.max_user_connections, loaded.max_queries), (4, 1000));
     } else {
         assert!(loaded.login && !loaded.superuser && loaded.inherit && loaded.conn_limit == -1);
+        let r = user::load(&f.pool, id, database, "rd_it_role", host).await.unwrap();
+        assert!(!r.login);
+        assert_eq!(r.members, [RoleGrant { name: "rd_it_user".into(), admin: true, ..RoleGrant::default() }]);
     }
     let listed = user::list(&f.pool, id).await.unwrap();
     assert!(listed.iter().any(|x| x.name == "rd_it_user" && x.host == host && !x.role && !x.current), "{listed:?}");
+    if mysql {
+        assert!(listed.iter().any(|x| x.name == "rd_it_role" && x.role), "{listed:?}");
+        assert!(user::load(&f.pool, id, database, "rd_it_role", host).await.unwrap().role);
+    }
     let login = f.save(Connection {
         name: "rd_it_user".into(),
         ..server(kind, port, "rd_it_user", "Pw_it_1234")
@@ -806,11 +845,14 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     changed.name = "rd_it_user2".into();
     changed.grants.truncate(1);
     changed.grants[0].privileges = if mysql { vec!["INSERT".into(), "SELECT".into()] } else { vec!["CONNECT".into(), "CREATE".into()] };
+    changed.roles[0].admin = false;
+    changed.roles[0].default = false;
     if mysql {
         changed.global.clear();
         changed.locked = true;
         changed.expire = "interval".into();
         changed.expire_days = 30;
+        changed.max_user_connections = 0;
     } else {
         changed.conn_limit = 3;
         changed.create_db = true;
@@ -822,13 +864,36 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     let gone = user::load(&f.pool, id, database, "rd_it_user", host).await.unwrap_err();
     assert_eq!(gone.code, 600009);
 
-    // PostgreSQL 的角色上还有授权时不能删除，先撤销。
-    let mut bare = again.clone();
-    bare.grants.clear();
-    user::save(&f.pool, id, &req(Some(&again), &bare)).await.unwrap();
-    user::drop(&f.pool, id, &bare).await.unwrap();
+    let drop_req = |user: &UserDef, release: bool, reassign: &str| DropReq {
+        user: user.clone(),
+        release,
+        reassign: reassign.into(),
+    };
+    if mysql {
+        user::drop(&f.pool, id, &drop_req(&again, false, "")).await.unwrap();
+    } else {
+        // 角色还拥有对象、带着授权时，先在每个库里把对象转给 postgres 并撤销授权，再删除。
+        let ev = f.run(&tab.id, "ALTER TABLE rd_it_owned OWNER TO rd_it_user2", 10).await;
+        assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+        assert!(user::drop(&f.pool, id, &drop_req(&again, false, "")).await.is_err());
+        let plan = user::drop_plan(&f.pool, id, &drop_req(&again, true, "postgres")).await.unwrap();
+        assert!(plan.databases.iter().any(|d| d == database), "{plan:?}");
+        assert_eq!(plan.each, ["REASSIGN OWNED BY \"rd_it_user2\" TO \"postgres\"", "DROP OWNED BY \"rd_it_user2\""]);
+        user::drop(&f.pool, id, &drop_req(&again, true, "postgres")).await.unwrap();
+        let ev = f.run(&tab.id, "SELECT tableowner FROM pg_tables WHERE tablename = 'rd_it_owned'", 10).await;
+        assert_eq!(of_type(&ev, "rows")[0]["rows"][0][0], "postgres", "{ev:?}");
+    }
+    user::drop(&f.pool, id, &drop_req(&role, false, "")).await.unwrap();
     let after = user::list(&f.pool, id).await.unwrap();
-    assert!(!after.iter().any(|x| x.name.starts_with("rd_it_user")), "{after:?}");
+    assert!(!after.iter().any(|x| x.name.starts_with("rd_it_")), "{after:?}");
+    let cleanup = if mysql {
+        "DROP PROCEDURE rd_it_p"
+    } else {
+        "DROP FUNCTION rd_it_f(integer, text); DROP SEQUENCE rd_it_seq; DROP TABLE rd_it_owned"
+    };
+    let ev = f.run(&tab.id, cleanup, 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    f.pool.tab_close(&tab.id);
     f.pool.close(id);
 }
 

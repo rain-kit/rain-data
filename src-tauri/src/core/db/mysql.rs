@@ -20,9 +20,9 @@ use super::{
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    Charset, CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, IndexDef,
-    IndexPart, Privilege, RoutineDef, RoutineParam, TableDef, UserDef, UserInfo, UserItem, ViewDef,
-    strip_parens,
+    Charset, CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel,
+    IndexDef, IndexPart, LevelInfo, Privilege, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef,
+    UserInfo, UserItem, ViewDef, strip_parens,
 };
 use crate::core::sql::dml::text_literal;
 use crate::core::sql::view::parse_create_view;
@@ -355,6 +355,11 @@ const MYSQL_TABLE_PRIVILEGES: &[&str] = &[
     "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "REFERENCES", "INDEX", "ALTER",
     "CREATE VIEW", "SHOW VIEW", "TRIGGER",
 ];
+
+/// 角色：授予了别人的账户，以及 `CREATE ROLE` 建出来的（锁定、密码过期、没有认证串）。
+const MYSQL8_ROLES: &str = "SELECT FROM_USER, FROM_HOST FROM mysql.role_edges \
+     UNION SELECT User, Host FROM mysql.user \
+     WHERE account_locked = 'Y' AND password_expired = 'Y' AND authentication_string = ''";
 
 impl MysqlSession {
 
@@ -1589,14 +1594,26 @@ impl Session for MysqlSession {
             .filter(|p| dynamic || columns.contains(&p.name))
             .collect();
         let options = self.account_options();
+        let roles = self.mariadb || self.version.0 >= 8;
+        let routine = ["EXECUTE", "ALTER ROUTINE"];
         Ok(UserInfo {
             host: true,
             plugins,
             password_expire: options,
             lock: options,
             global,
-            database: MYSQL_DB_PRIVILEGES.iter().map(|s| s.to_string()).collect(),
-            table: MYSQL_TABLE_PRIVILEGES.iter().map(|s| s.to_string()).collect(),
+            levels: vec![
+                LevelInfo::new(GrantLevel::Database, MYSQL_DB_PRIVILEGES, true),
+                LevelInfo::new(GrantLevel::Table, MYSQL_TABLE_PRIVILEGES, true),
+                LevelInfo::new(GrantLevel::Column, &["SELECT", "INSERT", "UPDATE", "REFERENCES"], false),
+                LevelInfo::new(GrantLevel::Function, &routine, true),
+                LevelInfo::new(GrantLevel::Procedure, &routine, true),
+            ],
+            roles,
+            role_host: roles && !self.mariadb,
+            default_roles: roles,
+            single_default_role: self.mariadb,
+            resource_limits: true,
             mariadb: self.mariadb,
             backslash_escapes: !sql_mode.to_uppercase().contains("NO_BACKSLASH_ESCAPES"),
             ..UserInfo::default()
@@ -1615,7 +1632,7 @@ impl Session for MysqlSession {
         let roles_sql = if self.mariadb {
             Some("SELECT User, Host FROM mysql.user WHERE is_role = 'Y'")
         } else if self.version.0 >= 8 {
-            Some("SELECT DISTINCT FROM_USER, FROM_HOST FROM mysql.role_edges")
+            Some(MYSQL8_ROLES)
         } else {
             None
         };
@@ -1654,6 +1671,7 @@ impl Session for MysqlSession {
             return Ok(None);
         };
         let yes = |r: &HashMap<String, String>, k: &str| r.get(k).is_some_and(|v| v.eq_ignore_ascii_case("Y"));
+        let num = |k: &str| row.get(k).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
         let mut def = UserDef {
             name: name.to_string(),
             host: host.to_string(),
@@ -1661,7 +1679,19 @@ impl Session for MysqlSession {
             expired: yes(&row, "password_expired"),
             locked: yes(&row, "account_locked"),
             global_grant: yes(&row, "grant_priv"),
+            max_queries: num("max_questions"),
+            max_updates: num("max_updates"),
+            max_connections: num("max_connections"),
+            max_user_connections: num("max_user_connections"),
             ..UserDef::default()
+        };
+        def.role = if self.mariadb {
+            yes(&row, "is_role")
+        } else {
+            self.version.0 >= 8
+                && def.locked
+                && def.expired
+                && row.get("authentication_string").is_none_or(|v| v.is_empty())
         };
         let mut lifetime = row.get("password_lifetime").cloned();
         // MariaDB 的 mysql.user 视图里没有有效期和锁定，在 global_priv 的 JSON 里。
@@ -1713,6 +1743,7 @@ impl Session for MysqlSession {
                 continue;
             }
             def.grants.push(Grant {
+                level: GrantLevel::Database,
                 database: r.get("db").cloned().unwrap_or_default(),
                 privileges,
                 grant_option,
@@ -1729,9 +1760,73 @@ impl Session for MysqlSession {
             if privileges.is_empty() && !grant_option {
                 continue;
             }
-            def.grants.push(Grant { database, table, privileges, grant_option, ..Grant::default() });
+            def.grants.push(Grant { level: GrantLevel::Table, database, name: table, privileges, grant_option, ..Grant::default() });
         }
-        def.grants.sort_by(|a, b| (&a.database, &a.table).cmp(&(&b.database, &b.table)));
+        for r in self
+            .rows(
+                "SELECT Db, Table_name, Column_name, Column_priv FROM mysql.columns_priv WHERE User = ? AND Host = ?",
+                account(),
+            )
+            .await?
+        {
+            let mut it = r.into_iter().map(Option::unwrap_or_default);
+            let (database, table, column) = (it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default());
+            let (privileges, _) = table_privileges(&it.next().unwrap_or_default());
+            if privileges.is_empty() {
+                continue;
+            }
+            def.grants.push(Grant { level: GrantLevel::Column, database, name: table, column, privileges, ..Grant::default() });
+        }
+        for r in self
+            .rows(
+                "SELECT Db, Routine_name, Routine_type, Proc_priv FROM mysql.procs_priv WHERE User = ? AND Host = ?",
+                account(),
+            )
+            .await?
+        {
+            let mut it = r.into_iter().map(Option::unwrap_or_default);
+            let (database, routine, kind) = (it.next().unwrap_or_default(), it.next().unwrap_or_default(), it.next().unwrap_or_default());
+            let (privileges, grant_option) = table_privileges(&it.next().unwrap_or_default());
+            if privileges.is_empty() && !grant_option {
+                continue;
+            }
+            let level = if kind.eq_ignore_ascii_case("PROCEDURE") { GrantLevel::Procedure } else { GrantLevel::Function };
+            def.grants.push(Grant { level, database, name: routine, privileges, grant_option, ..Grant::default() });
+        }
+        def.grants.sort_by(|a, b| {
+            (a.level, &a.database, &a.name, &a.column).cmp(&(b.level, &b.database, &b.name, &b.column))
+        });
+
+        if self.mariadb {
+            let default = row.get("default_role").cloned().unwrap_or_default();
+            for r in self.rows("SELECT Role, Admin_option FROM mysql.roles_mapping WHERE User = ? AND Host = ?", account()).await? {
+                let mut it = r.into_iter().map(Option::unwrap_or_default);
+                let name = it.next().unwrap_or_default();
+                let admin = it.next().is_some_and(|v| v.eq_ignore_ascii_case("Y"));
+                def.roles.push(RoleGrant { default: name == default, name, host: String::new(), admin });
+            }
+        } else if self.version.0 >= 8 {
+            let defaults: Vec<(String, String)> = self
+                .rows("SELECT DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST FROM mysql.default_roles WHERE USER = ? AND HOST = ?", account())
+                .await?
+                .into_iter()
+                .map(|r| {
+                    let mut it = r.into_iter().map(Option::unwrap_or_default);
+                    (it.next().unwrap_or_default(), it.next().unwrap_or_default())
+                })
+                .collect();
+            for r in self
+                .rows("SELECT FROM_USER, FROM_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges WHERE TO_USER = ? AND TO_HOST = ?", account())
+                .await?
+            {
+                let mut it = r.into_iter().map(Option::unwrap_or_default);
+                let (name, host) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
+                let admin = it.next().is_some_and(|v| v.eq_ignore_ascii_case("Y"));
+                let default = defaults.contains(&(name.clone(), host.clone()));
+                def.roles.push(RoleGrant { name, host, admin, default });
+            }
+        }
+        def.roles.sort_by(|a, b| (&a.name, &a.host).cmp(&(&b.name, &b.host)));
         Ok(Some(def))
     }
 

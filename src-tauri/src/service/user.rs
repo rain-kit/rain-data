@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use super::object::{RunResult, run_on_temp};
@@ -80,19 +80,56 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &UserReq) -> ApiResult<RunR
     })
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropReq {
+    pub user: UserDef,
+    /// PostgreSQL：先在每个库里处理这个角色拥有的对象和授权。
+    #[serde(default)]
+    pub release: bool,
+    /// release 时把拥有的对象转给这个角色；为空时直接删掉这些对象。
+    #[serde(default)]
+    pub reassign: String,
+}
+
+/// 删除时要执行的语句：databases 里每个库各执行一遍 each，最后执行 last。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropPlan {
+    pub databases: Vec<String>,
+    pub each: Vec<String>,
+    pub last: String,
+}
+
+pub async fn drop_plan(pool: &DbPool, conn_id: &str, req: &DropReq) -> ApiResult<DropPlan> {
+    supported(pool, conn_id)?;
+    if req.user.name.trim().is_empty() {
+        return Err(error::OBJECT_NAME_EMPTY.err());
+    }
+    let kind = pool.conn(conn_id)?.kind;
+    let info = pool.user_info(conn_id).await?;
+    let last = user::drop_user(kind, &info, &req.user);
+    if !req.release || !info.members {
+        return Ok(DropPlan { databases: Vec::new(), each: Vec::new(), last });
+    }
+    Ok(DropPlan {
+        databases: pool.all_databases(conn_id).await?,
+        each: user::release_owned(&req.user, &req.reassign),
+        last,
+    })
+}
+
 /// 删除账户。只读连接上不能执行。
-pub async fn drop(pool: &DbPool, conn_id: &str, user: &UserDef) -> ApiResult<()> {
+pub async fn drop(pool: &DbPool, conn_id: &str, req: &DropReq) -> ApiResult<()> {
     let conn = pool.conn(conn_id)?;
     if conn.read_only {
         return Err(error::READ_ONLY.err());
     }
-    supported(pool, conn_id)?;
-    if user.name.trim().is_empty() {
-        return Err(error::OBJECT_NAME_EMPTY.err());
+    let plan = drop_plan(pool, conn_id, req).await?;
+    for db in &plan.databases {
+        run_on_temp(pool, conn_id, db, conn.kind, &plan.each).await?;
     }
-    let info = pool.user_info(conn_id).await?;
-    let sql = user::drop_user(conn.kind, &info, user);
-    run_on_temp(pool, conn_id, "", conn.kind, &[sql]).await?;
-    info!(conn = %conn.name, user = %user.name, "用户已删除");
+    run_on_temp(pool, conn_id, "", conn.kind, &[plan.last]).await?;
+    info!(conn = %conn.name, user = %req.user.name, databases = plan.databases.len(), "用户已删除");
     Ok(())
 }

@@ -170,6 +170,7 @@ pub fn run() {
             commands::user::user_load,
             commands::user::user_sql,
             commands::user::user_save,
+            commands::user::user_drop_sql,
             commands::user::user_drop,
             commands::routine::routine_load,
             commands::routine::routine_template,

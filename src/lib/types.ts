@@ -608,19 +608,40 @@ export interface UserItem {
   current: boolean;
 }
 
-/** 一级授权：整个数据库（table 为空），或库（模式）下的一张表。 */
+/** 授权的范围。allTables 是 PostgreSQL 模式内现有的全部表，只用于授予，读回来是各张表。 */
+export type GrantLevel = "database" | "schema" | "table" | "column" | "sequence" | "function" | "procedure" | "allTables";
+
+/** 一级授权：数据库、模式、表、列、序列或例程上的一组权限。 */
 export interface Grant {
+  level: GrantLevel;
+  /** MySQL 的库名可以带 `%`、`_` 通配；PostgreSQL 除数据库一级外都是当前库。 */
   database: string;
   schema: string;
-  table: string;
+  /** 表、序列或例程的名称；列一级是列所在的表。 */
+  name: string;
+  column: string;
+  /** PostgreSQL 例程的参数类型，区分重载。 */
+  args: string;
   privileges: string[];
   grantOption: boolean;
+}
+
+/** 授予账户的一个角色，或 PostgreSQL 角色的一个成员。 */
+export interface RoleGrant {
+  name: string;
+  /** MySQL 8.0 角色的主机部分。 */
+  host: string;
+  admin: boolean;
+  /** 登录后默认启用。 */
+  default: boolean;
 }
 
 /** 用户和权限页编辑的账户。数据库不支持的项保持默认值。 */
 export interface UserDef {
   name: string;
   host: string;
+  /** MySQL 8.0、MariaDB 的角色，没有密码和账户选项。 */
+  role: boolean;
   /** 为空时用服务器默认的认证插件。 */
   plugin: string;
   /** 新密码，为空表示不修改。 */
@@ -644,11 +665,26 @@ export interface UserDef {
   global: string[];
   globalGrant: boolean;
   grants: Grant[];
+  roles: RoleGrant[];
+  /** PostgreSQL 里属于这个角色的成员。 */
+  members: RoleGrant[];
+  /** MySQL 的资源限制，0 表示不限制。 */
+  maxQueries: number;
+  maxUpdates: number;
+  maxConnections: number;
+  maxUserConnections: number;
 }
 
 export interface Privilege {
   name: string;
   comment: string;
+}
+
+/** 一种授权范围上可以授予的权限。 */
+export interface LevelInfo {
+  level: GrantLevel;
+  privileges: string[];
+  grantOption: boolean;
 }
 
 /** 用户和权限页的服务器信息：能编辑哪些项、各级可以授予哪些权限。 */
@@ -661,10 +697,20 @@ export interface UserInfo {
   comment: boolean;
   /** 为空时没有服务器权限这一级。 */
   global: Privilege[];
-  database: string[];
-  table: string[];
+  /** 各级授权范围和可以授予的权限，按界面上的顺序。 */
+  levels: LevelInfo[];
   /** 表的授权属于某个数据库，读取时要指定数据库。 */
   perDatabase: boolean;
+  /** 可以把角色授予账户。 */
+  roles: boolean;
+  /** 角色也有主机部分（MySQL 8.0）。 */
+  roleHost: boolean;
+  defaultRoles: boolean;
+  /** 默认角色只能选一个。 */
+  singleDefaultRole: boolean;
+  /** 可以编辑角色的成员。 */
+  members: boolean;
+  resourceLimits: boolean;
 }
 
 export interface UserReq {
@@ -672,6 +718,21 @@ export interface UserReq {
   /** 修改前的账户，新建时为 null。 */
   original: UserDef | null;
   user: UserDef;
+}
+
+export interface DropUserReq {
+  user: UserDef;
+  /** 先在每个库里处理这个角色拥有的对象和授权（PostgreSQL）。 */
+  release: boolean;
+  /** release 时把拥有的对象转给这个角色，为空时删掉这些对象。 */
+  reassign: string;
+}
+
+/** 删除时要执行的语句：databases 里每个库各执行一遍 each，最后执行 last。 */
+export interface DropUserPlan {
+  databases: string[];
+  each: string[];
+  last: string;
 }
 
 export interface RoutineParam {

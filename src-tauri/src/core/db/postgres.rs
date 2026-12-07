@@ -1,6 +1,6 @@
 //! PostgreSQL：执行用简单查询协议，拿到服务器格式化好的文本；返回行的语句先 prepare 一次取列类型。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,8 +18,9 @@ use super::{
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, IndexDef, IndexPart,
-    RoutineDef, RoutineParam, TableDef, UserDef, UserInfo, UserItem, ViewDef, strip_parens,
+    CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel, IndexDef,
+    IndexPart, LevelInfo, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef, UserInfo, UserItem,
+    ViewDef, strip_parens,
 };
 use crate::core::sql::classify;
 
@@ -1489,19 +1490,26 @@ impl Session for PgSession {
             .first()
             .map(|r| r.get(0))
             .unwrap_or(0);
-        let mut table: Vec<String> = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut table = vec!["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
         if version >= 170000 {
-            table.push("MAINTAIN".into());
+            table.push("MAINTAIN");
         }
         Ok(UserInfo {
             role_attrs: true,
             comment: true,
-            database: ["CONNECT", "CREATE", "TEMPORARY"].iter().map(|s| s.to_string()).collect(),
-            table,
+            levels: vec![
+                LevelInfo::new(GrantLevel::Database, &["CONNECT", "CREATE", "TEMPORARY"], true),
+                LevelInfo::new(GrantLevel::Schema, &["USAGE", "CREATE"], true),
+                LevelInfo::new(GrantLevel::Table, &table, true),
+                LevelInfo::new(GrantLevel::Column, &["SELECT", "INSERT", "UPDATE", "REFERENCES"], true),
+                LevelInfo::new(GrantLevel::Sequence, &["USAGE", "SELECT", "UPDATE"], true),
+                LevelInfo::new(GrantLevel::Function, &["EXECUTE"], true),
+                LevelInfo::new(GrantLevel::Procedure, &["EXECUTE"], true),
+                LevelInfo::new(GrantLevel::AllTables, &table, true),
+            ],
             per_database: true,
+            roles: true,
+            members: true,
             ..UserInfo::default()
         })
     }
@@ -1556,36 +1564,97 @@ impl Session for PgSession {
                 &[&name],
             )
             .await?;
-        let tables = self
+        const USER_SCHEMA: &str = "n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'";
+        let objects = self
             .strings(
-                "SELECT current_database()::text, n.nspname::text, c.relname::text, a.privilege_type::text, a.is_grantable \
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee \
-                 WHERE r.rolname = $1 AND a.grantee <> c.relowner AND c.relkind IN ('r', 'v', 'm', 'p', 'f') \
-                 ORDER BY 2, 3, 4",
+                &format!(
+                    "SELECT 'schema', n.nspname::text, ''::text, ''::text, ''::text, a.privilege_type::text, a.is_grantable \
+                     FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a JOIN pg_roles r ON r.oid = a.grantee \
+                     WHERE r.rolname = $1 AND a.grantee <> n.nspowner AND {USER_SCHEMA} \
+                     UNION ALL \
+                     SELECT CASE WHEN c.relkind = 'S' THEN 'sequence' ELSE 'table' END, n.nspname::text, c.relname::text, \
+                     '', '', a.privilege_type::text, a.is_grantable \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     CROSS JOIN LATERAL aclexplode(c.relacl) a JOIN pg_roles r ON r.oid = a.grantee \
+                     WHERE r.rolname = $1 AND a.grantee <> c.relowner AND c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S') \
+                     AND {USER_SCHEMA} \
+                     UNION ALL \
+                     SELECT 'column', n.nspname::text, c.relname::text, t.attname::text, '', a.privilege_type::text, a.is_grantable \
+                     FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     CROSS JOIN LATERAL aclexplode(t.attacl) a JOIN pg_roles r ON r.oid = a.grantee \
+                     WHERE r.rolname = $1 AND a.grantee <> c.relowner AND t.attnum > 0 AND NOT t.attisdropped \
+                     AND {USER_SCHEMA} \
+                     UNION ALL \
+                     SELECT CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END, n.nspname::text, p.proname::text, \
+                     '', pg_get_function_identity_arguments(p.oid), a.privilege_type::text, a.is_grantable \
+                     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                     CROSS JOIN LATERAL aclexplode(p.proacl) a JOIN pg_roles r ON r.oid = a.grantee \
+                     WHERE r.rolname = $1 AND a.grantee <> p.proowner AND {USER_SCHEMA}"
+                ),
                 &[&name],
             )
             .await?;
-        let mut add = |database: String, schema: String, table: String, privilege: String, grantable: bool| {
-            match def.grants.last_mut() {
-                Some(g) if g.database == database && g.schema == schema && g.table == table => {
-                    g.privileges.push(privilege);
-                    g.grant_option &= grantable;
-                }
-                _ => def.grants.push(Grant {
-                    database,
-                    schema,
-                    table,
-                    privileges: vec![privilege],
-                    grant_option: grantable,
-                }),
-            }
+        let database: String = self
+            .strings("SELECT current_database()::text", &[])
+            .await?
+            .first()
+            .map(|r| r.get(0))
+            .unwrap_or_default();
+        let mut found: BTreeMap<(GrantLevel, String, String, String, String, String), (Vec<String>, bool)> = BTreeMap::new();
+        let mut add = |key, privilege: String, grantable: bool| {
+            let e = found.entry(key).or_insert_with(|| (Vec::new(), true));
+            e.0.push(privilege);
+            e.1 &= grantable;
         };
         for r in &databases {
-            add(r.get(0), String::new(), String::new(), r.get(1), r.get(2));
+            add((GrantLevel::Database, r.get(0), String::new(), String::new(), String::new(), String::new()), r.get(1), r.get(2));
         }
-        for r in &tables {
-            add(r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
+        for r in &objects {
+            let level = match r.get::<_, &str>(0) {
+                "schema" => GrantLevel::Schema,
+                "sequence" => GrantLevel::Sequence,
+                "column" => GrantLevel::Column,
+                "function" => GrantLevel::Function,
+                "procedure" => GrantLevel::Procedure,
+                _ => GrantLevel::Table,
+            };
+            add((level, database.clone(), r.get(1), r.get(2), r.get(3), r.get(4)), r.get(5), r.get(6));
+        }
+        def.grants = found
+            .into_iter()
+            .map(|((level, database, schema, name, column, args), (mut privileges, grant_option))| {
+                privileges.sort();
+                privileges.dedup();
+                Grant { level, database, schema, name, column, args, privileges, grant_option }
+            })
+            .collect();
+
+        // 授予它的角色，以及属于它的成员。
+        for (sql, members) in [
+            (
+                "SELECT r.rolname::text, bool_or(m.admin_option) FROM pg_auth_members m \
+                 JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles u ON u.oid = m.member \
+                 WHERE u.rolname = $1 GROUP BY 1 ORDER BY 1",
+                false,
+            ),
+            (
+                "SELECT u.rolname::text, bool_or(m.admin_option) FROM pg_auth_members m \
+                 JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles u ON u.oid = m.member \
+                 WHERE r.rolname = $1 GROUP BY 1 ORDER BY 1",
+                true,
+            ),
+        ] {
+            let list = self
+                .strings(sql, &[&name])
+                .await?
+                .iter()
+                .map(|r| RoleGrant { name: r.get(0), admin: r.get(1), ..RoleGrant::default() })
+                .collect();
+            if members {
+                def.members = list;
+            } else {
+                def.roles = list;
+            }
         }
         Ok(Some(def))
     }

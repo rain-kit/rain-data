@@ -215,19 +215,56 @@ pub struct UserItem {
     pub current: bool,
 }
 
-/// 一级授权：整个数据库，或库（模式）下的一张表。
+/// 授权的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GrantLevel {
+    #[default]
+    Database,
+    /// PostgreSQL 的模式。
+    Schema,
+    /// 表、视图、物化视图。
+    Table,
+    Column,
+    Sequence,
+    Function,
+    Procedure,
+    /// PostgreSQL 模式内现有的全部表（`ON ALL TABLES IN SCHEMA`），只用于授予，读回来是各张表。
+    AllTables,
+}
+
+/// 一级授权：数据库、模式、表、列、序列或例程上的一组权限。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Grant {
+    pub level: GrantLevel,
+    /// MySQL 的库名可以带 `%`、`_` 通配；PostgreSQL 除数据库一级外都是当前库。
     pub database: String,
-    /// PostgreSQL 表所在的模式，MySQL 为空。
+    /// PostgreSQL 对象所在的模式，MySQL 为空。
     pub schema: String,
-    /// 为空表示整个数据库。
-    pub table: String,
+    /// 表、序列或例程的名称；列一级是列所在的表。数据库、模式一级为空。
+    pub name: String,
+    /// 列一级的列名。
+    pub column: String,
+    /// PostgreSQL 例程的参数类型（`pg_get_function_identity_arguments`），区分重载。
+    pub args: String,
     /// 大写的权限名，如 SELECT、CREATE TEMPORARY TABLES。
     pub privileges: Vec<String>,
     /// 可以把这些权限转授给别人（WITH GRANT OPTION）。
     pub grant_option: bool,
+}
+
+/// 授予账户的一个角色（PostgreSQL 的成员关系）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoleGrant {
+    pub name: String,
+    /// MySQL 8.0 角色的主机部分，MariaDB 和 PostgreSQL 为空。
+    pub host: String,
+    /// 可以把这个角色再授予别人（WITH ADMIN OPTION）。
+    pub admin: bool,
+    /// 登录后默认启用（MySQL 8.0、MariaDB）。
+    pub default: bool,
 }
 
 /// 用户和权限页编辑的账户。数据库不支持的项保持默认值。
@@ -235,8 +272,10 @@ pub struct Grant {
 #[serde(rename_all = "camelCase", default)]
 pub struct UserDef {
     pub name: String,
-    /// MySQL 账户的主机部分，如 `%`、`localhost`。
+    /// MySQL 账户的主机部分，如 `%`、`localhost`；MariaDB 的角色为空。
     pub host: String,
+    /// MySQL 8.0、MariaDB 的角色（`CREATE ROLE`），没有密码和账户选项。
+    pub role: bool,
     /// MySQL 的认证插件，为空时用服务器默认的。
     pub plugin: String,
     /// 要设置的新密码，为空表示不修改。读取时总是空的。
@@ -264,8 +303,17 @@ pub struct UserDef {
     /// MySQL 的全局权限（`*.*`）。
     pub global: Vec<String>,
     pub global_grant: bool,
-    /// 库和表的授权，按库、模式、表排序。
+    /// 库、表等各级授权，按范围、库、模式、名称排序。
     pub grants: Vec<Grant>,
+    /// 授予这个账户的角色，按名称排序。
+    pub roles: Vec<RoleGrant>,
+    /// PostgreSQL 里属于这个角色的成员，按名称排序。
+    pub members: Vec<RoleGrant>,
+    /// MySQL 的资源限制，0 表示不限制。
+    pub max_queries: u32,
+    pub max_updates: u32,
+    pub max_connections: u32,
+    pub max_user_connections: u32,
 }
 
 impl Default for UserDef {
@@ -273,6 +321,7 @@ impl Default for UserDef {
         UserDef {
             name: String::new(),
             host: String::new(),
+            role: false,
             plugin: String::new(),
             password: String::new(),
             expire: String::new(),
@@ -292,7 +341,29 @@ impl Default for UserDef {
             global: Vec::new(),
             global_grant: false,
             grants: Vec::new(),
+            roles: Vec::new(),
+            members: Vec::new(),
+            max_queries: 0,
+            max_updates: 0,
+            max_connections: 0,
+            max_user_connections: 0,
         }
+    }
+}
+
+/// 一种授权范围上可以授予的权限。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LevelInfo {
+    pub level: GrantLevel,
+    pub privileges: Vec<String>,
+    /// 这一级可以带 WITH GRANT OPTION。
+    pub grant_option: bool,
+}
+
+impl LevelInfo {
+    pub fn new(level: GrantLevel, privileges: &[&str], grant_option: bool) -> Self {
+        LevelInfo { level, privileges: privileges.iter().map(|s| s.to_string()).collect(), grant_option }
     }
 }
 
@@ -322,12 +393,21 @@ pub struct UserInfo {
     pub comment: bool,
     /// 全局权限，为空时没有服务器权限这一级。
     pub global: Vec<Privilege>,
-    /// 整个数据库上可以授予的权限。
-    pub database: Vec<String>,
-    /// 表上可以授予的权限。
-    pub table: Vec<String>,
+    /// 各级授权范围和可以授予的权限，按界面上的顺序。
+    pub levels: Vec<LevelInfo>,
     /// 表的授权属于某个数据库，读取时要指定数据库（PostgreSQL）。
     pub per_database: bool,
+    /// 有角色，可以把角色授予账户。
+    pub roles: bool,
+    /// 角色也有主机部分（MySQL 8.0）。
+    pub role_host: bool,
+    /// 可以设置登录后默认启用的角色；single_default_role 时只能选一个（MariaDB）。
+    pub default_roles: bool,
+    pub single_default_role: bool,
+    /// 可以编辑属于这个角色的成员（PostgreSQL）。
+    pub members: bool,
+    /// 有资源限制（MySQL）。
+    pub resource_limits: bool,
     /// MySQL 语法上是 MariaDB。
     #[serde(skip)]
     pub mariadb: bool,

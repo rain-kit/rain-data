@@ -4,7 +4,7 @@ use crate::app::AppState;
 use crate::core::schema::{UserDef, UserInfo, UserItem};
 use crate::error::ApiResult;
 use crate::service::object::RunResult;
-use crate::service::user::{self, UserReq};
+use crate::service::user::{self, DropPlan, DropReq, UserReq};
 
 type S<'a> = State<'a, AppState>;
 
@@ -34,7 +34,13 @@ pub async fn user_save(s: S<'_>, id: String, req: UserReq) -> ApiResult<RunResul
     user::save(&s.pool, &id, &req).await
 }
 
+/// 删除前预览：PostgreSQL 在哪些库里处理角色拥有的对象，以及要执行的语句。
 #[tauri::command]
-pub async fn user_drop(s: S<'_>, id: String, user: UserDef) -> ApiResult<()> {
-    user::drop(&s.pool, &id, &user).await
+pub async fn user_drop_sql(s: S<'_>, id: String, req: DropReq) -> ApiResult<DropPlan> {
+    user::drop_plan(&s.pool, &id, &req).await
+}
+
+#[tauri::command]
+pub async fn user_drop(s: S<'_>, id: String, req: DropReq) -> ApiResult<()> {
+    user::drop(&s.pool, &id, &req).await
 }

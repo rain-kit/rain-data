@@ -771,6 +771,12 @@ impl DbPool {
         .await
     }
 
+    /// 服务器上全部可以连接的数据库，不按连接设置里显示哪些库筛选。
+    pub async fn all_databases(&self, conn_id: &str) -> ApiResult<Vec<String>> {
+        let db = self.server_database(conn_id)?;
+        self.with_meta(conn_id, &db, |s| Box::pin(s.databases())).await
+    }
+
     /// 用户和权限页的服务器信息。
     pub async fn user_info(&self, conn_id: &str) -> ApiResult<UserInfo> {
         let db = self.server_database(conn_id)?;

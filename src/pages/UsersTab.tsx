@@ -3,34 +3,36 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
 import { SqlViewer } from "../components/SqlEditor";
 import { Button, ComboInput, Confirm, cx, Dialog, Empty, Field, IconButton, Input, PasswordInput, Segmented, Select, SwitchRow, Tag } from "../components/ui";
-import { errorMessage, userApi } from "../lib/api";
+import { dbApi, errorMessage, userApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
 import { isRelation } from "../lib/objects";
 import { useToast } from "../lib/store";
-import type { ConnView, Grant, UserDef, UserInfo, UserItem } from "../lib/types";
+import type { ConnView, DbObject, DropUserPlan, Grant, GrantLevel, RoleGrant, UserDef, UserInfo, UserItem } from "../lib/types";
 
 interface Props {
   conn: ConnView;
   onDirty: (dirty: boolean) => void;
 }
 
-type Page = "general" | "server" | "objects" | "sql";
-/** 选中的账户，new 表示正在新建。 */
-type Pick = { name: string; host: string } | "new";
+type Page = "general" | "server" | "objects" | "roles" | "sql";
+/** 选中的账户；new、newRole 表示正在新建用户或角色。 */
+type Pick = { name: string; host: string } | "new" | "newRole";
 
-const newUser = (info: UserInfo): UserDef => ({
+const newUser = (info: UserInfo, role: boolean): UserDef => ({
   name: "",
-  host: info.host ? "%" : "",
+  host: info.host && !(role && !info.roleHost) ? "%" : "",
+  // 有主机部分的数据库用 CREATE ROLE 建角色，其他的是不能登录的角色。
+  role: role && info.host,
   plugin: "",
   password: "",
   expire: "",
   expireDays: 0,
   expired: false,
   locked: false,
-  login: true,
+  login: !role,
   superuser: false,
   createDb: false,
   createRole: false,
@@ -43,13 +45,22 @@ const newUser = (info: UserInfo): UserDef => ({
   global: [],
   globalGrant: false,
   grants: [],
+  roles: [],
+  members: [],
+  maxQueries: 0,
+  maxUpdates: 0,
+  maxConnections: 0,
+  maxUserConnections: 0,
 });
 
-const sameAccount = (a: Pick | null, b: { name: string; host: string }) => !!a && a !== "new" && a.name === b.name && a.host === b.host;
+const sameAccount = (a: Pick | null, b: { name: string; host: string }) => !!a && typeof a === "object" && a.name === b.name && a.host === b.host;
 
 const toggle = (list: string[], name: string, on: boolean) => (on ? [...new Set([...list, name])] : list.filter((x) => x !== name)).sort();
 
-/** 用户和权限：左侧是账户列表，右侧编辑选中账户的属性、服务器权限和库表授权，保存前可以预览语句。 */
+const roleKey = (r: { name: string; host: string }) => `${r.name}\u0000${r.host}`;
+const roleLabel = (r: { name: string; host: string }) => (r.host ? `${r.name}@${r.host}` : r.name);
+
+/** 用户和权限：左侧是账户列表，右侧编辑选中账户的属性、服务器权限、对象授权和角色，保存前可以预览语句。 */
 export default function UsersTab({ conn, onDirty }: Props) {
   const { t } = useI18n();
   const toast = useToast();
@@ -68,13 +79,13 @@ export default function UsersTab({ conn, onDirty }: Props) {
   const [def, setDef] = useState<UserDef | null>(null);
   const [confirmPw, setConfirmPw] = useState("");
   const [userLoading, setUserLoading] = useState(false);
-  /** PostgreSQL 读取和保存表授权所在的数据库。 */
+  /** PostgreSQL 读取和保存对象授权所在的数据库。 */
   const [database, setDatabase] = useState("");
   const [page, setPage] = useState<Page>("general");
   const [sql, setSql] = useState<{ sql: string[] } | { error: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmSave, setConfirmSave] = useState(false);
-  const [confirmDrop, setConfirmDrop] = useState(false);
+  const [dropping, setDropping] = useState(false);
   /** 有未保存的修改时，切换前先确认。 */
   const [pending, setPending] = useState<(() => void) | null>(null);
   const [adding, setAdding] = useState(false);
@@ -109,8 +120,8 @@ export default function UsersTab({ conn, onDirty }: Props) {
     setPick(p);
     setConfirmPw("");
     setSql(null);
-    if (p === "new") {
-      const u = newUser(info);
+    if (typeof p !== "object") {
+      const u = newUser(info, p === "newRole");
       setOriginal(null);
       setInitial(u);
       setDef(u);
@@ -172,9 +183,9 @@ export default function UsersTab({ conn, onDirty }: Props) {
     try {
       const r = await userApi.save(conn.id, req());
       toast.success(t("users.saved", { time: formatDuration(r.elapsedMs) }));
-      const next = { name: def.name.trim(), host: info?.host ? def.host.trim() || "%" : "" };
+      const host = !info?.host || (def.role && !info.roleHost) ? "" : def.host.trim() || "%";
       await loadList();
-      await loadUser(next);
+      await loadUser({ name: def.name.trim(), host });
     } catch (e) {
       toast.error(e);
     } finally {
@@ -182,19 +193,15 @@ export default function UsersTab({ conn, onDirty }: Props) {
     }
   };
 
-  const drop = async () => {
+  const dropped = async () => {
     if (!original) return;
-    try {
-      await userApi.drop(conn.id, original);
-      toast.success(t("users.dropped", { name: accountLabel(original) }));
-      setPick(null);
-      setDef(null);
-      setOriginal(null);
-      setInitial(null);
-      await loadList();
-    } catch (e) {
-      toast.error(e);
-    }
+    setDropping(false);
+    toast.success(t("users.dropped", { name: accountLabel(original) }));
+    setPick(null);
+    setDef(null);
+    setOriginal(null);
+    setInitial(null);
+    await loadList();
   };
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -204,7 +211,8 @@ export default function UsersTab({ conn, onDirty }: Props) {
     }
   };
 
-  const accountLabel = (u: { name: string; host: string }) => (info?.host ? `'${u.name}'@'${u.host}'` : u.name);
+  const accountLabel = (u: { name: string; host: string; role?: boolean }) =>
+    info?.host && !(u.role && !info.roleHost) ? `'${u.name}'@'${u.host}'` : u.name;
   const shown = useMemo(() => {
     const s = q.trim().toLowerCase();
     return (list ?? []).filter((u) => !s || u.name.toLowerCase().includes(s) || u.host.toLowerCase().includes(s));
@@ -221,7 +229,14 @@ export default function UsersTab({ conn, onDirty }: Props) {
       </div>
     );
 
-  const pages: Page[] = ["general", ...(info.global.length ? (["server"] as const) : []), "objects", "sql"];
+  const pages: Page[] = [
+    "general",
+    ...(info.global.length ? (["server"] as const) : []),
+    "objects",
+    ...(info.roles || info.members ? (["roles"] as const) : []),
+    "sql",
+  ];
+  const isRole = !!def && (def.role || (info.roleAttrs && !def.login));
 
   return (
     <div className="flex min-h-0 flex-1" onKeyDown={onKey}>
@@ -237,20 +252,25 @@ export default function UsersTab({ conn, onDirty }: Props) {
           <IconButton label={t("users.new")} size="sm" disabled={ro} onClick={() => guard(() => loadUser("new"))}>
             <UserPlus size={15} />
           </IconButton>
+          {info.roles && (
+            <IconButton label={t("users.newRole")} size="sm" disabled={ro} onClick={() => guard(() => loadUser("newRole"))}>
+              <Users size={15} />
+            </IconButton>
+          )}
           <IconButton label={t("common.refresh")} size="sm" disabled={listLoading} onClick={loadList}>
             {listLoading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
           </IconButton>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto py-1">
-          {pick === "new" && (
+          {(pick === "new" || pick === "newRole") && (
             <div className="mx-1 flex h-8 items-center gap-2 rounded-md bg-accent/10 px-2 text-[13px] text-accent">
-              <UserPlus size={14} className="shrink-0" />
-              <span className="truncate">{def?.name.trim() || t("users.newTitle")}</span>
+              {pick === "new" ? <UserPlus size={14} className="shrink-0" /> : <Users size={14} className="shrink-0" />}
+              <span className="truncate">{def?.name.trim() || t(pick === "new" ? "users.newTitle" : "users.newRoleTitle")}</span>
             </div>
           )}
           {shown.map((u) => (
             <button
-              key={`${u.name}\u0000${u.host}`}
+              key={roleKey(u)}
               type="button"
               className={cx(
                 "mx-1 flex h-8 w-[calc(100%-0.5rem)] items-center gap-2 rounded-md px-2 text-left text-[13px]",
@@ -286,8 +306,8 @@ export default function UsersTab({ conn, onDirty }: Props) {
                 {t("design.save")}
               </Button>
               {original && (
-                <Button size="sm" icon={<Trash2 size={13} />} disabled={ro} onClick={() => setConfirmDrop(true)}>
-                  {t("users.drop")}
+                <Button size="sm" icon={<Trash2 size={13} />} disabled={ro} onClick={() => setDropping(true)}>
+                  {t(isRole ? "users.dropRole" : "users.drop")}
                 </Button>
               )}
               {ro && (
@@ -318,6 +338,8 @@ export default function UsersTab({ conn, onDirty }: Props) {
                   onAdd={() => setAdding(true)}
                   set={set}
                 />
+              ) : page === "roles" ? (
+                <RolesPage info={info} def={def} list={list} set={set} />
               ) : !sql ? (
                 <div className="flex h-full items-center justify-center text-xs text-muted">
                   <Loader2 size={14} className="mr-1.5 animate-spin" />
@@ -349,6 +371,19 @@ export default function UsersTab({ conn, onDirty }: Props) {
           onClose={() => setAdding(false)}
         />
       )}
+      {dropping && original && (
+        <DropDialog
+          conn={conn}
+          info={info}
+          user={original}
+          label={accountLabel(original)}
+          role={isRole}
+          current={!!currentItem?.current}
+          others={list.filter((u) => u.name !== original.name).map((u) => u.name)}
+          onDone={dropped}
+          onClose={() => setDropping(false)}
+        />
+      )}
       <Confirm
         open={confirmSave}
         title={t("conn.productionConfirmTitle")}
@@ -357,20 +392,6 @@ export default function UsersTab({ conn, onDirty }: Props) {
         danger
         onConfirm={save}
         onClose={() => setConfirmSave(false)}
-      />
-      <Confirm
-        open={confirmDrop}
-        title={t("users.drop")}
-        message={
-          <>
-            {t("users.dropMessage", { name: original ? accountLabel(original) : "" })}
-            {currentItem?.current && <div className="mt-2 text-red-600 dark:text-red-400">{t("users.dropCurrent")}</div>}
-          </>
-        }
-        confirmText={t("common.delete")}
-        danger
-        onConfirm={drop}
-        onClose={() => setConfirmDrop(false)}
       />
       <Confirm
         open={!!pending}
@@ -412,19 +433,26 @@ function General({
   const { t } = useI18n();
   const plugins = def.plugin && !info.plugins.includes(def.plugin) ? [def.plugin, ...info.plugins] : info.plugins;
   const mismatch = confirmPw !== "" && confirmPw !== def.password;
+  const count = (v: string) => Math.max(0, Math.trunc(Number(v) || 0));
+  const limits: { key: "maxQueries" | "maxUpdates" | "maxConnections" | "maxUserConnections"; label: string }[] = [
+    { key: "maxQueries", label: t("users.maxQueries") },
+    { key: "maxUpdates", label: t("users.maxUpdates") },
+    { key: "maxConnections", label: t("users.maxConnections") },
+    { key: "maxUserConnections", label: t("users.maxUserConnections") },
+  ];
   return (
     <>
       <Section title={t("users.account")}>
         <div className="grid max-w-3xl grid-cols-2 gap-3">
-          <Field label={info.roleAttrs ? t("users.roleName") : t("users.name")}>
+          <Field label={info.roleAttrs || def.role ? t("users.roleName") : t("users.name")}>
             <Input value={def.name} autoFocus={isNew} onChange={(e) => set({ name: e.target.value })} />
           </Field>
-          {info.host && (
+          {info.host && (!def.role || info.roleHost) && (
             <Field label={t("users.host")} hint={t("users.hostHint")}>
               <Input mono value={def.host} placeholder="%" onChange={(e) => set({ host: e.target.value })} />
             </Field>
           )}
-          {info.plugins.length > 0 && (
+          {info.plugins.length > 0 && !def.role && (
             <Field label={t("users.plugin")}>
               <Select
                 value={def.plugin}
@@ -439,46 +467,61 @@ function General({
             </Field>
           )}
         </div>
+        {def.role && <div className="mt-2 text-xs text-muted">{t("users.roleHint")}</div>}
       </Section>
-      <Section title={t("users.password")}>
-        <div className="grid max-w-3xl grid-cols-2 gap-3">
-          <Field label={t("users.newPassword")} hint={isNew ? undefined : t("users.passwordKeep")}>
-            <PasswordInput value={def.password} autoComplete="new-password" onChange={(e) => set({ password: e.target.value })} />
-          </Field>
-          <Field label={t("users.passwordConfirm")} error={mismatch ? t("users.passwordMismatch") : undefined}>
-            <PasswordInput value={confirmPw} invalid={mismatch} autoComplete="new-password" onChange={(e) => onConfirmPw(e.target.value)} />
-          </Field>
-          {info.passwordExpire && (
-            <Field label={t("users.expire")}>
-              <Select
-                value={def.expire}
-                options={[
-                  { value: "", label: t("users.expireDefault") },
-                  { value: "never", label: t("users.expireNever") },
-                  { value: "interval", label: t("users.expireInterval") },
-                ]}
-                onChange={(expire) => set({ expire, expireDays: expire === "interval" ? def.expireDays || 90 : 0 })}
-              />
+      {!def.role && (
+        <Section title={t("users.password")}>
+          <div className="grid max-w-3xl grid-cols-2 gap-3">
+            <Field label={t("users.newPassword")} hint={isNew ? undefined : t("users.passwordKeep")}>
+              <PasswordInput value={def.password} autoComplete="new-password" onChange={(e) => set({ password: e.target.value })} />
             </Field>
-          )}
-          {info.passwordExpire && def.expire === "interval" && (
-            <Field label={t("users.expireDays")}>
-              <Input type="number" min={1} value={def.expireDays} onChange={(e) => set({ expireDays: Math.max(1, Number(e.target.value) || 1) })} />
+            <Field label={t("users.passwordConfirm")} error={mismatch ? t("users.passwordMismatch") : undefined}>
+              <PasswordInput value={confirmPw} invalid={mismatch} autoComplete="new-password" onChange={(e) => onConfirmPw(e.target.value)} />
             </Field>
-          )}
-          {info.roleAttrs && (
-            <Field label={t("users.validUntil")} hint={t("users.validUntilHint")}>
-              <Input mono value={def.validUntil} placeholder="2030-01-01 00:00:00+08" onChange={(e) => set({ validUntil: e.target.value })} />
-            </Field>
-          )}
-        </div>
-        {(info.passwordExpire || info.lock) && (
-          <div className="mt-3 grid max-w-3xl gap-1">
-            {info.passwordExpire && <SwitchRow title={t("users.expired")} desc={t("users.expiredDesc")} checked={def.expired} onChange={(expired) => set({ expired })} />}
-            {info.lock && <SwitchRow title={t("users.locked")} desc={t("users.lockedDesc")} checked={def.locked} onChange={(locked) => set({ locked })} />}
+            {info.passwordExpire && (
+              <Field label={t("users.expire")}>
+                <Select
+                  value={def.expire}
+                  options={[
+                    { value: "", label: t("users.expireDefault") },
+                    { value: "never", label: t("users.expireNever") },
+                    { value: "interval", label: t("users.expireInterval") },
+                  ]}
+                  onChange={(expire) => set({ expire, expireDays: expire === "interval" ? def.expireDays || 90 : 0 })}
+                />
+              </Field>
+            )}
+            {info.passwordExpire && def.expire === "interval" && (
+              <Field label={t("users.expireDays")}>
+                <Input type="number" min={1} value={def.expireDays} onChange={(e) => set({ expireDays: Math.max(1, Number(e.target.value) || 1) })} />
+              </Field>
+            )}
+            {info.roleAttrs && (
+              <Field label={t("users.validUntil")} hint={t("users.validUntilHint")}>
+                <Input mono value={def.validUntil} placeholder="2030-01-01 00:00:00+08" onChange={(e) => set({ validUntil: e.target.value })} />
+              </Field>
+            )}
           </div>
-        )}
-      </Section>
+          {(info.passwordExpire || info.lock) && (
+            <div className="mt-3 grid max-w-3xl gap-1">
+              {info.passwordExpire && <SwitchRow title={t("users.expired")} desc={t("users.expiredDesc")} checked={def.expired} onChange={(expired) => set({ expired })} />}
+              {info.lock && <SwitchRow title={t("users.locked")} desc={t("users.lockedDesc")} checked={def.locked} onChange={(locked) => set({ locked })} />}
+            </div>
+          )}
+        </Section>
+      )}
+      {info.resourceLimits && !def.role && (
+        <Section title={t("users.limits")}>
+          <div className="grid max-w-3xl grid-cols-2 gap-3">
+            {limits.map(({ key, label }) => (
+              <Field key={key} label={label}>
+                <Input type="number" min={0} value={def[key]} onChange={(e) => set({ [key]: count(e.target.value) })} />
+              </Field>
+            ))}
+          </div>
+          <div className="mt-2 text-xs text-muted">{t("users.limitsHint")}</div>
+        </Section>
+      )}
       {info.roleAttrs && (
         <Section title={t("users.attributes")}>
           <div className="grid max-w-3xl gap-1">
@@ -547,7 +590,29 @@ function ServerPrivileges({ info, def, set }: { info: UserInfo; def: UserDef; se
   );
 }
 
-const grantKey = (g: Grant) => `${g.database}\u0000${g.schema}\u0000${g.table}`;
+const grantKey = (g: Grant) => [g.level, g.database, g.schema, g.name, g.column, g.args].join("\u0000");
+
+/** 授权对象的写法：库、模式、表（带列）或例程（带参数）。 */
+function grantTarget(g: Grant, quote: (s: string) => string, schemas: boolean) {
+  const obj = `${quote(schemas ? g.schema : g.database)}.${quote(g.name)}`;
+  switch (g.level) {
+    case "database":
+      return quote(g.database);
+    case "schema":
+    case "allTables":
+      return quote(g.schema);
+    case "column":
+      return `${obj} (${quote(g.column)})`;
+    case "function":
+    case "procedure":
+      return schemas ? `${obj}(${g.args})` : obj;
+    default:
+      return obj;
+  }
+}
+
+/** MySQL 库名里没有转义的 % 和 _ 是通配符。 */
+const hasWildcard = (name: string) => /(^|[^\\])[%_]/.test(name);
 
 function ObjectPrivileges({
   conn,
@@ -570,13 +635,12 @@ function ObjectPrivileges({
 }) {
   const { t } = useI18n();
   const update = (key: string, patch: Partial<Grant>) => set({ grants: def.grants.map((g) => (grantKey(g) === key ? { ...g, ...patch } : g)) });
-  const label = (g: Grant) => {
-    const q = (s: string) => (conn.kind === "mysql" ? `\`${s}\`` : `"${s}"`);
-    if (!g.table) return t("users.onDatabase", { name: q(g.database) });
-    return g.schema ? `${q(g.schema)}.${q(g.table)}` : `${q(g.database)}.${q(g.table)}`;
-  };
-  // PostgreSQL 只显示所选数据库里的表授权，库一级的授权都显示。
-  const shown = def.grants.filter((g) => !info.perDatabase || !g.table || g.database === database);
+  const quote = (s: string) => (conn.kind === "mysql" ? `\`${s}\`` : `"${s}"`);
+  const order = (l: GrantLevel) => info.levels.findIndex((x) => x.level === l);
+  // 对象授权属于某个数据库时，只显示所选数据库里的，库一级的授权都显示。
+  const shown = def.grants
+    .filter((g) => !info.perDatabase || g.level === "database" || g.database === database)
+    .sort((a, b) => order(a.level) - order(b.level));
   return (
     <div className="px-4 py-3">
       <div className="mb-3 flex items-center gap-2">
@@ -598,14 +662,22 @@ function ObjectPrivileges({
         <div className="grid gap-2">
           {shown.map((g) => {
             const key = grantKey(g);
-            const base = g.table ? info.table : info.database;
+            const level = info.levels.find((l) => l.level === g.level);
+            const base = level?.privileges ?? [];
             const names = [...base, ...g.privileges.filter((p) => !base.includes(p))];
+            const wildcard = g.level === "database" && !info.perDatabase && hasWildcard(g.database);
             return (
               <div key={key} className="rounded-lg border border-line">
                 <div className="flex h-9 items-center gap-2 border-b border-line bg-subtle/40 px-3">
-                  <span className="min-w-0 truncate font-mono text-[13px]">{label(g)}</span>
+                  <Tag>{t(`users.level.${g.level}`)}</Tag>
+                  <span className="min-w-0 truncate font-mono text-[13px]">{grantTarget(g, quote, conn.caps.schemas)}</span>
+                  {wildcard && (
+                    <span title={t("users.wildcardHint")}>
+                      <Tag>{t("users.wildcard")}</Tag>
+                    </span>
+                  )}
                   <span className="flex-1" />
-                  <CheckItem checked={g.grantOption} label={t("users.grantOption")} onChange={(grantOption) => update(key, { grantOption })} />
+                  {level?.grantOption && <CheckItem checked={g.grantOption} label={t("users.grantOption")} onChange={(grantOption) => update(key, { grantOption })} />}
                   <IconButton label={t("users.selectAll")} size="sm" onClick={() => update(key, { privileges: [...names].sort() })}>
                     <Check size={14} />
                   </IconButton>
@@ -627,6 +699,21 @@ function ObjectPrivileges({
   );
 }
 
+/** 添加授权时这一级要选的对象。 */
+const objectFilter: Partial<Record<GrantLevel, (o: DbObject) => boolean>> = {
+  table: (o) => isRelation(o.kind),
+  column: (o) => isRelation(o.kind),
+  sequence: (o) => o.kind === "sequence",
+  function: (o) => o.kind === "function",
+  procedure: (o) => o.kind === "procedure",
+};
+
+const objectLabel: Partial<Record<GrantLevel, "users.object.sequence" | "users.object.function" | "users.object.procedure">> = {
+  sequence: "users.object.sequence",
+  function: "users.object.function",
+  procedure: "users.object.procedure",
+};
+
 function AddGrant({
   conn,
   info,
@@ -646,26 +733,59 @@ function AddGrant({
 }) {
   const { t } = useI18n();
   const db = useDb();
-  const [level, setLevel] = useState<"database" | "table">("database");
+  const [level, setLevel] = useState<GrantLevel>(info.levels[0]?.level ?? "database");
   const [dbName, setDbName] = useState(info.perDatabase ? database : "");
   const [schema, setSchema] = useState("");
-  const [table, setTable] = useState("");
-  const tableDb = info.perDatabase ? database : dbName;
-  const schemas = db.schemas[cacheKey(conn.id, tableDb)] ?? [];
-  const objects = db.objects[cacheKey(conn.id, tableDb, schema)] ?? [];
+  const [name, setName] = useState("");
+  const [column, setColumn] = useState("");
+  const [columns, setColumns] = useState<string[]>([]);
+  const fixedDb = info.perDatabase && level !== "database";
+  const objDb = (fixedDb ? database : dbName).trim();
+  const needSchema = conn.caps.schemas && level !== "database";
+  const filter = objectFilter[level];
+  const s = schema.trim();
+  const listReady = !!filter && !!objDb && (!conn.caps.schemas || !!s);
+  const schemas = db.schemas[cacheKey(conn.id, objDb)] ?? [];
+  const objects = db.objects[cacheKey(conn.id, objDb, s)] ?? [];
+  const routine = level === "function" || level === "procedure";
+  const options = filter ? objects.filter(filter).map((o) => (routine && o.args !== undefined ? `${o.name}(${o.args})` : o.name)) : [];
 
   useEffect(() => {
-    if (level === "table" && conn.caps.schemas && tableDb) db.loadSchemas(conn.id, tableDb);
-  }, [level, tableDb]);
+    if (needSchema && objDb) db.loadSchemas(conn.id, objDb);
+  }, [needSchema, objDb]);
   useEffect(() => {
-    if (level === "table" && tableDb && (!conn.caps.schemas || schema)) db.loadObjects(conn.id, tableDb, schema, false, true);
-  }, [level, tableDb, schema]);
+    if (listReady) db.loadObjects(conn.id, objDb, s, false, true);
+  }, [listReady, objDb, s]);
+  const table = name.trim();
+  useEffect(() => {
+    setColumns([]);
+    if (level !== "column" || !objDb || !table || (conn.caps.schemas && !s)) return;
+    let stale = false;
+    const timer = setTimeout(() => {
+      dbApi.columns(conn.id, objDb, s, table).then(
+        (cols) => !stale && setColumns(cols.map((c) => c.name)),
+        () => {},
+      );
+    }, 200);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [level, objDb, s, table]);
 
-  const g: Grant =
-    level === "database"
-      ? { database: dbName.trim(), schema: "", table: "", privileges: [], grantOption: false }
-      : { database: tableDb.trim(), schema: conn.caps.schemas ? schema.trim() : "", table: table.trim(), privileges: [], grantOption: false };
-  const ready = !!g.database && (level === "database" || (!!g.table && (!conn.caps.schemas || !!g.schema)));
+  // 例程写成 名称(参数)，参数用来区分重载。
+  const m = routine ? /^([^(]*)\((.*)\)$/s.exec(table) : null;
+  const g: Grant = {
+    level,
+    database: objDb,
+    schema: needSchema ? s : "",
+    name: filter ? (m ? m[1].trim() : table) : "",
+    column: level === "column" ? column.trim() : "",
+    args: m ? m[2].trim() : "",
+    privileges: [],
+    grantOption: false,
+  };
+  const ready = !!g.database && (!needSchema || !!g.schema) && (!filter || !!g.name) && (level !== "column" || !!g.column);
   const exists = grants.some((x) => grantKey(x) === grantKey(g));
 
   return (
@@ -683,34 +803,229 @@ function AddGrant({
       }
     >
       <div className="grid gap-3 pb-2">
-        <Segmented
-          value={level}
-          onChange={setLevel}
-          options={[
-            { value: "database", label: t("users.level.database") },
-            { value: "table", label: t("users.level.table") },
-          ]}
-        />
-        {level === "database" || !info.perDatabase ? (
-          <Field label={t("users.database")} hint={conn.kind === "mysql" && level === "database" ? t("users.databaseHint") : undefined}>
-            <ComboInput value={dbName} options={databases} onChange={setDbName} />
-          </Field>
-        ) : (
+        <Field label={t("users.level")}>
+          <Select value={level} options={info.levels.map((l) => ({ value: l.level, label: t(`users.level.${l.level}`) }))} onChange={setLevel} />
+        </Field>
+        {fixedDb ? (
           <Field label={t("users.database")}>
             <Input value={database} disabled />
           </Field>
+        ) : (
+          <Field label={t("users.database")} hint={!info.perDatabase && level === "database" ? t("users.databaseHint") : undefined}>
+            <ComboInput value={dbName} options={databases} onChange={setDbName} />
+          </Field>
         )}
-        {level === "table" && conn.caps.schemas && (
+        {needSchema && (
           <Field label={t("users.schema")}>
             <ComboInput value={schema} options={schemas} onChange={setSchema} />
           </Field>
         )}
-        {level === "table" && (
-          <Field label={t("users.table")}>
-            <ComboInput value={table} options={objects.filter((o) => isRelation(o.kind)).map((o) => o.name)} onChange={setTable} />
+        {filter && (
+          <Field label={t(objectLabel[level] ?? "users.object.table")} hint={routine && conn.caps.schemas ? t("users.routineHint") : undefined}>
+            <ComboInput value={name} options={options} onChange={setName} />
           </Field>
         )}
+        {level === "column" && (
+          <Field label={t("users.column")}>
+            <ComboInput value={column} options={columns} onChange={setColumn} />
+          </Field>
+        )}
+        {level === "allTables" && <div className="text-xs text-muted">{t("users.allTablesHint")}</div>}
         {exists && <div className="text-xs text-amber-600 dark:text-amber-400">{t("users.grantExists")}</div>}
+      </div>
+    </Dialog>
+  );
+}
+
+function RolesPage({ info, def, list, set }: { info: UserInfo; def: UserDef; list: UserItem[]; set: (patch: Partial<UserDef>) => void }) {
+  const { t } = useI18n();
+  const self = (u: UserItem) => u.name === def.name && u.host === def.host;
+  // 有成员关系的数据库里任何角色都可以授予，否则只能授予角色账户。
+  const roleCandidates = list.filter((u) => (info.members || u.role) && !self(u) && !def.roles.some((r) => roleKey(r) === roleKey(u)));
+  const memberCandidates = list.filter((u) => !self(u) && !def.members.some((r) => roleKey(r) === roleKey(u)));
+  return (
+    <>
+      {info.roles && (
+        <Section title={t("users.grantedRoles")}>
+          <RoleList
+            items={def.roles}
+            candidates={roleCandidates}
+            showDefault={info.defaultRoles}
+            single={info.singleDefaultRole}
+            empty={t("users.noRoles")}
+            onChange={(roles) => set({ roles })}
+          />
+        </Section>
+      )}
+      {info.members && (
+        <Section title={t("users.members")}>
+          <RoleList items={def.members} candidates={memberCandidates} empty={t("users.noMembers")} onChange={(members) => set({ members })} />
+        </Section>
+      )}
+    </>
+  );
+}
+
+function RoleList({
+  items,
+  candidates,
+  showDefault,
+  single,
+  empty,
+  onChange,
+}: {
+  items: RoleGrant[];
+  candidates: UserItem[];
+  showDefault?: boolean;
+  single?: boolean;
+  empty: string;
+  onChange: (items: RoleGrant[]) => void;
+}) {
+  const { t } = useI18n();
+  const [pick, setPick] = useState("");
+  const found = candidates.find((u) => roleLabel(u) === pick.trim());
+  const update = (key: string, patch: Partial<RoleGrant>) =>
+    onChange(items.map((r) => (roleKey(r) === key ? { ...r, ...patch } : single && patch.default ? { ...r, default: false } : r)));
+  const add = () => {
+    if (!found) return;
+    onChange([...items, { name: found.name, host: found.host, admin: false, default: false }].sort((a, b) => roleLabel(a).localeCompare(roleLabel(b))));
+    setPick("");
+  };
+  return (
+    <div className="max-w-3xl">
+      <div className="mb-2 flex items-center gap-2">
+        <ComboInput className="w-64" value={pick} options={candidates.map(roleLabel)} onChange={setPick} />
+        <Button size="sm" icon={<Plus size={13} />} disabled={!found} onClick={add}>
+          {t("users.add")}
+        </Button>
+      </div>
+      {!items.length ? (
+        <div className="py-4 text-xs text-muted">{empty}</div>
+      ) : (
+        <div className="rounded-lg border border-line">
+          {items.map((r) => {
+            const key = roleKey(r);
+            return (
+              <div key={key} className="flex h-9 items-center gap-2 border-b border-line px-3 last:border-b-0">
+                <Users size={14} className="shrink-0 text-muted" />
+                <span className="min-w-0 truncate font-mono text-[13px]">{roleLabel(r)}</span>
+                <span className="flex-1" />
+                <CheckItem checked={r.admin} label={t("users.roleAdmin")} onChange={(admin) => update(key, { admin })} />
+                {showDefault && <CheckItem checked={r.default} label={t("users.roleDefault")} onChange={(d) => update(key, { default: d })} />}
+                <IconButton label={t("users.removeRole")} size="sm" tone="danger" onClick={() => onChange(items.filter((x) => roleKey(x) !== key))}>
+                  <X size={14} />
+                </IconButton>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DropDialog({
+  conn,
+  info,
+  user,
+  label,
+  role,
+  current,
+  others,
+  onDone,
+  onClose,
+}: {
+  conn: ConnView;
+  info: UserInfo;
+  user: UserDef;
+  label: string;
+  role: boolean;
+  current: boolean;
+  /** 可以接收对象的其他角色。 */
+  others: string[];
+  onDone: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [release, setRelease] = useState(info.members);
+  const [reassign, setReassign] = useState("");
+  const [plan, setPlan] = useState<DropUserPlan | { error: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const req = { user, release, reassign: reassign.trim() };
+
+  useEffect(() => {
+    let stale = false;
+    const timer = setTimeout(() => {
+      userApi.dropSql(conn.id, req).then(
+        (p) => !stale && setPlan(p),
+        (e) => !stale && setPlan({ error: errorMessage(e) }),
+      );
+    }, 200);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [release, reassign]);
+
+  const text =
+    plan && !("error" in plan)
+      ? [
+          ...(plan.databases.length ? [`-- ${t("users.dropEach", { list: plan.databases.join(", ") })}`, ...plan.each.map((s) => `${s};`), ""] : []),
+          `${plan.last};`,
+        ].join("\n")
+      : "";
+  const run = async () => {
+    setBusy(true);
+    try {
+      await userApi.drop(conn.id, req);
+      onDone();
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      width="max-w-xl"
+      title={t(role ? "users.dropRole" : "users.drop")}
+      footer={
+        <>
+          <Button onClick={onClose}>{t("common.cancel")}</Button>
+          <Button variant="danger" disabled={busy || !plan || "error" in plan} icon={busy ? <Loader2 size={14} className="animate-spin" /> : undefined} onClick={run}>
+            {t("common.delete")}
+          </Button>
+        </>
+      }
+    >
+      <div className="grid gap-3 pb-2 text-[13px]">
+        <div>{t("users.dropMessage", { name: label })}</div>
+        {current && <div className="text-red-600 dark:text-red-400">{t("users.dropCurrent")}</div>}
+        {conn.production && <div className="text-red-600 dark:text-red-400">{t("users.productionConfirm", { name: conn.name })}</div>}
+        {info.members && (
+          <>
+            <SwitchRow title={t("users.release")} desc={t("users.releaseDesc")} checked={release} onChange={setRelease} />
+            {release && (
+              <Field label={t("users.reassign")} hint={t("users.reassignHint")}>
+                <ComboInput value={reassign} options={others} onChange={setReassign} />
+              </Field>
+            )}
+          </>
+        )}
+        {!plan ? (
+          <div className="flex h-24 items-center justify-center text-xs text-muted">
+            <Loader2 size={14} className="mr-1.5 animate-spin" />
+            {t("common.loading")}
+          </div>
+        ) : "error" in plan ? (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 whitespace-pre-wrap text-red-600 selectable dark:text-red-400">{plan.error}</div>
+        ) : (
+          <SqlViewer kind={conn.kind} value={text} compact className="h-32 rounded-lg border border-line" />
+        )}
       </div>
     </Dialog>
   );

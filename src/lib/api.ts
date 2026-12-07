@@ -88,6 +88,8 @@ import type {
   UpdateInfo,
   ViewDef,
   ViewReq,
+  DropUserPlan,
+  DropUserReq,
   UserDef,
   UserInfo,
   UserItem,
@@ -243,7 +245,9 @@ export const userApi = {
   /** 预览要执行的语句，密码显示成星号；没有修改时为空。 */
   sql: (id: string, req: UserReq) => invoke<string[]>("user_sql", { id, req }),
   save: (id: string, req: UserReq) => invoke<RunResult>("user_save", { id, req }),
-  drop: (id: string, user: UserDef) => invoke<void>("user_drop", { id, user }),
+  /** 删除时要执行的语句。 */
+  dropSql: (id: string, req: DropUserReq) => invoke<DropUserPlan>("user_drop_sql", { id, req }),
+  drop: (id: string, req: DropUserReq) => invoke<void>("user_drop", { id, req }),
 };
 
 /** 函数、存储过程和事件，见 src-tauri/src/service/routine.rs。 */
