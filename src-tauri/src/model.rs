@@ -59,6 +59,9 @@ pub struct Connection {
     /// 只显示这些数据库，为空时显示全部。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub show_databases: Vec<String>,
+    /// 对象树里数据库的分组，按显示顺序。编辑连接时不修改，由 [`crate::service::conn::ConnService::set_db_groups`] 单独保存。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub db_groups: Vec<DbGroup>,
     /// SQLite 数据库文件。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file: String,
@@ -98,6 +101,30 @@ pub struct Connection {
     pub kv: KvConfig,
     #[serde(default)]
     pub created_at: Option<DateTime<Local>>,
+}
+
+/// 对象树里的一个数据库分组。一个数据库只属于一个分组。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DbGroup {
+    pub name: String,
+    /// 分组里的数据库；服务器上已经没有的也保留，重新出现时仍在这个分组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<String>,
+}
+
+/// 去掉空名称和重名的分组；同一个数据库出现在多个分组时只留在第一个。
+fn normalize_db_groups(groups: &mut Vec<DbGroup>) {
+    let mut names = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    groups.retain_mut(|g| {
+        trim(&mut g.name);
+        if g.name.is_empty() || !names.insert(g.name.clone()) {
+            return false;
+        }
+        g.databases.retain(|d| !d.is_empty() && seen.insert(d.clone()));
+        true
+    });
 }
 
 /// 连接用哪个代理。
@@ -390,6 +417,11 @@ impl Connection {
         self.show_databases.iter_mut().for_each(trim);
         self.show_databases.retain(|d| !d.is_empty());
         self.show_databases.dedup();
+        if self.kind.is_sql() && caps.databases {
+            normalize_db_groups(&mut self.db_groups);
+        } else {
+            self.db_groups.clear();
+        }
         if self.connect_timeout == 0 {
             self.connect_timeout = DEFAULT_CONNECT_TIMEOUT;
         }
@@ -740,6 +772,37 @@ pub(crate) mod tests {
         assert!(s.host.is_empty());
         assert_eq!(s.name, "app");
         assert!(s.secrets_mut().is_empty());
+    }
+
+    #[test]
+    fn normalize_db_groups() {
+        let g = |name: &str, dbs: &[&str]| DbGroup {
+            name: name.into(),
+            databases: dbs.iter().map(|d| d.to_string()).collect(),
+        };
+        let mut c = mysql("a", "");
+        c.db_groups = vec![g(" biz ", &["a", "b", "a"]), g("", &["c"]), g("biz", &["d"]), g("log", &["b", "", "e"]), g("empty", &[])];
+        c.normalize();
+        assert_eq!(c.db_groups, [g("biz", &["a", "b"]), g("log", &["e"]), g("empty", &[])]);
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["dbGroups"][2], serde_json::json!({ "name": "empty" }));
+
+        let mut s = Connection {
+            kind: DbKind::Sqlite,
+            file: "a.db".into(),
+            db_groups: vec![g("x", &["main"])],
+            ..Default::default()
+        };
+        s.normalize();
+        assert!(s.db_groups.is_empty());
+        let mut r = Connection {
+            kind: DbKind::Redis,
+            host: "h".into(),
+            db_groups: vec![g("x", &["0"])],
+            ..Default::default()
+        };
+        r.normalize();
+        assert!(r.db_groups.is_empty());
     }
 
     #[test]

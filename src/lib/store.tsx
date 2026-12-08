@@ -3,7 +3,7 @@ import { connApi, errorMessage, events, settingsApi, updateApi } from "./api";
 import { DbProvider } from "./db";
 import { setLanguage, t } from "./i18n";
 import { KvProvider } from "./kvStore";
-import type { ConnView, ProxyInput, Settings, SettingsInput, UpdateInfo } from "./types";
+import type { ConnView, DbGroup, ProxyInput, Settings, SettingsInput, UpdateInfo } from "./types";
 
 // ---------- 提示 ----------
 
@@ -131,6 +131,8 @@ interface ConnsCtx {
   move: (id: string, group: string, ids: string[]) => Promise<void>;
   /** 调整顺序（拖动分组时用），先改本地。 */
   reorder: (ids: string[]) => Promise<void>;
+  /** 修改一个连接的数据库分组，先改本地。 */
+  setDbGroups: (id: string, groups: DbGroup[]) => Promise<void>;
 }
 
 const ConnsContext = createContext<ConnsCtx>(null!);
@@ -196,7 +198,20 @@ function ConnsProvider({ children }: { children: ReactNode }) {
     [refresh],
   );
 
-  const value = useMemo(() => ({ conns, loaded, refresh, move, reorder }), [conns, loaded, refresh, move, reorder]);
+  const setDbGroups = useCallback(
+    async (id: string, groups: DbGroup[]) => {
+      setConns((list) => list.map((c) => (c.id === id ? { ...c, dbGroups: groups } : c)));
+      try {
+        await connApi.setDbGroups(id, groups);
+      } catch (e) {
+        toast.error(e);
+        refresh();
+      }
+    },
+    [refresh],
+  );
+
+  const value = useMemo(() => ({ conns, loaded, refresh, move, reorder, setDbGroups }), [conns, loaded, refresh, move, reorder, setDbGroups]);
   return <ConnsContext.Provider value={value}>{children}</ConnsContext.Provider>;
 }
 

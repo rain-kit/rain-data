@@ -17,7 +17,7 @@ use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
 use crate::i18n::pick;
 use crate::model::{
-    ConnView, Connection, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, TestResult, parse_addr,
+    ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, TestResult, parse_addr,
 };
 use crate::secrets::{self, Secrets};
 use crate::store::{ConnStore, StoreError};
@@ -433,6 +433,8 @@ impl ConnService {
                     .find(|x| x.id == c.id)
                     .ok_or(error::CONN_NOT_FOUND)?;
                 c.created_at = old.created_at;
+                c.db_groups = old.db_groups.clone();
+                c.normalize();
             }
             self.store_secrets(&mut c, req.clear_password)?;
             match list.iter_mut().find(|x| x.id == c.id) {
@@ -573,6 +575,18 @@ impl ConnService {
     /// 拖到其他分组：改分组并按 ids 重排，一次写入。
     pub fn move_to_group(&self, id: &str, group: &str, ids: &[String]) -> ApiResult<()> {
         self.store.move_to_group(id, group, ids)?;
+        self.changed();
+        Ok(())
+    }
+
+    /// 保存对象树里数据库的分组，不影响已打开的会话。
+    pub fn set_db_groups(&self, id: &str, groups: Vec<DbGroup>) -> ApiResult<()> {
+        self.store.modify(|list| {
+            let c = list.iter_mut().find(|c| c.id == id).ok_or(StoreError::NotFound)?;
+            c.db_groups = groups;
+            c.normalize();
+            Ok::<_, StoreError>(())
+        })?;
         self.changed();
         Ok(())
     }
@@ -770,6 +784,32 @@ mod tests {
         });
         assert!(s.connect_options(&id, None).unwrap().1.dialer.is_some());
         assert!(s.connect_options(&plain, None).unwrap().1.dialer.is_none(), "不用代理的连接不受影响");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn db_groups_survive_editing() {
+        let (s, dir) = service();
+        let id = s.save(req(mysql("", ""))).unwrap().conn.id;
+        let groups = vec![DbGroup {
+            name: "biz".into(),
+            databases: vec!["shop".into()],
+        }];
+        s.set_db_groups(&id, groups.clone()).unwrap();
+        assert_eq!(s.get(&id).unwrap().conn.db_groups, groups);
+
+        // 编辑器不带分组，保存后仍保留原来的分组。
+        let mut c = s.get(&id).unwrap().conn;
+        c.db_groups.clear();
+        c.name = "renamed".into();
+        let v = s.save(req(c)).unwrap();
+        assert_eq!(v.conn.db_groups, groups);
+        assert!(v.has_password);
+        assert_eq!(s.duplicate(&id).unwrap().conn.db_groups, groups);
+
+        s.set_db_groups(&id, vec![]).unwrap();
+        assert!(s.get(&id).unwrap().conn.db_groups.is_empty());
+        assert_eq!(s.set_db_groups("zzz", vec![]).unwrap_err().code, error::CONN_NOT_FOUND.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

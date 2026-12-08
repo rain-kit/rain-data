@@ -14,6 +14,7 @@ import {
   Filter,
   FilterX,
   Folder,
+  FolderInput,
   FolderPlus,
   FolderTree,
   Import,
@@ -99,7 +100,10 @@ interface Props {
 type Row =
   | { type: "group"; id: string; depth: number; name: string; count: number }
   | { type: "conn"; id: string; depth: number; conn: ConnView }
-  | { type: "db"; id: string; depth: number; conn: ConnView; database: string }
+  /** 连接下的数据库分组。 */
+  | { type: "dbgroup"; id: string; depth: number; conn: ConnView; name: string; count: number }
+  /** group：所在的数据库分组，未分组时为空。 */
+  | { type: "db"; id: string; depth: number; conn: ConnView; database: string; group: string }
   | { type: "schema"; id: string; depth: number; conn: ConnView; database: string; schema: string }
   | { type: "cat"; id: string; depth: number; conn: ConnView; database: string; schema: string; kind: ObjectKind; count: number }
   | { type: "obj"; id: string; depth: number; conn: ConnView; database: string; schema: string; obj: DbObject }
@@ -140,7 +144,11 @@ const nodeId = (...parts: string[]) => parts.join("\u0000");
 /** 拖动连接或分组：按下后移动超过几像素才开始。 */
 const DRAG_THRESHOLD = 4;
 
-type DragItem = { type: "conn"; id: string } | { type: "group"; name: string };
+type DragItem =
+  | { type: "conn"; id: string }
+  | { type: "group"; name: string }
+  | { type: "db"; connId: string; database: string }
+  | { type: "dbgroup"; connId: string; name: string };
 /** 放下的位置：某一行的上方、下方、分组里，或列表末尾（未分组）。 */
 type DropAt = { rowId: string; pos: "before" | "after" | "into" } | { rowId: null; pos: "end" };
 
@@ -171,11 +179,16 @@ function defaultKind(c: ConnView, kind: ObjectKind) {
 /** 菜单里的一组：第一项上方加分隔线。 */
 const grouped = (items: MenuItem[]): MenuItem[] => items.map((x, i) => (i === 0 ? { ...x, divider: true } : x));
 
+/** 能给数据库分组的连接：有多个数据库的关系型数据库。 */
+const groupsDbs = (c: ConnView) => c.caps.model === "sql" && c.caps.databases;
+const dbGroupId = (connId: string, name: string) => nodeId(`h${connId}`, name);
+/** 只记住连接分组和数据库分组的展开状态，连接重启后都是关闭的。 */
+const remembered = (id: string) => id.startsWith("g") || id.startsWith("h");
+
 function loadExpanded(): Set<string> {
   try {
     const v = JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? "[]") as unknown;
-    // 只记住分组的展开状态，连接重启后都是关闭的。
-    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.startsWith("g")) : []);
+    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && remembered(x)) : []);
   } catch {
     return new Set();
   }
@@ -200,7 +213,7 @@ export default function ObjectTree({
 }: Props) {
   const { t, tx } = useI18n();
   const toast = useToast();
-  const { conns, loaded, move, reorder } = useConns();
+  const { conns, loaded, move, reorder, setDbGroups } = useConns();
   const db = useDb();
   const kv = useKv();
   const [kvTask, setKvTask] = useState<KvTask | null>(null);
@@ -245,9 +258,11 @@ export default function ObjectTree({
   const [width, setWidth, commitWidth] = size;
   const [storedGroups, setStoredGroups] = useState(loadGroups);
   const [groupOrder, setGroupOrder] = useState(loadGroupOrder);
-  const [naming, setNaming] = useState(false);
+  /** 正在填名称的分组：连接分组，或某个连接下新建（move：建好后移进去的数据库）、重命名的数据库分组。 */
+  const [naming, setNaming] = useState<{ type: "conn" } | { type: "db"; connId: string; rename?: string; move?: string } | null>(null);
   const [groupName, setGroupName] = useState("");
   const [groupError, setGroupError] = useState("");
+  const [droppingGroup, setDroppingGroup] = useState<{ connId: string; name: string; count: number } | null>(null);
   const groupNames = useMemo(() => sortGroups(conns, storedGroups, groupOrder), [conns, storedGroups, groupOrder]);
   /** 有连接的分组；其余的是显式新建、还没有连接的。 */
   const usedGroups = useMemo(() => new Set(conns.map((c) => c.group ?? "")), [conns]);
@@ -274,18 +289,60 @@ export default function ObjectTree({
     if (groupOrder.includes(name)) saveOrder(groupOrder.filter((g) => g !== name));
   };
 
-  const askGroup = () => {
-    setGroupName("");
+  const askGroup = (task: NonNullable<typeof naming> = { type: "conn" }) => {
+    setGroupName(task.type === "db" ? (task.rename ?? "") : "");
     setGroupError("");
-    setNaming(true);
+    setNaming(task);
   };
 
   const submitGroup = () => {
+    if (!naming) return;
     const name = groupName.trim();
     if (!name) return setGroupError(t("conn.groupRequired"));
-    if (groupNames.includes(name)) return setGroupError(t("conn.groupExists"));
-    addGroup(name);
-    setNaming(false);
+    if (naming.type === "conn") {
+      if (groupNames.includes(name)) return setGroupError(t("conn.groupExists"));
+      addGroup(name);
+    } else if (name !== naming.rename) {
+      if (dbGroupsOf(naming.connId).some((g) => g.name === name)) return setGroupError(t("conn.groupExists"));
+      if (naming.rename !== undefined) renameDbGroup(naming.connId, naming.rename, name);
+      else addDbGroup(naming.connId, name, naming.move);
+    }
+    setNaming(null);
+  };
+
+  // ---------- 数据库分组 ----------
+
+  const dbGroupsOf = (connId: string) => conns.find((c) => c.id === connId)?.dbGroups ?? [];
+
+  /** 把数据库移到分组里，group 为空时移出分组。 */
+  const moveDb = (connId: string, database: string, group: string) => {
+    const groups = dbGroupsOf(connId);
+    if ((groups.find((g) => g.databases?.includes(database))?.name ?? "") === group) return;
+    setDbGroups(
+      connId,
+      groups.map((g) => ({ ...g, databases: [...(g.databases ?? []).filter((d) => d !== database), ...(g.name === group ? [database] : [])] })),
+    );
+    if (group) setOpen(dbGroupId(connId, group), true);
+  };
+
+  /** 新建的分组放在最后并展开；database 不为空时把它移进去。 */
+  const addDbGroup = (connId: string, name: string, database?: string) => {
+    const groups = dbGroupsOf(connId).map((g) => (database ? { ...g, databases: g.databases?.filter((d) => d !== database) } : g));
+    setDbGroups(connId, [...groups, { name, databases: database ? [database] : [] }]);
+    setOpen(dbGroupId(connId, name), true);
+  };
+
+  const renameDbGroup = (connId: string, from: string, to: string) => {
+    setDbGroups(connId, dbGroupsOf(connId).map((g) => (g.name === from ? { ...g, name: to } : g)));
+    if (expanded.has(dbGroupId(connId, from))) {
+      setOpen(dbGroupId(connId, from), false);
+      setOpen(dbGroupId(connId, to), true);
+    }
+  };
+
+  const removeDbGroup = (connId: string, name: string) => {
+    setDbGroups(connId, dbGroupsOf(connId).filter((g) => g.name !== name));
+    setOpen(dbGroupId(connId, name), false);
   };
 
   const setOpen = (id: string, open: boolean) =>
@@ -294,7 +351,7 @@ export default function ObjectTree({
       const next = new Set(cur);
       if (open) next.add(id);
       else next.delete(id);
-      localStorage.setItem(EXPANDED_KEY, JSON.stringify([...next].filter((x) => x.startsWith("g"))));
+      localStorage.setItem(EXPANDED_KEY, JSON.stringify([...next].filter(remembered)));
       return next;
     });
 
@@ -414,30 +471,37 @@ export default function ObjectTree({
       out.push({ type: "conn", id, depth, conn: c });
       if (st?.status !== "open" || !st.info || !expanded.has(id)) return;
       if (!c.caps.databases) return pushObjects(c, "main", "", depth + 1, all);
-      for (const database of st.info.databases) {
+      const pushDb = (database: string, group: string, depth: number) => {
         const did = nodeId(`d${c.id}`, database);
-        out.push({ type: "db", id: did, depth: depth + 1, conn: c, database });
-        if (!expanded.has(did)) continue;
-        if (isKv(c)) {
-          pushKeys(c, database, depth + 2, all);
-          continue;
-        }
-        if (!c.caps.schemas) {
-          pushObjects(c, database, "", depth + 2, all);
-          continue;
-        }
+        out.push({ type: "db", id: did, depth, conn: c, database, group });
+        if (!expanded.has(did)) return;
+        if (isKv(c)) return pushKeys(c, database, depth + 1, all);
+        if (!c.caps.schemas) return pushObjects(c, database, "", depth + 1, all);
         const skey = cacheKey(c.id, database);
         const schemas = db.schemas[skey];
         if (!schemas) {
-          if (db.loading[skey]) out.push({ type: "loading", id: `l${skey}`, depth: depth + 2 });
-          continue;
+          if (db.loading[skey]) out.push({ type: "loading", id: `l${skey}`, depth: depth + 1 });
+          return;
         }
         for (const schema of schemas) {
           const sid = nodeId(`s${c.id}`, database, schema);
-          out.push({ type: "schema", id: sid, depth: depth + 2, conn: c, database, schema });
-          if (expanded.has(sid)) pushObjects(c, database, schema, depth + 3, all);
+          out.push({ type: "schema", id: sid, depth: depth + 1, conn: c, database, schema });
+          if (expanded.has(sid)) pushObjects(c, database, schema, depth + 2, all);
         }
+      };
+      // 数据库分组在前，组里的数据库按服务器返回的顺序；未分组的排在后面。
+      const groups = groupsDbs(c) ? (c.dbGroups ?? []) : [];
+      const groupOf = new Map<string, string>();
+      for (const g of groups) for (const d of g.databases ?? []) groupOf.set(d, g.name);
+      for (const g of groups) {
+        const list = st.info.databases.filter((d) => groupOf.get(d) === g.name);
+        if (!list.length && qn && !g.name.toLowerCase().includes(qn)) continue;
+        const gid = dbGroupId(c.id, g.name);
+        out.push({ type: "dbgroup", id: gid, depth: depth + 1, conn: c, name: g.name, count: list.length });
+        if (!expanded.has(gid) && !qn) continue;
+        for (const d of list) pushDb(d, g.name, depth + 2);
       }
+      for (const d of st.info.databases) if (!groupOf.has(d)) pushDb(d, "", depth + 1);
     };
 
     // 搜索时连接名匹配，或者已读取的对象里有匹配的，都显示出来。
@@ -468,7 +532,8 @@ export default function ObjectTree({
 
   const target = (row: Row | null): TreeTarget | null => {
     if (!row || row.type === "group" || row.type === "loading" || row.type === "empty") return null;
-    const database = row.type === "conn" ? (db.states[row.conn.id]?.info?.database ?? row.conn.database ?? "") : row.database;
+    const database =
+      row.type === "conn" || row.type === "dbgroup" ? (db.states[row.conn.id]?.info?.database ?? row.conn.database ?? "") : row.database;
     return { connId: row.conn.id, database, schema: "schema" in row ? row.schema : "" };
   };
   const selectedRow = rows.find((r) => r.id === selected) ?? null;
@@ -485,6 +550,7 @@ export default function ObjectTree({
     if (row.type === "group" || row.type === "loading" || row.type === "empty") return null;
     const connId = row.conn.id;
     if (isKv(row.conn)) return row.type === "conn" || row.type === "db" ? { type: "conn", connId } : null;
+    if (row.type === "dbgroup") return { type: "conn", connId };
     if (row.type === "obj") return { type: "object", connId, database: row.database, schema: row.schema, obj: objRef(row.obj) };
     if (row.type === "conn") return row.conn.caps.databases ? { type: "conn", connId } : { type: "database", connId, database: "main", schema: "" };
     if (row.type === "db" || row.type === "schema" || row.type === "cat")
@@ -518,6 +584,7 @@ export default function ObjectTree({
   };
 
   const refresh = (row: Row) => {
+    if (row.type === "dbgroup") return db.refresh(row.conn.id);
     if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isKv(row.conn)) {
       const c = row.conn;
       kv.loadCounts(c.id);
@@ -578,12 +645,38 @@ export default function ObjectTree({
       if (row.type !== "group" || row.name === item.name) return null;
       return { rowId: row.id, pos: upper ? "before" : "after" };
     }
+    if (item.type === "dbgroup") {
+      if (row.type !== "dbgroup" || row.conn.id !== item.connId || row.name === item.name) return null;
+      return { rowId: row.id, pos: upper ? "before" : "after" };
+    }
+    // 数据库放到分组上移进去，放到连接上移出分组，放到另一个数据库上移到它所在的分组。
+    if (item.type === "db") {
+      if (row.type === "dbgroup" || row.type === "conn") return row.conn.id === item.connId ? { rowId: row.id, pos: "into" } : null;
+      if (row.type !== "db" || row.conn.id !== item.connId) return null;
+      return { rowId: row.group ? dbGroupId(row.conn.id, row.group) : `c${row.conn.id}`, pos: "into" };
+    }
     if (row.type === "group") return { rowId: row.id, pos: "into" };
     if (row.type !== "conn" || row.conn.id === item.id) return null;
     return { rowId: row.id, pos: upper ? "before" : "after" };
   };
 
   const drop = (item: DragItem, at: DropAt) => {
+    if (item.type === "db" || item.type === "dbgroup") {
+      const target = rows.find((r) => r.id === at.rowId);
+      if (item.type === "db") {
+        if (target?.type === "dbgroup") moveDb(item.connId, item.database, target.name);
+        else if (target?.type === "conn") moveDb(item.connId, item.database, "");
+        return;
+      }
+      if (target?.type !== "dbgroup") return;
+      const all = dbGroupsOf(item.connId);
+      const moving = all.find((g) => g.name === item.name);
+      if (!moving) return;
+      const next = all.filter((g) => g !== moving);
+      next.splice(next.findIndex((g) => g.name === target.name) + (at.pos === "after" ? 1 : 0), 0, moving);
+      setDbGroups(item.connId, next);
+      return;
+    }
     const groups = groupNames;
     const groupOf = new Map(conns.map((c) => [c.id, c.group ?? ""]));
     if (item.type === "group") {
@@ -619,10 +712,26 @@ export default function ObjectTree({
     move(item.id, group, sorted);
   };
 
-  /** 在连接或分组上按下鼠标：移动超过阈值后开始拖动，松开时放下。搜索时不能拖动。 */
+  /** 能拖动的行：连接、分组、可以分组的数据库和数据库分组。 */
+  const dragItem = (row: Row): DragItem | null => {
+    if (row.type === "conn") return { type: "conn", id: row.conn.id };
+    if (row.type === "group") return { type: "group", name: row.name };
+    if (row.type === "dbgroup") return { type: "dbgroup", connId: row.conn.id, name: row.name };
+    if (row.type === "db" && groupsDbs(row.conn)) return { type: "db", connId: row.conn.id, database: row.database };
+    return null;
+  };
+  const isDragged = (row: Row) => {
+    if (!drag) return false;
+    if (drag.type === "conn") return row.type === "conn" && row.conn.id === drag.id;
+    if (drag.type === "group") return row.type === "group" && row.name === drag.name;
+    if (drag.type === "dbgroup") return row.type === "dbgroup" && row.conn.id === drag.connId && row.name === drag.name;
+    return row.type === "db" && row.conn.id === drag.connId && row.database === drag.database;
+  };
+
+  /** 在可以拖动的行上按下鼠标：移动超过阈值后开始拖动，松开时放下。搜索时不能拖动。 */
   const startDrag = (row: Row, e: React.PointerEvent) => {
-    if (e.button !== 0 || qn || (row.type !== "conn" && row.type !== "group")) return;
-    const item: DragItem = row.type === "conn" ? { type: "conn", id: row.conn.id } : { type: "group", name: row.name };
+    const item = e.button === 0 && !qn ? dragItem(row) : null;
+    if (!item) return;
     const sx = e.clientX;
     const sy = e.clientY;
     let active = false;
@@ -674,7 +783,7 @@ export default function ObjectTree({
   ];
 
   const newConn: MenuItem = { label: t("conn.new"), icon: <Plus size={14} />, onClick: () => setEditor({ open: true, conn: null }) };
-  const newGroup: MenuItem = { label: t("conn.newGroup"), icon: <FolderPlus size={14} />, onClick: askGroup };
+  const newGroup: MenuItem = { label: t("conn.newGroup"), icon: <FolderPlus size={14} />, onClick: () => askGroup() };
 
   const rowMenu = (row: Row | null): MenuItem[] => {
     if (!row) return [newConn, newGroup, ...grouped(connFileItems)];
@@ -688,6 +797,19 @@ export default function ObjectTree({
       ];
     if (row.type === "loading" || row.type === "empty") return [];
     const c = row.conn;
+    const newDbGroup: MenuItem = { label: t("dbgroup.new"), icon: <FolderPlus size={14} />, onClick: () => askGroup({ type: "db", connId: c.id }) };
+    if (row.type === "dbgroup")
+      return [
+        newDbGroup,
+        { label: t("dbgroup.rename"), icon: <Pencil size={14} />, onClick: () => askGroup({ type: "db", connId: c.id, rename: row.name }) },
+        {
+          label: t("dbgroup.delete"),
+          icon: <Trash2 size={14} />,
+          danger: true,
+          divider: true,
+          onClick: () => (row.count ? setDroppingGroup({ connId: c.id, name: row.name, count: row.count }) : removeDbGroup(c.id, row.name)),
+        },
+      ];
     const open = db.states[c.id]?.status === "open";
     const ro = !!c.readOnly;
     const query: MenuItem = isKv(c)
@@ -716,6 +838,7 @@ export default function ObjectTree({
         ...(open && !c.caps.databases ? [objects("main", "")] : []),
         ...(open ? [reload] : []),
         ...(open && c.caps.databases && !isKv(c) ? [createDatabase] : []),
+        ...(open && groupsDbs(c) ? [newDbGroup] : []),
         ...(open && isKv(c)
           ? [
               { label: t("server.open"), icon: <Activity size={14} />, divider: true, onClick: () => onOpenServer(c) },
@@ -745,10 +868,27 @@ export default function ObjectTree({
       ];
     if (row.type === "db") {
       const target = { conn: c, database: row.database, schema: "" };
+      const groups = dbGroupsOf(c.id);
+      const moveTo: MenuItem = {
+        label: t("dbgroup.moveTo"),
+        icon: <FolderInput size={14} />,
+        divider: true,
+        items: [
+          ...groups.map((g) => ({ label: g.name, checked: g.name === row.group, onClick: () => moveDb(c.id, row.database, g.name) })),
+          {
+            label: t("dbgroup.newAndMove"),
+            icon: <FolderPlus size={14} />,
+            divider: groups.length > 0,
+            onClick: () => askGroup({ type: "db", connId: c.id, move: row.database }),
+          },
+          ...(row.group ? [{ label: t("dbgroup.ungroup"), onClick: () => moveDb(c.id, row.database, "") }] : []),
+        ],
+      };
       return [
         query,
         ...(c.caps.schemas ? [] : [objects(row.database, "")]),
         reload,
+        ...(groupsDbs(c) ? [moveTo] : []),
         ...(c.caps.schemas
           ? [
               {
@@ -896,6 +1036,7 @@ export default function ObjectTree({
   const icon = (row: Row): ReactNode => {
     switch (row.type) {
       case "group":
+      case "dbgroup":
         return <Folder size={14} className="shrink-0 text-muted" />;
       case "conn":
         return <KindIcon kind={row.conn.kind} />;
@@ -921,7 +1062,7 @@ export default function ObjectTree({
   const isOpen = (row: Row) => {
     if (row.type === "cat") return !folded.has(row.id) || !!qn;
     if (row.type === "conn") return db.states[row.conn.id]?.status === "open" && expanded.has(row.id);
-    if (row.type === "group") return expanded.has(row.id) || !!qn;
+    if (row.type === "group" || row.type === "dbgroup") return expanded.has(row.id) || !!qn;
     return expanded.has(row.id);
   };
 
@@ -990,6 +1131,13 @@ export default function ObjectTree({
           </>
         );
       }
+      case "dbgroup":
+        return (
+          <>
+            <span className="truncate">{row.name}</span>
+            <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
+          </>
+        );
       case "kvfolder":
         return (
           <>
@@ -1134,7 +1282,7 @@ export default function ObjectTree({
               className={cx(
                 "group/row flex h-7 items-center gap-1.5 rounded-md pr-2 text-[13px] select-none",
                 selected === row.id ? "bg-accent/10" : !drag && "hover:bg-subtle",
-                drag && ((drag.type === "conn" && row.type === "conn" && row.conn.id === drag.id) || (drag.type === "group" && row.type === "group" && row.name === drag.name)) && "opacity-50",
+                isDragged(row) && "opacity-50",
                 dropClass(row),
               )}
             >
@@ -1188,14 +1336,23 @@ export default function ObjectTree({
       />
       <BackupDialog task={backup} onClose={() => setBackup(null)} />
       <ImportOthersDialog open={importOpen} onClose={() => setImportOpen(false)} />
+      <Confirm
+        open={!!droppingGroup}
+        title={t("dbgroup.delete")}
+        message={t("dbgroup.deleteMessage", { name: droppingGroup?.name ?? "", count: droppingGroup?.count ?? 0 })}
+        confirmText={t("common.delete")}
+        danger
+        onConfirm={() => droppingGroup && removeDbGroup(droppingGroup.connId, droppingGroup.name)}
+        onClose={() => setDroppingGroup(null)}
+      />
       <Dialog
-        open={naming}
-        onClose={() => setNaming(false)}
-        title={t("conn.newGroup")}
+        open={!!naming}
+        onClose={() => setNaming(null)}
+        title={t(naming?.type !== "db" ? "conn.newGroup" : naming.rename !== undefined ? "dbgroup.rename" : "dbgroup.new")}
         width="max-w-sm"
         footer={
           <>
-            <Button onClick={() => setNaming(false)}>{t("common.cancel")}</Button>
+            <Button onClick={() => setNaming(null)}>{t("common.cancel")}</Button>
             <Button variant="primary" onClick={submitGroup}>
               {t("common.confirm")}
             </Button>
@@ -1205,7 +1362,7 @@ export default function ObjectTree({
         <Field label={t("conn.groupName")} error={groupError}>
           <Input
             autoFocus
-            placeholder={t("conn.groupNamePlaceholder")}
+            placeholder={t(naming?.type === "db" ? "dbgroup.namePlaceholder" : "conn.groupNamePlaceholder")}
             value={groupName}
             invalid={!!groupError}
             onChange={(e) => {

@@ -21,6 +21,7 @@ import type {
   ConnExportResult,
   ConnImportResult,
   ConnView,
+  DbGroup,
   DatabaseInfo,
   DatabaseOptions,
   DbKind,
@@ -156,6 +157,8 @@ export const connApi = {
   reorder: (ids: string[]) => invoke<void>("conn_reorder", { ids }),
   /** 移到另一个分组（空字符串表示未分组），同时按 ids 调整顺序。 */
   move: (id: string, group: string, ids: string[]) => invoke<void>("conn_move", { id, group, ids }),
+  /** 保存对象树里数据库的分组，不关闭已打开的会话。 */
+  setDbGroups: (id: string, groups: DbGroup[]) => invoke<void>("conn_set_db_groups", { id, groups }),
   /** 用编辑器里尚未保存的内容测试连接。 */
   test: (req: SaveConnReq) => invoke<TestResult>("conn_test", { req }),
   /** 各种数据库的能力和可选字符集。 */

@@ -50,6 +50,7 @@ pub fn run() {
             commands::conn::conn_delete,
             commands::conn::conn_reorder,
             commands::conn::conn_move,
+            commands::conn::conn_set_db_groups,
             commands::conn::conn_test,
             commands::conn::conn_export,
             commands::conn::conn_import_pick,

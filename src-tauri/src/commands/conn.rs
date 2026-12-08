@@ -10,7 +10,7 @@ use crate::app::AppState;
 use crate::core::db::{Capabilities, DbKind};
 use crate::error::{self, ApiResult};
 use crate::i18n::pick;
-use crate::model::{ConnView, Connection, HostKeyPrompt, SaveConnReq, TestResult};
+use crate::model::{ConnView, Connection, DbGroup, HostKeyPrompt, SaveConnReq, TestResult};
 use crate::service::conn::ImportConnResult;
 use crate::service::connfile::{self, Settings};
 use crate::service::{ardm, dbeaver, navicat};
@@ -62,6 +62,12 @@ pub async fn conn_reorder(s: S<'_>, ids: Vec<String>) -> ApiResult<()> {
 #[tauri::command]
 pub async fn conn_move(s: S<'_>, id: String, group: String, ids: Vec<String>) -> ApiResult<()> {
     s.conns.move_to_group(&id, &group, &ids)
+}
+
+/// 保存对象树里数据库的分组。只改分组，不关闭已打开的会话。
+#[tauri::command]
+pub async fn conn_set_db_groups(s: S<'_>, id: String, groups: Vec<DbGroup>) -> ApiResult<()> {
+    s.conns.set_db_groups(&id, groups)
 }
 
 #[tauri::command]

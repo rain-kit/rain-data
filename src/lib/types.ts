@@ -179,6 +179,8 @@ export interface Connection {
   savePassword: boolean;
   database?: string;
   showDatabases?: string[];
+  /** 对象树里数据库的分组，按显示顺序；编辑连接时不修改。 */
+  dbGroups?: DbGroup[];
   file?: string;
   connectTimeout: number;
   /** 生产环境：红色标出，执行写入语句和提交修改前确认。 */
@@ -203,6 +205,12 @@ export interface Connection {
   /** Redis 的选项，都是默认值时不出现。 */
   kv?: KvConfig;
   createdAt?: string;
+}
+
+/** 对象树里的一个数据库分组，一个数据库只属于一个分组。 */
+export interface DbGroup {
+  name: string;
+  databases?: string[];
 }
 
 export interface KvConfig {
