@@ -17,6 +17,7 @@ import {
   PencilLine,
   Pin,
   PinOff,
+  RefreshCw,
   Rows3,
   Search,
   TextCursorInput,
@@ -200,6 +201,10 @@ interface Props {
   /** 只读时标出行和单元格的状态（例如在别处暂存的修改）；可编辑时用 edit 里的。 */
   rowMark?: (r: number) => RowMark;
   cellMark?: (r: number, c: number) => CellMark;
+  /** 重新加载当前数据；传入后单元格右键菜单末尾有“刷新”。 */
+  onRefresh?: () => void;
+  /** 正在加载时禁用刷新。 */
+  refreshing?: boolean;
 }
 
 /** 文本的显示宽度，以等宽字符为单位：中日韩文字和全角符号约占 1.7 个。 */
@@ -304,7 +309,7 @@ function ColumnsDialog({
 
 /** 结果表格：虚拟滚动、拖动列宽、隐藏和冻结列、单元格选择和复制；传入 edit 时可以就地编辑。 */
 export default forwardRef<GridHandle, Props>(function ResultGrid(
-  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark },
+  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing },
   ref,
 ) {
   const { t } = useI18n();
@@ -753,6 +758,9 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           ...(cellMenu?.(sel.r, selCol) ?? []),
           ...editItems(sel.r, selCol),
           ...(edit?.menu?.(sel.r, selCol) ?? []),
+          ...(onRefresh
+            ? [{ divider: true, label: t("common.refresh"), icon: <RefreshCw size={14} />, disabled: refreshing, onClick: onRefresh }]
+            : []),
         ]
       : [];
   const menuItems = menu?.col !== undefined ? columnItems(menu.col) : cellItems;
@@ -872,6 +880,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
         onDoubleClick={() => (edit ? startEdit(r, ci) : onActivate ? onActivate(r) : openViewer(r, ci))}
         onContextMenu={(e) => {
           e.preventDefault();
+          e.stopPropagation();
           setMenu({ x: e.clientX, y: e.clientY });
         }}
         className={cx(
@@ -922,6 +931,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           onMouseEnter={() => dragSel.current === "row" && setRange((cur) => cur && { a: cur.a, f: { r, c: lastCol } })}
           onContextMenu={(e) => {
             e.preventDefault();
+            e.stopPropagation();
             if (!order.length) return;
             if (!inRange(r, 0)) setRange({ a: { r, c: 0 }, f: { r, c: lastCol } });
             setMenu({ x: e.clientX, y: e.clientY });
@@ -1025,6 +1035,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
                 onMouseEnter={() => dragSel.current === "col" && setRange((cur) => cur && { a: cur.a, f: { r: rows.length - 1, c } })}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  e.stopPropagation();
                   if (rows.length && !colSelected(c)) setRange({ a: { r: 0, c }, f: { r: rows.length - 1, c } });
                   setMenu({ x: e.clientX, y: e.clientY, col: c });
                 }}

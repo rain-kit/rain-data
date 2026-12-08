@@ -15,6 +15,7 @@ import {
   Lock,
   Minus,
   Plus,
+  RefreshCw,
   Rows3,
   SquareStack,
   Undo2,
@@ -27,7 +28,7 @@ import FilterBuilder from "../components/FilterBuilder";
 import FkPicker, { type FkTarget } from "../components/FkPicker";
 import RecordForm from "../components/RecordForm";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
-import { Button, Confirm, cx, Dialog, IconButton, type MenuItem } from "../components/ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, type MenuItem } from "../components/ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
 import {
   activeSorts,
@@ -117,6 +118,8 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [pending, setPending] = useState<(() => void) | null>(null);
   const [confirmCommit, setConfirmCommit] = useState(false);
   const [form, setForm] = useState<number | null>(null);
+  /** 右键表格空白处时的菜单位置。 */
+  const [refreshAt, setRefreshAt] = useState<{ x: number; y: number } | null>(null);
   /** 正在为第 r 行选择外键 fk 的参考值。 */
   const [picking, setPicking] = useState<{ r: number; c: number; fk: ForeignKeyDef } | null>(null);
   const grid = useRef<GridHandle>(null);
@@ -200,6 +203,17 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const guard = (fn: () => void) => {
     if (dirty) setPending(() => fn);
     else fn();
+  };
+  const refreshing = loading || saving;
+  /** 重新读取当前页。有未提交的修改时先确认放弃。 */
+  const refresh = () => guard(() => void load());
+  const onBlankMenu = (e: React.MouseEvent) => {
+    if (e.defaultPrevented) return;
+    const el = e.target as HTMLElement;
+    // 输入框保留系统菜单，方便复制和粘贴。
+    if (el.closest("input, textarea, select")) return;
+    e.preventDefault();
+    setRefreshAt({ x: e.clientX, y: e.clientY });
   };
 
   // 结果里找不到定位行的列（例如列名大小写不同）时也不能编辑；首次加载完成前先退回 meta 的列信息供筛选器选择。
@@ -701,64 +715,70 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           canClear={canClear}
           onApply={applyAll}
           onClear={clearAll}
+          onRefresh={refresh}
+          refreshing={refreshing}
           actions={exportButton}
         />
       )}
 
-      {error ? (
-        <div className="m-3 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-[13px] whitespace-pre-wrap text-red-600 selectable dark:text-red-400">
-          {error}
-        </div>
-      ) : data && form !== null && rows[form] ? (
-        <RecordForm
-          columns={columns}
-          info={meta?.columns ?? []}
-          row={rows[form]}
-          index={form}
-          total={rows.length}
-          rowMark={rowMark(form)}
-          cellMark={(c) => cellMark(form, c)}
-          onEdit={editable ? (c, v) => onEdit(form, c, v) : undefined}
-          onMove={setForm}
-          actions={(c) =>
-            colFks[c]?.length ? (
-              <>
-                {editable && rowMark(form) !== "deleted" && (
-                  <IconButton label={t("fk.pick")} size="sm" onClick={() => startPick(form, c)}>
-                    <ListChecks size={13} />
-                  </IconButton>
-                )}
-                {onOpenTable &&
-                  colFks[c].map((fk, i) => (
-                    <IconButton key={i} label={t("fk.open", { table: fk.refTable })} size="sm" disabled={fkWhere(form, fk) === null} onClick={() => openRef(form, fk)}>
-                      <ExternalLink size={13} />
+      <div className="flex min-h-0 flex-1 flex-col" onContextMenu={onBlankMenu}>
+        {error ? (
+          <div className="m-3 rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-[13px] whitespace-pre-wrap text-red-600 selectable dark:text-red-400">
+            {error}
+          </div>
+        ) : data && form !== null && rows[form] ? (
+          <RecordForm
+            columns={columns}
+            info={meta?.columns ?? []}
+            row={rows[form]}
+            index={form}
+            total={rows.length}
+            rowMark={rowMark(form)}
+            cellMark={(c) => cellMark(form, c)}
+            onEdit={editable ? (c, v) => onEdit(form, c, v) : undefined}
+            onMove={setForm}
+            actions={(c) =>
+              colFks[c]?.length ? (
+                <>
+                  {editable && rowMark(form) !== "deleted" && (
+                    <IconButton label={t("fk.pick")} size="sm" onClick={() => startPick(form, c)}>
+                      <ListChecks size={13} />
                     </IconButton>
-                  ))}
-              </>
-            ) : null
-          }
-        />
-      ) : data ? (
-        <ResultGrid
-          ref={grid}
-          columns={columns}
-          rows={rows}
-          rowOffset={from}
-          sort={appliedSort}
-          onSort={applyColumnSort}
-          edit={gridEdit}
-          sqlTable={sqlTable}
-          columnIcon={fkIcon}
-          cellMenu={(r, c) => [...filterMenu(r, c), ...fkMenu(r, c)]}
-          layout={gridLayout}
-          onLayoutChange={setGridLayout}
-        />
-      ) : (
-        <div className="flex flex-1 items-center justify-center text-xs text-muted">
-          <Loader2 size={14} className="mr-1.5 animate-spin" />
-          {t("common.loading")}
-        </div>
-      )}
+                  )}
+                  {onOpenTable &&
+                    colFks[c].map((fk, i) => (
+                      <IconButton key={i} label={t("fk.open", { table: fk.refTable })} size="sm" disabled={fkWhere(form, fk) === null} onClick={() => openRef(form, fk)}>
+                        <ExternalLink size={13} />
+                      </IconButton>
+                    ))}
+                </>
+              ) : null
+            }
+          />
+        ) : data ? (
+          <ResultGrid
+            ref={grid}
+            columns={columns}
+            rows={rows}
+            rowOffset={from}
+            sort={appliedSort}
+            onSort={applyColumnSort}
+            edit={gridEdit}
+            sqlTable={sqlTable}
+            columnIcon={fkIcon}
+            cellMenu={(r, c) => [...filterMenu(r, c), ...fkMenu(r, c)]}
+            layout={gridLayout}
+            onLayoutChange={setGridLayout}
+            onRefresh={refresh}
+            refreshing={refreshing}
+          />
+        ) : (
+          <div className="flex flex-1 items-center justify-center text-xs text-muted">
+            <Loader2 size={14} className="mr-1.5 animate-spin" />
+            {t("common.loading")}
+          </div>
+        )}
+      </div>
 
       <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line pr-3 pl-1.5 text-xs text-muted">
         {editable && (
@@ -851,6 +871,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         danger
         onConfirm={commit}
         onClose={() => setConfirmCommit(false)}
+      />
+      <ContextMenu
+        at={refreshAt}
+        items={[{ label: t("common.refresh"), icon: <RefreshCw size={14} />, disabled: refreshing, onClick: refresh }]}
+        onClose={() => setRefreshAt(null)}
       />
     </div>
   );

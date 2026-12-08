@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, Filter, Minimize2, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, Filter, Minimize2, Minus, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import {
   DATE_RANGES,
@@ -126,6 +126,10 @@ interface Props {
   canClear: boolean;
   onApply: () => void;
   onClear: () => void;
+  /** 重新加载当前数据；显示在“应用筛选 & 排序”右侧。 */
+  onRefresh?: () => void;
+  /** 正在加载时禁用刷新并转动图标。 */
+  refreshing?: boolean;
   /** 底部操作栏最右边的按钮（例如导出）。 */
   actions?: ReactNode;
 }
@@ -148,6 +152,8 @@ export default function FilterBuilder({
   canClear,
   onApply,
   onClear,
+  onRefresh,
+  refreshing,
   actions,
 }: Props) {
   const { t } = useI18n();
@@ -728,6 +734,17 @@ export default function FilterBuilder({
         <Button size="sm" variant="primary" onClick={onApply}>
           {t("filter.applyAll")}
         </Button>
+        {onRefresh && (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<RefreshCw size={13} className={refreshing ? "animate-spin" : undefined} />}
+            disabled={refreshing}
+            onClick={onRefresh}
+          >
+            {t("common.refresh")}
+          </Button>
+        )}
         {canClear && (
           <Button size="sm" variant="ghost" icon={<RotateCcw size={13} />} onClick={onClear}>
             {t("filter.clearAll")}
