@@ -13,7 +13,7 @@ import type { View } from "../components/TopBar";
 import { Confirm, cx } from "../components/ui";
 import { fileApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { fileName, qualified } from "../lib/format";
+import { fileName, qualified, selectSql } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, isHotkey, useKeymap, type CommandId } from "../lib/keys";
 import { bytesEq, bytesLabel, type Bytes } from "../lib/kv";
@@ -299,6 +299,9 @@ export default function Workbench({
     setTabs((l) => [...l, tab]);
     setActive(tab.key);
   };
+  /** 在标签所在的连接和数据库上新建查询，表数据标签预填查询这个表的语句。 */
+  const newQueryAt = (conn: ConnView, tab: Tab) =>
+    newQuery(conn, tab.database, tab.type === "table" ? selectSql(conn.kind, tab.database, tab.schema, tab.table) : undefined);
 
   /** 快速打开最近的文件：已经在标签里打开时切换过去，否则重新读取。 */
   const openRecent = async (conn: ConnView, f: RecentFile) => {
@@ -463,8 +466,8 @@ export default function Workbench({
 
   // 主界面的快捷键。编辑器和表格已经处理过的按键、打开着对话框时不处理。
   const km = useKeymap();
-  const keys = useRef({ activeTab, close, newQuery, byId, km, onSettings });
-  keys.current = { activeTab, close, newQuery, byId, km, onSettings };
+  const keys = useRef({ activeTab, close, newQueryAt, byId, km, onSettings });
+  keys.current = { activeTab, close, newQueryAt, byId, km, onSettings };
   useEffect(() => {
     if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
@@ -478,7 +481,7 @@ export default function Workbench({
       else if (hit("newQuery") && cur) {
         const c = k.byId.get(cur.connId);
         if (!c) return;
-        k.newQuery(c, cur.database);
+        k.newQueryAt(c, cur);
       } else if ((hit("nextTab") || hit("prevTab")) && cur) {
         const list = tabsRef.current;
         const i = list.findIndex((x) => x.key === cur.key);
@@ -580,7 +583,12 @@ export default function Workbench({
         size={treeSize}
         hidden={!treeOpen}
         onOpenTable={openTable}
-        onNewQuery={(c, d) => newQuery(c, d)}
+        onNewQuery={(c, d, sql) => {
+          // 树里没选中表时，按当前打开的同一数据库的表数据标签预填。
+          const cur = activeTab;
+          if (!sql && cur?.type === "table" && cur.connId === c.id && cur.database === d) newQueryAt(c, cur);
+          else newQuery(c, d, sql);
+        }}
         onOpenObjects={openObjects}
         onOpenServer={openServer}
         onOpenUsers={openUsers}
@@ -608,7 +616,7 @@ export default function Workbench({
               const tab = tabs[i];
               const c = tab && byId.get(tab.connId);
               return [
-                ...(c ? [{ label: t(c.caps.model === "keyValue" ? "kv.console.new" : "query.new"), onClick: () => newQuery(c, tab.database) }] : []),
+                ...(c ? [{ label: t(c.caps.model === "keyValue" ? "kv.console.new" : "query.new"), onClick: () => newQueryAt(c, tab) }] : []),
                 { label: t("tab.close"), divider: !!c, onClick: () => close([k]) },
                 { label: t("tab.closeOthers"), disabled: tabs.length < 2, onClick: () => close(tabs.filter((x) => x.key !== k).map((x) => x.key)) },
                 { label: t("tab.closeRight"), disabled: i === tabs.length - 1, onClick: () => close(tabs.slice(i + 1).map((x) => x.key)) },
@@ -707,7 +715,7 @@ export default function Workbench({
                     schema={x.schema}
                     focus={x.focus}
                     onOpenTable={openTable}
-                    onNewQuery={(cn, d) => newQuery(cn, d)}
+                    onNewQuery={(cn, d, sql) => newQuery(cn, d, sql)}
                     onFocus={setInfo}
                   />
                 ) : x.type === "design" ? (

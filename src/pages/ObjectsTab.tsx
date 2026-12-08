@@ -5,7 +5,7 @@ import ObjectIcon from "../components/ObjectIcon";
 import { useObjectActions, type ObjTarget } from "../components/ObjectActions";
 import { Button, ContextMenu, cx, Empty, IconButton, Input, Segmented, type MenuItem } from "../components/ui";
 import { dbApi, errorMessage } from "../lib/api";
-import { formatBytes, formatNumber } from "../lib/format";
+import { formatBytes, formatNumber, selectSql } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../locales/zh-CN";
 import type { ConnView, TableStat } from "../lib/types";
@@ -17,7 +17,8 @@ interface Props {
   /** 要选中并滚动到的表或视图，n 变化时生效。 */
   focus?: { name: string; n: number };
   onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
-  onNewQuery: (conn: ConnView, database: string) => void;
+  /** sql：编辑器里预填的语句。 */
+  onNewQuery: (conn: ConnView, database: string, sql?: string) => void;
   /** 选中对象或点击空白处后调用，信息面板显示这个对象或数据库。 */
   onFocus: (target: InfoTarget) => void;
 }
@@ -127,6 +128,11 @@ export default function ObjectsTab({ conn, database, schema, focus, onOpenTable,
   }, [list, q, sort]);
 
   const open = (s: TableStat) => onOpenTable(conn, database, schema, s.name);
+  /** 选中了表或视图时预填查询它的语句。 */
+  const newQuery = () => {
+    const hit = list?.find((s) => s.name === selected);
+    onNewQuery(conn, database, hit ? selectSql(conn.kind, database, schema, hit.name) : undefined);
+  };
   const select = (s: TableStat | null) => {
     setSelected(s?.name ?? null);
     onFocus(
@@ -174,7 +180,7 @@ export default function ObjectsTab({ conn, database, schema, focus, onOpenTable,
         <IconButton label={t("obj.newTable")} size="sm" disabled={!!conn.readOnly} onClick={() => actions.openDesign(target, "")}>
           <Grid2x2Plus size={15} />
         </IconButton>
-        <Button size="sm" variant="ghost" className="px-2 text-muted hover:text-ink" icon={<FileCode2 size={15} />} onClick={() => onNewQuery(conn, database)}>
+        <Button size="sm" variant="ghost" className="px-2 text-muted hover:text-ink" icon={<FileCode2 size={15} />} onClick={newQuery}>
           {t("query.new")}
         </Button>
         <IconButton label={t("common.refresh")} size="sm" onClick={load} disabled={loading}>

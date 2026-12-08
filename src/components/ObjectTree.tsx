@@ -42,7 +42,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { connApi, connFileApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { colorClass, connAddress } from "../lib/format";
+import { colorClass, connAddress, selectSql } from "../lib/format";
 import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups, sortGroups } from "../lib/groups";
 import { useI18n } from "../lib/i18n";
 import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } from "../lib/kv";
@@ -71,7 +71,8 @@ export interface TreeTarget {
 
 interface Props {
   onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
-  onNewQuery: (conn: ConnView, database: string) => void;
+  /** sql：编辑器里预填的语句。 */
+  onNewQuery: (conn: ConnView, database: string, sql?: string) => void;
   /** name：在对象列表里选中这张表或视图。 */
   onOpenObjects: (conn: ConnView, database: string, schema: string, name?: string) => void;
   onOpenServer: (conn: ConnView) => void;
@@ -572,7 +573,9 @@ export default function ObjectTree({
   const newQuery = (row: Row | null) => {
     const tg = target(row);
     const c = tg && conns.find((x) => x.id === tg.connId);
-    if (c && tg) onNewQuery(c, tg.database);
+    if (!c || !tg) return;
+    const table = row?.type === "obj" && isRelation(row.obj.kind) ? row.obj.name : null;
+    onNewQuery(c, tg.database, table === null ? undefined : selectSql(c.kind, tg.database, tg.schema, table));
   };
 
   const refresh = (row: Row) => {

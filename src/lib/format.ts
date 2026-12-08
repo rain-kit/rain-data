@@ -177,3 +177,9 @@ export function qualified(kind: DbKind, database: string, schema: string, table:
   const prefix = kind === "mysql" ? database : kind === "postgres" ? schema : database === "main" ? "" : database;
   return prefix ? `${quoteIdent(kind, prefix)}.${quoteIdent(kind, table)}` : quoteIdent(kind, table);
 }
+
+/** 在表上新建查询时预填的语句。查询标签已经切到表所在的数据库，MySQL 不再带库名。 */
+export function selectSql(kind: DbKind, database: string, schema: string, table: string): string {
+  const name = kind === "mysql" ? quoteIdent(kind, table) : qualified(kind, database, schema, table);
+  return `SELECT * FROM ${name} LIMIT 1;`;
+}
