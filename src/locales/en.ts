@@ -491,6 +491,7 @@ const en: Messages = {
   "query.title": "Query {n}",
   "query.run": "Run",
   "query.runAll": "Run all",
+  "query.runSelected": "Run selected",
   "query.stop": "Stop",
   "query.explain": "Explain",
   "query.explainHint": "Show the execution plan of the selection or the statement at the cursor without running it",

@@ -484,6 +484,7 @@ const zhTW: Messages = {
   "query.title": "查詢 {n}",
   "query.run": "執行",
   "query.runAll": "全部執行",
+  "query.runSelected": "執行選取",
   "query.stop": "停止",
   "query.explain": "執行計畫",
   "query.explainHint": "檢視選取內容或游標所在陳述式的執行計畫，不執行陳述式",

@@ -8,10 +8,10 @@ import {
   Download,
   History as HistoryIcon,
   ListTree,
-  ListVideo,
   Loader2,
   Play,
   Square,
+  TextSelect,
   Undo2,
   WandSparkles,
 } from "lucide-react";
@@ -169,6 +169,8 @@ export default function QueryTab({
   const doc = useRef(initialSql ?? "");
   const [running, setRunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  /** 编辑器里有选中的内容：工具栏的执行按钮只执行选中部分。 */
+  const [selected, setSelected] = useState(false);
   const [results, setResults] = useState<StmtResult[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [view, setView] = useState<"messages" | "plan" | number>("messages");
@@ -770,11 +772,15 @@ export default function QueryTab({
             <Select size="sm" value={database} disabled={running || inTx || !conn.caps.databases} options={dbOptions} onChange={changeDatabase} />
           </div>
           <span className="mx-1 h-4 w-px bg-line" />
-          <Button size="sm" variant="primary" icon={<Play size={13} />} disabled={running} onClick={runCurrent} title={hotkey(km, "run")}>
-            {t("query.run")}
-          </Button>
-          <Button size="sm" icon={<ListVideo size={14} />} disabled={running} onClick={runAll} title={hotkey(km, "runAll")}>
-            {t("query.runAll")}
+          <Button
+            size="sm"
+            variant={selected ? "success" : "primary"}
+            icon={selected ? <TextSelect size={14} /> : <Play size={13} />}
+            disabled={running}
+            onClick={selected ? runCurrent : runAll}
+            title={hotkey(km, selected ? "run" : "runAll")}
+          >
+            {t(selected ? "query.runSelected" : "query.runAll")}
           </Button>
           <Button
             size="sm"
@@ -842,6 +848,7 @@ export default function QueryTab({
               : t("query.placeholderPlain")
           }
           onChange={onDocChange}
+          onSelect={setSelected}
           onRun={runCurrent}
           onRunAll={runAll}
           onSave={() => save()}

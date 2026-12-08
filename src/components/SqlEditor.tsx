@@ -19,7 +19,6 @@ import {
   drawSelection,
   dropCursor,
   EditorView,
-  highlightActiveLine,
   highlightActiveLineGutter,
   highlightSpecialChars,
   keymap,
@@ -236,7 +235,6 @@ const theme = EditorView.theme({
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--color-accent)", borderLeftWidth: "2px" },
   ".cm-gutters": { backgroundColor: "var(--color-surface)", color: "var(--color-muted)", border: "none", paddingLeft: "4px" },
   ".cm-lineNumbers .cm-gutterElement": { minWidth: "28px", paddingRight: "10px", opacity: "0.7" },
-  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--color-subtle) 70%, transparent)" },
   ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--color-ink)" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
     backgroundColor: "color-mix(in srgb, var(--color-accent) 22%, transparent) !important",
@@ -407,6 +405,8 @@ interface Props {
   redis?: RedisCompleter;
   /** 光标移动或内容改变时，回报光标所在行光标之前的文本。 */
   onCursor?: (before: string) => void;
+  /** 有没有选中内容，变化时调用。 */
+  onSelect?: (selected: boolean) => void;
   /** 实时检查，停止输入一会儿后调用；不传时不检查。 */
   lint?: LintRun;
   /** 检查用的上下文（数据库、已加载的列等）变化时改变它，立即重新检查。 */
@@ -494,7 +494,6 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
           autocompletion({ icons: false }),
           rectangularSelection(),
           crosshairCursor(),
-          highlightActiveLine(),
           highlightSelectionMatches(),
           keymap.of(builtinKeys),
           placeholder(p.placeholder ?? ""),
@@ -511,6 +510,8 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
               const line = u.state.doc.lineAt(head);
               latest.current.onCursor(line.text.slice(0, head - line.from));
             }
+            const selected = !u.state.selection.main.empty;
+            if (selected !== !u.startState.selection.main.empty) latest.current.onSelect?.(selected);
           }),
         ],
       }),

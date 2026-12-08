@@ -482,6 +482,7 @@ const zhCN = {
   "query.title": "查询 {n}",
   "query.run": "执行",
   "query.runAll": "执行全部",
+  "query.runSelected": "执行选中",
   "query.stop": "停止",
   "query.explain": "执行计划",
   "query.explainHint": "查看选中内容或光标所在语句的执行计划，不执行语句",

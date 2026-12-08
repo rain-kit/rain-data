@@ -20,10 +20,11 @@ export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Bool
 
 // ---------- 按钮 ----------
 
-type Variant = "primary" | "secondary" | "ghost" | "danger";
+type Variant = "primary" | "success" | "secondary" | "ghost" | "danger";
 
 const variants: Record<Variant, string> = {
   primary: "bg-accent text-white hover:bg-accent-hover shadow-sm",
+  success: "bg-emerald-600 text-white hover:bg-emerald-700 shadow-sm",
   secondary: "bg-surface border border-line hover:bg-subtle text-ink",
   ghost: "hover:bg-subtle text-ink",
   danger: "bg-red-600 text-white hover:bg-red-700 shadow-sm",
