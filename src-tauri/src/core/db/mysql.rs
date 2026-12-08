@@ -20,7 +20,7 @@ use super::{
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    Charset, CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel,
+    Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel,
     IndexDef, IndexPart, LevelInfo, Privilege, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef,
     UserInfo, UserItem, ViewDef, strip_parens,
 };
@@ -371,6 +371,37 @@ impl MysqlSession {
             }
             e
         })
+    }
+
+    /// 服务器的字符集（带默认排序规则）和全部排序规则，按名称排序。
+    async fn charsets(&mut self) -> DbResult<(Vec<Charset>, Vec<Collation>)> {
+        let pairs = |rows: Vec<Vec<Option<String>>>| {
+            rows.into_iter().filter_map(|r| {
+                let mut it = r.into_iter();
+                Some((it.next().flatten()?, it.next().flatten()?))
+            })
+        };
+        let charsets = pairs(
+            self.rows(
+                "SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME FROM information_schema.CHARACTER_SETS \
+                 ORDER BY CHARACTER_SET_NAME",
+                vec![],
+            )
+            .await?,
+        )
+        .map(|(name, collation)| Charset { name, collation })
+        .collect();
+        let collations = pairs(
+            self.rows(
+                "SELECT COLLATION_NAME, CHARACTER_SET_NAME FROM information_schema.COLLATIONS \
+                 ORDER BY COLLATION_NAME",
+                vec![],
+            )
+            .await?,
+        )
+        .map(|(name, charset)| Collation { name, charset })
+        .collect();
+        Ok((charsets, collations))
     }
 
     /// 带参数的元数据查询，值转成可选字符串。
@@ -1382,32 +1413,7 @@ impl Session for MysqlSession {
                 (support == "YES" || support == "DEFAULT").then_some(name)
             })
             .collect();
-        let pairs = |rows: Vec<Vec<Option<String>>>| {
-            rows.into_iter().filter_map(|r| {
-                let mut it = r.into_iter();
-                Some((it.next().flatten()?, it.next().flatten()?))
-            })
-        };
-        let charsets = pairs(
-            self.rows(
-                "SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME FROM information_schema.CHARACTER_SETS \
-                 ORDER BY CHARACTER_SET_NAME",
-                vec![],
-            )
-            .await?,
-        )
-        .map(|(name, collation)| Charset { name, collation })
-        .collect();
-        let collations = pairs(
-            self.rows(
-                "SELECT COLLATION_NAME, CHARACTER_SET_NAME FROM information_schema.COLLATIONS \
-                 ORDER BY COLLATION_NAME",
-                vec![],
-            )
-            .await?,
-        )
-        .map(|(name, charset)| Collation { name, charset })
-        .collect();
+        let (charsets, collations) = self.charsets().await?;
         Ok(DesignInfo {
             types: MYSQL_TYPES.iter().map(|s| s.to_string()).collect(),
             engines,
@@ -1416,6 +1422,23 @@ impl Session for MysqlSession {
             index_kinds: vec!["FULLTEXT".into(), "SPATIAL".into()],
             index_methods: vec!["BTREE".into(), "HASH".into()],
             fk_rules: FK_RULES.iter().map(|s| s.to_string()).collect(),
+        })
+    }
+
+    async fn database_options(&mut self) -> DbResult<DatabaseOptions> {
+        let (charsets, collations) = self.charsets().await?;
+        let server = self
+            .text_rows("SELECT @@character_set_server, @@collation_server")
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let mut it = server.into_iter().map(Option::unwrap_or_default);
+        Ok(DatabaseOptions {
+            charsets,
+            collations,
+            charset: it.next().unwrap_or_default(),
+            collation: it.next().unwrap_or_default(),
         })
     }
 

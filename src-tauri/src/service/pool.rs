@@ -17,7 +17,7 @@ use crate::core::db::{
 use crate::core::redis::ServerInfo;
 use crate::core::redis::server::SlowEntry;
 use crate::core::schema::{
-    DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
+    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
 };
 use crate::error::{self, ApiError, ApiResult};
 use crate::model::Connection;
@@ -736,6 +736,12 @@ impl DbPool {
 
     pub async fn design_info(&self, conn_id: &str, database: &str) -> ApiResult<DesignInfo> {
         self.with_meta(conn_id, database, |s| Box::pin(async move { s.design_info().await }))
+            .await
+    }
+
+    /// 新建数据库时可选的字符集和排序规则，在连接的默认库上读取。
+    pub async fn database_options(&self, conn_id: &str) -> ApiResult<DatabaseOptions> {
+        self.with_meta(conn_id, "", |s| Box::pin(async move { s.database_options().await }))
             .await
     }
 

@@ -35,6 +35,7 @@ import { isRelation, objLabel } from "../lib/objects";
 import { useToast } from "../lib/store";
 import type {
   ConnView,
+  DatabaseOptions,
   DataSyncConfig,
   Maintain,
   MaintainResult,
@@ -51,7 +52,7 @@ import { SchemaSyncWizard } from "./SchemaSyncWizard";
 import { SqlViewer } from "./SqlEditor";
 import { DumpDialog, ImportWizard, RunFileDialog } from "./TransferDialogs";
 import { TransferWizard } from "./TransferWizard";
-import { Button, Dialog, Field, Input, Segmented, SwitchRow, type MenuItem } from "./ui";
+import { Button, Dialog, Field, Input, Segmented, Select, SwitchRow, type MenuItem } from "./ui";
 
 /** 在编辑器里编辑完整 CREATE 语句的对象。 */
 export type RoutineKind = "function" | "procedure" | "event";
@@ -443,6 +444,16 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
   const [preview, setPreview] = useState<{ sql: string[] } | { error: string } | null>(null);
   const [running, setRunning] = useState(false);
   const { conn, database, schema } = target;
+  /** 新建数据库时可选的字符集和排序规则；读取失败或没有可选项时改成手动输入。 */
+  const [dbOpts, setDbOpts] = useState<DatabaseOptions | "input" | null>(null);
+
+  useEffect(() => {
+    if (initial.type !== "createDatabase") return;
+    objectApi.databaseOptions(conn.id).then(
+      (o) => setDbOpts(o.charsets.length || o.collations.length ? o : "input"),
+      () => setDbOpts("input"),
+    );
+  }, []);
   const req = { database, schema, op };
   const reqKey = JSON.stringify(req);
 
@@ -513,22 +524,69 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
         </div>
       );
       break;
-    case "createDatabase":
+    case "createDatabase": {
       title = t("obj.createDatabase");
+      const charset = op.charset ?? "";
+      const collation = op.collation ?? "";
+      let fields: ReactNode;
+      if (dbOpts === "input") {
+        fields = (
+          <>
+            <Field label={t("obj.charset")}>
+              <Input mono placeholder={t("obj.default")} value={charset} onChange={(e) => setOp({ ...op, charset: e.target.value })} />
+            </Field>
+            <Field label={t("obj.collation")}>
+              <Input mono placeholder={t("obj.default")} value={collation} onChange={(e) => setOp({ ...op, collation: e.target.value })} />
+            </Field>
+          </>
+        );
+      } else {
+        const o = dbOpts ?? { charsets: [], collations: [], charset: "", collation: "" };
+        const forCharset = (cs: string) => o.collations.filter((c) => !c.charset || !cs || c.charset === cs);
+        const collations = forCharset(charset || o.charset);
+        const defaultLabel = (value: string) => (value ? t("obj.defaultValue", { value }) : t("obj.default"));
+        const defaultCollation = charset ? (o.charsets.find((c) => c.name === charset)?.collation ?? "") : o.collation;
+        const list = (values: string[], def: string) => [{ value: "", label: defaultLabel(def) }, ...values.map((v) => ({ value: v, label: v }))];
+        const search = (n: number) => (n > 8 ? t("choice.search") : undefined);
+        fields = (
+          <>
+            <Field label={t("obj.charset")}>
+              <Select
+                value={charset}
+                disabled={!dbOpts}
+                options={list(
+                  o.charsets.map((c) => c.name),
+                  o.charset,
+                )}
+                searchPlaceholder={search(o.charsets.length)}
+                emptyText={t("choice.none")}
+                onChange={(cs) => setOp({ ...op, charset: cs, collation: forCharset(cs || o.charset).some((c) => c.name === collation) ? collation : "" })}
+              />
+            </Field>
+            <Field label={t("obj.collation")}>
+              <Select
+                value={collation}
+                disabled={!dbOpts}
+                options={list(
+                  collations.map((c) => c.name),
+                  defaultCollation,
+                )}
+                searchPlaceholder={search(collations.length)}
+                emptyText={t("choice.none")}
+                onChange={(c) => setOp({ ...op, collation: c })}
+              />
+            </Field>
+          </>
+        );
+      }
       body = (
         <div className="flex flex-col gap-4">
           {nameInput(op.name, (n) => setOp({ ...op, name: n }), t("obj.name"))}
-          <div className="grid grid-cols-2 gap-3">
-            <Field label={t("obj.charset")}>
-              <Input mono placeholder={t("obj.default")} value={op.charset ?? ""} onChange={(e) => setOp({ ...op, charset: e.target.value })} />
-            </Field>
-            <Field label={t("obj.collation")}>
-              <Input mono placeholder={t("obj.default")} value={op.collation ?? ""} onChange={(e) => setOp({ ...op, collation: e.target.value })} />
-            </Field>
-          </div>
+          <div className="grid grid-cols-2 gap-3">{fields}</div>
         </div>
       );
       break;
+    }
     case "dropDatabase":
       title = t("obj.dropDatabase");
       body = <p>{tx("obj.dropDatabaseMessage", { name: name(op.name) })}</p>;

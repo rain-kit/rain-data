@@ -142,6 +142,7 @@ const zhTW: Messages = {
   "obj.charset": "字元集",
   "obj.collation": "定序",
   "obj.default": "預設",
+  "obj.defaultValue": "預設（{value}）",
   "obj.sqlPreview": "將要執行的陳述式",
   "obj.execute": "執行",
   "obj.done": "執行成功（{time}）",

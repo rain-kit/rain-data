@@ -140,6 +140,7 @@ const zhCN = {
   "obj.charset": "字符集",
   "obj.collation": "排序规则",
   "obj.default": "默认",
+  "obj.defaultValue": "默认（{value}）",
   "obj.sqlPreview": "将要执行的语句",
   "obj.execute": "执行",
   "obj.done": "执行成功（{time}）",

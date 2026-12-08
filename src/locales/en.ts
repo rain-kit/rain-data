@@ -142,6 +142,7 @@ const en: Messages = {
   "obj.charset": "Character set",
   "obj.collation": "Collation",
   "obj.default": "Default",
+  "obj.defaultValue": "Default ({value})",
   "obj.sqlPreview": "Statements to run",
   "obj.execute": "Run",
   "obj.done": "Done ({time})",

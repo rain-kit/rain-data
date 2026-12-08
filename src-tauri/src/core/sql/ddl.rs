@@ -154,9 +154,12 @@ fn valid_option(s: &str) -> bool {
 }
 
 /// 新建数据库。charset、collation 可以为空；含有不允许的字符时返回 None。
+/// PostgreSQL 的区域放在字符串里，Windows 上的区域名带空格和括号（如 `Chinese (Simplified)_China.936`），只排除引号和控制字符。
 pub fn create_database(kind: DbKind, name: &str, charset: &str, collation: &str) -> Option<String> {
     let (charset, collation) = (charset.trim(), collation.trim());
-    if !valid_option(charset) || !valid_option(collation) {
+    let valid_locale = |s: &str| !s.chars().any(|c| c == '\'' || c == '\\' || c.is_control());
+    let collation_ok = if kind == DbKind::Postgres { valid_locale(collation) } else { valid_option(collation) };
+    if !valid_option(charset) || !collation_ok {
         return None;
     }
     let mut sql = format!("CREATE DATABASE {}", kind.quote_ident(name));
@@ -403,6 +406,12 @@ mod tests {
             create_database(DbKind::Postgres, "x", "UTF8", "C.UTF-8").unwrap(),
             "CREATE DATABASE \"x\" ENCODING 'UTF8' LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8' TEMPLATE template0"
         );
+        assert_eq!(
+            create_database(DbKind::Postgres, "x", "", "Chinese (Simplified)_China.936").unwrap(),
+            "CREATE DATABASE \"x\" LC_COLLATE 'Chinese (Simplified)_China.936' LC_CTYPE 'Chinese (Simplified)_China.936' TEMPLATE template0"
+        );
+        assert!(create_database(DbKind::Postgres, "x", "", "a'b").is_none());
+        assert!(create_database(DbKind::Mysql, "x", "", "a b").is_none());
         assert!(create_database(DbKind::Mysql, "x", "utf8'; DROP", "").is_none());
         assert_eq!(drop_database(DbKind::Mysql, "x"), "DROP DATABASE `x`");
         assert_eq!(create_schema(DbKind::Postgres, "s"), "CREATE SCHEMA \"s\"");

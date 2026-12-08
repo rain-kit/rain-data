@@ -163,6 +163,17 @@ pub struct Collation {
     pub charset: String,
 }
 
+/// 新建数据库时可选的字符集和排序规则；charset、collation 是不指定时服务器用的默认值。
+/// PostgreSQL 的字符集是编码，排序规则是区域（LC_COLLATE），charset 为空的区域适用于任何编码。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseOptions {
+    pub charsets: Vec<Charset>,
+    pub collations: Vec<Collation>,
+    pub charset: String,
+    pub collation: String,
+}
+
 /// 视图编辑器用的视图定义，数据库不支持的选项为空。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

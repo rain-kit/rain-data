@@ -158,6 +158,7 @@ pub fn run() {
             commands::object::db_table_stat,
             commands::object::db_database_info,
             commands::object::db_ddl,
+            commands::object::db_database_options,
             commands::object::object_sql,
             commands::object::object_run,
             commands::object::table_maintain,

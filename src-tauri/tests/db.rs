@@ -1660,10 +1660,17 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             .run(&tab.id, &format!("DROP DATABASE IF EXISTS {tmp}"), 10)
             .await;
         assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+        let opts = f.pool.database_options(id).await.unwrap();
+        assert!(!opts.charset.is_empty() && !opts.collation.is_empty(), "{opts:?}");
         let create = if kind == DbKind::Mysql {
+            assert!(opts.charsets.iter().any(|c| c.name == "utf8mb4" && !c.collation.is_empty()));
+            assert!(opts.collations.iter().any(|c| c.name == "utf8mb4_bin" && c.charset == "utf8mb4"));
             serde_json::json!({ "type": "createDatabase", "name": tmp, "charset": "utf8mb4", "collation": "utf8mb4_bin" })
         } else {
-            serde_json::json!({ "type": "createDatabase", "name": tmp })
+            assert!(opts.charsets.iter().any(|c| c.name == "UTF8"));
+            let c = opts.collations.iter().find(|c| c.name == "C").unwrap();
+            assert!(c.charset.is_empty() || c.charset == "UTF8", "{c:?}");
+            serde_json::json!({ "type": "createDatabase", "name": tmp, "charset": "UTF8", "collation": "C" })
         };
         run(create).await.unwrap();
         assert!(f.pool.databases(id).await.unwrap().iter().any(|d| d == tmp));

@@ -559,6 +559,15 @@ export interface CheckDef {
   expr: string;
 }
 
+/** 新建数据库时可选的字符集和排序规则；charset、collation 是不指定时服务器用的默认值。
+ *  PostgreSQL 的字符集是编码，排序规则是区域，charset 为空的区域适用于任何编码。 */
+export interface DatabaseOptions {
+  charsets: { name: string; collation: string }[];
+  collations: { name: string; charset: string }[];
+  charset: string;
+  collation: string;
+}
+
 export interface DesignInfo {
   types: string[];
   engines: string[];

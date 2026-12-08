@@ -22,6 +22,7 @@ import type {
   ConnImportResult,
   ConnView,
   DatabaseInfo,
+  DatabaseOptions,
   DbKind,
   DbObject,
   DesignInfo,
@@ -211,6 +212,8 @@ export const dbApi = {
 
 /** 对象管理，见 src-tauri/src/service/object.rs。 */
 export const objectApi = {
+  /** 新建数据库时可选的字符集和排序规则。 */
+  databaseOptions: (id: string) => invoke<DatabaseOptions>("db_database_options", { id }),
   /** 要执行的语句，确认前预览。 */
   sql: (id: string, req: ObjectReq) => invoke<string[]>("object_sql", { id, req }),
   /** 在临时会话上执行，多条语句时放在一个事务里（MySQL 除外）。 */

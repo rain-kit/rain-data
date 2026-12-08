@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
+    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
 };
 pub use crate::core::sql::lint::LintInfo;
 
@@ -831,6 +831,10 @@ pub trait Session: Send {
     ) -> DbResult<Vec<ForeignKeyDef>>;
     /// 表设计器的选项：类型、存储引擎、字符集、排序规则等。
     async fn design_info(&mut self) -> DbResult<DesignInfo>;
+    /// 新建数据库时可选的字符集和排序规则。
+    async fn database_options(&mut self) -> DbResult<DatabaseOptions> {
+        Ok(DatabaseOptions::default())
+    }
     /// 视图编辑器用的视图定义，视图不存在时返回 None。
     async fn view_def(&mut self, database: &str, schema: &str, view: &str) -> DbResult<Option<ViewDef>>;
     /// 函数或存储过程的源码和参数，不存在、没有权限查看或数据库没有例程时返回 None。

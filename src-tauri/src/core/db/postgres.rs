@@ -18,7 +18,8 @@ use super::{
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    CheckDef, Collation, ColumnDef, DefaultGrant, DefaultInfo, DefaultObject, DesignInfo, FK_RULES, ForeignKeyDef,
+    Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DefaultGrant, DefaultInfo, DefaultObject, DesignInfo,
+    FK_RULES, ForeignKeyDef,
     Grant, GrantLevel, IndexDef, IndexPart, LevelInfo, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef,
     UserInfo, UserItem, ViewDef, strip_parens,
 };
@@ -1305,6 +1306,33 @@ impl Session for PgSession {
         })
     }
 
+    async fn database_options(&mut self) -> DbResult<DatabaseOptions> {
+        let provider = if self.version_num().await? >= 100000 { "collprovider = 'c' AND " } else { "" };
+        let sql = format!(
+            "SELECT DISTINCT collcollate::text, CASE WHEN collencoding = -1 THEN '' ELSE pg_encoding_to_char(collencoding)::text END \
+             FROM pg_collation WHERE {provider}collcollate IS NOT NULL ORDER BY 1, 2"
+        );
+        let collations = self
+            .strings(&sql, &[])
+            .await?
+            .iter()
+            .map(|r| Collation { name: r.get(0), charset: r.get(1) })
+            .collect();
+        let template = self
+            .strings(
+                "SELECT pg_encoding_to_char(encoding)::text, datcollate::text FROM pg_database WHERE datname = 'template1'",
+                &[],
+            )
+            .await?;
+        let (charset, collation) = template.first().map(|r| (r.get(0), r.get(1))).unwrap_or_default();
+        Ok(DatabaseOptions {
+            charsets: PG_ENCODINGS.iter().map(|e| Charset { name: e.to_string(), collation: String::new() }).collect(),
+            collations,
+            charset,
+            collation,
+        })
+    }
+
     async fn view_def(&mut self, _database: &str, schema: &str, view: &str) -> DbResult<Option<ViewDef>> {
         let Some((oid, kind)) = self.relation(schema, view).await? else {
             return Ok(None);
@@ -1727,6 +1755,14 @@ impl Session for PgSession {
         drop(self.client);
     }
 }
+
+/// 可以作为数据库编码的服务器端编码（SJIS、BIG5、GBK 等只能用作客户端编码）。
+const PG_ENCODINGS: &[&str] = &[
+    "UTF8", "SQL_ASCII", "EUC_CN", "EUC_JP", "EUC_JIS_2004", "EUC_KR", "EUC_TW", "ISO_8859_5", "ISO_8859_6",
+    "ISO_8859_7", "ISO_8859_8", "KOI8R", "KOI8U", "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6",
+    "LATIN7", "LATIN8", "LATIN9", "LATIN10", "MULE_INTERNAL", "WIN866", "WIN874", "WIN1250", "WIN1251", "WIN1252",
+    "WIN1253", "WIN1254", "WIN1255", "WIN1256", "WIN1257", "WIN1258",
+];
 
 const PG_TYPES: &[&str] = &[
     "smallint", "integer", "bigint", "numeric", "real", "double precision", "serial", "bigserial",

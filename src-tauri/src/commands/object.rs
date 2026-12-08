@@ -2,6 +2,7 @@ use tauri::State;
 
 use crate::app::AppState;
 use crate::core::db::{DatabaseInfo, ObjRef, TableStat};
+use crate::core::schema::DatabaseOptions;
 use crate::core::sql::ddl::Maintain;
 use crate::error::ApiResult;
 use crate::service::object::{self, MaintainResult, ObjectReq, RunResult};
@@ -54,6 +55,12 @@ pub async fn db_ddl(
 }
 
 /// 对象操作要执行的语句，确认前预览。
+/// 新建数据库时可选的字符集和排序规则。
+#[tauri::command]
+pub async fn db_database_options(s: S<'_>, id: String) -> ApiResult<DatabaseOptions> {
+    s.pool.database_options(&id).await
+}
+
 #[tauri::command]
 pub async fn object_sql(s: S<'_>, id: String, req: ObjectReq) -> ApiResult<Vec<String>> {
     object::statements(&s.pool, &id, &req).await
