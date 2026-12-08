@@ -1286,6 +1286,7 @@ const zhCN = {
   "grid.setEmpty": "设为空字符串",
   "grid.setDefault": "设为默认值",
   "grid.default": "(默认)",
+  "grid.pickValue": "选择值",
   "grid.formatJson": "格式化 JSON",
   "grid.copySelection": "复制选中内容",
   "grid.copyWithHeader": "复制（含列名）",

@@ -139,26 +139,35 @@ export interface GridEdit {
 const NULL_KEY = "\u0000null";
 const DEFAULT_KEY = "\u0000default";
 
-/** 枚举、SET、布尔列编辑时的单元格：显示当前值，下面弹出选项列表。query 是开始编辑时按下的字符。 */
+/** 枚举、SET 列编辑时的单元格：children 是输入框，右侧的箭头打开选项列表。 */
 function ChoiceCell({
   choice,
   value,
   isDefault,
-  query,
   nullText,
   force,
+  open,
+  title,
   style,
+  onOpen,
+  onClose,
   onDone,
+  children,
 }: {
   choice: ColumnChoice;
   value: Cell;
   isDefault: boolean;
-  query: string;
   nullText: string;
   /** 选的值和当前值相同时也写入（选中了多个单元格，其他单元格的值可能不同）。 */
   force: boolean;
+  open: boolean;
+  /** 箭头按钮的提示。 */
+  title: string;
   style: CSSProperties;
+  onOpen: () => void;
+  onClose: () => void;
   onDone: (v: EditValue | null, move?: [number, number]) => void;
+  children: ReactNode;
 }) {
   const { t } = useI18n();
   const anchor = useRef<HTMLDivElement>(null);
@@ -179,22 +188,29 @@ function ChoiceCell({
     onDone(key === NULL_KEY ? { t: "null" } : key === DEFAULT_KEY ? { t: "default" } : { t: "text", v: key }, move);
   };
   return (
-    <div
-      ref={anchor}
-      className="flex shrink-0 items-center overflow-hidden border-r border-line/70 bg-surface px-2 whitespace-pre outline-2 -outline-offset-2 outline-accent"
-      style={style}
-    >
-      <span className={cx("truncate", current.startsWith("\u0000") && "text-muted italic")}>{isDefault ? t("grid.default") : (text ?? nullText)}</span>
-      <ChoicePopup
-        anchor={anchor}
-        items={items}
-        selected={multi ? members : [current]}
-        multi={multi}
-        initialQuery={query}
-        onPick={(key, viaTab) => pick(key, viaTab ? [0, 1] : undefined)}
-        onConfirm={(keys) => pick(keys.join(","))}
-        onClose={() => onDone(null)}
-      />
+    <div ref={anchor} className="flex shrink-0 items-center border-r border-line/70 bg-surface" style={style}>
+      {children}
+      <button
+        type="button"
+        title={title}
+        className={cx("flex w-6 shrink-0 items-center justify-center self-stretch text-muted hover:bg-line/50 hover:text-ink", open && "bg-line/50 text-ink")}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => (open ? onClose() : onOpen())}
+      >
+        <ChevronDown size={13} />
+      </button>
+      {open && (
+        <ChoicePopup
+          anchor={anchor}
+          items={items}
+          selected={multi ? members : [current]}
+          multi={multi}
+          search={false}
+          onPick={(key, viaTab) => pick(key, viaTab ? [0, 1] : undefined)}
+          onConfirm={(keys) => pick(keys.join(","))}
+          onClose={onClose}
+        />
+      )}
     </div>
   );
 }
@@ -422,7 +438,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const [choosing, setChoosing] = useState(false);
   const [viewing, setViewing] = useState<{ r: number; c: number } | null>(null);
   const [draft, setDraft] = useState("");
-  const [editing, setEditing] = useState<{ r: number; c: number; text: string; dirty: boolean } | null>(null);
+  /** 正在就地编辑的单元格；open 表示枚举、SET 列的选项列表打开着。 */
+  const [editing, setEditing] = useState<{ r: number; c: number; text: string; dirty: boolean; open?: boolean } | null>(null);
   /** 十六进制查看时从数据库读出的更多内容。 */
   const [fullBin, setFullBin] = useState<{ hex: string; len: number } | null>(null);
   const binReq = useRef("");
@@ -918,8 +935,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     ) : (
       node
     );
-  /** 选中多个单元格编辑时，选区里其他单元格跟着显示正在输入的内容，结束编辑时一起写入；下拉框里输入的是搜索文字，不显示。 */
-  const previewText = editing?.dirty && multi && !edit?.choice?.(editing.c) ? editing.text : null;
+  /** 选中多个单元格编辑时，选区里其他单元格跟着显示正在输入的内容，结束编辑时一起写入。 */
+  const previewText = editing?.dirty && multi ? editing.text : null;
   /** 第 r 行第 ci 列（显示位置 c）的单元格。 */
   function renderCell(r: number, row: Cell[], ci: number, c: number, selRow: boolean, mark: RowMark) {
     const col = columns[ci];
@@ -933,22 +950,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     const currentHit = findCurrent?.r === r && findCurrent?.c === ci;
     if (editing && editing.r === r && editing.c === ci) {
       const choice = edit!.choice?.(ci);
-      if (choice)
-        return (
-          <ChoiceCell
-            key={c}
-            choice={choice}
-            value={v}
-            isDefault={cm === "default"}
-            query={editing.dirty ? editing.text : ""}
-            nullText={nullText}
-            force={multi}
-            style={{ width: colWidths[ci], ...font }}
-            onDone={closeEdit}
-          />
-        );
-      const pickable = canPick(r, ci);
-      const dk = dateKind(col.typeName);
+      const pickable = !choice && canPick(r, ci);
+      const dk = choice ? null : dateKind(col.typeName);
       const pick = () => {
         endEdit(false);
         edit!.onPick!(r, ci);
@@ -962,7 +965,10 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           onChange={(e) => setEditing({ ...editing, text: e.target.value, dirty: true })}
           onKeyDown={(e) => {
             e.stopPropagation();
-            if (pickable && isHotkey(e, km, "pickFk")) {
+            if (choice && (isHotkey(e, km, "pickFk") || e.key === "F4")) {
+              e.preventDefault();
+              setEditing({ ...editing, open: !editing.open });
+            } else if (pickable && isHotkey(e, km, "pickFk")) {
               e.preventDefault();
               pick();
             } else if (e.key === "Enter") {
@@ -977,10 +983,33 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
             }
           }}
           onBlur={() => endEdit(true)}
-          className={cx("border-line/70 bg-surface px-2 outline-2 -outline-offset-2 outline-accent", pickable || dk ? "min-w-0 flex-1" : "shrink-0 border-r")}
-          style={pickable || dk ? font : { width: colWidths[ci], ...font }}
+          className={cx(
+            "border-line/70 bg-surface px-2 outline-2 -outline-offset-2 outline-accent",
+            choice || pickable || dk ? "min-w-0 flex-1" : "shrink-0 border-r",
+            choice && "self-stretch",
+          )}
+          style={choice || pickable || dk ? font : { width: colWidths[ci], ...font }}
         />
       );
+      if (choice)
+        return (
+          <ChoiceCell
+            key={c}
+            choice={choice}
+            value={v}
+            isDefault={cm === "default"}
+            nullText={nullText}
+            force={multi}
+            open={!!editing.open}
+            title={withHotkey(t("grid.pickValue"), km, "pickFk")}
+            style={{ width: colWidths[ci] }}
+            onOpen={() => setEditing({ ...editing, open: true })}
+            onClose={() => setEditing((cur) => (cur ? { ...cur, open: false } : cur))}
+            onDone={closeEdit}
+          >
+            {input}
+          </ChoiceCell>
+        );
       if (!pickable && !dk) return input;
       return (
         <div key={c} className="flex shrink-0 items-center border-r border-line/70 bg-surface" style={{ width: colWidths[ci] }}>

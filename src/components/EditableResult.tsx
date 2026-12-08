@@ -6,7 +6,7 @@ import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type RowMark
 import { Button, Confirm, Dialog, type MenuItem } from "./ui";
 import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
 import type { SqlTable } from "../lib/copyAs";
-import { columnChoices, conditionSql } from "../lib/filter";
+import { columnChoices, conditionSql, editChoice } from "../lib/filter";
 import { fileName, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -287,7 +287,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
           },
           canPick: (c) => !!pickFk(c),
           onPick: startPick,
-          choice: (c) => (editCols[c] ? (choices.get(editCols[c]) ?? null) : null),
+          choice: (c) => (editCols[c] ? editChoice(choices.get(editCols[c])) : null),
           menu: (r, c): MenuItem[] => [
             ...(cellMark(r, c) && r < n ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
             r < n && deleted.has(r)

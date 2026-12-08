@@ -1288,6 +1288,7 @@ const zhTW: Messages = {
   "grid.setEmpty": "設為空字串",
   "grid.setDefault": "設為預設值",
   "grid.default": "(預設)",
+  "grid.pickValue": "選擇值",
   "grid.formatJson": "格式化 JSON",
   "grid.copySelection": "複製選取內容",
   "grid.copyWithHeader": "複製（含欄位名稱）",

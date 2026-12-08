@@ -1312,6 +1312,7 @@ const en: Messages = {
   "grid.setEmpty": "Set to empty string",
   "grid.setDefault": "Set to default",
   "grid.default": "(default)",
+  "grid.pickValue": "Choose value",
   "grid.formatJson": "Format JSON",
   "grid.copySelection": "Copy selection",
   "grid.copyWithHeader": "Copy with column names",

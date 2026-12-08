@@ -891,7 +891,9 @@ export function useDismiss(open: boolean, menu: RefObject<HTMLElement | null>, c
       dismiss();
     };
     const onScroll = (e: Event) => {
-      if (menu.current?.contains(e.target as Node)) return;
+      const target = e.target as Node;
+      // 锚点里的输入框随光标横向滚动时不关闭。
+      if (menu.current?.contains(target) || anchor?.current?.contains(target)) return;
       dismiss();
     };
     window.addEventListener("mousedown", onDown);

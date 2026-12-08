@@ -1,5 +1,5 @@
 import { Check } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../lib/i18n";
 import { Button, cx, Input, useDismiss } from "./ui";
@@ -21,6 +21,8 @@ interface PopupProps {
   multi?: boolean;
   /** 打开时搜索框里的文字（例如开始编辑时按下的字符）。 */
   initialQuery?: string;
+  /** false 时不显示搜索框，焦点留在原来的输入框里，上下键、回车、Tab 在窗口上接管。 */
+  search?: boolean;
   /** 单选：选中一项；按 Tab 选中时 viaTab 为 true。 */
   onPick?: (key: string, viaTab: boolean) => void;
   /** 多选：确定勾选的项，按 items 的顺序。 */
@@ -29,7 +31,7 @@ interface PopupProps {
 }
 
 /** 贴在 anchor 下方的选项列表，带搜索框；单选时点一项就选中，多选时勾选后按确定。 */
-export function ChoicePopup({ anchor, items, selected, multi, initialQuery = "", onPick, onConfirm, onClose }: PopupProps) {
+export function ChoicePopup({ anchor, items, selected, multi, initialQuery = "", search: withSearch = true, onPick, onConfirm, onClose }: PopupProps) {
   const { t } = useI18n();
   const menu = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState(initialQuery);
@@ -37,9 +39,12 @@ export function ChoicePopup({ anchor, items, selected, multi, initialQuery = "",
   const q = query.trim().toLowerCase();
   const shown = q ? items.filter((it) => it.label.toLowerCase().includes(q)) : items;
   const [active, setActive] = useState(() => Math.max(0, q ? 0 : items.findIndex((it) => selected.includes(it.key))));
-  const [style, setStyle] = useState<CSSProperties>({ visibility: "hidden" });
+  // 量好尺寸之前先透明放在左上角。不能用 visibility: hidden，那样搜索框拿不到焦点，键盘选不了值。
+  const [style, setStyle] = useState<CSSProperties>({ top: 0, left: 0, opacity: 0, pointerEvents: "none" });
+  const search = useRef<HTMLInputElement>(null);
 
   useLayoutEffect(() => {
+    search.current?.focus({ preventScroll: true });
     const a = anchor.current?.getBoundingClientRect();
     const m = menu.current?.getBoundingClientRect();
     if (!a || !m) return;
@@ -68,40 +73,57 @@ export function ChoicePopup({ anchor, items, selected, multi, initialQuery = "",
     else onPick?.(it.key, viaTab);
   };
 
-  const onKey = (e: React.KeyboardEvent) => {
-    e.stopPropagation();
+  /** 处理了这个键时返回 true。 */
+  const handleKey = (e: KeyboardEvent | React.KeyboardEvent) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
       if (shown.length) setActive((a) => (a + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length);
     } else if (e.key === "Enter") {
-      e.preventDefault();
       if (multi && (e.ctrlKey || e.metaKey)) confirm();
       else choose(active);
     } else if (e.key === "Tab" && !multi) {
-      e.preventDefault();
       choose(active, true);
-    }
+    } else return false;
+    e.preventDefault();
+    return true;
   };
+  const onKey = (e: React.KeyboardEvent) => {
+    e.stopPropagation();
+    handleKey(e);
+  };
+  const keyRef = useRef(handleKey);
+  keyRef.current = handleKey;
+  useEffect(() => {
+    if (withSearch) return;
+    const onWindowKey = (e: KeyboardEvent) => {
+      if (keyRef.current(e)) e.stopPropagation();
+    };
+    window.addEventListener("keydown", onWindowKey, true);
+    return () => window.removeEventListener("keydown", onWindowKey, true);
+  }, [withSearch]);
 
   return createPortal(
     <div
       ref={menu}
       style={style}
+      // 没有搜索框时不让列表抢走焦点，原来的输入框失焦会结束编辑。
+      onMouseDown={withSearch ? undefined : (e) => e.preventDefault()}
       className="fixed z-50 flex max-h-80 w-max max-w-[min(24rem,calc(100vw-16px))] animate-pop flex-col rounded-xl border border-line bg-surface p-1 shadow-xl"
     >
-      <div className="p-1 pb-1.5">
-        <Input
-          autoFocus
-          className="h-7.5 text-[13px]"
-          value={query}
-          placeholder={t("choice.search")}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setActive(0);
-          }}
-          onKeyDown={onKey}
-        />
-      </div>
+      {withSearch && (
+        <div className="p-1 pb-1.5">
+          <Input
+            ref={search}
+            className="h-7.5 text-[13px]"
+            value={query}
+            placeholder={t("choice.search")}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActive(0);
+            }}
+            onKeyDown={onKey}
+          />
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {shown.map((it, i) => {
           const on = multi ? checked.has(it.key) : selected.includes(it.key);

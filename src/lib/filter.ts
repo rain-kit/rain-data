@@ -10,6 +10,11 @@ export function columnChoices(meta: TableMeta | null): Map<string, ColumnChoice>
   return out;
 }
 
+/** 编辑单元格时用的可选值：布尔列（如 MySQL 的 tinyint(1)）直接用文本框输入，不弹出选择列表。 */
+export function editChoice(choice: ColumnChoice | undefined): ColumnChoice | null {
+  return choice && choice.kind !== "bool" ? choice : null;
+}
+
 export const FILTER_OPS = [
   "dateRange",
   "eq",
