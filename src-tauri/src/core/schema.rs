@@ -255,7 +255,7 @@ pub struct Grant {
 }
 
 /// 授予账户的一个角色（PostgreSQL 的成员关系）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RoleGrant {
     pub name: String,
@@ -265,6 +265,47 @@ pub struct RoleGrant {
     pub admin: bool,
     /// 登录后默认启用（MySQL 8.0、MariaDB）。
     pub default: bool,
+    /// PostgreSQL 16 起：成员自动继承这个角色的权限（INHERIT 选项）。
+    pub inherit: bool,
+    /// PostgreSQL 16 起：成员可以 SET ROLE 成这个角色（SET 选项）。
+    pub set: bool,
+}
+
+impl Default for RoleGrant {
+    fn default() -> Self {
+        RoleGrant { name: String::new(), host: String::new(), admin: false, default: false, inherit: true, set: true }
+    }
+}
+
+/// PostgreSQL 默认权限作用的对象（`ALTER DEFAULT PRIVILEGES ... ON ...`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DefaultObject {
+    #[default]
+    Tables,
+    Sequences,
+    Functions,
+    Types,
+    Schemas,
+}
+
+/// 一条默认权限：owner 以后在 schema 里（为空时是所有模式）新建的这类对象，自动授予这些权限。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DefaultGrant {
+    pub owner: String,
+    pub schema: String,
+    pub object: DefaultObject,
+    pub privileges: Vec<String>,
+    pub grant_option: bool,
+}
+
+/// 一类对象可以设置的默认权限。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultInfo {
+    pub object: DefaultObject,
+    pub privileges: Vec<String>,
 }
 
 /// 用户和权限页编辑的账户。数据库不支持的项保持默认值。
@@ -309,6 +350,8 @@ pub struct UserDef {
     pub roles: Vec<RoleGrant>,
     /// PostgreSQL 里属于这个角色的成员，按名称排序。
     pub members: Vec<RoleGrant>,
+    /// PostgreSQL 当前库里授予这个角色的默认权限，按所有者、模式、对象排序。
+    pub default_grants: Vec<DefaultGrant>,
     /// MySQL 的资源限制，0 表示不限制。
     pub max_queries: u32,
     pub max_updates: u32,
@@ -343,6 +386,7 @@ impl Default for UserDef {
             grants: Vec::new(),
             roles: Vec::new(),
             members: Vec::new(),
+            default_grants: Vec::new(),
             max_queries: 0,
             max_updates: 0,
             max_connections: 0,
@@ -406,6 +450,10 @@ pub struct UserInfo {
     pub single_default_role: bool,
     /// 可以编辑属于这个角色的成员（PostgreSQL）。
     pub members: bool,
+    /// 成员关系有 INHERIT、SET 选项（PostgreSQL 16 起）。
+    pub role_options: bool,
+    /// 可以设置的默认权限，为空时不支持（PostgreSQL 才有）。
+    pub default_privileges: Vec<DefaultInfo>,
     /// 有资源限制（MySQL）。
     pub resource_limits: bool,
     /// MySQL 语法上是 MariaDB。

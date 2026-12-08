@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::dml::text_literal;
 use crate::core::db::DbKind;
-use crate::core::schema::{Grant, GrantLevel, RoleGrant, UserDef, UserInfo};
+use crate::core::schema::{DefaultGrant, DefaultObject, Grant, GrantLevel, RoleGrant, UserDef, UserInfo};
 use crate::i18n::Msg;
 
 type R<T> = Result<T, Msg>;
@@ -14,6 +14,9 @@ const MASKED: &str = "'******'";
 
 /// 授权的位置：范围、库、模式、名称、列、参数。
 type Key = (GrantLevel, String, String, String, String, String);
+
+/// 成员关系的选项：ADMIN、INHERIT、SET。
+type Opts = (bool, bool, bool);
 
 struct Gen<'a> {
     kind: DbKind,
@@ -304,32 +307,68 @@ impl Gen<'_> {
         }
     }
 
-    /// 一个角色授予关系的变化；None 表示没有授予，Some(admin) 表示授予了。
-    fn membership(&self, out: &mut Vec<String>, role: &str, to: &str, old: Option<bool>, new: Option<bool>) {
+    /// 成员关系的选项：没有 INHERIT、SET 选项的数据库里后两项总是 true。
+    fn options(&self, r: &RoleGrant) -> Opts {
+        if self.info.role_options { (r.admin, r.inherit, r.set) } else { (r.admin, true, true) }
+    }
+
+    /// 一个角色授予关系的变化；None 表示没有授予。
+    fn membership(&self, out: &mut Vec<String>, role: &str, to: &str, old: Option<Opts>, new: Option<Opts>) {
         match (old, new) {
             (Some(_), None) => out.push(format!("REVOKE {role} FROM {to}")),
-            (None, Some(admin)) => {
-                let a = if admin { " WITH ADMIN OPTION" } else { "" };
-                out.push(format!("GRANT {role} TO {to}{a}"));
+            (None, Some((admin, inherit, set))) => {
+                let with = if self.info.role_options {
+                    let mut o = Vec::new();
+                    if admin {
+                        o.push("ADMIN TRUE");
+                    }
+                    o.push(if inherit { "INHERIT TRUE" } else { "INHERIT FALSE" });
+                    if !set {
+                        o.push("SET FALSE");
+                    }
+                    format!(" WITH {}", o.join(", "))
+                } else if admin {
+                    " WITH ADMIN OPTION".to_string()
+                } else {
+                    String::new()
+                };
+                out.push(format!("GRANT {role} TO {to}{with}"));
             }
-            (Some(false), Some(true)) => out.push(format!("GRANT {role} TO {to} WITH ADMIN OPTION")),
-            (Some(true), Some(false)) if self.mysql() && !self.info.mariadb => {
-                out.push(format!("REVOKE {role} FROM {to}"));
-                out.push(format!("GRANT {role} TO {to}"));
+            (Some(o), Some(n)) if self.mysql() && !self.info.mariadb => {
+                if o.0 && !n.0 {
+                    out.push(format!("REVOKE {role} FROM {to}"));
+                    out.push(format!("GRANT {role} TO {to}"));
+                } else if !o.0 && n.0 {
+                    out.push(format!("GRANT {role} TO {to} WITH ADMIN OPTION"));
+                }
             }
-            (Some(true), Some(false)) => out.push(format!("REVOKE ADMIN OPTION FOR {role} FROM {to}")),
+            (Some(o), Some(n)) => {
+                let changes = [(o.0, n.0, "ADMIN"), (o.1, n.1, "INHERIT"), (o.2, n.2, "SET")];
+                let on: Vec<&str> = changes.iter().filter(|(a, b, _)| !a && *b).map(|c| c.2).collect();
+                if !on.is_empty() {
+                    let with = if self.info.role_options {
+                        on.iter().map(|k| format!("{k} TRUE")).collect::<Vec<_>>().join(", ")
+                    } else {
+                        "ADMIN OPTION".to_string()
+                    };
+                    out.push(format!("GRANT {role} TO {to} WITH {with}"));
+                }
+                for (_, _, k) in changes.iter().filter(|(a, b, _)| *a && !b) {
+                    out.push(format!("REVOKE {k} OPTION FOR {role} FROM {to}"));
+                }
+            }
             _ => {}
         }
     }
 
     fn roles(&self, out: &mut Vec<String>, acct: &str, old: &[RoleGrant], new: &[RoleGrant]) -> R<()> {
-        let map = |l: &[RoleGrant]| -> R<BTreeMap<String, bool>> {
+        let map = |l: &[RoleGrant]| -> R<BTreeMap<String, Opts>> {
             let mut m = BTreeMap::new();
             for r in l {
                 if r.name.trim().is_empty() {
                     return Err(msg!("err.user.nameEmpty", "用户名不能为空"));
                 }
-                m.insert(self.role_ref(r), r.admin);
+                m.insert(self.role_ref(r), self.options(r));
             }
             Ok(m)
         };
@@ -359,7 +398,7 @@ impl Gen<'_> {
     }
 
     fn members(&self, out: &mut Vec<String>, role: &str, old: &[RoleGrant], new: &[RoleGrant]) {
-        let map = |l: &[RoleGrant]| l.iter().map(|r| (self.ident(r.name.trim()), r.admin)).collect::<BTreeMap<_, _>>();
+        let map = |l: &[RoleGrant]| l.iter().map(|r| (self.ident(r.name.trim()), self.options(r))).collect::<BTreeMap<_, _>>();
         let (o, n) = (map(old), map(new));
         let keys: BTreeSet<&String> = o.keys().chain(n.keys()).collect();
         for k in keys {
@@ -462,7 +501,55 @@ pub fn user_statements(
         let (np, ng) = new_grants.get(key).map(|(p, g)| (p, *g)).unwrap_or((&empty, false));
         g.level(&mut out, &g.on(key)?, &acct, key, (op, og), (np, ng));
     }
+    if !info.default_privileges.is_empty() {
+        g.defaults(&mut out, &acct, old.map(|o| o.default_grants.as_slice()).unwrap_or_default(), &new.default_grants)?;
+    }
     Ok(out)
+}
+
+type DefaultKey = (String, String, DefaultObject);
+
+fn default_grants(list: &[DefaultGrant]) -> R<BTreeMap<DefaultKey, (BTreeSet<String>, bool)>> {
+    let mut out: BTreeMap<DefaultKey, (BTreeSet<String>, bool)> = BTreeMap::new();
+    for d in list {
+        let (owner, schema) = (d.owner.trim(), d.schema.trim());
+        // 模式本身的默认权限不能限定在某个模式里。
+        if owner.is_empty() || (d.object == DefaultObject::Schemas && !schema.is_empty()) {
+            return Err(option_invalid(&format!("{owner}.{schema}")));
+        }
+        let e = out.entry((owner.to_string(), schema.to_string(), d.object)).or_default();
+        e.0.extend(privileges(&d.privileges)?);
+        e.1 |= d.grant_option;
+    }
+    Ok(out)
+}
+
+impl Gen<'_> {
+    /// PostgreSQL 默认权限的变化：`ALTER DEFAULT PRIVILEGES FOR ROLE 所有者 [IN SCHEMA 模式]` 加上授予或撤销。
+    fn defaults(&self, out: &mut Vec<String>, acct: &str, old: &[DefaultGrant], new: &[DefaultGrant]) -> R<()> {
+        let (o, n) = (default_grants(old)?, default_grants(new)?);
+        let empty = BTreeSet::new();
+        let keys: BTreeSet<&DefaultKey> = o.keys().chain(n.keys()).collect();
+        for key in keys {
+            let (owner, schema, object) = key;
+            let (op, og) = o.get(key).map(|(p, g)| (p, *g)).unwrap_or((&empty, false));
+            let (np, ng) = n.get(key).map(|(p, g)| (p, *g)).unwrap_or((&empty, false));
+            let mut stmts = Vec::new();
+            let on = match object {
+                DefaultObject::Tables => "TABLES",
+                DefaultObject::Sequences => "SEQUENCES",
+                DefaultObject::Functions => "FUNCTIONS",
+                DefaultObject::Types => "TYPES",
+                DefaultObject::Schemas => "SCHEMAS",
+            };
+            self.level(&mut stmts, on, acct, &Key::default(), (op, og), (np, ng));
+            let scope = if schema.is_empty() { String::new() } else { format!(" IN SCHEMA {}", self.ident(schema)) };
+            for s in stmts {
+                out.push(format!("ALTER DEFAULT PRIVILEGES FOR ROLE {}{scope} {s}", self.ident(owner)));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 删除账户的语句。
@@ -529,7 +616,7 @@ mod tests {
     }
 
     fn role(name: &str, host: &str, admin: bool, default: bool) -> RoleGrant {
-        RoleGrant { name: name.into(), host: host.into(), admin, default }
+        RoleGrant { name: name.into(), host: host.into(), admin, default, ..RoleGrant::default() }
     }
 
     #[test]
@@ -786,5 +873,61 @@ mod tests {
         let mut bad = off.clone();
         bad.grants = vec![Grant { args: "int); DROP TABLE x; --".into(), ..grant(GrantLevel::Function, "shop", "public", "f", &["EXECUTE"]) }];
         assert!(user_statements(DbKind::Postgres, &info, Some(&off), &bad, false).is_err());
+    }
+
+    #[test]
+    fn postgres_options_and_defaults() {
+        let info = UserInfo {
+            role_options: true,
+            default_privileges: vec![crate::core::schema::DefaultInfo { object: DefaultObject::Tables, privileges: strs(&["SELECT"]) }],
+            ..pg_info()
+        };
+        let base = UserDef { name: "app".into(), ..UserDef::default() };
+        let mut new = base.clone();
+        new.roles = vec![RoleGrant { inherit: false, ..role("readers", "", false, false) }];
+        new.members = vec![RoleGrant { set: false, ..role("bob", "", true, false) }];
+        new.default_grants = vec![
+            DefaultGrant { owner: "owner".into(), schema: "public".into(), privileges: strs(&["SELECT"]), ..DefaultGrant::default() },
+            DefaultGrant { owner: "owner".into(), object: DefaultObject::Sequences, privileges: strs(&["USAGE"]), grant_option: true, ..DefaultGrant::default() },
+        ];
+        let s = user_statements(DbKind::Postgres, &info, Some(&base), &new, false).unwrap();
+        assert_eq!(
+            s,
+            [
+                "GRANT \"readers\" TO \"app\" WITH INHERIT FALSE",
+                "GRANT \"app\" TO \"bob\" WITH ADMIN TRUE, INHERIT TRUE, SET FALSE",
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"owner\" GRANT USAGE ON SEQUENCES TO \"app\" WITH GRANT OPTION",
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"owner\" IN SCHEMA \"public\" GRANT SELECT ON TABLES TO \"app\"",
+            ]
+        );
+
+        let mut next = new.clone();
+        next.roles[0].inherit = true;
+        next.roles[0].set = false;
+        next.members[0].admin = false;
+        next.members[0].set = true;
+        next.default_grants.remove(1);
+        next.default_grants[0].privileges = strs(&["INSERT", "SELECT"]);
+        let s = user_statements(DbKind::Postgres, &info, Some(&new), &next, false).unwrap();
+        assert_eq!(
+            s,
+            [
+                "GRANT \"readers\" TO \"app\" WITH INHERIT TRUE",
+                "REVOKE SET OPTION FOR \"readers\" FROM \"app\"",
+                "GRANT \"app\" TO \"bob\" WITH SET TRUE",
+                "REVOKE ADMIN OPTION FOR \"app\" FROM \"bob\"",
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"owner\" REVOKE USAGE ON SEQUENCES FROM \"app\"",
+                "ALTER DEFAULT PRIVILEGES FOR ROLE \"owner\" IN SCHEMA \"public\" GRANT INSERT ON TABLES TO \"app\"",
+            ]
+        );
+
+        // 没有选项的版本里 INHERIT、SET 不参与比较。
+        let old_pg = pg_info();
+        assert!(user_statements(DbKind::Postgres, &old_pg, Some(&new), &UserDef { default_grants: Vec::new(), ..next.clone() }, false)
+            .unwrap()
+            .iter()
+            .all(|s| !s.contains("INHERIT") && !s.contains("SET OPTION")));
+        let bad = UserDef { default_grants: vec![DefaultGrant { owner: "o".into(), schema: "s".into(), object: DefaultObject::Schemas, ..DefaultGrant::default() }], ..base.clone() };
+        assert!(user_statements(DbKind::Postgres, &info, None, &bad, false).is_err());
     }
 }

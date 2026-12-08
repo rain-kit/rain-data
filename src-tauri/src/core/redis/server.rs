@@ -1,10 +1,11 @@
 //! 服务器监控：`INFO`、`CLIENT LIST` / `CLIENT KILL`、`CONFIG GET` / `CONFIG SET`、`SLOWLOG`、`CLUSTER NODES`、`ACL LIST`，
 //! 以及发布消息和列出活跃频道。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Bytes, KvSession, bytes, cmd, int, items, named, split, text};
 use crate::core::db::{DbResult, Grid, Variable};
+use crate::i18n::Msg;
 
 /// 慢查询日志的一条。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,6 +31,8 @@ pub struct AclUser {
     pub nopass: bool,
     /// 设置的密码个数（列表里只有哈希）。
     pub passwords: usize,
+    /// 密码的 SHA-256 摘要（`#` 后面的部分），编辑时原样保留。
+    pub hashes: Vec<String>,
     /// 键的模式：`~pat`、`%R~pat`、`%W~pat`、`allkeys`。
     pub keys: Vec<String>,
     /// 频道的模式：`&pat`、`allchannels`。
@@ -42,6 +45,108 @@ pub struct AclUser {
     pub flags: Vec<String>,
     /// 完整的规则（`ACL LIST` 里用户名后面的部分）。
     pub rules: String,
+}
+
+/// 编辑后的 ACL 用户。保存时按这个状态整个重建，不在原来的规则上增减。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AclEdit {
+    pub name: String,
+    pub enabled: bool,
+    pub nopass: bool,
+    /// 保留的已有密码（SHA-256 摘要）。
+    pub hashes: Vec<String>,
+    /// 新加的密码（明文）。
+    pub passwords: Vec<String>,
+    pub keys: Vec<String>,
+    pub channels: Vec<String>,
+    pub commands: Vec<String>,
+    /// 每个选择器括号里的规则，用空格隔开。
+    pub selectors: Vec<String>,
+    pub flags: Vec<String>,
+}
+
+/// 服务器支持的 ACL 规则：6.2 起有频道，7.0 起有选择器。
+#[derive(Debug, Clone, Copy)]
+pub struct AclLevel {
+    pub channels: bool,
+    pub selectors: bool,
+}
+
+impl AclLevel {
+    /// major 是兼容的 Redis 主版本号，version 是显示用的版本（如 `Redis 6.2.14`），6.x 时从里面取次版本号。
+    pub fn of(major: u32, version: &str) -> Self {
+        let minor = version
+            .rsplit(' ')
+            .next()
+            .and_then(|v| v.split('.').nth(1))
+            .and_then(|m| m.parse::<u32>().ok())
+            .unwrap_or(0);
+        AclLevel { channels: major > 6 || (major == 6 && minor >= 2), selectors: major >= 7 }
+    }
+}
+
+fn acl_invalid(rule: &str) -> Msg {
+    msg!("err.kv.aclRule", "ACL 规则无效：{rule}", rule)
+}
+
+/// 一类规则：每项不能有空白，要以 prefixes 里的某个开头，或者就是 words 里的某个词。
+fn acl_rules(out: &mut Vec<String>, list: &[String], prefixes: &[&str], words: &[&str]) -> Result<(), Msg> {
+    for r in list.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+        let lower = r.to_ascii_lowercase();
+        if r.contains(char::is_whitespace) || !(prefixes.iter().any(|p| r.starts_with(p)) || words.contains(&lower.as_str())) {
+            return Err(acl_invalid(r));
+        }
+        out.push(r.to_string());
+    }
+    Ok(())
+}
+
+/// `ACL SETUSER` 的参数（不含 `ACL SETUSER`）：先清掉密码、键、频道、命令和选择器，再按编辑后的状态写回，
+/// 一条命令完成，中途不会留下只改了一半的用户。mask 时新密码显示成 `>******`。
+pub fn acl_setuser_args(e: &AclEdit, level: AclLevel, mask: bool) -> Result<Vec<String>, Msg> {
+    let name = e.name.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err(msg!("err.kv.aclName", "用户名不能为空，也不能有空格"));
+    }
+    let mut a: Vec<String> = vec![name.into(), if e.enabled { "on" } else { "off" }.into(), "resetpass".into()];
+    if e.nopass {
+        a.push("nopass".into());
+    } else {
+        for h in &e.hashes {
+            if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(acl_invalid(&format!("#{h}")));
+            }
+            a.push(format!("#{}", h.to_ascii_lowercase()));
+        }
+        for p in e.passwords.iter().filter(|p| !p.is_empty()) {
+            a.push(if mask { ">******".into() } else { format!(">{p}") });
+        }
+    }
+    a.push("resetkeys".into());
+    acl_rules(&mut a, &e.keys, &["~", "%"], &["allkeys", "resetkeys"])?;
+    if level.channels {
+        a.push("resetchannels".into());
+        acl_rules(&mut a, &e.channels, &["&"], &["allchannels", "resetchannels"])?;
+    } else if e.channels.iter().any(|c| !c.trim().is_empty() && c.trim() != "resetchannels") {
+        return Err(msg!("err.kv.aclChannels", "Redis 6.2 起才能限制频道"));
+    }
+    a.push("-@all".into());
+    acl_rules(&mut a, &e.commands, &["+", "-"], &["allcommands", "nocommands"])?;
+    let selectors: Vec<&str> = e.selectors.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if level.selectors {
+        a.push("clearselectors".into());
+        for s in selectors {
+            if s.contains(['(', ')']) {
+                return Err(acl_invalid(s));
+            }
+            a.push(format!("({s})"));
+        }
+    } else if !selectors.is_empty() {
+        return Err(msg!("err.kv.aclSelectors", "Redis 7.0 起才有选择器"));
+    }
+    acl_rules(&mut a, &e.flags, &[], &["sanitize-payload", "skip-sanitize-payload"])?;
+    Ok(a)
 }
 
 /// 按空格拆开规则，括号里的选择器整体作为一项。
@@ -91,7 +196,11 @@ pub fn parse_acl_user(line: &str) -> Option<AclUser> {
             "allkeys" | "resetkeys" => u.keys.push(s),
             "allchannels" | "resetchannels" => u.channels.push(s),
             "allcommands" | "nocommands" => u.commands.push(s),
-            _ if t.starts_with('#') || t.starts_with('>') => u.passwords += 1,
+            _ if t.starts_with('#') => {
+                u.passwords += 1;
+                u.hashes.push(t[1..].to_string());
+            }
+            _ if t.starts_with('>') => u.passwords += 1,
             _ if t.starts_with('~') || t.starts_with('%') => u.keys.push(s),
             _ if t.starts_with('&') => u.channels.push(s),
             _ if t.starts_with('+') || t.starts_with('-') => u.commands.push(s),
@@ -398,6 +507,31 @@ impl KvSession {
         let me = text(self.query(cmd("ACL").arg("WHOAMI")).await?).unwrap_or_default();
         Ok((users, me))
     }
+
+    /// `ACL SETUSER`，Cluster 下在每个主节点上执行（ACL 不在节点间同步）。
+    pub async fn acl_setuser(&self, args: &[String]) -> DbResult<()> {
+        let mut c = cmd("ACL");
+        c.arg("SETUSER");
+        for a in args {
+            c.arg(a.as_str());
+        }
+        self.on_masters(&c).await?;
+        Ok(())
+    }
+
+    pub async fn acl_deluser(&self, name: &str) -> DbResult<()> {
+        self.on_masters(cmd("ACL").arg("DELUSER").arg(name)).await?;
+        Ok(())
+    }
+
+    /// 把当前的用户写进配置：设置了 aclfile 时用 `ACL SAVE`，否则用 `CONFIG REWRITE` 写进 redis.conf。
+    pub async fn acl_persist(&self) -> DbResult<()> {
+        let v = self.query(cmd("CONFIG").arg("GET").arg("aclfile")).await?;
+        let aclfile = named(v).into_iter().find(|(k, _)| k == "aclfile").and_then(|(_, v)| text(v)).unwrap_or_default();
+        let c = if aclfile.is_empty() { cmd("CONFIG").arg("REWRITE").clone() } else { cmd("ACL").arg("SAVE").clone() };
+        self.on_masters(&c).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -452,7 +586,54 @@ mod tests {
         assert_eq!(u.channels, ["resetchannels"]);
         assert_eq!(u.commands, ["-@all", "+get"]);
         assert_eq!(u.selectors, ["~tmp:* +set"]);
+        assert_eq!(u.hashes, ["5e88", "a1b2"]);
         assert!(parse_acl_user("bad line").is_none());
+    }
+
+    #[test]
+    fn acl_setuser() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let hash = "a".repeat(64);
+        let e = AclEdit {
+            name: "app".into(),
+            enabled: true,
+            hashes: vec![hash.clone()],
+            passwords: s(&["p w", ""]),
+            keys: s(&["~app:*", " %R~cache:* "]),
+            channels: s(&["&news"]),
+            commands: s(&["+@read", "-keys"]),
+            selectors: s(&["~tmp:* +set"]),
+            flags: s(&["sanitize-payload"]),
+            ..AclEdit::default()
+        };
+        let new = AclLevel::of(7, "Redis 7.2.4");
+        assert!(AclLevel::of(6, "Redis 6.2.14").channels && !AclLevel::of(6, "Redis 6.2.14").selectors);
+        assert_eq!(
+            acl_setuser_args(&e, new, false).unwrap(),
+            s(&[
+                "app", "on", "resetpass", &format!("#{hash}"), ">p w", "resetkeys", "~app:*", "%R~cache:*", "resetchannels", "&news",
+                "-@all", "+@read", "-keys", "clearselectors", "(~tmp:* +set)", "sanitize-payload",
+            ])
+        );
+        assert!(acl_setuser_args(&e, new, true).unwrap().contains(&">******".to_string()));
+        let nopass = AclEdit { nopass: true, enabled: false, ..e.clone() };
+        assert_eq!(acl_setuser_args(&nopass, new, false).unwrap()[1..4], s(&["off", "resetpass", "nopass"]));
+
+        let old = AclLevel::of(6, "Redis 6.0.9");
+        assert!(acl_setuser_args(&e, old, false).is_err());
+        let plain = AclEdit { channels: vec![], selectors: vec![], ..e.clone() };
+        let a = acl_setuser_args(&plain, old, false).unwrap();
+        assert!(!a.iter().any(|x| x == "resetchannels" || x == "clearselectors"), "{a:?}");
+
+        for bad in [
+            AclEdit { keys: s(&["app:*"]), ..plain.clone() },
+            AclEdit { commands: s(&["+get >x"]), ..plain.clone() },
+            AclEdit { hashes: s(&["zz"]), ..plain.clone() },
+            AclEdit { name: "a b".into(), ..plain.clone() },
+            AclEdit { selectors: s(&["~a) (+get"]), ..e.clone() },
+        ] {
+            assert!(acl_setuser_args(&bad, new, false).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

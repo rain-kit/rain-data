@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslMode, ValueKind};
 use rain_data::core::proxy::{ProxyConfig, ProxyKind};
+use rain_data::core::redis::server::AclEdit;
 use rain_data::core::redis::{Bytes, Expect, KvOp, NewValue};
 use rain_data::core::schema::{
-    CheckDef, ColumnDef, ForeignKeyDef, Grant, GrantLevel, IndexDef, IndexPart, RoleGrant, RoutineParam,
-    TableDef, UserDef, ViewDef,
+    CheckDef, ColumnDef, DefaultGrant, DefaultObject, ForeignKeyDef, Grant, GrantLevel, IndexDef, IndexPart,
+    RoleGrant, RoutineParam, TableDef, UserDef, ViewDef,
 };
 use rain_data::core::sql::ddl::Maintain;
 use rain_data::core::sql::dml;
@@ -786,9 +787,15 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         host: host.into(),
         password: "Pw_it_1234".into(),
         login: true,
-        roles: vec![RoleGrant { name: "rd_it_role".into(), host: host.into(), admin: true, default: mysql }],
+        roles: vec![RoleGrant { name: "rd_it_role".into(), host: host.into(), admin: true, default: mysql, inherit: mysql, ..RoleGrant::default() }],
         ..UserDef::default()
     };
+    if !mysql {
+        u.default_grants = vec![
+            DefaultGrant { owner: "postgres".into(), object: DefaultObject::Sequences, privileges: vec!["USAGE".into()], grant_option: true, ..DefaultGrant::default() },
+            DefaultGrant { owner: "postgres".into(), schema: schema.into(), privileges: vec!["SELECT".into()], ..DefaultGrant::default() },
+        ];
+    }
     if mysql {
         u.global = vec!["PROCESS".into()];
         u.max_user_connections = 4;
@@ -818,6 +825,14 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     assert!(loaded.password.is_empty());
     assert_eq!(loaded.grants, u.grants);
     assert_eq!(loaded.roles, u.roles);
+    assert_eq!(loaded.default_grants, u.default_grants);
+    let script = user::script(&f.pool, id, database, "rd_it_user", host).await.unwrap();
+    assert!(script[0].starts_with(if mysql { "CREATE USER" } else { "CREATE ROLE" }), "{script:?}");
+    assert!(script.iter().any(|s| s.contains("rd_it_role")), "{script:?}");
+    if !mysql {
+        assert!(script[0].contains("PASSWORD 'SCRAM-SHA-256$"), "{script:?}");
+        assert!(script.iter().any(|s| s.starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE \"postgres\"")), "{script:?}");
+    }
     if mysql {
         assert_eq!(loaded.global, ["PROCESS"]);
         assert_eq!((loaded.max_user_connections, loaded.max_queries), (4, 1000));
@@ -825,7 +840,7 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         assert!(loaded.login && !loaded.superuser && loaded.inherit && loaded.conn_limit == -1);
         let r = user::load(&f.pool, id, database, "rd_it_role", host).await.unwrap();
         assert!(!r.login);
-        assert_eq!(r.members, [RoleGrant { name: "rd_it_user".into(), admin: true, ..RoleGrant::default() }]);
+        assert_eq!(r.members, [RoleGrant { name: "rd_it_user".into(), admin: true, inherit: false, ..RoleGrant::default() }]);
     }
     let listed = user::list(&f.pool, id).await.unwrap();
     assert!(listed.iter().any(|x| x.name == "rd_it_user" && x.host == host && !x.role && !x.current), "{listed:?}");
@@ -847,6 +862,8 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     changed.grants[0].privileges = if mysql { vec!["INSERT".into(), "SELECT".into()] } else { vec!["CONNECT".into(), "CREATE".into()] };
     changed.roles[0].admin = false;
     changed.roles[0].default = false;
+    changed.roles[0].inherit = true;
+    changed.default_grants.truncate(1);
     if mysql {
         changed.global.clear();
         changed.locked = true;
@@ -4991,7 +5008,68 @@ async fn redis(f: &Fixture, c: &Containers) {
             .code,
         500005
     );
+    assert_eq!(
+        kv.acl_drop(&ro, "app", false).await.unwrap_err().code,
+        500005
+    );
     f.pool.close(&ro);
+
+    // ACL 用户：新建、保留密码改名、删除；没有配置文件时写入配置失败，但修改已经生效。
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let user = AclEdit {
+        name: "rd_acl".into(),
+        enabled: true,
+        passwords: s(&["pw1"]),
+        keys: s(&["~app:*"]),
+        channels: s(&["&news"]),
+        commands: s(&["+@all", "-flushdb"]),
+        selectors: s(&["~tmp:* +@write"]),
+        ..AclEdit::default()
+    };
+    f.pool.open(&id, None).await.unwrap();
+    let preview = kv.acl_preview(&id, "", &user).unwrap();
+    assert!(preview[0].starts_with("ACL SETUSER rd_acl on resetpass >******"), "{preview:?}");
+    kv.acl_save(&id, "", &user, false).await.unwrap();
+    let users = kv.acl_users(&id).await.unwrap().users;
+    let u = users.iter().find(|u| u.name == "rd_acl").unwrap();
+    assert_eq!((u.passwords, u.hashes.len()), (1, 1));
+    assert_eq!(u.keys, ["~app:*"]);
+    assert_eq!(u.channels, ["resetchannels", "&news"]);
+    assert!(u.commands.contains(&"+@all".to_string()) && u.commands.contains(&"-flushdb".to_string()), "{:?}", u.commands);
+    assert!(u.selectors[0].contains("~tmp:*") && u.selectors[0].contains("+@write"), "{:?}", u.selectors);
+    let login = |name: &str| {
+        f.save(Connection {
+            user: name.into(),
+            password: "pw1".into(),
+            ..conn.clone()
+        })
+    };
+    let l = login("rd_acl");
+    f.pool.open(&l, None).await.unwrap();
+    f.pool.close(&l);
+
+    let renamed = AclEdit {
+        name: "rd_acl2".into(),
+        hashes: u.hashes.clone(),
+        passwords: vec![],
+        ..user.clone()
+    };
+    assert_eq!(kv.acl_preview(&id, "rd_acl", &renamed).unwrap()[1], "ACL DELUSER rd_acl");
+    assert_eq!(
+        kv.acl_save(&id, "rd_acl", &renamed, true).await.unwrap_err().code,
+        900010
+    );
+    let names: Vec<String> = kv.acl_users(&id).await.unwrap().users.into_iter().map(|u| u.name).collect();
+    assert!(names.contains(&"rd_acl2".to_string()) && !names.contains(&"rd_acl".to_string()), "{names:?}");
+    let l = login("rd_acl2");
+    f.pool.open(&l, None).await.unwrap();
+    f.pool.close(&l);
+    assert_eq!(
+        kv.acl_save(&id, "", &AclEdit { keys: s(&["app:*"]), ..renamed.clone() }, false).await.unwrap_err().code,
+        600008
+    );
+    kv.acl_drop(&id, "rd_acl2", false).await.unwrap();
+    assert!(!kv.acl_users(&id).await.unwrap().users.iter().any(|u| u.name == "rd_acl2"));
 
     // ACL 用户名登录；密码错误时报连接失败。
     let acl = f.save(Connection {

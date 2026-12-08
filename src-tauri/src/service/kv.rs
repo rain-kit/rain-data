@@ -17,7 +17,7 @@ use super::task::{TaskCtl, Throttle};
 use crate::core::db::{ConnectOptions, DbResult, Grid, Variable};
 use crate::core::redis::analyze::{Analysis, KeySize, TypeStats};
 use crate::core::redis::decode::{self, Codec, DecodeError, Decoded};
-use crate::core::redis::server::{AclUser, Metrics, SlowEntry};
+use crate::core::redis::server::{AclEdit, AclLevel, AclUser, Metrics, SlowEntry, acl_setuser_args};
 use crate::core::redis::watch::{Monitor, MonitorLine, PubMessage, SubSink, Subscriber};
 use crate::core::redis::{
     Applied, Blob, Bytes, FieldValue, KeyInfo, KvOp, KvSession, Members, NewValue, PendingEntry, Resp,
@@ -1025,6 +1025,57 @@ impl KvPool {
     pub async fn acl_users(&self, conn_id: &str) -> ApiResult<AclUsers> {
         let (users, current) = self.on_server(conn_id, true, |s| async move { s.acl_users().await }).await?;
         Ok(AclUsers { users, current })
+    }
+
+    fn acl_args(&self, conn_id: &str, user: &AclEdit, mask: bool) -> ApiResult<Vec<String>> {
+        let level = self.opened(conn_id, |o| AclLevel::of(o.info.major, &o.info.version))?;
+        acl_setuser_args(user, level, mask).map_err(|m| error::DEF_INVALID.msg(m))
+    }
+
+    /// 保存时要执行的命令，新密码显示成星号。original 是改名前的名称，新建时为空。
+    pub fn acl_preview(&self, conn_id: &str, original: &str, user: &AclEdit) -> ApiResult<Vec<String>> {
+        let args = self.acl_args(conn_id, user, true)?;
+        let line = |cmd: &str, args: &[String]| {
+            let quoted: Vec<String> = args.iter().map(|a| split::quote(a.as_bytes())).collect();
+            format!("{cmd} {}", quoted.join(" "))
+        };
+        let mut out = vec![line("ACL SETUSER", &args)];
+        let original = original.trim();
+        if !original.is_empty() && original != args[0] {
+            out.push(line("ACL DELUSER", &[original.to_string()]));
+        }
+        Ok(out)
+    }
+
+    /// 新建或修改 ACL 用户；改名时建好新用户再删掉原来的。persist 时写进配置文件。
+    pub async fn acl_save(&self, conn_id: &str, original: &str, user: &AclEdit, persist: bool) -> ApiResult<()> {
+        self.writable(conn_id)?;
+        let args = &self.acl_args(conn_id, user, false)?;
+        self.on_server(conn_id, false, |s| async move { s.acl_setuser(args).await }).await?;
+        let original = original.trim();
+        if !original.is_empty() && original != args[0] {
+            self.on_server(conn_id, false, |s| async move { s.acl_deluser(original).await }).await?;
+        }
+        if persist {
+            self.acl_persist(conn_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn acl_drop(&self, conn_id: &str, name: &str, persist: bool) -> ApiResult<()> {
+        self.writable(conn_id)?;
+        self.on_server(conn_id, false, |s| async move { s.acl_deluser(name).await }).await?;
+        if persist {
+            self.acl_persist(conn_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn acl_persist(&self, conn_id: &str) -> ApiResult<()> {
+        let r = self
+            .on_server(conn_id, false, |s| async move { Ok(s.acl_persist().await.map_err(|e| e.message)) })
+            .await?;
+        r.map_err(|m| error::KV_ACL_PERSIST_FAILED.cause(m))
     }
 
     // ---------- 发布订阅和 MONITOR ----------

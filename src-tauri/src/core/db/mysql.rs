@@ -1803,7 +1803,7 @@ impl Session for MysqlSession {
                 let mut it = r.into_iter().map(Option::unwrap_or_default);
                 let name = it.next().unwrap_or_default();
                 let admin = it.next().is_some_and(|v| v.eq_ignore_ascii_case("Y"));
-                def.roles.push(RoleGrant { default: name == default, name, host: String::new(), admin });
+                def.roles.push(RoleGrant { default: name == default, name, admin, ..RoleGrant::default() });
             }
         } else if self.version.0 >= 8 {
             let defaults: Vec<(String, String)> = self
@@ -1823,11 +1823,47 @@ impl Session for MysqlSession {
                 let (name, host) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
                 let admin = it.next().is_some_and(|v| v.eq_ignore_ascii_case("Y"));
                 let default = defaults.contains(&(name.clone(), host.clone()));
-                def.roles.push(RoleGrant { name, host, admin, default });
+                def.roles.push(RoleGrant { name, host, admin, default, ..RoleGrant::default() });
             }
         }
         def.roles.sort_by(|a, b| (&a.name, &a.host).cmp(&(&b.name, &b.host)));
         Ok(Some(def))
+    }
+
+    async fn user_script(&mut self, name: &str, host: &str, _database: &str) -> DbResult<Option<Vec<String>>> {
+        let Some(row) = self
+            .named_rows("SELECT * FROM mysql.user WHERE User = ? AND Host = ?", vec![name.into(), host.into()])
+            .await?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let sql_mode = self
+            .rows("SELECT @@SESSION.sql_mode", vec![])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten())
+            .unwrap_or_default();
+        let backslash = !sql_mode.to_uppercase().contains("NO_BACKSLASH_ESCAPES");
+        let lit = |s: &str| text_literal(super::DbKind::Mysql, s, backslash);
+        let mariadb_role = self.mariadb && row.get("is_role").is_some_and(|v| v.eq_ignore_ascii_case("Y"));
+        let mut out = Vec::new();
+        let account = if mariadb_role {
+            let ident = super::DbKind::Mysql.quote_ident(name);
+            out.push(format!("CREATE ROLE {ident}"));
+            ident
+        } else {
+            let account = format!("{}@{}", lit(name), lit(host));
+            // 8.0.17 起认证串可以写成十六进制，caching_sha2_password 的摘要里有不可见字符。
+            if !self.mariadb && self.version >= (8, 0, 17) {
+                self.text_rows("SET SESSION print_identified_with_as_hex = ON").await?;
+            }
+            out.extend(self.text_rows(&format!("SHOW CREATE USER {account}")).await?.into_iter().filter_map(|r| r.into_iter().next().flatten()));
+            account
+        };
+        out.extend(self.text_rows(&format!("SHOW GRANTS FOR {account}")).await?.into_iter().filter_map(|r| r.into_iter().next().flatten()));
+        Ok(Some(out))
     }
 
     async fn close(self: Box<Self>) {

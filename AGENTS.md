@@ -10,7 +10,8 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
 - 普通请求用 `invoke`；查询结果这类连续数据用 `tauri::ipc::Channel`，前端每处理完一批调用 `query_ack`，后端未确认的批次过多时暂停读取；列表和状态变化用 `emit` 事件通知前端刷新。
 - 新增 SQL 数据库时实现 `core/db` 的 `Session` 并在 `Capabilities` 里声明能力（有没有模式、切换数据库是否要重连等）。键值数据库实现 `core/redis` 的 `KvSession`，数据模型标成 `KeyValue`。前端按能力显示，不按数据库类型写分支。
 - 实时语法检查在 `core/sql/lint`（结构检查、sqlparser 语法检查、版本规则、表列引用检查），只用本地数据，不访问数据库。驱动通过 `Session::lint_info` 提供版本、表名大小写、表的查找范围和同一连接下各库或模式的表（超过 `MAX_LINT_RELATIONS` 时只给查找范围内的），由 `service/lint` 按「连接 + 数据库」缓存；新增 SQL 数据库时一并实现，并在 `core/sql/lint` 里补上方言和版本规则。
-- 用户和权限（连接右键菜单打开，`caps.users`）：驱动通过 `Session::user_info`、`users`、`user_def` 读出可授予的权限、账户列表和单个账户（模型在 `core/schema`），语句由 `core/sql/user` 按修改前后生成，预览时密码显示成星号；`service/user` 在临时会话上执行，只读连接不能保存。`UserInfo.levels` 声明有哪些授权范围（库、模式、表、列、序列、例程）和各自可授予的权限，`roles`、`members`、`resource_limits` 等标志决定界面显示角色页、成员和资源限制；删除时按 `DropPlan` 先在每个库里执行、再删除账户。新增 SQL 数据库要支持时实现这三个方法并在能力里打开 `users`。
+- 用户和权限（连接右键菜单打开，`caps.users`）：驱动通过 `Session::user_info`、`users`、`user_def` 读出可授予的权限、账户列表和单个账户（模型在 `core/schema`），语句由 `core/sql/user` 按修改前后生成，预览时密码显示成星号；`service/user` 在临时会话上执行，只读连接不能保存。`UserInfo.levels` 声明有哪些授权范围（库、模式、表、列、序列、例程）和各自可授予的权限，`roles`、`members`、`resource_limits` 等标志决定界面显示角色页、成员和资源限制，`role_options` 打开成员关系的 INHERIT、SET 选项，`default_privileges` 非空时显示默认权限页；删除时按 `DropPlan` 先在每个库里执行、再删除账户。`Session::user_script` 导出账户的创建语句和授权（可选）。新增 SQL 数据库要支持时实现这三个方法并在能力里打开 `users`。
+- Redis ACL 用户（服务器监控的 ACL 页，Redis 6 以上）：`core/redis/server` 解析 `ACL LIST`，并按编辑后的状态生成一条 `ACL SETUSER`（先清空再重建，版本决定能否用频道和选择器），Cluster 下在每个主节点上执行；`service/kv` 负责只读检查、改名（建新用户后删旧用户）和写入配置（`ACL SAVE` 或 `CONFIG REWRITE`）。
 - 工具窗口（顶栏右上角打开，JSON、编解码、哈希、二维码等）全部在前端计算：窗口是 `components/ToolsDialog.tsx`，各个工具在 `pages/tools`，纯函数在 `lib/tools.ts`，不访问数据库；后端只用到保存文件的 `bytes_file_save`。
 
 ## 文档（必须）

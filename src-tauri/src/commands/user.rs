@@ -23,6 +23,12 @@ pub async fn user_load(s: S<'_>, id: String, database: String, name: String, hos
     user::load(&s.pool, &id, &database, &name, &host).await
 }
 
+/// 导出成 SQL。
+#[tauri::command]
+pub async fn user_script(s: S<'_>, id: String, database: String, name: String, host: String) -> ApiResult<Vec<String>> {
+    user::script(&s.pool, &id, &database, &name, &host).await
+}
+
 /// 保存前预览要执行的语句，密码显示成星号。
 #[tauri::command]
 pub async fn user_sql(s: S<'_>, id: String, req: UserReq) -> ApiResult<Vec<String>> {

@@ -1,23 +1,24 @@
-import { Check, Loader2, Lock, Plus, RefreshCw, Search, ShieldCheck, Trash2, User, UserPlus, Users, X } from "lucide-react";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { Check, Copy, FileCode, Loader2, Lock, Plus, RefreshCw, Save, Search, ShieldCheck, Trash2, User, UserPlus, Users, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
 import { SqlViewer } from "../components/SqlEditor";
 import { Button, ComboInput, Confirm, cx, Dialog, Empty, Field, IconButton, Input, PasswordInput, Segmented, Select, SwitchRow, Tag } from "../components/ui";
-import { dbApi, errorMessage, userApi } from "../lib/api";
+import { dbApi, errorMessage, fileApi, userApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
 import { isRelation } from "../lib/objects";
 import { useToast } from "../lib/store";
-import type { ConnView, DbObject, DropUserPlan, Grant, GrantLevel, RoleGrant, UserDef, UserInfo, UserItem } from "../lib/types";
+import type { ConnView, DbObject, DefaultGrant, DefaultObject, DropUserPlan, Grant, GrantLevel, RoleGrant, UserDef, UserInfo, UserItem } from "../lib/types";
 
 interface Props {
   conn: ConnView;
   onDirty: (dirty: boolean) => void;
 }
 
-type Page = "general" | "server" | "objects" | "roles" | "sql";
+type Page = "general" | "server" | "objects" | "defaults" | "roles" | "sql";
 /** 选中的账户；new、newRole 表示正在新建用户或角色。 */
 type Pick = { name: string; host: string } | "new" | "newRole";
 
@@ -47,6 +48,7 @@ const newUser = (info: UserInfo, role: boolean): UserDef => ({
   grants: [],
   roles: [],
   members: [],
+  defaultGrants: [],
   maxQueries: 0,
   maxUpdates: 0,
   maxConnections: 0,
@@ -86,6 +88,7 @@ export default function UsersTab({ conn, onDirty }: Props) {
   const [saving, setSaving] = useState(false);
   const [confirmSave, setConfirmSave] = useState(false);
   const [dropping, setDropping] = useState(false);
+  const [exporting, setExporting] = useState(false);
   /** 有未保存的修改时，切换前先确认。 */
   const [pending, setPending] = useState<(() => void) | null>(null);
   const [adding, setAdding] = useState(false);
@@ -233,6 +236,7 @@ export default function UsersTab({ conn, onDirty }: Props) {
     "general",
     ...(info.global.length ? (["server"] as const) : []),
     "objects",
+    ...(info.defaultPrivileges.length ? (["defaults"] as const) : []),
     ...(info.roles || info.members ? (["roles"] as const) : []),
     "sql",
   ];
@@ -310,6 +314,11 @@ export default function UsersTab({ conn, onDirty }: Props) {
                   {t(isRole ? "users.dropRole" : "users.drop")}
                 </Button>
               )}
+              {original && (
+                <Button size="sm" icon={<FileCode size={13} />} onClick={() => setExporting(true)}>
+                  {t("users.exportSql")}
+                </Button>
+              )}
               {ro && (
                 <span className="flex min-w-0 items-center gap-1.5 px-1 text-xs text-muted">
                   <Lock size={13} className="shrink-0" />
@@ -336,6 +345,21 @@ export default function UsersTab({ conn, onDirty }: Props) {
                     if (pick) loadUser(pick, d);
                   })}
                   onAdd={() => setAdding(true)}
+                  set={set}
+                />
+              ) : page === "defaults" ? (
+                <DefaultPrivileges
+                  conn={conn}
+                  info={info}
+                  def={def}
+                  database={database}
+                  databases={openInfo?.databases ?? []}
+                  onDatabase={(d) => guard(() => {
+                    setDatabase(d);
+                    if (pick) loadUser(pick, d);
+                  })}
+                  owners={list.map((u) => u.name)}
+                  me={list.find((u) => u.current)?.name ?? ""}
                   set={set}
                 />
               ) : page === "roles" ? (
@@ -370,6 +394,9 @@ export default function UsersTab({ conn, onDirty }: Props) {
           }}
           onClose={() => setAdding(false)}
         />
+      )}
+      {exporting && original && (
+        <ScriptDialog conn={conn} database={info.perDatabase ? database : ""} user={original} label={accountLabel(original)} onClose={() => setExporting(false)} />
       )}
       {dropping && original && (
         <DropDialog
@@ -852,6 +879,7 @@ function RolesPage({ info, def, list, set }: { info: UserInfo; def: UserDef; lis
             candidates={roleCandidates}
             showDefault={info.defaultRoles}
             single={info.singleDefaultRole}
+            options={info.roleOptions}
             empty={t("users.noRoles")}
             onChange={(roles) => set({ roles })}
           />
@@ -859,7 +887,7 @@ function RolesPage({ info, def, list, set }: { info: UserInfo; def: UserDef; lis
       )}
       {info.members && (
         <Section title={t("users.members")}>
-          <RoleList items={def.members} candidates={memberCandidates} empty={t("users.noMembers")} onChange={(members) => set({ members })} />
+          <RoleList items={def.members} candidates={memberCandidates} options={info.roleOptions} empty={t("users.noMembers")} onChange={(members) => set({ members })} />
         </Section>
       )}
     </>
@@ -871,6 +899,7 @@ function RoleList({
   candidates,
   showDefault,
   single,
+  options,
   empty,
   onChange,
 }: {
@@ -878,6 +907,8 @@ function RoleList({
   candidates: UserItem[];
   showDefault?: boolean;
   single?: boolean;
+  /** 显示 INHERIT、SET 选项。 */
+  options?: boolean;
   empty: string;
   onChange: (items: RoleGrant[]) => void;
 }) {
@@ -888,7 +919,9 @@ function RoleList({
     onChange(items.map((r) => (roleKey(r) === key ? { ...r, ...patch } : single && patch.default ? { ...r, default: false } : r)));
   const add = () => {
     if (!found) return;
-    onChange([...items, { name: found.name, host: found.host, admin: false, default: false }].sort((a, b) => roleLabel(a).localeCompare(roleLabel(b))));
+    onChange(
+      [...items, { name: found.name, host: found.host, admin: false, default: false, inherit: true, set: true }].sort((a, b) => roleLabel(a).localeCompare(roleLabel(b))),
+    );
     setPick("");
   };
   return (
@@ -911,6 +944,8 @@ function RoleList({
                 <span className="min-w-0 truncate font-mono text-[13px]">{roleLabel(r)}</span>
                 <span className="flex-1" />
                 <CheckItem checked={r.admin} label={t("users.roleAdmin")} onChange={(admin) => update(key, { admin })} />
+                {options && <CheckItem checked={r.inherit} label={t("users.roleInherit")} onChange={(inherit) => update(key, { inherit })} />}
+                {options && <CheckItem checked={r.set} label={t("users.roleSet")} onChange={(v) => update(key, { set: v })} />}
                 {showDefault && <CheckItem checked={r.default} label={t("users.roleDefault")} onChange={(d) => update(key, { default: d })} />}
                 <IconButton label={t("users.removeRole")} size="sm" tone="danger" onClick={() => onChange(items.filter((x) => roleKey(x) !== key))}>
                   <X size={14} />
@@ -1025,6 +1060,186 @@ function DropDialog({
           <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 whitespace-pre-wrap text-red-600 selectable dark:text-red-400">{plan.error}</div>
         ) : (
           <SqlViewer kind={conn.kind} value={text} compact className="h-32 rounded-lg border border-line" />
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+const defaultKey = (d: DefaultGrant) => [d.owner, d.schema, d.object].join("\u0000");
+
+function DefaultPrivileges({
+  conn,
+  info,
+  def,
+  database,
+  databases,
+  onDatabase,
+  owners,
+  me,
+  set,
+}: {
+  conn: ConnView;
+  info: UserInfo;
+  def: UserDef;
+  database: string;
+  databases: string[];
+  onDatabase: (d: string) => void;
+  /** 可以选作所有者的角色。 */
+  owners: string[];
+  /** 当前登录的角色，作为默认的所有者。 */
+  me: string;
+  set: (patch: Partial<UserDef>) => void;
+}) {
+  const { t } = useI18n();
+  const db = useDb();
+  const [owner, setOwner] = useState(me);
+  const [schema, setSchema] = useState("");
+  const [object, setObject] = useState<DefaultObject>(info.defaultPrivileges[0]?.object ?? "tables");
+  const schemas = db.schemas[cacheKey(conn.id, database)] ?? [];
+  useEffect(() => {
+    if (database) db.loadSchemas(conn.id, database);
+  }, [database]);
+
+  const scoped = object !== "schemas";
+  const draft: DefaultGrant = { owner: owner.trim(), schema: scoped ? schema.trim() : "", object, privileges: [], grantOption: false };
+  const exists = def.defaultGrants.some((d) => defaultKey(d) === defaultKey(draft));
+  const update = (key: string, patch: Partial<DefaultGrant>) =>
+    set({ defaultGrants: def.defaultGrants.map((d) => (defaultKey(d) === key ? { ...d, ...patch } : d)) });
+  const quote = (s: string) => `"${s}"`;
+
+  return (
+    <div className="px-4 py-3">
+      <div className="mb-2 text-xs text-muted">{t("users.defaultsHint")}</div>
+      <div className="mb-3 flex flex-wrap items-end gap-2">
+        <Field label={t("users.defaultOwner")} className="w-44">
+          <ComboInput value={owner} options={owners} onChange={setOwner} />
+        </Field>
+        <Field label={t("users.schema")} className="w-44">
+          {scoped ? <ComboInput value={schema} options={schemas} placeholder={t("users.allSchemas")} onChange={setSchema} /> : <Input value="" placeholder={t("users.allSchemas")} disabled />}
+        </Field>
+        <Field label={t("users.defaultObject")} className="w-36">
+          <Select value={object} options={info.defaultPrivileges.map((d) => ({ value: d.object, label: t(`users.defaultObject.${d.object}`) }))} onChange={setObject} />
+        </Field>
+        <Button
+          icon={<Plus size={13} />}
+          disabled={!draft.owner || exists}
+          onClick={() => set({ defaultGrants: [...def.defaultGrants, draft].sort((a, b) => defaultKey(a).localeCompare(defaultKey(b))) })}
+        >
+          {t("users.add")}
+        </Button>
+        <span className="flex-1" />
+        <span className="text-xs text-muted">{t("users.tablesIn")}</span>
+        <div className="w-52">
+          <Select size="sm" value={database} options={databases.map((d) => ({ value: d, label: d }))} onChange={onDatabase} />
+        </div>
+      </div>
+      {exists && <div className="mb-2 text-xs text-amber-600 dark:text-amber-400">{t("users.grantExists")}</div>}
+      {!def.defaultGrants.length ? (
+        <div className="px-4 py-8 text-center text-xs text-muted">{t("users.noDefaults")}</div>
+      ) : (
+        <div className="grid gap-2">
+          {def.defaultGrants.map((d) => {
+            const key = defaultKey(d);
+            const base = info.defaultPrivileges.find((x) => x.object === d.object)?.privileges ?? [];
+            const names = [...base, ...d.privileges.filter((p) => !base.includes(p))];
+            return (
+              <div key={key} className="rounded-lg border border-line">
+                <div className="flex h-9 items-center gap-2 border-b border-line bg-subtle/40 px-3">
+                  <Tag>{t(`users.defaultObject.${d.object}`)}</Tag>
+                  <span className="min-w-0 truncate text-[13px]">
+                    {d.schema
+                      ? t("users.defaultTarget", { owner: quote(d.owner), schema: quote(d.schema) })
+                      : t("users.defaultTargetAll", { owner: quote(d.owner) })}
+                  </span>
+                  <span className="flex-1" />
+                  <CheckItem checked={d.grantOption} label={t("users.grantOption")} onChange={(grantOption) => update(key, { grantOption })} />
+                  <IconButton label={t("users.selectAll")} size="sm" onClick={() => update(key, { privileges: [...names].sort() })}>
+                    <Check size={14} />
+                  </IconButton>
+                  <IconButton label={t("users.removeGrant")} size="sm" tone="danger" onClick={() => set({ defaultGrants: def.defaultGrants.filter((x) => defaultKey(x) !== key) })}>
+                    <X size={14} />
+                  </IconButton>
+                </div>
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] gap-x-3 px-2 py-1.5">
+                  {names.map((p) => (
+                    <CheckItem key={p} checked={d.privileges.includes(p)} label={p} onChange={(on) => update(key, { privileges: toggle(d.privileges, p, on) })} />
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ScriptDialog({ conn, database, user, label, onClose }: { conn: ConnView; database: string; user: UserDef; label: string; onClose: () => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [script, setScript] = useState<{ sql: string } | { error: string } | null>(null);
+
+  useEffect(() => {
+    let stale = false;
+    userApi.script(conn.id, database, user.name, user.host).then(
+      (lines) => !stale && setScript({ sql: lines.map((s) => (s.trimEnd().endsWith(";") ? s : `${s};`)).join("\n") }),
+      (e) => !stale && setScript({ error: errorMessage(e) }),
+    );
+    return () => {
+      stale = true;
+    };
+  }, []);
+
+  const sql = script && "sql" in script ? script.sql : "";
+  const copy = async () => {
+    try {
+      await writeText(sql);
+      toast.success(t("common.copied"));
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+  const save = async () => {
+    try {
+      const path = await fileApi.saveText(`${user.name || "user"}.sql`, `${sql}\n`);
+      if (path) toast.success(t("users.exported", { path }));
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      width="max-w-3xl"
+      title={t("users.exportTitle", { name: label })}
+      footer={
+        <>
+          <Button icon={<Copy size={13} />} disabled={!sql} onClick={copy}>
+            {t("common.copy")}
+          </Button>
+          <Button icon={<Save size={13} />} disabled={!sql} onClick={save}>
+            {t("users.saveFile")}
+          </Button>
+          <Button variant="primary" onClick={onClose}>
+            {t("common.close")}
+          </Button>
+        </>
+      }
+    >
+      <div className="grid gap-2 pb-2">
+        <div className="text-xs text-muted">{t("users.exportHint")}</div>
+        {!script ? (
+          <div className="flex h-64 items-center justify-center text-xs text-muted">
+            <Loader2 size={14} className="mr-1.5 animate-spin" />
+            {t("common.loading")}
+          </div>
+        ) : "error" in script ? (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-3 py-2 text-[13px] whitespace-pre-wrap text-red-600 selectable dark:text-red-400">{script.error}</div>
+        ) : (
+          <SqlViewer kind={conn.kind} value={sql} className="h-80 rounded-lg border border-line" />
         )}
       </div>
     </Dialog>

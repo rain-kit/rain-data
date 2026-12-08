@@ -242,6 +242,8 @@ export const userApi = {
   list: (id: string) => invoke<UserItem[]>("user_list", { id }),
   /** database 为空时读连接默认库里的表授权。 */
   load: (id: string, database: string, name: string, host: string) => invoke<UserDef>("user_load", { id, database, name, host }),
+  /** 重新建出这个账户的语句，能读到时带上密码的摘要。 */
+  script: (id: string, database: string, name: string, host: string) => invoke<string[]>("user_script", { id, database, name, host }),
   /** 预览要执行的语句，密码显示成星号；没有修改时为空。 */
   sql: (id: string, req: UserReq) => invoke<string[]>("user_sql", { id, req }),
   save: (id: string, req: UserReq) => invoke<RunResult>("user_save", { id, req }),

@@ -11,7 +11,7 @@ use crate::core::redis::{
     StreamEntry, StreamGroup,
     decode::{Codec, Decoded},
     docs::CommandDoc,
-    server::Metrics,
+    server::{AclEdit, Metrics},
 };
 use crate::core::sql::dml::MAX_FILE_BYTES;
 use crate::error::{self, ApiResult};
@@ -359,6 +359,23 @@ pub async fn kv_metrics(s: S<'_>, id: String) -> ApiResult<Metrics> {
 #[tauri::command]
 pub async fn kv_acl_users(s: S<'_>, id: String) -> ApiResult<AclUsers> {
     s.pool.kv().acl_users(&id).await
+}
+
+/// 保存 ACL 用户时要执行的命令（新密码显示成星号）。
+#[tauri::command]
+pub fn kv_acl_preview(s: S<'_>, id: String, original: String, user: AclEdit) -> ApiResult<Vec<String>> {
+    s.pool.kv().acl_preview(&id, &original, &user)
+}
+
+/// 新建或修改 ACL 用户；original 是改名前的名称，新建时为空。
+#[tauri::command]
+pub async fn kv_acl_save(s: S<'_>, id: String, original: String, user: AclEdit, persist: bool) -> ApiResult<()> {
+    s.pool.kv().acl_save(&id, &original, &user, persist).await
+}
+
+#[tauri::command]
+pub async fn kv_acl_drop(s: S<'_>, id: String, name: String, persist: bool) -> ApiResult<()> {
+    s.pool.kv().acl_drop(&id, &name, persist).await
 }
 
 /// 有订阅者的频道和订阅数。

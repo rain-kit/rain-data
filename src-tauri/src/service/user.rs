@@ -48,6 +48,14 @@ pub async fn load(pool: &DbPool, conn_id: &str, database: &str, name: &str, host
         .ok_or_else(|| error::USER_NOT_FOUND.err())
 }
 
+/// 导出成 SQL：重新建出这个账户的语句，能读到时带上密码的摘要。
+pub async fn script(pool: &DbPool, conn_id: &str, database: &str, name: &str, host: &str) -> ApiResult<Vec<String>> {
+    supported(pool, conn_id)?;
+    pool.user_script(conn_id, database, name, host)
+        .await?
+        .ok_or_else(|| error::USER_NOT_FOUND.err())
+}
+
 async fn build(pool: &DbPool, conn_id: &str, req: &UserReq, mask: bool) -> ApiResult<Vec<String>> {
     supported(pool, conn_id)?;
     let kind = pool.conn(conn_id)?.kind;

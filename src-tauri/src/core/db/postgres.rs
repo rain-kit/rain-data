@@ -18,11 +18,11 @@ use super::{
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel, IndexDef,
-    IndexPart, LevelInfo, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef, UserInfo, UserItem,
-    ViewDef, strip_parens,
+    CheckDef, Collation, ColumnDef, DefaultGrant, DefaultInfo, DefaultObject, DesignInfo, FK_RULES, ForeignKeyDef,
+    Grant, GrantLevel, IndexDef, IndexPart, LevelInfo, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef,
+    UserInfo, UserItem, ViewDef, strip_parens,
 };
-use crate::core::sql::classify;
+use crate::core::sql::{classify, user as user_sql};
 
 pub struct PgSession {
     client: Client,
@@ -222,6 +222,16 @@ impl PgSession {
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> DbResult<Vec<tokio_postgres::Row>> {
         self.client.query(sql, params).await.map_err(convert)
+    }
+
+    /// `server_version_num`，如 170002。
+    async fn version_num(&self) -> DbResult<i32> {
+        Ok(self
+            .strings("SELECT current_setting('server_version_num')::int4", &[])
+            .await?
+            .first()
+            .map(|r| r.get(0))
+            .unwrap_or(0))
     }
 
     /// 模式下表和视图的统计信息，指定 table 时只查这一张。
@@ -1484,17 +1494,24 @@ impl Session for PgSession {
     }
 
     async fn user_info(&mut self) -> DbResult<UserInfo> {
-        let version: i32 = self
-            .strings("SELECT current_setting('server_version_num')::int4", &[])
-            .await?
-            .first()
-            .map(|r| r.get(0))
-            .unwrap_or(0);
+        let version = self.version_num().await?;
         let mut table = vec!["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
         if version >= 170000 {
             table.push("MAINTAIN");
         }
+        let default = |object, privileges: &[&str]| DefaultInfo { object, privileges: privileges.iter().map(|s| s.to_string()).collect() };
+        let mut default_privileges = vec![
+            default(DefaultObject::Tables, &table),
+            default(DefaultObject::Sequences, &["USAGE", "SELECT", "UPDATE"]),
+            default(DefaultObject::Functions, &["EXECUTE"]),
+            default(DefaultObject::Types, &["USAGE"]),
+        ];
+        if version >= 100000 {
+            default_privileges.push(default(DefaultObject::Schemas, &["USAGE", "CREATE"]));
+        }
         Ok(UserInfo {
+            role_options: version >= 160000,
+            default_privileges,
             role_attrs: true,
             comment: true,
             levels: vec![
@@ -1629,26 +1646,25 @@ impl Session for PgSession {
             })
             .collect();
 
-        // 授予它的角色，以及属于它的成员。
-        for (sql, members) in [
-            (
-                "SELECT r.rolname::text, bool_or(m.admin_option) FROM pg_auth_members m \
-                 JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles u ON u.oid = m.member \
-                 WHERE u.rolname = $1 GROUP BY 1 ORDER BY 1",
-                false,
-            ),
-            (
-                "SELECT u.rolname::text, bool_or(m.admin_option) FROM pg_auth_members m \
-                 JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles u ON u.oid = m.member \
-                 WHERE r.rolname = $1 GROUP BY 1 ORDER BY 1",
-                true,
-            ),
-        ] {
+        // 授予它的角色，以及属于它的成员。16 以前没有 INHERIT、SET 选项，都当作是。
+        let options = if self.version_num().await? >= 160000 {
+            "bool_or(m.inherit_option), bool_or(m.set_option)"
+        } else {
+            "true, true"
+        };
+        for (pick, filter, members) in [("r", "u", false), ("u", "r", true)] {
             let list = self
-                .strings(sql, &[&name])
+                .strings(
+                    &format!(
+                        "SELECT {pick}.rolname::text, bool_or(m.admin_option), {options} FROM pg_auth_members m \
+                         JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles u ON u.oid = m.member \
+                         WHERE {filter}.rolname = $1 GROUP BY 1 ORDER BY 1"
+                    ),
+                    &[&name],
+                )
                 .await?
                 .iter()
-                .map(|r| RoleGrant { name: r.get(0), admin: r.get(1), ..RoleGrant::default() })
+                .map(|r| RoleGrant { name: r.get(0), admin: r.get(1), inherit: r.get(2), set: r.get(3), ..RoleGrant::default() })
                 .collect();
             if members {
                 def.members = list;
@@ -1656,7 +1672,55 @@ impl Session for PgSession {
                 def.roles = list;
             }
         }
+
+        // 别的角色以后新建的对象自动授予它的权限；所有者自己的那份是隐含的。
+        let mut defaults: BTreeMap<(String, String, DefaultObject), (Vec<String>, bool)> = BTreeMap::new();
+        for r in self
+            .strings(
+                "SELECT o.rolname::text, COALESCE(n.nspname::text, ''), d.defaclobjtype::text, \
+                 a.privilege_type::text, a.is_grantable \
+                 FROM pg_default_acl d JOIN pg_roles o ON o.oid = d.defaclrole \
+                 LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace \
+                 CROSS JOIN LATERAL aclexplode(d.defaclacl) a JOIN pg_roles g ON g.oid = a.grantee \
+                 WHERE g.rolname = $1 AND a.grantee <> d.defaclrole",
+                &[&name],
+            )
+            .await?
+        {
+            let object = match r.get::<_, &str>(2) {
+                "S" => DefaultObject::Sequences,
+                "f" => DefaultObject::Functions,
+                "T" => DefaultObject::Types,
+                "n" => DefaultObject::Schemas,
+                _ => DefaultObject::Tables,
+            };
+            let e = defaults.entry((r.get(0), r.get(1), object)).or_insert_with(|| (Vec::new(), true));
+            e.0.push(r.get(3));
+            e.1 &= r.get::<_, bool>(4);
+        }
+        def.default_grants = defaults
+            .into_iter()
+            .map(|((owner, schema, object), (mut privileges, grant_option))| {
+                privileges.sort();
+                privileges.dedup();
+                DefaultGrant { owner, schema, object, privileges, grant_option }
+            })
+            .collect();
         Ok(Some(def))
+    }
+
+    async fn user_script(&mut self, name: &str, host: &str, database: &str) -> DbResult<Option<Vec<String>>> {
+        let info = self.user_info().await?;
+        let Some(mut def) = self.user_def(name, host, database).await? else {
+            return Ok(None);
+        };
+        // 读得到时带上密码的摘要（要超级用户），CREATE ROLE 可以直接用它设置同样的密码。
+        if let Ok(rows) = self.strings("SELECT COALESCE(rolpassword, '') FROM pg_authid WHERE rolname = $1", &[&name]).await {
+            def.password = rows.first().map(|r| r.get(0)).unwrap_or_default();
+        }
+        user_sql::user_statements(DbKind::Postgres, &info, None, &def, false)
+            .map(Some)
+            .map_err(|m| DbError::new(m.text()))
     }
 
     async fn close(self: Box<Self>) {

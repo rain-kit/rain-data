@@ -1,7 +1,8 @@
-import { Activity, Eraser, Loader2, OctagonX, Pencil, RefreshCw, Search, Square } from "lucide-react";
+import { Activity, Eraser, Loader2, OctagonX, Pencil, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import AclUserDialog from "../components/AclUserDialog";
 import KvDashboard from "../components/KvDashboard";
-import { Button, ContextMenu, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, Tag, type MenuItem } from "../components/ui";
+import { Button, ContextMenu, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, SwitchRow, Tag, type MenuItem } from "../components/ui";
 import { serverApi } from "../lib/api";
 import { kvApi, type AclUser, type AclUsers } from "../lib/kv";
 import { useDb } from "../lib/db";
@@ -538,11 +539,18 @@ function ClusterNodes({ conn, q, active }: { conn: ConnView; q: string; active: 
 
 const ruleList = (l: string[]) => l.join(" ");
 
-/** ACL 用户：规则按键、频道、命令分列显示，双击查看完整规则。 */
+/** ACL 用户：规则按键、频道、命令分列显示，双击查看完整规则，可以新建、编辑和删除。 */
 function AclUsersView({ conn, q }: { conn: ConnView; q: string }) {
   const { t } = useI18n();
+  const toast = useToast();
+  const db = useDb();
+  const kv = db.states[conn.id]?.info?.kv;
+  const ro = !!conn.readOnly;
   const { data, loading, load } = useLoader<AclUsers>(conn, () => kvApi.aclUsers(conn.id), []);
   const [detail, setDetail] = useState<AclUser | null>(null);
+  const [editing, setEditing] = useState<{ user: AclUser | null } | null>(null);
+  const [dropping, setDropping] = useState<AclUser | null>(null);
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; user: AclUser } | null>(null);
 
   useEffect(() => {
     load();
@@ -550,14 +558,25 @@ function AclUsersView({ conn, q }: { conn: ConnView; q: string }) {
 
   const users = useMemo(() => (data?.users ?? []).filter((u) => matches(q, [u.name, u.rules])), [data, q]);
   const password = (u: AclUser) => (u.nopass ? t("server.acl.nopass") : u.passwords ? t("server.acl.passwords", { count: u.passwords }) : t("server.acl.noPassword"));
+  const undeletable = (u: AclUser) => (u.name === "default" ? t("server.acl.defaultUndeletable") : u.name === data?.current ? t("server.acl.currentUndeletable") : "");
   const th = "px-2.5 py-1.5 text-left font-medium whitespace-nowrap text-muted";
   const td = "truncate px-2.5 py-1 font-mono select-text";
+  const menuItems = (u: AclUser): MenuItem[] => [
+    { label: t("server.acl.view"), onClick: () => setDetail(u) },
+    { label: t("server.acl.edit"), icon: <Pencil size={14} />, disabled: ro, onClick: () => setEditing({ user: u }) },
+    { label: t("server.acl.drop"), icon: <Trash2 size={14} />, danger: true, disabled: ro || !!undeletable(u), desc: undeletable(u) || undefined, onClick: () => setDropping(u) },
+  ];
 
   return (
     <>
       <Toolbar loading={loading} onRefresh={() => load()}>
         <span>{t("server.count", { count: users.length })}</span>
         {data?.current && <span className="ml-4">{t("server.acl.current", { name: data.current })}</span>}
+        {kv && (
+          <Button size="sm" className="ml-auto" icon={<Plus size={14} />} disabled={ro} onClick={() => setEditing({ user: null })}>
+            {t("server.acl.add")}
+          </Button>
+        )}
       </Toolbar>
       <div className="min-h-0 flex-1 overflow-auto">
         <table className="w-full table-fixed text-xs">
@@ -574,7 +593,15 @@ function AclUsersView({ conn, q }: { conn: ConnView; q: string }) {
           </thead>
           <tbody>
             {users.map((u) => (
-              <tr key={u.name} className="border-t border-line hover:bg-subtle/60" onDoubleClick={() => setDetail(u)}>
+              <tr
+                key={u.name}
+                className="border-t border-line hover:bg-subtle/60"
+                onDoubleClick={() => setDetail(u)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setMenu({ at: { x: e.clientX, y: e.clientY }, user: u });
+                }}
+              >
                 <td className={td} title={u.name}>
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate">{u.name}</span>
@@ -601,7 +628,52 @@ function AclUsersView({ conn, q }: { conn: ConnView; q: string }) {
         </table>
         {data && !users.length && <Empty icon={<Activity size={22} />} title={t("server.acl.empty")} compact />}
       </div>
-      <Dialog open={!!detail} onClose={() => setDetail(null)} title={t("server.acl.detailTitle", { name: detail?.name ?? "" })} width="max-w-2xl" divided>
+      <ContextMenu at={menu?.at ?? null} items={menu ? menuItems(menu.user) : []} onClose={() => setMenu(null)} />
+      {editing && kv && (
+        <AclUserDialog
+          conn={conn}
+          kv={kv}
+          user={editing.user}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            load(true);
+          }}
+        />
+      )}
+      {dropping && (
+        <AclDropDialog
+          conn={conn}
+          user={dropping}
+          onClose={() => setDropping(null)}
+          onDone={() => {
+            toast.success(t("server.acl.dropped", { name: dropping.name }));
+            setDropping(null);
+            load(true);
+          }}
+        />
+      )}
+      <Dialog
+        open={!!detail}
+        onClose={() => setDetail(null)}
+        title={t("server.acl.detailTitle", { name: detail?.name ?? "" })}
+        width="max-w-2xl"
+        divided
+        footer={
+          detail && (
+            <Button
+              icon={<Pencil size={14} />}
+              disabled={ro || !kv}
+              onClick={() => {
+                setEditing({ user: detail });
+                setDetail(null);
+              }}
+            >
+              {t("server.acl.edit")}
+            </Button>
+          )
+        }
+      >
         {detail && (
           <div className="flex flex-col gap-3 text-xs">
             <AclSection label={t("server.acl.status")} value={`${t(detail.enabled ? "server.acl.on" : "server.acl.off")} · ${password(detail)}`} plain />
@@ -617,6 +689,46 @@ function AclUsersView({ conn, q }: { conn: ConnView; q: string }) {
         )}
       </Dialog>
     </>
+  );
+}
+
+function AclDropDialog({ conn, user, onClose, onDone }: { conn: ConnView; user: AclUser; onClose: () => void; onDone: () => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [persist, setPersist] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const drop = async () => {
+    setBusy(true);
+    try {
+      await kvApi.aclDrop(conn.id, user.name, persist);
+      onDone();
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open
+      onClose={() => !busy && onClose()}
+      title={t("server.acl.dropTitle")}
+      footer={
+        <>
+          <Button onClick={onClose} disabled={busy}>
+            {t("common.cancel")}
+          </Button>
+          <Button variant="danger" disabled={busy} onClick={drop}>
+            {t("server.acl.drop")}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <div className="text-sm text-muted">{t(conn.production ? "server.acl.dropProductionMessage" : "server.acl.dropMessage", { name: user.name, conn: conn.name })}</div>
+        <SwitchRow title={t("server.acl.persist")} desc={t("server.acl.persistHint")} checked={persist} onChange={setPersist} />
+      </div>
+    </Dialog>
   );
 }
 

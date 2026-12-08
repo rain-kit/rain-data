@@ -239,3 +239,5 @@ pub const KV_SCRIPT_UNKILLABLE: Code = Code(
     "脚本已经写入数据，服务器不允许中途停止，只能等它执行完",
 );
 pub const KV_DECODE_FAILED: Code = Code(900009, "err.kvDecodeFailed", "值解码失败");
+pub const KV_ACL_PERSIST_FAILED: Code =
+    Code(900010, "err.kvAclPersistFailed", "用户已经修改，但写入配置文件失败，服务器重启后会丢失");

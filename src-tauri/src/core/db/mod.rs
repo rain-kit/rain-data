@@ -866,6 +866,10 @@ pub trait Session: Send {
     async fn user_def(&mut self, _name: &str, _host: &str, _database: &str) -> DbResult<Option<UserDef>> {
         Err(DbError::new("unsupported"))
     }
+    /// 重新建出这个账户的语句（建账户、设置属性、授权），能读到时带上密码的摘要；不存在时返回 None。
+    async fn user_script(&mut self, _name: &str, _host: &str, _database: &str) -> DbResult<Option<Vec<String>>> {
+        Err(DbError::new("unsupported"))
+    }
     async fn close(self: Box<Self>);
 }
 

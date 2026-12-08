@@ -634,6 +634,27 @@ export interface RoleGrant {
   admin: boolean;
   /** 登录后默认启用。 */
   default: boolean;
+  /** PostgreSQL 16 起：成员自动继承这个角色的权限。 */
+  inherit: boolean;
+  /** PostgreSQL 16 起：成员可以 SET ROLE 成这个角色。 */
+  set: boolean;
+}
+
+/** PostgreSQL 默认权限作用的对象。 */
+export type DefaultObject = "tables" | "sequences" | "functions" | "types" | "schemas";
+
+/** 一条默认权限：owner 以后在 schema 里（为空时是所有模式）新建的这类对象，自动授予这些权限。 */
+export interface DefaultGrant {
+  owner: string;
+  schema: string;
+  object: DefaultObject;
+  privileges: string[];
+  grantOption: boolean;
+}
+
+export interface DefaultInfo {
+  object: DefaultObject;
+  privileges: string[];
 }
 
 /** 用户和权限页编辑的账户。数据库不支持的项保持默认值。 */
@@ -668,6 +689,8 @@ export interface UserDef {
   roles: RoleGrant[];
   /** PostgreSQL 里属于这个角色的成员。 */
   members: RoleGrant[];
+  /** PostgreSQL 当前库里授予这个角色的默认权限。 */
+  defaultGrants: DefaultGrant[];
   /** MySQL 的资源限制，0 表示不限制。 */
   maxQueries: number;
   maxUpdates: number;
@@ -710,6 +733,10 @@ export interface UserInfo {
   singleDefaultRole: boolean;
   /** 可以编辑角色的成员。 */
   members: boolean;
+  /** 成员关系有 INHERIT、SET 选项。 */
+  roleOptions: boolean;
+  /** 可以设置的默认权限，为空时不支持。 */
+  defaultPrivileges: DefaultInfo[];
   resourceLimits: boolean;
 }
 

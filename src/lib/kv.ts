@@ -278,6 +278,10 @@ export const kvApi = {
   metrics: (id: string) => invoke<Metrics>("kv_metrics", { id }),
   /** ACL 用户（Redis 6 以上）。 */
   aclUsers: (id: string) => invoke<AclUsers>("kv_acl_users", { id }),
+  /** 保存 ACL 用户时要执行的命令（新密码显示成星号）；original 是改名前的名称，新建时为空。 */
+  aclPreview: (id: string, original: string, user: AclEdit) => invoke<string[]>("kv_acl_preview", { id, original, user }),
+  aclSave: (id: string, original: string, user: AclEdit, persist: boolean) => invoke<void>("kv_acl_save", { id, original, user, persist }),
+  aclDrop: (id: string, name: string, persist: boolean) => invoke<void>("kv_acl_drop", { id, name, persist }),
   /** 有订阅者的频道和订阅数。 */
   channels: (id: string, pattern: string) => invoke<[Bytes, number][]>("kv_channels", { id, pattern }),
   /** 开始订阅，返回订阅的 ID，用 watchStop 结束。 */
@@ -369,6 +373,8 @@ export interface AclUser {
   nopass: boolean;
   /** 设置的密码个数。 */
   passwords: number;
+  /** 密码的 SHA-256 摘要，编辑时原样保留。 */
+  hashes: string[];
   keys: string[];
   channels: string[];
   /** 命令规则，按顺序生效。 */
@@ -384,6 +390,23 @@ export interface AclUsers {
   users: AclUser[];
   /** 这个连接登录的用户。 */
   current: string;
+}
+
+/** 编辑后的 ACL 用户，保存时按这个状态整个重建。 */
+export interface AclEdit {
+  name: string;
+  enabled: boolean;
+  nopass: boolean;
+  /** 保留的已有密码（SHA-256 摘要）。 */
+  hashes: string[];
+  /** 新加的密码（明文）。 */
+  passwords: string[];
+  keys: string[];
+  channels: string[];
+  commands: string[];
+  /** 每个选择器括号里的规则。 */
+  selectors: string[];
+  flags: string[];
 }
 
 /** 订阅收到的消息。 */

@@ -806,6 +806,23 @@ impl DbPool {
         .await
     }
 
+    /// 重新建出这个账户的语句；database 为空时用连接默认库里的授权。不存在时返回 None。
+    pub async fn user_script(
+        &self,
+        conn_id: &str,
+        database: &str,
+        name: &str,
+        host: &str,
+    ) -> ApiResult<Option<Vec<String>>> {
+        let db = if database.is_empty() { self.server_database(conn_id)? } else { database.to_string() };
+        let (n, h, d) = (name.to_string(), host.to_string(), db.clone());
+        self.with_meta(conn_id, &db, move |s| {
+            let (n, h, d) = (n.clone(), h.clone(), d.clone());
+            Box::pin(async move { s.user_script(&n, &h, &d).await })
+        })
+        .await
+    }
+
     /// 服务器监控用的数据库：每个会话只能连一个库时用连接的默认库。
     fn server_database(&self, conn_id: &str) -> ApiResult<String> {
         let conn = self.conn(conn_id)?;
