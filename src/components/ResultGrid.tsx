@@ -173,6 +173,8 @@ const NONE: number[] = [];
 export interface GridHandle {
   /** 选中单元格并滚动到可见区域，edit 为 true 时开始编辑。 */
   select: (r: number, c: number, edit?: boolean) => void;
+  /** 选中单元格并滚到可见区域，不抢走当前焦点（查找框跳转时用）。c 是列下标。 */
+  show: (r: number, c: number) => void;
   selected: () => { r: number; c: number } | null;
   /** 选区只有第 c 列（列下标）时，选中的行；否则为空。 */
   selectedRows: (c: number) => number[];
@@ -205,6 +207,10 @@ interface Props {
   onRefresh?: () => void;
   /** 正在加载时禁用刷新。 */
   refreshing?: boolean;
+  /** 当前页查找命中的单元格（列下标）。 */
+  findHits?: { r: number; c: number }[];
+  /** 正在查看的那一个命中。 */
+  findCurrent?: { r: number; c: number } | null;
 }
 
 /** 文本的显示宽度，以等宽字符为单位：中日韩文字和全角符号约占 1.7 个。 */
@@ -309,7 +315,7 @@ function ColumnsDialog({
 
 /** 结果表格：虚拟滚动、拖动列宽、隐藏和冻结列、单元格选择和复制；传入 edit 时可以就地编辑。 */
 export default forwardRef<GridHandle, Props>(function ResultGrid(
-  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing },
+  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing, findHits, findCurrent },
   ref,
 ) {
   const { t } = useI18n();
@@ -547,6 +553,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     closeEdit(commit && cur?.dirty ? { t: "text", v: cur.text } : null, move);
   };
 
+  const findSet = useMemo(() => new Set((findHits ?? []).map((h) => `${h.r}\0${h.c}`)), [findHits]);
+
   useImperativeHandle(ref, () => ({
     select: (r, c, startEditing) => {
       if (!order.length) return;
@@ -558,6 +566,12 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
         box.current?.focus();
         if (startEditing) setEditing({ r, c: order[p], text: "", dirty: false });
       });
+    },
+    show: (r, c) => {
+      if (!order.length || r < 0 || r >= rows.length) return;
+      const p = shownPos(c);
+      setSel({ r, c: p });
+      requestAnimationFrame(() => reveal(r, p));
     },
     selected: () => (sel && order[sel.c] !== undefined ? { r: sel.r, c: order[sel.c] } : null),
     selectedRows: (c) => {
@@ -787,6 +801,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     const changed = !!cm || preview;
     const text = preview ? previewText : cm === "default" ? t("grid.default") : cellText(v, nullText);
     const active = selRow && sel?.c === c;
+    const found = findSet.has(`${r}\0${ci}`);
+    const currentHit = findCurrent?.r === r && findCurrent?.c === ci;
     if (editing && editing.r === r && editing.c === ci) {
       const choice = edit!.choice?.(ci);
       if (choice)
@@ -892,10 +908,13 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           changed && mark !== "new" && "bg-amber-400/20",
           mark === "deleted" && "text-muted line-through",
           active && "outline-2 -outline-offset-2 outline-accent",
+          currentHit && "ring-2 ring-inset ring-amber-500",
         )}
         style={{ width: colWidths[ci] }}
       >
-        <span className="truncate">{text.length > DISPLAY_CHARS ? text.slice(0, DISPLAY_CHARS) + "…" : text.replace(/\r?\n/g, "↵")}</span>
+        <span className={cx("truncate", found && "rounded-sm bg-amber-300/80 text-ink dark:bg-amber-300/45")}>
+          {text.length > DISPLAY_CHARS ? text.slice(0, DISPLAY_CHARS) + "…" : text.replace(/\r?\n/g, "↵")}
+        </span>
       </div>
     );
   }

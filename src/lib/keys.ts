@@ -35,6 +35,9 @@ export const COMMANDS = [
   { id: "viewCell", scope: "grid", keys: ["Mod-Enter"] },
   { id: "deleteRow", scope: "grid", keys: ["Mod-Delete"] },
   { id: "pickFk", scope: "grid", keys: ["Alt-ArrowDown"] },
+  { id: "findInPage", scope: "grid", keys: ["Mod-f"] },
+  { id: "findNext", scope: "grid", keys: ["F3"] },
+  { id: "findPrev", scope: "grid", keys: ["Shift-F3"] },
 ] as const satisfies readonly { id: string; scope: KeyScope; keys: readonly string[] }[];
 
 export type CommandId = (typeof COMMANDS)[number]["id"];

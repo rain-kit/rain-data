@@ -1,9 +1,12 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
+  CaseSensitive,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
+  ChevronUp,
   Copy,
   Download,
   ExternalLink,
@@ -17,6 +20,7 @@ import {
   Plus,
   RefreshCw,
   Rows3,
+  Search,
   SquareStack,
   Undo2,
   X,
@@ -46,9 +50,9 @@ import {
   type FilterOp,
   type SortRule,
 } from "../lib/filter";
-import { fileName, formatDuration, qualified } from "../lib/format";
+import { cellText, fileName, formatDuration, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { isHotkey, useKeymap } from "../lib/keys";
+import { isHotkey, useKeymap, withHotkey } from "../lib/keys";
 import type { RunStatus } from "../lib/runStatus";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useSettings, useToast } from "../lib/store";
@@ -120,6 +124,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [form, setForm] = useState<number | null>(null);
   /** 右键表格空白处时的菜单位置。 */
   const [refreshAt, setRefreshAt] = useState<{ x: number; y: number } | null>(null);
+  /** 在当前页已加载的数据里查找，不访问数据库。 */
+  const [findQuery, setFindQuery] = useState("");
+  const [findCase, setFindCase] = useState(false);
+  const [findIndex, setFindIndex] = useState(0);
+  const findRef = useRef<HTMLInputElement>(null);
   /** 正在为第 r 行选择外键 fk 的参考值。 */
   const [picking, setPicking] = useState<{ r: number; c: number; fk: ForeignKeyDef } | null>(null);
   const grid = useRef<GridHandle>(null);
@@ -343,6 +352,77 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     ],
     [base, edits, added],
   );
+  const inForm = form !== null;
+  /** 表格里只查正在显示的列；记录表单会列出全部列。 */
+  const searchCols = useMemo(() => {
+    if (inForm) return columns.map((_, i) => i);
+    const sig = columns.map((c) => c.name).join("\u0001");
+    const hidden = new Set(gridLayout?.sig === sig ? gridLayout.hidden : []);
+    return columns.map((_, i) => i).filter((i) => !hidden.has(i));
+  }, [inForm, columns, gridLayout]);
+  const findNeedle = findQuery.trim();
+  const hits = useMemo(() => {
+    if (!findNeedle) return [] as { r: number; c: number }[];
+    const needle = findCase ? findNeedle : findNeedle.toLocaleLowerCase();
+    const out: { r: number; c: number }[] = [];
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      for (const c of searchCols) {
+        const v = row[c];
+        if (v === null) continue;
+        const raw = cellText(v, "");
+        if (!raw) continue;
+        const hay = findCase ? raw : raw.toLocaleLowerCase();
+        if (hay.includes(needle)) out.push({ r, c });
+      }
+    }
+    return out;
+  }, [rows, searchCols, findNeedle, findCase]);
+  const findAt = hits.length ? Math.min(findIndex, hits.length - 1) : 0;
+  const findCurrent = hits[findAt] ?? null;
+  const formRef = useRef(form);
+  formRef.current = form;
+  const revealHit = (h: { r: number; c: number }) => {
+    if (formRef.current !== null) setForm(h.r);
+    else grid.current?.show(h.r, h.c);
+  };
+  const stepFind = (dir: 1 | -1) => {
+    if (!hits.length) return;
+    const i = (findAt + dir + hits.length) % hits.length;
+    setFindIndex(i);
+    revealHit(hits[i]);
+  };
+  // 查找文字、大小写、可见列或页码变了才跳转。改单元格只更新高亮，不抢走正在编辑的格子。
+  const findJumpKey = `${findNeedle}\0${findCase ? 1 : 0}\0${searchCols.join(",")}\0${data?.sql ?? ""}\0${base.length}`;
+  const findJumpKeyRef = useRef("");
+  useEffect(() => {
+    if (!findNeedle || !hits.length) {
+      setFindIndex(0);
+      findJumpKeyRef.current = findJumpKey;
+      return;
+    }
+    const queryChanged = findJumpKeyRef.current !== findJumpKey;
+    findJumpKeyRef.current = findJumpKey;
+    if (!queryChanged) {
+      setFindIndex((i) => {
+        const cur = hits[Math.min(i, hits.length - 1)];
+        const stay = hits.findIndex((h) => cur && h.r === cur.r && h.c === cur.c);
+        return stay >= 0 ? stay : Math.min(i, hits.length - 1);
+      });
+      return;
+    }
+    const sel = formRef.current !== null ? { r: formRef.current, c: -1 } : grid.current?.selected();
+    let i = -1;
+    if (sel) {
+      i = hits.findIndex((h) => h.r === sel.r && h.c === sel.c);
+      if (i < 0) i = hits.findIndex((h) => h.r > sel.r || (h.r === sel.r && h.c > sel.c));
+    }
+    if (i < 0) i = 0;
+    setFindIndex(i);
+    const h = hits[i];
+    if (formRef.current !== null) setForm(h.r);
+    else grid.current?.show(h.r, h.c);
+  }, [hits, findJumpKey, findNeedle]);
 
   const rowMark = (r: number): RowMark => (r >= n ? "new" : deleted.has(r) ? "deleted" : undefined);
   const cellMark = (r: number, c: number): CellMark => {
@@ -608,10 +688,26 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       .then(() => toast.success(t("common.copied")))
       .catch(toast.error);
 
-  // Ctrl+S 提交。
+  // Ctrl+S 提交。Ctrl+F 查找当前页，F3 跳到下一个匹配。
   const box = useRef<HTMLDivElement>(null);
   const onKey = (e: React.KeyboardEvent) => {
-    if (!e.defaultPrevented && isHotkey(e, km, "save")) {
+    if (e.defaultPrevented) return;
+    if (isHotkey(e, km, "findInPage")) {
+      const el = e.target as HTMLElement;
+      if (el !== findRef.current && el.closest("input, textarea, select, [contenteditable='true']")) return;
+      e.preventDefault();
+      findRef.current?.focus();
+      findRef.current?.select();
+      return;
+    }
+    if (findNeedle && (isHotkey(e, km, "findNext") || isHotkey(e, km, "findPrev"))) {
+      const el = e.target as HTMLElement;
+      if (el !== findRef.current && el.closest("textarea, [contenteditable='true']")) return;
+      e.preventDefault();
+      stepFind(isHotkey(e, km, "findPrev") ? -1 : 1);
+      return;
+    }
+    if (isHotkey(e, km, "save")) {
       e.preventDefault();
       requestCommit();
     }
@@ -737,6 +833,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
             cellMark={(c) => cellMark(form, c)}
             onEdit={editable ? (c, v) => onEdit(form, c, v) : undefined}
             onMove={setForm}
+            highlight={findCurrent?.r === form ? findCurrent.c : undefined}
             actions={(c) =>
               colFks[c]?.length ? (
                 <>
@@ -769,9 +866,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
             cellMenu={(r, c) => [...filterMenu(r, c), ...fkMenu(r, c)]}
             layout={gridLayout}
             onLayoutChange={setGridLayout}
-            onRefresh={refresh}
-            refreshing={refreshing}
-          />
+          onRefresh={refresh}
+          refreshing={refreshing}
+          findHits={findNeedle ? hits : undefined}
+          findCurrent={findNeedle ? findCurrent : null}
+        />
         ) : (
           <div className="flex flex-1 items-center justify-center text-xs text-muted">
             <Loader2 size={14} className="mr-1.5 animate-spin" />
@@ -792,6 +891,49 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           </>
         )}
         <span className="flex-1" />
+        <div className="flex min-w-0 items-center gap-0.5" title={t("table.findHint")}>
+          <div className="relative">
+            <Search size={13} className="pointer-events-none absolute top-1/2 left-1.5 -translate-y-1/2 text-muted" />
+            <input
+              ref={findRef}
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  stepFind(e.shiftKey ? -1 : 1);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setFindQuery("");
+                }
+              }}
+              placeholder={t("table.findPlaceholder")}
+              aria-label={t("table.findPlaceholder")}
+              spellCheck={false}
+              className="h-6 w-40 rounded-md border border-line bg-surface pr-1.5 pl-6 text-ink outline-none placeholder:text-muted/70 focus:border-accent"
+            />
+          </div>
+          {findNeedle && (
+            <span className={cx("shrink-0 px-1 tabular-nums", hits.length ? "text-muted" : "text-amber-600 dark:text-amber-400")}>
+              {hits.length ? t("table.findCount", { index: findAt + 1, total: hits.length }) : t("table.findNone")}
+            </span>
+          )}
+          <IconButton label={withHotkey(t("table.findPrev"), km, "findPrev")} size="sm" disabled={!hits.length} onClick={() => stepFind(-1)}>
+            <ChevronUp size={14} />
+          </IconButton>
+          <IconButton label={withHotkey(t("table.findNext"), km, "findNext")} size="sm" disabled={!hits.length} onClick={() => stepFind(1)}>
+            <ChevronDown size={14} />
+          </IconButton>
+          <IconButton label={t("table.findMatchCase")} size="sm" onClick={() => setFindCase((v) => !v)}>
+            <CaseSensitive size={14} className={findCase ? "text-accent" : undefined} />
+          </IconButton>
+          {findNeedle && (
+            <IconButton label={t("table.findClear")} size="sm" onClick={() => setFindQuery("")}>
+              <X size={14} />
+            </IconButton>
+          )}
+        </div>
         {data && <span className="ml-3 shrink-0 tabular-nums">{t("table.pageInfo", { n, page: page + 1 })}</span>}
         {data && <span className="mr-2 ml-3 shrink-0 tabular-nums">{formatDuration(data.elapsedMs)}</span>}
         <IconButton label={t("table.firstPage")} size="sm" disabled={page === 0 || loading} onClick={() => goto(0)}>

@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, Eraser, KeyRound } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cellText } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useSettings } from "../lib/store";
@@ -21,15 +21,22 @@ interface Props {
   onMove: (index: number) => void;
   /** 输入框后面追加的按钮。 */
   actions?: (c: number) => ReactNode;
+  /** 当前页查找命中的列，给这一列的输入框加上标记。 */
+  highlight?: number;
 }
 
 /** 记录表单：一次看一行，每列一个输入框。 */
-export default function RecordForm({ columns, info, row, index, total, rowMark, cellMark, onEdit, onMove, actions }: Props) {
+export default function RecordForm({ columns, info, row, index, total, rowMark, cellMark, onEdit, onMove, actions, highlight }: Props) {
   const { t } = useI18n();
   const { settings } = useSettings();
   const nullText = settings?.data.nullText ?? "(NULL)";
   const byName = new Map(info.map((c) => [c.name, c]));
   const editable = !!onEdit && rowMark !== "deleted";
+  const body = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (highlight === undefined) return;
+    body.current?.querySelector(`[data-find-col="${highlight}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [highlight, index]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -44,7 +51,7 @@ export default function RecordForm({ columns, info, row, index, total, rowMark, 
         {rowMark === "new" && <span className="ml-2 text-emerald-600 dark:text-emerald-400">{t("table.newRow")}</span>}
         {rowMark === "deleted" && <span className="ml-2 text-red-600 dark:text-red-400">{t("table.deletedRow")}</span>}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto px-4 py-3">
+      <div ref={body} className="min-h-0 flex-1 overflow-auto px-4 py-3">
         <div className="grid max-w-3xl grid-cols-[minmax(120px,auto)_1fr] items-start gap-x-4 gap-y-2">
           {columns.map((col, c) => {
             const meta = byName.get(col.name);
@@ -56,8 +63,10 @@ export default function RecordForm({ columns, info, row, index, total, rowMark, 
                   <span className="truncate text-[11px] text-muted">{meta?.typeName ?? col.typeName}</span>
                 </div>
                 <Field
+                  col={c}
                   value={row[c]}
                   mark={cellMark(c)}
+                  found={highlight === c}
                   nullText={nullText}
                   defaultText={t("grid.default")}
                   editable={editable}
@@ -75,8 +84,10 @@ export default function RecordForm({ columns, info, row, index, total, rowMark, 
 }
 
 function Field({
+  col,
   value,
   mark,
+  found,
   nullText,
   defaultText,
   editable,
@@ -84,8 +95,10 @@ function Field({
   onCommit,
   actions,
 }: {
+  col: number;
   value: Cell;
   mark: CellMark;
+  found?: boolean;
   nullText: string;
   defaultText: string;
   editable: boolean;
@@ -111,11 +124,12 @@ function Field({
   const cls = cx(
     "w-full rounded-md border border-line bg-surface px-2 py-1 font-mono text-[13px] outline-none focus:border-accent disabled:opacity-70",
     mark && "bg-amber-400/15",
+    found && "border-amber-400 bg-amber-300/40 ring-2 ring-amber-400/50 dark:bg-amber-300/20",
   );
   return (
-    <div className="flex items-start gap-1">
+    <div className="flex items-start gap-1" data-find-col={col}>
       {binary ? (
-        <div className="min-h-7.5 flex-1 truncate rounded-md border border-line bg-subtle/40 px-2 py-1 font-mono text-[13px] text-muted">
+        <div className={cx("min-h-7.5 flex-1 truncate rounded-md border border-line bg-subtle/40 px-2 py-1 font-mono text-[13px] text-muted", found && "border-amber-400 bg-amber-300/40 ring-2 ring-amber-400/50")}>
           {cellText(value, nullText)}
         </div>
       ) : multiline ? (
