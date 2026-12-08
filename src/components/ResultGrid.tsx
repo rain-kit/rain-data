@@ -1,10 +1,11 @@
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   ArrowDown,
   ArrowUp,
   Braces,
   ChevronDown,
   ClipboardList,
+  ClipboardPaste,
   Clock,
   Columns3,
   Copy,
@@ -58,6 +59,51 @@ type Pos = { r: number; c: number };
 /** TSV 字段：含制表符、换行或引号时加引号（与 Excel 一致）。 */
 const tsvField = (s: string) => (/[\t\n\r"]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s);
 
+/** 拆开 TSV：按 tsvField 的规则处理引号，末尾的一个换行不算一行。 */
+function parseTsv(text: string): string[][] {
+  const out: string[][] = [];
+  let line: string[] = [];
+  let field = "";
+  let i = 0;
+  const end = text.endsWith("\r\n") ? text.length - 2 : text.endsWith("\n") ? text.length - 1 : text.length;
+  while (i < end) {
+    const ch = text[i];
+    if (ch === '"' && field === "") {
+      i++;
+      while (i < end) {
+        if (text[i] === '"') {
+          if (text[i + 1] === '"') {
+            field += '"';
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        field += text[i++];
+      }
+      continue;
+    }
+    if (ch === "\t") {
+      line.push(field);
+      field = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      line.push(field);
+      out.push(line);
+      line = [];
+      field = "";
+    } else field += ch;
+    i++;
+  }
+  line.push(field);
+  out.push(line);
+  return out;
+}
+
+/** 最近一次从表格复制的内容。剪贴板文字没变时粘贴回表格用它，NULL 和默认值不会变成空字符串；二进制值为 null，粘贴时跳过。 */
+let lastCopy: { text: string; cells: (EditValue | null)[][] } | null = null;
+
 export type RowMark = "new" | "deleted" | undefined;
 export type CellMark = "edited" | "default" | undefined;
 
@@ -84,6 +130,10 @@ export interface GridEdit {
   readOnly?: (c: number) => boolean;
   /** 这一列的值从固定选项里取（枚举、SET、布尔），编辑时显示下拉列表。 */
   choice?: (c: number) => ColumnChoice | null;
+  /** 粘贴的行超出最后一行时在末尾新增 n 行；不传时多出的部分丢掉。 */
+  onAddRows?: (n: number) => void;
+  /** 粘贴时跳过这一列；wide 表示一次粘贴了多列（例如整行）。 */
+  pasteSkip?: (c: number, wide: boolean) => boolean;
 }
 
 const NULL_KEY = "\u0000null";
@@ -431,14 +481,27 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       .then(() => toast.success(t("common.copied")))
       .catch(toast.error);
 
+  const markOf = (r: number, c: number) => (edit ? edit.cellMark(r, c) : cellMark?.(r, c));
+  const asEdit = (r: number, c: number): EditValue | null => {
+    if (markOf(r, c) === "default") return { t: "default" };
+    const v = rows[r][c];
+    return v === null ? { t: "null" } : typeof v === "string" ? { t: "text", v } : null;
+  };
   /** 复制选区里的行（rows 为 r0..r1）和显示位置 c0..c1 的列（跳过隐藏的列），TSV 格式；只有一个单元格且不带列名时复制原值。 */
   const copyCells = (r0: number, r1: number, c0: number, c1: number, header: boolean) => {
     const cols = order.slice(c0, c1 + 1);
-    if (!header && r0 === r1 && cols.length === 1) return copy(cellCopyText(rows[r0][cols[0]]));
-    const lines: string[] = [];
-    if (header) lines.push(cols.map((c) => tsvField(columns[c].name)).join("\t"));
-    for (let r = r0; r <= r1; r++) lines.push(cols.map((c) => tsvField(cellCopyText(rows[r][c]))).join("\t"));
-    copy(lines.join("\n"));
+    const cells: (EditValue | null)[][] = [];
+    for (let r = r0; r <= r1; r++) cells.push(cols.map((c) => asEdit(r, c)));
+    let text: string;
+    if (!header && r0 === r1 && cols.length === 1) text = cellCopyText(rows[r0][cols[0]]);
+    else {
+      const lines: string[] = [];
+      if (header) lines.push(cols.map((c) => tsvField(columns[c].name)).join("\t"));
+      for (let r = r0; r <= r1; r++) lines.push(cols.map((c) => tsvField(cellCopyText(rows[r][c]))).join("\t"));
+      text = lines.join("\n");
+    }
+    lastCopy = { text, cells };
+    copy(text);
   };
   const copySelection = (header: boolean) => bounds && copyCells(bounds.r0, bounds.r1, bounds.c0, bounds.c1, header);
   /** 复制选区覆盖的整行。 */
@@ -486,6 +549,65 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       for (let p = bounds.c0; p <= bounds.c1; p++) if (canEdit(i, order[p])) out.push([i, order[p]]);
     return out;
   };
+  /**
+   * 粘贴剪贴板里的内容：从选区左上角开始按行列写入，超出最后一行时新增行；
+   * 只有一个值而选中了多个单元格时写入每一格。
+   */
+  const pasteCells = async () => {
+    if (!edit || !bounds) return;
+    let text: string;
+    try {
+      text = await readText();
+    } catch (e) {
+      toast.error(e);
+      return;
+    }
+    if (!text) return;
+    let block: (EditValue | null)[][];
+    if (lastCopy && lastCopy.text === text) block = lastCopy.cells;
+    else {
+      const lines = parseTsv(text);
+      // 带列名复制的内容，第一行是列名。
+      const names = order.slice(bounds.c0).map((c) => columns[c].name);
+      const head = lines.length > 1 && lines[0].every((v, i) => v === names[i]);
+      block = (head ? lines.slice(1) : lines).map((l) => l.map((v): EditValue => ({ t: "text", v })));
+    }
+    if (!block.length) return;
+    const width = Math.max(...block.map((l) => l.length));
+    const wide = width > 1;
+    const skip = (c: number) => !!edit.pasteSkip?.(c, wide);
+    const textIntoBinary = (r: number, c: number, v: EditValue) => {
+      const cell = rows[r]?.[c];
+      return v.t === "text" && cell !== null && cell !== undefined && typeof cell === "object";
+    };
+    if (block.length === 1 && width === 1 && multi) {
+      const v = block[0][0];
+      if (v) writeCells(bounds.r0, order[bounds.c0], (i, j) => (skip(j) || textIntoBinary(i, j, v) ? null : v));
+      return;
+    }
+    const r0 = bounds.r0;
+    const c0 = bounds.c0;
+    let height = block.length;
+    const extra = r0 + height - rows.length;
+    if (extra > 0) {
+      if (edit.onAddRows) edit.onAddRows(extra);
+      else height = rows.length - r0;
+    }
+    for (let i = 0; i < height; i++) {
+      block[i].forEach((v, k) => {
+        const p = c0 + k;
+        if (!v || p >= order.length) return;
+        const r = r0 + i;
+        const c = order[p];
+        if (!canEdit(r, c) || skip(c) || textIntoBinary(r, c, v)) return;
+        edit.onEdit(r, c, v);
+      });
+    }
+    const f = { r: r0 + height - 1, c: Math.min(order.length - 1, c0 + width - 1) };
+    setRange({ a: { r: r0, c: c0 }, f });
+    requestAnimationFrame(() => reveal(f.r, f.c));
+  };
+
   /** 把值写入 editTargets；v 是函数时按单元格计算，返回 null 跳过这一格。 */
   const writeCells = (r: number, c: number, v: EditValue | ((r: number, c: number) => EditValue | null)) => {
     for (const [i, j] of editTargets(r, c)) {
@@ -594,6 +716,11 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     if (key === "Mod-a") {
       e.preventDefault();
       setRange({ a: { r: 0, c: 0 }, f: { r: rows.length - 1, c: order.length - 1 } });
+      return;
+    }
+    if (key === "Mod-v" && edit) {
+      e.preventDefault();
+      void pasteCells();
       return;
     }
     if (edit) {
@@ -768,6 +895,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
               { label: "Markdown", onClick: () => copySelectionAs("markdown") },
             ],
           },
+          ...(edit ? [{ label: t("grid.paste"), hint: `${MOD}+V`, icon: <ClipboardPaste size={14} />, onClick: () => void pasteCells() }] : []),
           ...(canEdit(sel.r, selCol) ? [] : [{ label: t("grid.viewValue"), divider: true, onClick: () => openViewer(sel.r, selCol) }]),
           ...(cellMenu?.(sel.r, selCol) ?? []),
           ...editItems(sel.r, selCol),

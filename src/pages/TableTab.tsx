@@ -595,6 +595,17 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     else grid.current?.select(r, c, true);
   };
 
+  /** 自增列和生成列：粘贴整行时不写入，留给数据库生成；生成列任何时候都不写入。 */
+  const autoCols = useMemo(() => {
+    const auto = new Set(meta?.columns.filter((c) => c.autoIncrement).map((c) => c.name));
+    const gen = new Set(meta?.columns.filter((c) => c.generated).map((c) => c.name));
+    return { auto: columns.map((c) => auto.has(c.name)), gen: columns.map((c) => gen.has(c.name)) };
+  }, [meta, columns]);
+  const addRows = (k: number) => {
+    if (!meta || k <= 0) return;
+    setAdded((a) => [...a, ...Array.from({ length: k }, () => columns.map((): EditValue => ({ t: "default" })))]);
+  };
+
   const deleteSelected = () => {
     const r = form ?? grid.current?.selected()?.r;
     if (r !== undefined && r < rows.length) deleteRow(r);
@@ -632,6 +643,8 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         canPick: (c) => !!colFks[c]?.length,
         onPick: startPick,
         choice: (c) => choices.get(columns[c]?.name) ?? null,
+        onAddRows: addRows,
+        pasteSkip: (c, wide) => !!autoCols.gen[c] || (wide && !!autoCols.auto[c]),
         menu: (r, c): MenuItem[] => [
           ...(cellMark(r, c) && r < n ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
           r < n && deleted.has(r)

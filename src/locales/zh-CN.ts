@@ -1289,6 +1289,7 @@ const zhCN = {
   "grid.formatJson": "格式化 JSON",
   "grid.copySelection": "复制选中内容",
   "grid.copyWithHeader": "复制（含列名）",
+  "grid.paste": "粘贴",
   "grid.copyRows": "复制选中的行",
   "grid.copyAs": "复制为",
   "grid.copyAsInsert": "INSERT 语句",

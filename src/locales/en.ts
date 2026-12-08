@@ -1315,6 +1315,7 @@ const en: Messages = {
   "grid.formatJson": "Format JSON",
   "grid.copySelection": "Copy selection",
   "grid.copyWithHeader": "Copy with column names",
+  "grid.paste": "Paste",
   "grid.copyRows": "Copy selected rows",
   "grid.copyAs": "Copy as",
   "grid.copyAsInsert": "INSERT statements",

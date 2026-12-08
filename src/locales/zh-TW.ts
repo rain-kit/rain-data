@@ -1291,6 +1291,7 @@ const zhTW: Messages = {
   "grid.formatJson": "格式化 JSON",
   "grid.copySelection": "複製選取內容",
   "grid.copyWithHeader": "複製（含欄位名稱）",
+  "grid.paste": "貼上",
   "grid.copyRows": "複製選取的列",
   "grid.copyAs": "複製為",
   "grid.copyAsInsert": "INSERT 陳述式",
