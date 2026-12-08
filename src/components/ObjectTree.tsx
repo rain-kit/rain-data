@@ -43,7 +43,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { connApi, connFileApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { colorClass, connAddress } from "../lib/format";
-import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups } from "../lib/groups";
+import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups, sortGroups } from "../lib/groups";
 import { useI18n } from "../lib/i18n";
 import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } from "../lib/kv";
 import { buildKeyTree, kvConfig, scanKey, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
@@ -151,14 +151,6 @@ type DragItem =
   | { type: "dbgroup"; connId: string; name: string };
 /** 放下的位置：某一行的上方、下方、分组里，或列表末尾（未分组）。 */
 type DropAt = { rowId: string; pos: "before" | "after" | "into" } | { rowId: null; pos: "end" };
-
-/** 全部分组的先后：按拖动排好的顺序，没排过的在后面，先是显式新建的，再按其中第一个连接出现的位置。 */
-function sortGroups(conns: ConnView[], stored: string[], order: string[]): string[] {
-  const out = [...stored];
-  for (const c of conns) if (c.group && !out.includes(c.group)) out.push(c.group);
-  const rank = new Map(order.map((g, i) => [g, i]));
-  return out.sort((a, b) => (rank.get(a) ?? order.length) - (rank.get(b) ?? order.length));
-}
 
 /** 按分组顺序稳定排序，保证调整组内顺序时分组之间的先后不变；未分组的排在最后。 */
 function sortByGroup(ids: string[], groupOf: (id: string) => string, groups: string[]): string[] {

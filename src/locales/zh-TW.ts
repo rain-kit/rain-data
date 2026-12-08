@@ -318,6 +318,7 @@ const zhTW: Messages = {
   "conn.groupRequired": "請填寫群組名稱",
   "conn.groupExists": "已有同名群組",
   "conn.deleteGroup": "刪除群組",
+  "conn.ungrouped": "未分組",
   "dbgroup.new": "新增資料庫群組",
   "dbgroup.newAndMove": "新增群組…",
   "dbgroup.moveTo": "移至群組",

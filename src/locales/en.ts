@@ -320,6 +320,7 @@ const en: Messages = {
   "conn.groupRequired": "Enter a group name",
   "conn.groupExists": "A group with this name already exists",
   "conn.deleteGroup": "Delete group",
+  "conn.ungrouped": "Ungrouped",
   "dbgroup.new": "New database group",
   "dbgroup.newAndMove": "New group…",
   "dbgroup.moveTo": "Move to group",

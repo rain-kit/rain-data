@@ -316,6 +316,7 @@ const zhCN = {
   "conn.groupRequired": "请填写分组名称",
   "conn.groupExists": "已有同名分组",
   "conn.deleteGroup": "删除分组",
+  "conn.ungrouped": "未分组",
   "dbgroup.new": "新建数据库分组",
   "dbgroup.newAndMove": "新建分组…",
   "dbgroup.moveTo": "移到分组",

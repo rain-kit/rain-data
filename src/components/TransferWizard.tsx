@@ -22,6 +22,7 @@ import { dbApi, errorMessage, profileApi, runLogApi, syncApi, transferApi } from
 import { roundProgress, useRunSlot } from "../lib/runs";
 import { useDb } from "../lib/db";
 import { fileName, fileStamp, formatClock, formatDuration, formatNumber, KIND_LABEL } from "../lib/format";
+import { connsByGroup, dbsByGroup } from "../lib/groups";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, objRef } from "../lib/objects";
 import { useSqlConns, useToast } from "../lib/store";
@@ -113,13 +114,16 @@ function transferProgress(running: boolean, rows: RunRow[] | null): number | nul
   return finished / rows.length;
 }
 
-/** 数据库下拉：还没选时给出空项。源已选的库在目标里标成同名，并排在前面。 */
-function databaseOptions(databases: string[], current: string, sameName: string, idleLabel: string, sameLabel: string) {
-  const names = withValue(databases, current);
-  const ordered = sameName ? [...names.filter((name) => name === sameName), ...names.filter((name) => name !== sameName)] : names;
+/** 数据库下拉：还没选时给出空项。源已选的库在目标里标成同名，排在最前面；其余的按数据库分组显示，有分组时未分组的归到 ungrouped 下。 */
+function databaseOptions(conn: ConnView, databases: string[], current: string, sameName: string, labels: { idle: string; same: string; ungrouped: string }) {
+  const list = dbsByGroup(conn, withValue(databases, current));
+  const grouped = list.some((d) => d.group);
   return [
-    ...(current ? [] : [{ value: "", label: idleLabel }]),
-    ...ordered.map((name) => ({ value: name, label: name, sub: name === sameName ? sameLabel : undefined })),
+    ...(current ? [] : [{ value: "", label: labels.idle }]),
+    ...(sameName ? [{ value: sameName, label: sameName, sub: labels.same }] : []),
+    ...list
+      .filter((d) => d.name !== sameName)
+      .map((d) => ({ value: d.name, label: d.name, group: grouped ? d.group || labels.ungrouped : undefined })),
   ];
 }
 
@@ -149,6 +153,17 @@ export function EndPicker({
   const databaseRef = useRef(value.database);
   databaseRef.current = value.database;
   const sameName = follow && peer.database && databases.includes(peer.database) ? peer.database : "";
+  const connOptions = useMemo(() => {
+    const list = connsByGroup(conns);
+    const grouped = list.some((c) => c.group);
+    return list.map((c) => ({
+      value: c.id,
+      label: c.name,
+      sub: KIND_LABEL[c.kind],
+      icon: <KindIcon kind={c.kind} size={14} />,
+      group: grouped ? c.group || t("conn.ungrouped") : undefined,
+    }));
+  }, [conns, t]);
 
   useEffect(() => {
     if (!conn) return;
@@ -191,7 +206,7 @@ export function EndPicker({
           value={conn ? value.connId : ""}
           options={[
             ...(conn ? [] : [{ value: "", label: t(conns.length ? "transfer.pickConn" : "transfer.noConn") }]),
-            ...conns.map((c) => ({ value: c.id, label: c.name, sub: KIND_LABEL[c.kind], icon: <KindIcon kind={c.kind} size={14} /> })),
+            ...connOptions,
           ]}
           onChange={(connId) => onChange({ connId, database: "", schema: "" })}
         />
@@ -200,7 +215,11 @@ export function EndPicker({
         <Field label={t("transfer.database")}>
           <Select
             value={value.database}
-            options={databaseOptions(databases, value.database, sameName, opened && !databases.length ? t("transfer.noDb") : t("transfer.pickDb"), t("transfer.sameDb"))}
+            options={databaseOptions(conn, databases, value.database, sameName, {
+              idle: opened && !databases.length ? t("transfer.noDb") : t("transfer.pickDb"),
+              same: t("transfer.sameDb"),
+              ungrouped: t("conn.ungrouped"),
+            })}
             onChange={(database) => onChange({ database, schema: "" })}
           />
         </Field>
