@@ -4,7 +4,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
-use super::file::pick_save;
+use super::file::{open_filters, pick_save};
 use crate::app::AppState;
 use crate::core::sync::diff::{ObjectSelection, PlanOut, Step};
 use crate::error::{self, ApiResult};
@@ -125,12 +125,13 @@ pub async fn schema_snapshot_pick_save(app: AppHandle, name: String) -> ApiResul
 /// 选择结构快照文件并读取概况，取消时返回 None。
 #[tauri::command]
 pub async fn schema_snapshot_pick_open(app: AppHandle) -> ApiResult<Option<SnapshotInfo>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["打开结构快照", "開啟結構快照", "Open schema snapshot"]))
-        .add_filter("JSON", &["json"])
-        .add_filter("*", &["*"]);
+    let dlg = open_filters(
+        app.dialog()
+            .file()
+            .set_title(pick(["打开结构快照", "開啟結構快照", "Open schema snapshot"])),
+        "JSON",
+        &["json"],
+    );
     let (tx, rx) = tokio::sync::oneshot::channel();
     dlg.pick_file(move |p| {
         let _ = tx.send(p);

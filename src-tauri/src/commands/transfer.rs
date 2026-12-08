@@ -5,7 +5,7 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 use super::conn::choose;
-use super::file::pick_save;
+use super::file::{open_filters, pick_save};
 use crate::app::AppState;
 use crate::core::db::DbKind;
 use crate::core::dump::DumpProgress;
@@ -28,12 +28,13 @@ pub async fn task_cancel(s: S<'_>, task: String) -> ApiResult<()> {
 /// 选择要运行的 SQL 文件，取消时返回 None。
 #[tauri::command]
 pub async fn run_file_pick(app: AppHandle) -> ApiResult<Option<String>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["运行 SQL 文件", "執行 SQL 檔案", "Run SQL file"]))
-        .add_filter("SQL", &["sql", "txt"])
-        .add_filter("*", &["*"]);
+    let dlg = open_filters(
+        app.dialog()
+            .file()
+            .set_title(pick(["运行 SQL 文件", "執行 SQL 檔案", "Run SQL file"])),
+        "SQL",
+        &["sql", "txt"],
+    );
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
 }
 
@@ -65,12 +66,11 @@ pub async fn dump_run(
 /// 选择要导入的数据文件，取消时返回 None。
 #[tauri::command]
 pub async fn import_pick(app: AppHandle) -> ApiResult<Option<String>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["导入向导", "匯入精靈", "Import wizard"]))
-        .add_filter("CSV / JSON / Excel", &["csv", "txt", "tsv", "json", "ndjson", "jsonl", "xlsx", "xls", "xlsm", "ods"])
-        .add_filter("*", &["*"]);
+    let dlg = open_filters(
+        app.dialog().file().set_title(pick(["导入向导", "匯入精靈", "Import wizard"])),
+        "CSV / JSON / Excel",
+        &["csv", "txt", "tsv", "json", "ndjson", "jsonl", "xlsx", "xls", "xlsm", "ods"],
+    );
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
 }
 

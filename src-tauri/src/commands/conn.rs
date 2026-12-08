@@ -5,7 +5,7 @@ use tauri::{AppHandle, State, Wry};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder};
 use tracing::info;
 
-use super::file::pick_save;
+use super::file::{open_filters, pick_save};
 use crate::app::AppState;
 use crate::core::db::{Capabilities, DbKind};
 use crate::error::{self, ApiResult};
@@ -93,16 +93,15 @@ pub async fn conn_kinds() -> ApiResult<Vec<KindInfo>> {
 /// 选择 SQLite 数据库文件，取消时返回 None。
 #[tauri::command]
 pub async fn pick_sqlite_file(app: AppHandle) -> ApiResult<Option<String>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick([
+    let dlg = open_filters(
+        app.dialog().file().set_title(pick([
             "选择 SQLite 数据库文件",
             "選擇 SQLite 資料庫檔案",
             "Choose a SQLite database file",
-        ]))
-        .add_filter("SQLite", &["db", "sqlite", "sqlite3", "db3"])
-        .add_filter("*", &["*"]);
+        ])),
+        "SQLite",
+        &["db", "sqlite", "sqlite3", "db3"],
+    );
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
 }
 
@@ -124,11 +123,7 @@ pub async fn pick_key_file(app: AppHandle, kind: String) -> ApiResult<Option<Str
             &["pem", "key"],
         ),
     };
-    let mut dlg = app.dialog().file().set_title(title);
-    if !exts.is_empty() {
-        dlg = dlg.add_filter("PEM", exts);
-    }
-    dlg = dlg.add_filter("*", &["*"]);
+    let mut dlg = open_filters(app.dialog().file().set_title(title), "PEM", exts);
     if kind == "sshKey"
         && let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir())
     {
@@ -252,12 +247,13 @@ pub async fn conn_import(
 /// 选择 Navicat 导出的 .ncx 文件并导入其中的连接（含已保存的密码）。取消时返回 None。
 #[tauri::command]
 pub async fn conn_import_navicat(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["从 Navicat 导入", "從 Navicat 匯入", "Import from Navicat"]))
-        .add_filter("Navicat", &["ncx"])
-        .add_filter("*", &["*"]);
+    let dlg = open_filters(
+        app.dialog()
+            .file()
+            .set_title(pick(["从 Navicat 导入", "從 Navicat 匯入", "Import from Navicat"])),
+        "Navicat",
+        &["ncx"],
+    );
     let Some(path) = choose(dlg).await else {
         return Ok(None);
     };
@@ -269,12 +265,13 @@ pub async fn conn_import_navicat(app: AppHandle, s: S<'_>) -> ApiResult<Option<I
 /// 选择 DBeaver 工作区里的 data-sources.json 并导入其中的连接，同目录的 credentials-config.json 里有已保存的密码时一起导入。取消时返回 None。
 #[tauri::command]
 pub async fn conn_import_dbeaver(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
-    let mut dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["从 DBeaver 导入", "從 DBeaver 匯入", "Import from DBeaver"]))
-        .add_filter("DBeaver", &["json"])
-        .add_filter("*", &["*"]);
+    let mut dlg = open_filters(
+        app.dialog()
+            .file()
+            .set_title(pick(["从 DBeaver 导入", "從 DBeaver 匯入", "Import from DBeaver"])),
+        "DBeaver",
+        &["json"],
+    );
     if let Some(dir) = dbeaver::default_dir() {
         dlg = dlg.set_directory(dir);
     }
@@ -293,16 +290,15 @@ pub async fn conn_import_dbeaver(app: AppHandle, s: S<'_>) -> ApiResult<Option<I
 /// 选择 Another Redis Desktop Manager 导出的 .ano 文件并导入其中的连接（含密码）。取消时返回 None。
 #[tauri::command]
 pub async fn conn_import_ardm(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick([
+    let dlg = open_filters(
+        app.dialog().file().set_title(pick([
             "从 Another Redis Desktop Manager 导入",
             "從 Another Redis Desktop Manager 匯入",
             "Import from Another Redis Desktop Manager",
-        ]))
-        .add_filter("Another Redis Desktop Manager", &["ano"])
-        .add_filter("*", &["*"]);
+        ])),
+        "Another Redis Desktop Manager",
+        &["ano"],
+    );
     let Some(path) = choose(dlg).await else {
         return Ok(None);
     };

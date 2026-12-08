@@ -45,12 +45,13 @@ pub struct SqlFile {
 /// 选择并读取 SQL 文件，取消时返回 None。
 #[tauri::command]
 pub async fn sql_file_open(app: AppHandle) -> ApiResult<Option<SqlFile>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["打开 SQL 文件", "開啟 SQL 檔案", "Open SQL file"]))
-        .add_filter("SQL", &["sql", "txt"])
-        .add_filter("*", &["*"]);
+    let dlg = open_filters(
+        app.dialog()
+            .file()
+            .set_title(pick(["打开 SQL 文件", "開啟 SQL 檔案", "Open SQL file"])),
+        "SQL",
+        &["sql", "txt"],
+    );
     let (tx, rx) = tokio::sync::oneshot::channel();
     dlg.pick_file(move |p| {
         let _ = tx.send(p);
@@ -76,6 +77,16 @@ fn read_sql(path: &Path) -> ApiResult<SqlFile> {
         path: path.display().to_string(),
         content,
     })
+}
+
+/// 打开文件时的过滤：先列出 exts（为空时不列），再允许任意文件。
+/// macOS 把所有过滤合并成一个扩展名列表，`*` 不算通配符，没有扩展名的文件（如 ~/.ssh/id_rsa）会变灰，所以不设过滤。
+pub fn open_filters(dlg: FileDialogBuilder<Wry>, name: &str, exts: &[&str]) -> FileDialogBuilder<Wry> {
+    if cfg!(target_os = "macos") {
+        return dlg;
+    }
+    let dlg = if exts.is_empty() { dlg } else { dlg.add_filter(name, exts) };
+    dlg.add_filter("*", &["*"])
 }
 
 /// 选择保存位置，取消时返回 None。default_name 是建议的文件名。
@@ -120,11 +131,13 @@ pub async fn export_run(
 /// 选择要载入到单元格的文件，返回路径、大小和开头部分的十六进制；取消时返回 None。
 #[tauri::command]
 pub async fn bin_file_pick(app: AppHandle) -> ApiResult<Option<BinFile>> {
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["从文件载入", "從檔案載入", "Load from file"]))
-        .add_filter("*", &["*"]);
+    let dlg = open_filters(
+        app.dialog()
+            .file()
+            .set_title(pick(["从文件载入", "從檔案載入", "Load from file"])),
+        "",
+        &[],
+    );
     let (tx, rx) = tokio::sync::oneshot::channel();
     dlg.pick_file(move |p| {
         let _ = tx.send(p);
