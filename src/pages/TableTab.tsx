@@ -336,6 +336,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     });
   };
   const keyIdx = useMemo(() => (meta ? meta.key.map((k) => columns.findIndex((c) => c.name === k)) : []), [meta, columns]);
+  const keyCols = useMemo(() => (keyIdx.every((i) => i >= 0) ? keyIdx : []), [keyIdx]);
   const editable = !conn.readOnly && !!meta && meta.key.length > 0 && keyIdx.every((i) => i >= 0);
   const readOnlyReason = conn.readOnly ? t("table.readOnlyConn") : (metaError ?? (meta && !editable ? t("table.noKey") : null));
   const sqlTable = useMemo(
@@ -840,10 +841,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           <RecordForm
             columns={columns}
             info={meta?.columns ?? []}
-            row={rows[form]}
+            rows={rows}
             index={form}
-            total={rows.length}
-            rowMark={rowMark(form)}
+            keyCols={keyCols}
+            rowMark={rowMark}
+            edited={(r) => edits.has(r)}
             cellMark={(c) => cellMark(form, c)}
             onEdit={editable ? (c, v) => onEdit(form, c, v) : undefined}
             onMove={setForm}

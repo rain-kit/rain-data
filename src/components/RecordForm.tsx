@@ -11,10 +11,13 @@ interface Props {
   columns: Column[];
   /** 表结构里的列，用来显示类型、注释和主键。 */
   info: ColumnInfo[];
-  row: Cell[];
+  rows: Cell[][];
   index: number;
-  total: number;
-  rowMark: RowMark;
+  /** 主键或唯一键所在的列，左侧列表按它显示每一行；为空时显示行号。 */
+  keyCols: number[];
+  rowMark: (r: number) => RowMark;
+  /** 这一行有没有暂存的修改。 */
+  edited: (r: number) => boolean;
   cellMark: (c: number) => CellMark;
   /** 不传时只读。 */
   onEdit?: (c: number, v: EditValue) => void;
@@ -26,11 +29,14 @@ interface Props {
 }
 
 /** 记录表单：一次看一行，每列一个输入框。 */
-export default function RecordForm({ columns, info, row, index, total, rowMark, cellMark, onEdit, onMove, actions, highlight }: Props) {
+export default function RecordForm({ columns, info, rows, index, keyCols, rowMark: markOf, edited, cellMark, onEdit, onMove, actions, highlight }: Props) {
   const { t } = useI18n();
   const { settings } = useSettings();
   const nullText = settings?.data.nullText ?? "(NULL)";
   const byName = new Map(info.map((c) => [c.name, c]));
+  const row = rows[index];
+  const total = rows.length;
+  const rowMark = markOf(index);
   const editable = !!onEdit && rowMark !== "deleted";
   const body = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -39,42 +45,157 @@ export default function RecordForm({ columns, info, row, index, total, rowMark, 
   }, [highlight, index]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-3 text-xs text-muted">
-        <IconButton label={t("table.prevRecord")} size="sm" disabled={index <= 0} onClick={() => onMove(index - 1)}>
-          <ChevronLeft size={15} />
-        </IconButton>
-        <span className="tabular-nums">{t("table.record", { n: index + 1, total })}</span>
-        <IconButton label={t("table.nextRecord")} size="sm" disabled={index >= total - 1} onClick={() => onMove(index + 1)}>
-          <ChevronRight size={15} />
-        </IconButton>
-        {rowMark === "new" && <span className="ml-2 text-emerald-600 dark:text-emerald-400">{t("table.newRow")}</span>}
-        {rowMark === "deleted" && <span className="ml-2 text-red-600 dark:text-red-400">{t("table.deletedRow")}</span>}
-      </div>
-      <div ref={body} className="min-h-0 flex-1 overflow-auto px-4 py-3">
-        <div className="grid max-w-3xl grid-cols-[minmax(120px,auto)_1fr] items-start gap-x-4 gap-y-2">
-          {columns.map((col, c) => {
-            const meta = byName.get(col.name);
-            return (
-              <div key={c} className="contents">
-                <div className="flex min-h-7.5 items-center gap-1.5 text-[13px]" title={meta?.comment || undefined}>
-                  {meta?.primaryKey && <KeyRound size={12} className="shrink-0 text-amber-500" />}
-                  <span className="truncate font-medium">{col.name}</span>
-                  <span className="truncate text-[11px] text-muted">{meta?.typeName ?? col.typeName}</span>
+    <div className="flex min-h-0 flex-1">
+      <RecordList
+        rows={rows}
+        index={index}
+        keyCols={keyCols}
+        keyNames={keyCols.map((c) => columns[c]?.name ?? "")}
+        rowMark={markOf}
+        edited={edited}
+        nullText={nullText}
+        newText={t("table.newRow")}
+        onMove={onMove}
+      />
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-3 text-xs text-muted">
+          <IconButton label={t("table.prevRecord")} size="sm" disabled={index <= 0} onClick={() => onMove(index - 1)}>
+            <ChevronLeft size={15} />
+          </IconButton>
+          <span className="tabular-nums">{t("table.record", { n: index + 1, total })}</span>
+          <IconButton label={t("table.nextRecord")} size="sm" disabled={index >= total - 1} onClick={() => onMove(index + 1)}>
+            <ChevronRight size={15} />
+          </IconButton>
+          {rowMark === "new" && <span className="ml-2 text-emerald-600 dark:text-emerald-400">{t("table.newRow")}</span>}
+          {rowMark === "deleted" && <span className="ml-2 text-red-600 dark:text-red-400">{t("table.deletedRow")}</span>}
+        </div>
+        <div ref={body} className="min-h-0 flex-1 overflow-auto px-4 py-3">
+          <div className="grid max-w-3xl grid-cols-[minmax(120px,auto)_1fr] items-start gap-x-4 gap-y-2">
+            {columns.map((col, c) => {
+              const meta = byName.get(col.name);
+              return (
+                <div key={c} className="contents">
+                  <div className="flex min-h-7.5 items-center gap-1.5 text-[13px]" title={meta?.comment || undefined}>
+                    {meta?.primaryKey && <KeyRound size={12} className="shrink-0 text-amber-500" />}
+                    <span className="truncate font-medium">{col.name}</span>
+                    <span className="truncate text-[11px] text-muted">{meta?.typeName ?? col.typeName}</span>
+                  </div>
+                  <Field
+                    col={c}
+                    value={row[c]}
+                    mark={cellMark(c)}
+                    found={highlight === c}
+                    nullText={nullText}
+                    defaultText={t("grid.default")}
+                    editable={editable}
+                    setNullLabel={t("grid.setNull")}
+                    onCommit={(v) => onEdit?.(c, v)}
+                    actions={actions?.(c)}
+                  />
                 </div>
-                <Field
-                  col={c}
-                  value={row[c]}
-                  mark={cellMark(c)}
-                  found={highlight === c}
-                  nullText={nullText}
-                  defaultText={t("grid.default")}
-                  editable={editable}
-                  setNullLabel={t("grid.setNull")}
-                  onCommit={(v) => onEdit?.(c, v)}
-                  actions={actions?.(c)}
-                />
-              </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const ITEM_H = 26;
+const OVERSCAN = 10;
+
+/** 表单左侧的记录列表：每行显示主键的值，点击或用方向键切换。一页的行可能很多，只渲染可见的部分。 */
+function RecordList({
+  rows,
+  index,
+  keyCols,
+  keyNames,
+  rowMark,
+  edited,
+  nullText,
+  newText,
+  onMove,
+}: {
+  rows: Cell[][];
+  index: number;
+  keyCols: number[];
+  keyNames: string[];
+  rowMark: (r: number) => RowMark;
+  edited: (r: number) => boolean;
+  nullText: string;
+  newText: string;
+  onMove: (index: number) => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  const [view, setView] = useState({ top: 0, height: 0 });
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const update = () => setView((v) => (v.top === el.scrollTop && v.height === el.clientHeight ? v : { top: el.scrollTop, height: el.clientHeight }));
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    el.addEventListener("scroll", update, { passive: true });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener("scroll", update);
+    };
+  }, []);
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const top = index * ITEM_H;
+    if (top < el.scrollTop) el.scrollTop = top;
+    else if (top + ITEM_H > el.scrollTop + el.clientHeight) el.scrollTop = top + ITEM_H - el.clientHeight;
+  }, [index]);
+
+  const first = Math.max(0, Math.floor(view.top / ITEM_H) - OVERSCAN);
+  const last = Math.min(rows.length, Math.ceil((view.top + (view.height || 800)) / ITEM_H) + OVERSCAN);
+  const label = (r: number) => {
+    if (!keyCols.length) return `#${r + 1}`;
+    const vals = keyCols.map((c) => rows[r][c]);
+    if (rowMark(r) === "new" && vals.every((v) => v === null)) return newText;
+    return vals.map((v) => cellText(v, nullText)).join(", ");
+  };
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const page = Math.max(1, Math.floor((list.current?.clientHeight ?? 0) / ITEM_H) - 1);
+    const to = ({ ArrowUp: index - 1, ArrowDown: index + 1, PageUp: index - page, PageDown: index + page, Home: 0, End: rows.length - 1 } as Record<string, number>)[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    onMove(Math.max(0, Math.min(rows.length - 1, to)));
+  };
+
+  return (
+    <div className="flex w-44 shrink-0 flex-col border-r border-line">
+      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-line px-3 text-xs text-muted">
+        {keyCols.length > 0 && <KeyRound size={12} className="shrink-0 text-amber-500" />}
+        <span className="truncate font-medium">{keyCols.length ? keyNames.join(", ") : "#"}</span>
+      </div>
+      <div ref={list} tabIndex={0} onKeyDown={onKeyDown} className="min-h-0 flex-1 overflow-auto outline-none">
+        <div className="relative" style={{ height: rows.length * ITEM_H }}>
+          {Array.from({ length: last - first }, (_, i) => {
+            const r = first + i;
+            const mark = rowMark(r);
+            const text = label(r);
+            return (
+              <button
+                key={r}
+                type="button"
+                tabIndex={-1}
+                title={text}
+                onClick={() => onMove(r)}
+                className={cx(
+                  "absolute inset-x-0 flex items-center gap-1.5 border-b border-line px-3 text-left font-mono text-xs tabular-nums",
+                  r === index ? "bg-accent/12 text-accent" : "hover:bg-subtle",
+                  mark === "new" && r !== index && "text-emerald-600 dark:text-emerald-400",
+                  mark === "deleted" && "text-red-600 line-through dark:text-red-400",
+                )}
+                style={{ top: r * ITEM_H, height: ITEM_H }}
+              >
+                <span className="min-w-0 flex-1 truncate">{text}</span>
+                {edited(r) && <span className="size-1.5 shrink-0 rounded-full bg-amber-500" />}
+              </button>
             );
           })}
         </div>
