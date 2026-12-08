@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
   Bookmark,
   ChevronLeft,
@@ -554,6 +555,24 @@ export function DataSyncWizard({
 
   // ---------------- 界面 ---------------- //
 
+  /** 左右对换源和目标。已经勾选的表配对跟着对调，比较键和排除列保持不变。 */
+  const swapEndpoints = () => {
+    if (srcTables && dstTables) {
+      const next: DataSyncPair[] = [];
+      for (const name of srcTables) {
+        if (!checked.has(name)) continue;
+        const p = pairOf(name);
+        if (!p.target) continue;
+        next.push({ source: p.target, target: name, key: p.key, exclude: p.exclude });
+      }
+      wanted.current = next;
+    }
+    const prevSrc = source;
+    const prevDst = target;
+    setSource(prevDst);
+    setTarget(prevSrc);
+  };
+
   const progressText =
     progress &&
     t("dataSync.comparing", {
@@ -572,7 +591,9 @@ export function DataSyncWizard({
             <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.source")}</div>
             <EndPicker value={source} conns={conns} peer={target} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
           </section>
-          <ArrowRight size={16} className="mt-9 text-muted" />
+          <IconButton label={t("sync.swapEnds")} size="md" className="mt-8" onClick={swapEndpoints}>
+            <ArrowLeftRight size={16} />
+          </IconButton>
           <section className="flex flex-col gap-3">
             <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.target")}</div>
             <EndPicker value={target} conns={dstConns} peer={source} follow onChange={(p) => setTarget((s) => ({ ...s, ...p }))} />
