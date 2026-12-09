@@ -15,6 +15,7 @@ use crate::i18n::pick;
 use crate::service::edit::{self, CellReq};
 use crate::service::export::{self, ExportReq, ExportResult};
 use crate::service::history::HistoryEntry;
+use crate::service::saved_query::{SavedQuery, SavedQueryInfo};
 use crate::util::write_file_atomic;
 
 type S<'a> = State<'a, AppState>;
@@ -34,6 +35,33 @@ pub async fn history_list(
 pub async fn history_clear(s: S<'_>, conn_id: String) -> ApiResult<()> {
     s.history.clear(&conn_id);
     Ok(())
+}
+
+/// 保存的查询，不带 SQL。conn_id 为空时返回全部连接的。
+#[tauri::command]
+pub async fn saved_query_list(s: S<'_>, conn_id: String) -> ApiResult<Vec<SavedQueryInfo>> {
+    s.saved_queries.list(&conn_id)
+}
+
+#[tauri::command]
+pub async fn saved_query_get(s: S<'_>, id: String) -> ApiResult<SavedQuery> {
+    s.saved_queries.get(&id)
+}
+
+/// ID 为空时新建；已有的查询只改名称和 SQL。
+#[tauri::command]
+pub async fn saved_query_save(s: S<'_>, query: SavedQuery) -> ApiResult<SavedQueryInfo> {
+    s.saved_queries.save(query)
+}
+
+#[tauri::command]
+pub async fn saved_query_rename(s: S<'_>, id: String, name: String) -> ApiResult<SavedQueryInfo> {
+    s.saved_queries.rename(&id, &name)
+}
+
+#[tauri::command]
+pub async fn saved_query_delete(s: S<'_>, id: String) -> ApiResult<()> {
+    s.saved_queries.delete(&id)
 }
 
 #[derive(Serialize)]

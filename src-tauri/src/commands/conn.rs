@@ -50,6 +50,9 @@ pub async fn conn_delete(s: S<'_>, id: String) -> ApiResult<()> {
     s.conns.delete(&id)?;
     s.pool.close(&id);
     s.lint.forget(&id);
+    if let Err(e) = s.saved_queries.remove_conn(&id) {
+        tracing::warn!(error = %e, "删除连接的查询失败");
+    }
     Ok(())
 }
 

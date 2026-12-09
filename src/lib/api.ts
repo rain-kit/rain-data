@@ -66,6 +66,8 @@ import type {
   RoutineReq,
   RoutineSaveResult,
   RunResult,
+  SavedQuery,
+  SavedQueryInfo,
   SqlFile,
   TableDef,
   TableMap,
@@ -124,6 +126,8 @@ export const ErrorCode = {
   kvKeyChanged: 900003,
   kvCommandUnsupported: 900005,
   kvCancelled: 900006,
+  savedQueryExists: 400007,
+  savedQueryNotFound: 400008,
 } as const;
 
 export const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as ApiError).code : undefined);
@@ -316,6 +320,13 @@ export const fileApi = {
   readSql: (path: string) => invoke<SqlFile>("sql_file_read", { path }),
   /** path 为空时先选择位置（name 是建议的文件名），返回保存的路径，取消时返回 null。 */
   saveSql: (path: string | null, name: string, content: string) => invoke<string | null>("sql_file_save", { path, name, content }),
+  /** 保存的查询，见 src/lib/savedQueries.ts。 */
+  savedQueries: (connId: string) => invoke<SavedQueryInfo[]>("saved_query_list", { connId }),
+  savedQuery: (id: string) => invoke<SavedQuery>("saved_query_get", { id }),
+  /** id 为空时在 connId、database 下新建；已有的查询只改名称和 SQL。 */
+  saveQuery: (query: Omit<SavedQuery, "updatedAt">) => invoke<SavedQueryInfo>("saved_query_save", { query: { ...query, updatedAt: 0 } }),
+  renameQuery: (id: string, name: string) => invoke<SavedQueryInfo>("saved_query_rename", { id, name }),
+  deleteQuery: (id: string) => invoke<void>("saved_query_delete", { id }),
   /** 选择位置保存文本，name 是建议的文件名；返回保存的路径，取消时返回 null。 */
   saveText: (name: string, content: string) => invoke<string | null>("text_file_save", { name, content }),
   /** 与 saveText 相同，内容是字节。 */

@@ -10,6 +10,7 @@ import {
   ListTree,
   Loader2,
   Play,
+  Save,
   Square,
   TextSelect,
   Undo2,
@@ -25,14 +26,16 @@ import SqlEditor, { type LintItem, type SqlEditorHandle } from "../components/Sq
 import ConnFlags from "../components/ConnFlags";
 import KindIcon from "../components/KindIcon";
 import ExportDialog from "../components/ExportDialog";
-import { Button, Confirm, cx, IconButton, Select, Switch } from "../components/ui";
-import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
+import SavedQueryDialog, { type SavedQueryTask } from "../components/SavedQueryDialog";
+import { Button, Confirm, cx, Select, Switch } from "../components/ui";
+import { dbApi, ErrorCode, errorCode, errorMessage, fileApi, tabApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { formatDuration, quoteIdent } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, useKeymap, withHotkey } from "../lib/keys";
 import { isRelation } from "../lib/objects";
 import type { RunStatus } from "../lib/runStatus";
+import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent, Relation } from "../lib/types";
@@ -69,7 +72,9 @@ interface Props {
   initialSql?: string;
   /** 打开或保存过的 SQL 文件。 */
   path?: string;
-  /** 另存为时建议的文件名。 */
+  /** 打开或保存过的查询，和 path 最多有一个。 */
+  saved?: SavedRef;
+  /** 另存为时建议的文件名和查询名称。 */
   name: string;
   active: boolean;
   onBusy: (busy: boolean) => void;
@@ -81,6 +86,8 @@ interface Props {
   onDraft?: (sql: string) => void;
   /** 保存到了新的文件。 */
   onPath: (path: string) => void;
+  /** 保存成了新的查询。 */
+  onSaved: (saved: SavedRef) => void;
   /** 打开后立即执行全部内容，如执行函数、存储过程。 */
   autoRun?: boolean;
   /** 打开表数据标签并按 filter 过滤（结果里的外键跳转）。 */
@@ -146,12 +153,14 @@ export default function QueryTab({
   initialSql,
   initialDirty,
   path,
+  saved,
   name,
   active,
   onBusy,
   onDirty,
   onDraft,
   onPath,
+  onSaved,
   autoRun,
   onOpenTable,
   onConn,
@@ -368,9 +377,14 @@ export default function QueryTab({
   }, [conn.id]);
 
   const scanTimer = useRef(0);
-  /** 文件里的内容，null 表示不知道（恢复的标签上次有未保存的修改）。 */
-  const savedDoc = useRef<string | null>(initialDirty && path ? null : (initialSql ?? ""));
-  const [dirty, setDirty] = useState(!!(initialDirty && path));
+  /** 文件或保存的查询里的内容，null 表示不知道（恢复的标签上次有未保存的修改）。 */
+  const linked = !!(path || saved);
+  const savedDoc = useRef<string | null>(initialDirty && linked ? null : (initialSql ?? ""));
+  const [dirty, setDirty] = useState(!!initialDirty && linked);
+  // 保存的查询被删除后不再关联，也就没有未保存的修改。
+  useEffect(() => {
+    setDirty(linked && doc.current !== savedDoc.current);
+  }, [linked]);
   // 没提交的事务在关闭标签时会回滚，和未保存的文件一样要确认。
   useEffect(() => {
     onDirty(dirty || inTx || editPending > 0);
@@ -378,7 +392,7 @@ export default function QueryTab({
   const onDocChange = (v: string) => {
     doc.current = v;
     onDraft?.(v);
-    setDirty(!!path && v !== savedDoc.current);
+    setDirty(linked && v !== savedDoc.current);
     clearTimeout(scanTimer.current);
     scanTimer.current = window.setTimeout(() => {
       const next = referencedTables(v);
@@ -413,10 +427,11 @@ export default function QueryTab({
     v.focus();
   };
 
-  const save = async () => {
+  /** asNew 时选择新的文件，否则保存到打开的文件。 */
+  const saveFile = async (asNew: boolean) => {
     try {
       const content = doc.current;
-      const p = await fileApi.saveSql(path ?? null, name, content);
+      const p = await fileApi.saveSql(asNew ? null : (path ?? null), name.replace(/\.sql$/i, ""), content);
       if (!p) return;
       savedDoc.current = content;
       setDirty(false);
@@ -424,6 +439,41 @@ export default function QueryTab({
       toast.success(t("query.saved"));
     } catch (e) {
       toast.error(e);
+    }
+  };
+
+  // 保存的查询放在当前连接的当前数据库下，没有数据库一层的连接是 main。
+  const [queryTask, setQueryTask] = useState<SavedQueryTask | null>(null);
+  const saveAsQuery = () => {
+    if (!objectsDb) return;
+    setQueryTask({
+      title: t("savedQuery.saveTitle"),
+      name: saved?.name ?? name.replace(/\.sql$/i, ""),
+      where: conn.caps.databases ? `${conn.name} · ${objectsDb}` : conn.name,
+      submit: async (queryName) => {
+        const content = doc.current;
+        const info = await savedQueries.save({ id: "", connId: conn.id, database: objectsDb, name: queryName, sql: content });
+        savedDoc.current = content;
+        setDirty(false);
+        onSaved({ id: info.id, name: info.name });
+        toast.success(t("query.saved"));
+      },
+    });
+  };
+
+  /** 打开的是文件时保存文件；是保存的查询时更新它（已被删除时改为另存）；都不是时另存为查询。 */
+  const save = async () => {
+    if (path) return saveFile(false);
+    if (!saved) return objectsDb ? saveAsQuery() : saveFile(true);
+    try {
+      const content = doc.current;
+      await savedQueries.save({ id: saved.id, connId: conn.id, database: objectsDb, name: saved.name, sql: content });
+      savedDoc.current = content;
+      setDirty(false);
+      toast.success(t("query.saved"));
+    } catch (e) {
+      if (errorCode(e) === ErrorCode.savedQueryNotFound) saveAsQuery();
+      else toast.error(e);
     }
   };
 
@@ -805,6 +855,10 @@ export default function QueryTab({
           <ConnFlags conn={conn} />
         </div>
         <div className="flex h-9 items-center gap-2 border-t border-line px-3">
+          <Button size="sm" className="shrink-0" icon={<Save size={13} />} onClick={save} title={hotkey(km, "save")}>
+            {t("common.save")}
+          </Button>
+          <span className="mx-1 h-4 w-px bg-line" />
           <label
             className="flex shrink-0 items-center gap-1.5 text-xs text-muted select-none"
             title={inTx ? t("query.txOpenHint") : t("query.manualCommitHint")}
@@ -823,12 +877,12 @@ export default function QueryTab({
             </>
           )}
           <span className="mx-1 h-4 w-px bg-line" />
-          <IconButton label={withHotkey(t("query.format"), km, "format")} size="sm" onClick={formatSql}>
-            <WandSparkles size={14} />
-          </IconButton>
-          <IconButton label={t("history.title")} size="sm" onClick={() => setHistoryOpen(true)}>
-            <HistoryIcon size={15} />
-          </IconButton>
+          <Button size="sm" className="shrink-0" icon={<WandSparkles size={13} />} onClick={formatSql} title={withHotkey(t("query.format"), km, "format")}>
+            {t("query.formatShort")}
+          </Button>
+          <Button size="sm" className="shrink-0" icon={<HistoryIcon size={13} />} onClick={() => setHistoryOpen(true)} title={t("history.title")}>
+            {t("query.historyShort")}
+          </Button>
         </div>
       </div>
 
@@ -972,6 +1026,7 @@ export default function QueryTab({
         )}
       </div>
       <HistoryDialog open={historyOpen} connId={conn.id} onClose={() => setHistoryOpen(false)} onPick={insertSql} />
+      <SavedQueryDialog task={queryTask} onClose={() => setQueryTask(null)} />
       <ExportDialog
         open={exportSql !== null}
         onClose={() => setExportSql(null)}

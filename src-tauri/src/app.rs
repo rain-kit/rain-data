@@ -18,6 +18,7 @@ use crate::service::pool::DbPool;
 use crate::service::profile::Profiles;
 use crate::service::run_log::RunLogs;
 use crate::service::query::QueryService;
+use crate::service::saved_query::SavedQueries;
 use crate::service::schema_sync::SchemaSyncs;
 use crate::service::task::Tasks;
 use crate::store::ConnStore;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub queries: Arc<QueryService>,
     pub lint: Arc<LintService>,
     pub history: Arc<History>,
+    pub saved_queries: SavedQueries,
     pub host_keys: Arc<HostKeyService>,
     pub tasks: Arc<Tasks>,
     pub data_syncs: DataSyncs,
@@ -81,6 +83,7 @@ pub fn setup(
     app.manage(AppState {
         profiles: Profiles::new(data_dir.join("profiles")),
         run_logs: RunLogs::new(data_dir.join("runs")),
+        saved_queries: SavedQueries::new(data_dir.join("queries.json")),
         data_syncs: DataSyncs::new(data_dir.join("tmp").join("data-sync")),
         schema_syncs: SchemaSyncs::default(),
         data_dir,

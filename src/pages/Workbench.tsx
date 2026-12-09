@@ -21,8 +21,9 @@ import { useKv } from "../lib/kvStore";
 import { isRelation, objId, objLabel } from "../lib/objects";
 import { addRecentFile, removeRecentFile, type RecentFile } from "../lib/recent";
 import { setRunStatus } from "../lib/runStatus";
+import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { useConns, useSettings, useToast } from "../lib/store";
-import type { ConnView, ObjectOp, ObjRef } from "../lib/types";
+import type { ConnView, ObjectOp, ObjRef, SavedQueryInfo } from "../lib/types";
 import DataManage, { type DataPage } from "./DataManage";
 import KeyAnalysisTab from "./KeyAnalysisTab";
 import KeyTab from "./KeyTab";
@@ -40,8 +41,19 @@ import UsersTab from "./UsersTab";
 import ViewEditor from "./ViewEditor";
 
 type Tab =
-  /** run：打开后立即执行，不保存。 */
-  | { key: string; type: "query"; connId: string; database: string; n: number; sql?: string; path?: string; dirty?: boolean; run?: boolean }
+  /** run：打开后立即执行，不保存。path（SQL 文件）和 saved（保存的查询）最多有一个。 */
+  | {
+      key: string;
+      type: "query";
+      connId: string;
+      database: string;
+      n: number;
+      sql?: string;
+      path?: string;
+      saved?: SavedRef;
+      dirty?: boolean;
+      run?: boolean;
+    }
   /** filter：要应用的过滤条件，n 每次设置时递增。 */
   | { key: string; type: "table"; connId: string; database: string; schema: string; table: string; filter?: { text: string; n: number } }
   /** focus：要选中的表或视图，n 每次设置时递增。 */
@@ -79,7 +91,7 @@ const MAX_DRAFT = 512 * 1024;
 
 type WithoutKey<T> = T extends unknown ? Omit<T, "key"> : never;
 type SavedTab =
-  | { type: "query"; connId: string; database: string; sql?: string; path?: string; dirty?: boolean }
+  | { type: "query"; connId: string; database: string; sql?: string; path?: string; saved?: SavedRef; dirty?: boolean }
   | { type: "kvcli"; connId: string; database: string; text?: string }
   | { type: "kvlua"; connId: string; database: string; draft?: LuaDraft }
   | WithoutKey<Exclude<Tab, { type: "query" | "kvcli" | "kvlua" }>>;
@@ -204,7 +216,15 @@ export default function Workbench({
       }
       if (x.type !== "query") return x;
       const sql = drafts.current[key] ?? x.sql ?? "";
-      return { type: "query", connId: x.connId, database: x.database, path: x.path, sql: sql.length <= MAX_DRAFT ? sql : "", dirty: dirtyRef.current[key] || undefined };
+      return {
+        type: "query",
+        connId: x.connId,
+        database: x.database,
+        path: x.path,
+        saved: x.saved,
+        sql: sql.length <= MAX_DRAFT ? sql : "",
+        dirty: dirtyRef.current[key] || undefined,
+      };
     });
     localStorage.setItem(STORE, JSON.stringify({ tabs: list, active: tabsRef.current.findIndex((x) => x.key === activeRef.current) }));
   };
@@ -296,9 +316,9 @@ export default function Workbench({
     [],
   );
 
-  const newQuery = (conn: ConnView, database: string, sql?: string, path?: string, run?: boolean) => {
+  const newQuery = (conn: ConnView, database: string, sql?: string, path?: string, run?: boolean, saved?: SavedRef) => {
     if (conn.caps.model === "keyValue") return newConsole(conn, database, sql, run);
-    const tab: Tab = { key: newKey(), type: "query", connId: conn.id, database, n: ++queryNo.current, sql, path, run };
+    const tab: Tab = { key: newKey(), type: "query", connId: conn.id, database, n: ++queryNo.current, sql, path, saved, run };
     if (path) addRecentFile({ path, connId: conn.id, database });
     setTabs((l) => [...l, tab]);
     setActive(tab.key);
@@ -319,6 +339,31 @@ export default function Workbench({
       toast.error(e);
     }
   };
+
+  /** 打开保存的查询：已经在标签里打开时切换过去，否则读取 SQL 后在它所在的数据库上打开。 */
+  const openSaved = async (conn: ConnView, q: SavedQueryInfo) => {
+    const hit = tabsRef.current.find((x) => x.type === "query" && x.saved?.id === q.id);
+    if (hit) return setActive(hit.key);
+    try {
+      const full = await savedQueries.get(q.id);
+      newQuery(conn, full.database, full.sql, undefined, false, { id: full.id, name: full.name });
+    } catch (e) {
+      toast.error(e);
+      savedQueries.load(conn.id, true);
+    }
+  };
+
+  // 保存的查询改名后跟着改标签标题，删除后标签保留内容、不再关联。
+  useEffect(
+    () =>
+      savedQueries.onEvent((e) => {
+        const id = e.type === "saved" ? e.query.id : e.id;
+        const next = e.type === "saved" ? { id, name: e.query.name } : undefined;
+        if (!tabsRef.current.some((x) => x.type === "query" && x.saved?.id === id && x.saved.name !== next?.name)) return;
+        setTabs((l) => l.map((x) => (x.type === "query" && x.saved?.id === id ? { ...x, saved: next } : x)));
+      }),
+    [],
+  );
 
   /** 快速打开连接：打开后在当前数据库上新建查询。 */
   const openConnQuery = async (conn: ConnView) => {
@@ -517,14 +562,16 @@ export default function Workbench({
     if (x.type === "kvpubsub") return t("kv.pubsub.title", { name: byId.get(x.connId)?.name ?? "" });
     if (x.type === "kvanalyze") return t("kv.analyze.tabTitle", { name: byId.get(x.connId)?.name ?? "" });
     if (x.type === "kvkey") return bytesLabel(x.name);
-    return x.path ? fileName(x.path) : t("query.title", { n: x.n });
+    return x.saved ? x.saved.name : x.path ? fileName(x.path) : t("query.title", { n: x.n });
   };
   const title = (x: Tab) => (dirty[x.key] ? `${baseTitle(x)} *` : baseTitle(x));
   const setPath = (key: string, path: string) => {
     const tab = tabsRef.current.find((x) => x.key === key);
     if (tab) addRecentFile({ path, connId: tab.connId, database: tab.database });
-    setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, path } : x)));
+    setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, path, saved: undefined } : x)));
   };
+  const setSaved = (key: string, saved: SavedRef) =>
+    setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, saved, path: undefined } : x)));
   /** 查询标签换了连接或数据库。 */
   const setQueryTarget = (key: string, connId: string, database: string) => {
     const tab = tabsRef.current.find((x) => x.key === key);
@@ -597,6 +644,7 @@ export default function Workbench({
           if (!sql && cur?.type === "table" && cur.connId === c.id && cur.database === d) newQueryAt(c, cur);
           else newQuery(c, d, sql);
         }}
+        onOpenSaved={openSaved}
         onOpenObjects={openObjects}
         onOpenServer={openServer}
         onOpenUsers={openUsers}
@@ -646,12 +694,14 @@ export default function Workbench({
                     initialSql={x.sql}
                     initialDirty={x.dirty}
                     path={x.path}
+                    saved={x.saved}
                     name={baseTitle(x)}
                     active={visible && x.key === active}
                     onBusy={setTabBusy(x.key)}
                     onDirty={setTabDirty(x.key)}
                     onDraft={setDraft(x.key)}
                     onPath={(p) => setPath(x.key, p)}
+                    onSaved={(ref) => setSaved(x.key, ref)}
                     autoRun={x.run}
                     onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
                     onConn={(id, d) => setQueryTarget(x.key, id, d)}

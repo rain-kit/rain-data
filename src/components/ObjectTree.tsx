@@ -48,8 +48,9 @@ import { useI18n } from "../lib/i18n";
 import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } from "../lib/kv";
 import { buildKeyTree, kvConfig, scanKey, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
 import { isRelation, OBJECT_KINDS, objId, objLabel, objRef } from "../lib/objects";
+import { savedQueries, useSavedQueries } from "../lib/savedQueries";
 import { useConns, useToast } from "../lib/store";
-import type { ConnView, DbObject, ObjectKind } from "../lib/types";
+import type { ConnView, DbObject, ObjectKind, SavedQueryInfo } from "../lib/types";
 import BackupDialog, { type BackupTask } from "./BackupDialog";
 import ConnEditor from "./ConnEditor";
 import ImportOthersDialog from "./ImportOthersDialog";
@@ -60,6 +61,7 @@ import KvDialog, { type KvTask } from "./KvDialogs";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
+import SavedQueryDialog, { type SavedQueryTask } from "./SavedQueryDialog";
 import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Menu, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
@@ -73,6 +75,8 @@ interface Props {
   onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
   /** sql：编辑器里预填的语句。 */
   onNewQuery: (conn: ConnView, database: string, sql?: string) => void;
+  /** 打开保存的查询。 */
+  onOpenSaved: (conn: ConnView, query: SavedQueryInfo) => void;
   /** name：在对象列表里选中这张表或视图。 */
   onOpenObjects: (conn: ConnView, database: string, schema: string, name?: string) => void;
   onOpenServer: (conn: ConnView) => void;
@@ -108,6 +112,9 @@ type Row =
   | { type: "schema"; id: string; depth: number; conn: ConnView; database: string; schema: string }
   | { type: "cat"; id: string; depth: number; conn: ConnView; database: string; schema: string; kind: ObjectKind; count: number }
   | { type: "obj"; id: string; depth: number; conn: ConnView; database: string; schema: string; obj: DbObject }
+  /** 保存的查询分类，排在数据库对象的分类后面；有模式的数据库放在模式后面。 */
+  | { type: "qcat"; id: string; depth: number; conn: ConnView; database: string; count: number }
+  | { type: "query"; id: string; depth: number; conn: ConnView; database: string; query: SavedQueryInfo }
   | { type: "loading"; id: string; depth: number }
   | { type: "empty"; id: string; depth: number }
   /** 键值数据库：按分隔符分组的文件夹，prefix 含末尾的分隔符。 */
@@ -191,6 +198,7 @@ function loadExpanded(): Set<string> {
 export default function ObjectTree({
   onOpenTable,
   onNewQuery,
+  onOpenSaved,
   onOpenObjects,
   onOpenServer,
   onOpenUsers,
@@ -209,7 +217,10 @@ export default function ObjectTree({
   const { conns, loaded, move, reorder, setDbGroups } = useConns();
   const db = useDb();
   const kv = useKv();
+  const saved = useSavedQueries();
   const [kvTask, setKvTask] = useState<KvTask | null>(null);
+  const [queryTask, setQueryTask] = useState<SavedQueryTask | null>(null);
+  const [droppingQuery, setDroppingQuery] = useState<SavedQueryInfo | null>(null);
   /** 分组好的键，扫描结果变化后重新分组。 */
   const keyTrees = useRef(new Map<string, { keys: KeyEntry[]; version: number; sep: string; tree: KeyNode }>());
   const keyTree = (k: string, s: KvScan, sep: string) => {
@@ -391,9 +402,14 @@ export default function ObjectTree({
     }
   };
 
+  // 打开的关系型数据库连接读取一次保存的查询。
+  useEffect(() => {
+    for (const c of conns) if (!isKv(c) && db.states[c.id]?.status === "open") savedQueries.load(c.id);
+  }, [conns, db.states]);
+
   const toggle = (row: Row) => {
     if (row.type === "group") return setOpen(row.id, !expanded.has(row.id));
-    if (row.type === "cat") return toggleFolded(row.id);
+    if (row.type === "cat" || row.type === "qcat") return toggleFolded(row.id);
     if (row.type === "conn" && db.states[row.conn.id]?.status !== "open") {
       openConn(row.conn);
       return;
@@ -407,7 +423,15 @@ export default function ObjectTree({
   const rows = useMemo(() => {
     const out: Row[] = [];
     const matchConn = (c: ConnView) => !qn || [c.name, connAddress(c)].some((v) => v.toLowerCase().includes(qn));
-    const matchObj = (o: DbObject) => !qn || o.name.toLowerCase().includes(qn);
+    const matchObj = (o: { name: string }) => !qn || o.name.toLowerCase().includes(qn);
+
+    const pushQueries = (c: ConnView, database: string, depth: number, all: boolean) => {
+      const items = (saved[c.id] ?? []).filter((q) => q.database === database && (all || matchObj(q)));
+      const id = nodeId(`q${c.id}`, database);
+      out.push({ type: "qcat", id, depth, conn: c, database, count: items.length });
+      if (folded.has(id) && !qn) return;
+      for (const query of items) out.push({ type: "query", id: nodeId(`u${c.id}`, query.id), depth: depth + 1, conn: c, database, query });
+    };
 
     const pushObjects = (c: ConnView, database: string, schema: string, depth: number, all: boolean) => {
       const key = cacheKey(c.id, database, schema);
@@ -424,6 +448,7 @@ export default function ObjectTree({
         if (folded.has(id) && !qn) continue;
         for (const obj of items) out.push({ type: "obj", id: nodeId(`o${c.id}`, database, schema, objId(obj)), depth: depth + 1, conn: c, database, schema, obj });
       }
+      if (!c.caps.schemas) pushQueries(c, database, depth, all);
     };
 
     const pushKeys = (c: ConnView, database: string, depth: number, all: boolean) => {
@@ -481,6 +506,7 @@ export default function ObjectTree({
           out.push({ type: "schema", id: sid, depth: depth + 1, conn: c, database, schema });
           if (expanded.has(sid)) pushObjects(c, database, schema, depth + 2, all);
         }
+        pushQueries(c, database, depth + 1, all);
       };
       // 数据库分组在前，组里的数据库按服务器返回的顺序；未分组的排在后面。
       const groups = groupsDbs(c) ? (c.dbGroups ?? []) : [];
@@ -502,6 +528,7 @@ export default function ObjectTree({
       if (matchConn(c)) return true;
       const mine = (k: string) => k.startsWith(c.id + "\u0000");
       if (Object.entries(db.objects).some(([k, list]) => mine(k) && list.some(matchObj))) return true;
+      if (saved[c.id]?.some(matchObj)) return true;
       return Object.entries(kv.scans).some(([k, s]) => mine(k) && s.keys.some((e) => bytesLabel(e.key).toLowerCase().includes(qn)));
     });
     const groups = new Map<string, ConnView[]>();
@@ -521,7 +548,7 @@ export default function ObjectTree({
     }
     for (const c of groups.get("") ?? []) pushConn(c, 0);
     return out;
-  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, expanded, folded, qn, kvList]);
+  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, kvList]);
 
   const target = (row: Row | null): TreeTarget | null => {
     if (!row || row.type === "group" || row.type === "loading" || row.type === "empty") return null;
@@ -548,6 +575,7 @@ export default function ObjectTree({
     if (row.type === "conn") return row.conn.caps.databases ? { type: "conn", connId } : { type: "database", connId, database: "main", schema: "" };
     if (row.type === "db" || row.type === "schema" || row.type === "cat")
       return { type: "database", connId, database: row.database, schema: row.type === "db" ? "" : row.schema };
+    if (row.type === "qcat" || row.type === "query") return { type: "database", connId, database: row.database, schema: "" };
     return null;
   };
   const select = (row: Row) => {
@@ -580,6 +608,7 @@ export default function ObjectTree({
 
   const refresh = (row: Row) => {
     if (row.type === "dbgroup") return db.refresh(row.conn.id);
+    if (row.type === "qcat" || row.type === "query") return savedQueries.load(row.conn.id, true);
     if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isKv(row.conn)) {
       const c = row.conn;
       kv.loadCounts(c.id);
@@ -936,6 +965,22 @@ export default function ObjectTree({
         ...actions.newMenu({ conn: c, database: row.database, schema: row.schema }, row.kind),
         reload,
       ];
+    if (row.type === "qcat") return [query, reload];
+    if (row.type === "query") {
+      const q = row.query;
+      return [
+        { label: t("savedQuery.open"), icon: <FileCode2 size={14} />, onClick: () => onOpenSaved(c, q) },
+        { ...query, icon: <Plus size={14} /> },
+        {
+          label: t("savedQuery.rename"),
+          icon: <Pencil size={14} />,
+          divider: true,
+          onClick: () => setQueryTask({ title: t("savedQuery.renameTitle"), name: q.name, submit: (name) => savedQueries.rename(q.id, name) }),
+        },
+        { label: t("savedQuery.delete"), icon: <Trash2 size={14} />, danger: true, onClick: () => setDroppingQuery(q) },
+        { ...reload, divider: true },
+      ];
+    }
     if (row.type === "obj") {
       const target = { conn: c, database: row.database, schema: row.schema };
       const items = actions.objectMenu(target, objRef(row.obj), () => onOpenTable(c, row.database, row.schema, row.obj.name));
@@ -1043,6 +1088,10 @@ export default function ObjectTree({
         return <ObjectIcon kind={row.kind} muted />;
       case "obj":
         return <ObjectIcon kind={row.obj.kind} />;
+      case "qcat":
+        return <FileCode2 size={14} className="shrink-0 text-muted" />;
+      case "query":
+        return <FileCode2 size={14} className="shrink-0 text-indigo-600 dark:text-indigo-400" />;
       case "kvfolder":
         return <Folder size={14} className="shrink-0 text-amber-600/80 dark:text-amber-400/80" />;
       case "kvkey":
@@ -1053,9 +1102,15 @@ export default function ObjectTree({
   };
 
   const expandable = (row: Row) =>
-    row.type !== "obj" && row.type !== "loading" && row.type !== "empty" && row.type !== "kvkey" && row.type !== "kvmore" && row.type !== "kvlimit";
+    row.type !== "obj" &&
+    row.type !== "query" &&
+    row.type !== "loading" &&
+    row.type !== "empty" &&
+    row.type !== "kvkey" &&
+    row.type !== "kvmore" &&
+    row.type !== "kvlimit";
   const isOpen = (row: Row) => {
-    if (row.type === "cat") return !folded.has(row.id) || !!qn;
+    if (row.type === "cat" || row.type === "qcat") return !folded.has(row.id) || !!qn;
     if (row.type === "conn") return db.states[row.conn.id]?.status === "open" && expanded.has(row.id);
     if (row.type === "group" || row.type === "dbgroup") return expanded.has(row.id) || !!qn;
     return expanded.has(row.id);
@@ -1158,6 +1213,19 @@ export default function ObjectTree({
             <span className="truncate">{t(`tree.kind.${row.kind}`)}</span>
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
           </>
+        );
+      case "qcat":
+        return (
+          <>
+            <span className="truncate">{t("tree.kind.query")}</span>
+            <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
+          </>
+        );
+      case "query":
+        return (
+          <span className="truncate" title={row.query.name}>
+            {row.query.name}
+          </span>
         );
       case "obj": {
         const comment =
@@ -1265,7 +1333,8 @@ export default function ObjectTree({
                 if (row.type === "obj") {
                   if (isRelation(row.obj.kind)) onOpenTable(row.conn, row.database, row.schema, row.obj.name);
                   else actions.open({ type: "ddl", target: { conn: row.conn, database: row.database, schema: row.schema }, obj: objRef(row.obj) });
-                } else if (row.type === "kvkey") onOpenKey(row.conn, Number(row.database), row.entry.key, row.entry.type);
+                } else if (row.type === "query") onOpenSaved(row.conn, row.query);
+                else if (row.type === "kvkey") onOpenKey(row.conn, Number(row.database), row.entry.key, row.entry.type);
                 else if (expandable(row)) toggle(row);
               }}
               onContextMenu={(e) => {
@@ -1325,6 +1394,7 @@ export default function ObjectTree({
           run(async () => {
             await connApi.remove(deleting.id);
             db.forget(deleting.id);
+            savedQueries.forget(deleting.id);
           }, t("conn.deleted"))
         }
         onClose={() => setDeleting(null)}
@@ -1370,6 +1440,16 @@ export default function ObjectTree({
           />
         </Field>
       </Dialog>
+      <SavedQueryDialog task={queryTask} onClose={() => setQueryTask(null)} />
+      <Confirm
+        open={!!droppingQuery}
+        title={t("savedQuery.delete")}
+        message={t("savedQuery.deleteMessage", { name: droppingQuery?.name ?? "" })}
+        confirmText={t("common.delete")}
+        danger
+        onConfirm={() => droppingQuery && run(() => savedQueries.remove(droppingQuery))}
+        onClose={() => setDroppingQuery(null)}
+      />
       <KvDialog
         task={kvTask}
         onClose={() => setKvTask(null)}

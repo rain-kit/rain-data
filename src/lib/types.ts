@@ -961,6 +961,19 @@ export interface SqlFile {
   content: string;
 }
 
+/** 保存的查询，列表里不带 SQL。database 在没有数据库一层的连接（SQLite）是 main。 */
+export interface SavedQueryInfo {
+  id: string;
+  connId: string;
+  database: string;
+  name: string;
+  updatedAt: number;
+}
+
+export interface SavedQuery extends SavedQueryInfo {
+  sql: string;
+}
+
 export type ExportFormat = "csv" | "json" | "xlsx" | "sql" | "markdown";
 
 export interface ExportOptions {

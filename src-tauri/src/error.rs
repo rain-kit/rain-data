@@ -127,6 +127,9 @@ pub const SESSION_BUSY: Code = Code(400003, "err.sessionBusy", "上一条语句�
 pub const TX_OPEN: Code = Code(400004, "err.txOpen", "事务还没有提交或回滚");
 pub const PREVIEW_NOT_QUERY: Code = Code(400005, "err.previewNotQuery", "只能预览一条查询语句");
 pub const EXPLAIN_ONE: Code = Code(400006, "err.explainOne", "一次只能查看一条语句的执行计划");
+pub const SAVED_QUERY_EXISTS: Code = Code(400007, "err.savedQueryExists", "这个数据库下已经有同名的查询");
+pub const SAVED_QUERY_NOT_FOUND: Code = Code(400008, "err.savedQueryNotFound", "查询不存在，可能已被删除");
+pub const SAVED_QUERY_IO: Code = Code(400009, "err.savedQueryIo", "读写保存的查询失败");
 
 // -------------------- 表数据编辑 500000 -------------------- //
 pub const EDIT_NO_KEY: Code = Code(500001, "err.editNoKey", "表没有主键或唯一键，不能编辑");

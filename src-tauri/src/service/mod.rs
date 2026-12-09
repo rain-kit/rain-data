@@ -22,6 +22,7 @@ pub mod proxy;
 pub mod query;
 pub mod routine;
 pub mod run_log;
+pub mod saved_query;
 pub mod schema_sync;
 pub mod sqlfile;
 pub mod task;
