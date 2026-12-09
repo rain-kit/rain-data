@@ -28,7 +28,7 @@ import KindIcon from "../components/KindIcon";
 import ExportDialog from "../components/ExportDialog";
 import SavedQueryDialog, { type SavedQueryTask } from "../components/SavedQueryDialog";
 import { Button, Confirm, cx, Select, Switch } from "../components/ui";
-import { dbApi, ErrorCode, errorCode, errorMessage, fileApi, tabApi } from "../lib/api";
+import { dbApi, ErrorCode, errorCode, errorMessage, tabApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { formatDuration, quoteIdent } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -70,11 +70,11 @@ interface Props {
   conn: ConnView;
   database: string;
   initialSql?: string;
-  /** 打开或保存过的 SQL 文件。 */
+  /** 从最近的文件打开时的 SQL 文件，只用来读取，保存时另存为查询。 */
   path?: string;
   /** 打开或保存过的查询，和 path 最多有一个。 */
   saved?: SavedRef;
-  /** 另存为时建议的文件名和查询名称。 */
+  /** 另存为查询时建议的名称。 */
   name: string;
   active: boolean;
   onBusy: (busy: boolean) => void;
@@ -84,8 +84,6 @@ interface Props {
   onDirty: (dirty: boolean) => void;
   /** 编辑器内容变化，用于下次启动时恢复。 */
   onDraft?: (sql: string) => void;
-  /** 保存到了新的文件。 */
-  onPath: (path: string) => void;
   /** 保存成了新的查询。 */
   onSaved: (saved: SavedRef) => void;
   /** 打开后立即执行全部内容，如执行函数、存储过程。 */
@@ -159,7 +157,6 @@ export default function QueryTab({
   onBusy,
   onDirty,
   onDraft,
-  onPath,
   onSaved,
   autoRun,
   onOpenTable,
@@ -427,25 +424,10 @@ export default function QueryTab({
     v.focus();
   };
 
-  /** asNew 时选择新的文件，否则保存到打开的文件。 */
-  const saveFile = async (asNew: boolean) => {
-    try {
-      const content = doc.current;
-      const p = await fileApi.saveSql(asNew ? null : (path ?? null), name.replace(/\.sql$/i, ""), content);
-      if (!p) return;
-      savedDoc.current = content;
-      setDirty(false);
-      if (p !== path) onPath(p);
-      toast.success(t("query.saved"));
-    } catch (e) {
-      toast.error(e);
-    }
-  };
-
-  // 保存的查询放在当前连接的当前数据库下，没有数据库一层的连接是 main。
+  // 新的查询放在当前连接的当前数据库下，没有数据库一层的连接是 main。
   const [queryTask, setQueryTask] = useState<SavedQueryTask | null>(null);
   const saveAsQuery = () => {
-    if (!objectsDb) return;
+    if (!objectsDb) return toast.error(t("query.needDatabase"));
     setQueryTask({
       title: t("savedQuery.saveTitle"),
       name: saved?.name ?? name.replace(/\.sql$/i, ""),
@@ -461,10 +443,9 @@ export default function QueryTab({
     });
   };
 
-  /** 打开的是文件时保存文件；是保存的查询时更新它（已被删除时改为另存）；都不是时另存为查询。 */
+  /** 不保存到文件。关联了保存的查询时更新它，位置不随工具栏的连接和数据库变化（已被删除时改为另存）；否则另存为查询。 */
   const save = async () => {
-    if (path) return saveFile(false);
-    if (!saved) return objectsDb ? saveAsQuery() : saveFile(true);
+    if (!saved) return saveAsQuery();
     try {
       const content = doc.current;
       await savedQueries.save({ id: saved.id, connId: conn.id, database: objectsDb, name: saved.name, sql: content });

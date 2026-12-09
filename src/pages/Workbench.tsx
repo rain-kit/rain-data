@@ -565,11 +565,6 @@ export default function Workbench({
     return x.saved ? x.saved.name : x.path ? fileName(x.path) : t("query.title", { n: x.n });
   };
   const title = (x: Tab) => (dirty[x.key] ? `${baseTitle(x)} *` : baseTitle(x));
-  const setPath = (key: string, path: string) => {
-    const tab = tabsRef.current.find((x) => x.key === key);
-    if (tab) addRecentFile({ path, connId: tab.connId, database: tab.database });
-    setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, path, saved: undefined } : x)));
-  };
   const setSaved = (key: string, saved: SavedRef) =>
     setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, saved, path: undefined } : x)));
   /** 查询标签换了连接或数据库。 */
@@ -700,7 +695,6 @@ export default function Workbench({
                     onBusy={setTabBusy(x.key)}
                     onDirty={setTabDirty(x.key)}
                     onDraft={setDraft(x.key)}
-                    onPath={(p) => setPath(x.key, p)}
                     onSaved={(ref) => setSaved(x.key, ref)}
                     autoRun={x.run}
                     onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}

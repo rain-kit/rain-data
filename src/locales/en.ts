@@ -578,6 +578,7 @@ const en: Messages = {
   "lint.feature.fetch": "FETCH FIRST",
   "lint.feature.withTies": "FETCH ... WITH TIES",
   "query.saved": "Saved",
+  "query.needDatabase": "Select a database above first. The query is saved under that database.",
   "savedQuery.saveTitle": "Save query",
   "savedQuery.renameTitle": "Rename query",
   "savedQuery.name": "Query name",

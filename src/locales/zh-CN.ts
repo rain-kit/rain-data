@@ -568,6 +568,7 @@ const zhCN = {
   "lint.feature.fetch": "FETCH FIRST",
   "lint.feature.withTies": "FETCH ... WITH TIES",
   "query.saved": "已保存",
+  "query.needDatabase": "请先在上方选择数据库，查询会保存到这个数据库下",
   "savedQuery.saveTitle": "保存查询",
   "savedQuery.renameTitle": "重命名查询",
   "savedQuery.name": "查询名称",

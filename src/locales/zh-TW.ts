@@ -569,6 +569,7 @@ const zhTW: Messages = {
   "lint.feature.fetch": "FETCH FIRST",
   "lint.feature.withTies": "FETCH ... WITH TIES",
   "query.saved": "已儲存",
+  "query.needDatabase": "請先在上方選擇資料庫，查詢會儲存到這個資料庫下",
   "savedQuery.saveTitle": "儲存查詢",
   "savedQuery.renameTitle": "重新命名查詢",
   "savedQuery.name": "查詢名稱",
