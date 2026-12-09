@@ -419,14 +419,44 @@ export default function ObjectTree({
     if (open) loadChildren(row);
   };
 
-  const qn = q.trim().toLowerCase();
+  const qn = q.trim().toLowerCase().replace(/\s+/g, " ");
   const rows = useMemo(() => {
     const out: Row[] = [];
-    const matchConn = (c: ConnView) => !qn || [c.name, connAddress(c)].some((v) => v.toLowerCase().includes(qn));
-    const matchObj = (o: { name: string }) => !qn || o.name.toLowerCase().includes(qn);
+    // 空格分开的几个关键字都出现在名称里就算匹配，顺序不限。
+    const words = qn ? qn.split(" ") : [];
+    const match = (v: string) => {
+      const s = v.toLowerCase();
+      return words.every((w) => s.includes(w));
+    };
+    const matchConn = (c: ConnView) => match(`${c.name} ${connAddress(c)}`);
+    const matchObj = (o: { name: string }) => match(o.name);
+    // Redis 的库名是编号，不按名称匹配。
+    const matchDb = (c: ConnView, database: string) => !isKv(c) && match(database);
+    const dbGroups = (c: ConnView) => (groupsDbs(c) ? (c.dbGroups ?? []) : []);
+
+    /** 已读取的对象、保存的查询或 Redis 键里有匹配项的数据库。 */
+    const hitDbs = (c: ConnView) => {
+      const out = new Set<string>();
+      if (!qn) return out;
+      const mine = c.id + "\u0000";
+      for (const [k, list] of Object.entries(db.objects)) if (k.startsWith(mine) && list.some(matchObj)) out.add(k.split("\u0000")[1]);
+      for (const q of saved[c.id] ?? []) if (matchObj(q)) out.add(q.database);
+      for (const [k, s] of Object.entries(kv.scans)) if (k.startsWith(mine) && s.keys.some((e) => match(bytesLabel(e.key)))) out.add(k.split("\u0000")[1]);
+      return out;
+    };
+    const hits = new Map(conns.map((c) => [c.id, hitDbs(c)]));
+    /** 搜索时连接下有匹配的数据库、数据库分组或对象。 */
+    const found = (c: ConnView) => {
+      if (!qn) return false;
+      if (hits.get(c.id)!.size) return true;
+      const st = db.states[c.id];
+      if (st?.status !== "open" || !st.info) return false;
+      return st.info.databases.some((d) => matchDb(c, d)) || dbGroups(c).some((g) => match(g.name));
+    };
 
     const pushQueries = (c: ConnView, database: string, depth: number, all: boolean) => {
       const items = (saved[c.id] ?? []).filter((q) => q.database === database && (all || matchObj(q)));
+      if (!all && !items.length) return;
       const id = nodeId(`q${c.id}`, database);
       out.push({ type: "qcat", id, depth, conn: c, database, count: items.length });
       if (folded.has(id) && !qn) return;
@@ -442,7 +472,7 @@ export default function ObjectTree({
       }
       for (const kind of OBJECT_KINDS) {
         const items = list.filter((o) => o.kind === kind && (all || matchObj(o)));
-        if (items.length === 0 && !defaultKind(c, kind)) continue;
+        if (items.length === 0 && (!all || !defaultKind(c, kind))) continue;
         const id = nodeId(`k${c.id}`, database, schema, kind);
         out.push({ type: "cat", id, depth, conn: c, database, schema, kind, count: items.length });
         if (folded.has(id) && !qn) continue;
@@ -462,7 +492,7 @@ export default function ObjectTree({
       };
       if (!all) {
         // 搜索时列出名称匹配的键，不分组。
-        const hits = scan.keys.map((entry) => ({ entry, name: bytesLabel(entry.key) })).filter((k) => k.name.toLowerCase().includes(qn));
+        const hits = scan.keys.map((entry) => ({ entry, name: bytesLabel(entry.key) })).filter((k) => match(k.name));
         pushList(hits.sort(byName), depth, `z${sk}`);
       } else if (kvList.has(c.id)) {
         pushList(keyList(sk, scan), depth, `z${sk}`);
@@ -484,15 +514,22 @@ export default function ObjectTree({
 
     const pushConn = (c: ConnView, depth: number) => {
       const st = db.states[c.id];
-      const all = matchConn(c);
       const id = `c${c.id}`;
       out.push({ type: "conn", id, depth, conn: c });
-      if (st?.status !== "open" || !st.info || !expanded.has(id)) return;
-      if (!c.caps.databases) return pushObjects(c, "main", "", depth + 1, all);
-      const pushDb = (database: string, group: string, depth: number) => {
+      if (st?.status !== "open" || !st.info) return;
+      // 搜索到连接下的数据库或对象时，连接折叠着也列出来。
+      const inside = found(c);
+      if (!expanded.has(id) && !inside) return;
+      if (!c.caps.databases) return pushObjects(c, "main", "", depth + 1, matchConn(c));
+      const hit = hits.get(c.id)!;
+      // 搜索时只列出名称匹配或里面有匹配项的数据库；连接名匹配而里面没有匹配项时全部列出。
+      const showAll = !qn || (matchConn(c) && !inside);
+      const pushDb = (database: string, group: string, depth: number, inherited: boolean) => {
+        const all = inherited || matchDb(c, database);
+        if (!all && !hit.has(database)) return;
         const did = nodeId(`d${c.id}`, database);
         out.push({ type: "db", id: did, depth, conn: c, database, group });
-        if (!expanded.has(did)) return;
+        if (!expanded.has(did) && (all || !qn)) return;
         if (isKv(c)) return pushKeys(c, database, depth + 1, all);
         if (!c.caps.schemas) return pushObjects(c, database, "", depth + 1, all);
         const skey = cacheKey(c.id, database);
@@ -502,35 +539,33 @@ export default function ObjectTree({
           return;
         }
         for (const schema of schemas) {
+          const schemaAll = all || match(schema);
+          const schemaHit = !schemaAll && !!db.objects[cacheKey(c.id, database, schema)]?.some(matchObj);
+          if (!schemaAll && !schemaHit) continue;
           const sid = nodeId(`s${c.id}`, database, schema);
           out.push({ type: "schema", id: sid, depth: depth + 1, conn: c, database, schema });
-          if (expanded.has(sid)) pushObjects(c, database, schema, depth + 2, all);
+          if (expanded.has(sid) || schemaHit) pushObjects(c, database, schema, depth + 2, schemaAll);
         }
         pushQueries(c, database, depth + 1, all);
       };
       // 数据库分组在前，组里的数据库按服务器返回的顺序；未分组的排在后面。
-      const groups = groupsDbs(c) ? (c.dbGroups ?? []) : [];
+      const groups = dbGroups(c);
       const groupOf = new Map<string, string>();
       for (const g of groups) for (const d of g.databases ?? []) groupOf.set(d, g.name);
       for (const g of groups) {
-        const list = st.info.databases.filter((d) => groupOf.get(d) === g.name);
-        if (!list.length && qn && !g.name.toLowerCase().includes(qn)) continue;
+        const groupAll = showAll || match(g.name);
+        const list = st.info.databases.filter((d) => groupOf.get(d) === g.name && (groupAll || matchDb(c, d) || hit.has(d)));
+        if (!list.length && qn && !match(g.name)) continue;
         const gid = dbGroupId(c.id, g.name);
         out.push({ type: "dbgroup", id: gid, depth: depth + 1, conn: c, name: g.name, count: list.length });
         if (!expanded.has(gid) && !qn) continue;
-        for (const d of list) pushDb(d, g.name, depth + 2);
+        for (const d of list) pushDb(d, g.name, depth + 2, groupAll);
       }
-      for (const d of st.info.databases) if (!groupOf.has(d)) pushDb(d, "", depth + 1);
+      for (const d of st.info.databases) if (!groupOf.has(d)) pushDb(d, "", depth + 1, showAll);
     };
 
-    // 搜索时连接名匹配，或者已读取的对象里有匹配的，都显示出来。
-    const visible = conns.filter((c) => {
-      if (matchConn(c)) return true;
-      const mine = (k: string) => k.startsWith(c.id + "\u0000");
-      if (Object.entries(db.objects).some(([k, list]) => mine(k) && list.some(matchObj))) return true;
-      if (saved[c.id]?.some(matchObj)) return true;
-      return Object.entries(kv.scans).some(([k, s]) => mine(k) && s.keys.some((e) => bytesLabel(e.key).toLowerCase().includes(qn)));
-    });
+    // 搜索时连接名匹配，或者连接下有匹配的数据库、对象，都显示出来。
+    const visible = conns.filter((c) => matchConn(c) || found(c));
     const groups = new Map<string, ConnView[]>();
     for (const c of visible) {
       const g = c.group ?? "";
@@ -540,7 +575,7 @@ export default function ObjectTree({
     // 显式新建的分组没有连接时也显示，搜索时按分组名匹配。
     for (const g of groupNames) {
       const list = groups.get(g) ?? [];
-      if (!list.length && (usedGroups.has(g) || (qn && !g.toLowerCase().includes(qn)))) continue;
+      if (!list.length && (usedGroups.has(g) || (qn && !match(g)))) continue;
       const id = `g${g}`;
       out.push({ type: "group", id, depth: 0, name: g, count: list.length });
       if (!expanded.has(id) && !qn) continue;
@@ -549,6 +584,8 @@ export default function ObjectTree({
     for (const c of groups.get("") ?? []) pushConn(c, 0);
     return out;
   }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, kvList]);
+  /** 下面紧跟着子节点的行：搜索时没展开也会列出匹配的子节点，箭头按展开显示。 */
+  const shownParents = useMemo(() => new Set(rows.filter((r, i) => (rows[i + 1]?.depth ?? -1) > r.depth).map((r) => r.id)), [rows]);
 
   const target = (row: Row | null): TreeTarget | null => {
     if (!row || row.type === "group" || row.type === "loading" || row.type === "empty") return null;
@@ -1110,6 +1147,7 @@ export default function ObjectTree({
     row.type !== "kvmore" &&
     row.type !== "kvlimit";
   const isOpen = (row: Row) => {
+    if (qn && shownParents.has(row.id)) return true;
     if (row.type === "cat" || row.type === "qcat") return !folded.has(row.id) || !!qn;
     if (row.type === "conn") return db.states[row.conn.id]?.status === "open" && expanded.has(row.id);
     if (row.type === "group" || row.type === "dbgroup") return expanded.has(row.id) || !!qn;
