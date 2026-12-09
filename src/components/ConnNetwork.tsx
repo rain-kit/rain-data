@@ -1,28 +1,15 @@
-import { FolderOpen, Plus, Trash2 } from "lucide-react";
+import { FolderOpen } from "lucide-react";
 import type { KeyboardEvent, ReactNode } from "react";
 import { connApi } from "../lib/api";
 import { proxyLabel } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useSettings, useToast } from "../lib/store";
-import type { ConnView, DbKind, ProxyKind, ProxyMode, SaveConnReq, SshAuth, SshHost, SslMode } from "../lib/types";
-import { Button, Field, IconButton, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
-
-/** 跳板机最多几级，与 src-tauri/src/core/ssh/mod.rs 一致。 */
-const MAX_JUMPS = 5;
-
-export interface HostForm {
-  id: string;
-  host: string;
-  port: string;
-  user: string;
-  auth: SshAuth;
-  keyFile: string;
-  password: string;
-  passphrase: string;
-}
+import type { ConnView, DbKind, ProxyKind, ProxyMode, SaveConnReq, SslMode } from "../lib/types";
+import { Button, Field, Input, PasswordInput, Segmented, Select } from "./ui";
 
 export interface NetForm {
-  ssh: { enabled: boolean; server: HostForm; jumps: HostForm[] };
+  /** id 是设置里的 SSH 配置。 */
+  ssh: { enabled: boolean; id: string };
   ssl: { mode: SslMode; caFile: string; certFile: string; keyFile: string; password: string };
   /** kind 是自定义代理的类型，只在 mode 为 custom 时用到。 */
   proxy: { mode: ProxyMode; kind: Exclude<ProxyKind, "none">; host: string; port: string; user: string; password: string };
@@ -30,31 +17,9 @@ export interface NetForm {
 
 export type NetErrors = Record<string, string | undefined>;
 
-const hostForm = (h?: SshHost): HostForm => ({
-  id: h?.id ?? "",
-  host: h?.host ?? "",
-  port: h?.port ? String(h.port) : "",
-  user: h?.user ?? "",
-  auth: h?.auth ?? "password",
-  keyFile: h?.keyFile ?? "",
-  password: "",
-  passphrase: "",
-});
-
-const toHost = (h: HostForm): SshHost => ({
-  id: h.id || undefined,
-  host: h.host.trim(),
-  port: h.port.trim() ? Number(h.port) : 0,
-  user: h.user.trim(),
-  auth: h.auth,
-  keyFile: h.keyFile.trim(),
-  password: h.password,
-  passphrase: h.passphrase,
-});
-
 export function netFromConn(c: ConnView | null): NetForm {
   return {
-    ssh: { enabled: c?.ssh?.enabled ?? false, server: hostForm(c?.ssh), jumps: (c?.ssh?.jumps ?? []).map(hostForm) },
+    ssh: { enabled: !!c?.sshId, id: c?.sshId ?? "" },
     ssl: {
       mode: c?.ssl?.mode ?? "prefer",
       caFile: c?.ssl?.caFile ?? "",
@@ -73,10 +38,10 @@ export function netFromConn(c: ConnView | null): NetForm {
   };
 }
 
-export function netToReq(n: NetForm): Pick<SaveConnReq, "ssh" | "ssl" | "proxyMode" | "proxy"> {
+export function netToReq(n: NetForm): Pick<SaveConnReq, "sshId" | "ssl" | "proxyMode" | "proxy"> {
   const { mode, ...p } = n.proxy;
   return {
-    ssh: { enabled: n.ssh.enabled, ...toHost(n.ssh.server), id: undefined, jumps: n.ssh.jumps.map(toHost) },
+    sshId: n.ssh.enabled ? n.ssh.id : "",
     ssl: { ...n.ssl, caFile: n.ssl.caFile.trim(), certFile: n.ssl.certFile.trim(), keyFile: n.ssl.keyFile.trim() },
     proxyMode: mode,
     proxy:
@@ -87,21 +52,12 @@ export function netToReq(n: NetForm): Pick<SaveConnReq, "ssh" | "ssl" | "proxyMo
 }
 
 const isPkcs12 = (f: string) => /\.(p12|pfx)$/i.test(f.trim());
-const isPort = (v: string) => /^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 65535;
+export const isPort = (v: string) => /^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 65535;
 
-/** 错误的键：ssh.*、jump.<序号>.*、ssl.*、proxy.*。 */
+/** 错误的键：ssh.id、ssl.*、proxy.*。 */
 export function validateNet(n: NetForm, t: ReturnType<typeof useI18n>["t"]): NetErrors {
   const e: NetErrors = {};
-  const host = (h: HostForm, p: string) => {
-    if (!h.host.trim()) e[`${p}.host`] = t("err.conn.sshHostRequired");
-    if (h.port.trim() && !isPort(h.port)) e[`${p}.port`] = t("editor.portInvalid");
-    if (!h.user.trim()) e[`${p}.user`] = t("err.conn.sshUserRequired");
-    if (h.auth === "key" && !h.keyFile.trim()) e[`${p}.keyFile`] = t("err.conn.sshKeyRequired");
-  };
-  if (n.ssh.enabled) {
-    host(n.ssh.server, "ssh");
-    n.ssh.jumps.forEach((j, i) => host(j, `jump.${i}`));
-  }
+  if (n.ssh.enabled && !n.ssh.id) e["ssh.id"] = t("ssh.profileRequired");
   if (n.proxy.mode === "custom") {
     if (!n.proxy.host.trim()) e["proxy.host"] = t("err.conn.proxyRequired");
     if (!isPort(n.proxy.port)) e["proxy.port"] = t("editor.portInvalid");
@@ -112,7 +68,7 @@ export function validateNet(n: NetForm, t: ReturnType<typeof useI18n>["t"]): Net
   return e;
 }
 
-interface PanelProps {
+export interface PanelProps {
   net: NetForm;
   /** key 是改动的字段对应的错误键，改动后清掉这个错误。 */
   onChange: (n: NetForm, key?: string) => void;
@@ -122,7 +78,7 @@ interface PanelProps {
   onEnter: (e: KeyboardEvent<HTMLInputElement>) => void;
 }
 
-function FileInput({
+export function FileInput({
   value,
   invalid,
   placeholder,
@@ -178,91 +134,7 @@ export function SecretInput({
   );
 }
 
-/** 一台 SSH 主机的地址和认证方式；prefix 是错误键和密码种类的前缀。 */
-function HostFields({
-  h,
-  prefix,
-  secretPrefix,
-  errors,
-  saved,
-  onEnter,
-  onChange,
-}: {
-  h: HostForm;
-  prefix: string;
-  secretPrefix: string;
-  errors: NetErrors;
-  saved: string[];
-  onEnter: PanelProps["onEnter"];
-  onChange: (h: HostForm, key: string) => void;
-}) {
-  const { t } = useI18n();
-  const set = <K extends keyof HostForm>(k: K, v: HostForm[K]) => onChange({ ...h, [k]: v }, `${prefix}.${k}`);
-  return (
-    <>
-      <div className="flex items-start gap-3">
-        <Field label={t("editor.host")} error={errors[`${prefix}.host`]} className="min-w-0 flex-1">
-          <Input mono value={h.host} invalid={!!errors[`${prefix}.host`]} onChange={(e) => set("host", e.target.value)} onKeyDown={onEnter} />
-        </Field>
-        <Field label={t("editor.port")} error={errors[`${prefix}.port`]} className="w-28">
-          <Input mono placeholder="22" value={h.port} invalid={!!errors[`${prefix}.port`]} onChange={(e) => set("port", e.target.value)} onKeyDown={onEnter} />
-        </Field>
-      </div>
-      <div className="flex items-start gap-3">
-        <Field label={t("editor.user")} error={errors[`${prefix}.user`]} className="min-w-0 flex-1">
-          <Input mono value={h.user} invalid={!!errors[`${prefix}.user`]} onChange={(e) => set("user", e.target.value)} onKeyDown={onEnter} />
-        </Field>
-        <Field label={t("ssh.auth")} className="min-w-0 flex-1">
-          <Segmented<SshAuth>
-            value={h.auth}
-            onChange={(v) => set("auth", v)}
-            className="flex w-full [&>button]:flex-1 [&>button]:justify-center"
-            options={[
-              { value: "password", label: t("ssh.auth.password") },
-              { value: "key", label: t("ssh.auth.key") },
-              { value: "agent", label: t("ssh.auth.agent") },
-            ]}
-          />
-        </Field>
-      </div>
-      {h.auth === "password" && (
-        <SecretInput
-          label={t("conn.password")}
-          value={h.password}
-          saved={saved.includes(`${secretPrefix}.password`)}
-          onChange={(v) => set("password", v)}
-          onEnter={onEnter}
-        />
-      )}
-      {h.auth === "key" && (
-        <div className="flex items-start gap-3">
-          <Field label={t("ssh.keyFile")} error={errors[`${prefix}.keyFile`]} className="min-w-0 flex-[3]">
-            <FileInput
-              pick="sshKey"
-              value={h.keyFile}
-              invalid={!!errors[`${prefix}.keyFile`]}
-              placeholder="~/.ssh/id_ed25519"
-              onChange={(v) => set("keyFile", v)}
-              onEnter={onEnter}
-            />
-          </Field>
-          <div className="flex min-w-0 flex-[2]">
-            <SecretInput
-              label={t("ssh.passphrase")}
-              value={h.passphrase}
-              saved={saved.includes(`${secretPrefix}.passphrase`)}
-              onChange={(v) => set("passphrase", v)}
-              onEnter={onEnter}
-            />
-          </div>
-        </div>
-      )}
-      {h.auth === "agent" && <p className="text-xs text-muted">{t("ssh.agentHint")}</p>}
-    </>
-  );
-}
-
-function Section({ title, extra, children }: { title?: ReactNode; extra?: ReactNode; children: ReactNode }) {
+export function Section({ title, extra, children }: { title?: ReactNode; extra?: ReactNode; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-3 rounded-xl border border-line bg-subtle/30 p-3.5">
       {(title || extra) && (
@@ -273,70 +145,6 @@ function Section({ title, extra, children }: { title?: ReactNode; extra?: ReactN
       )}
       {children}
     </div>
-  );
-}
-
-export function SshPanel({ net, onChange, errors, saved, onEnter }: PanelProps) {
-  const { t } = useI18n();
-  const ssh = net.ssh;
-  const setSsh = (s: NetForm["ssh"], key?: string) => onChange({ ...net, ssh: s }, key);
-  const setJump = (i: number, h: HostForm, key: string) => setSsh({ ...ssh, jumps: ssh.jumps.map((j, k) => (k === i ? h : j)) }, key);
-  const addJump = () => setSsh({ ...ssh, jumps: [...ssh.jumps, hostForm({ host: "", port: 0, user: ssh.server.user, auth: "password" })] });
-  const removeJump = (i: number) => setSsh({ ...ssh, jumps: ssh.jumps.filter((_, k) => k !== i) });
-
-  return (
-    <>
-      <Section>
-        <SwitchRow title={t("ssh.enable")} desc={t("ssh.enableDesc")} checked={ssh.enabled} onChange={(v) => setSsh({ ...ssh, enabled: v })} />
-        {ssh.enabled && (
-          <HostFields
-            h={ssh.server}
-            prefix="ssh"
-            secretPrefix="ssh"
-            errors={errors}
-            saved={saved}
-            onEnter={onEnter}
-            onChange={(h, key) => setSsh({ ...ssh, server: h }, key)}
-          />
-        )}
-      </Section>
-      {ssh.enabled && (
-        <Section
-          title={t("ssh.jumps")}
-          extra={
-            ssh.jumps.length < MAX_JUMPS && (
-              <Button size="sm" icon={<Plus size={13} />} onClick={addJump}>
-                {t("ssh.addJump")}
-              </Button>
-            )
-          }
-        >
-          {ssh.jumps.length === 0 ? (
-            <p className="text-xs text-muted">{t("ssh.jumpsHint")}</p>
-          ) : (
-            ssh.jumps.map((j, i) => (
-              <div key={j.id || `new-${i}`} className="flex flex-col gap-3 rounded-lg border border-line bg-surface p-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium">{t("ssh.jumpN", { n: i + 1 })}</span>
-                  <IconButton label={t("common.delete")} size="sm" onClick={() => removeJump(i)}>
-                    <Trash2 size={14} />
-                  </IconButton>
-                </div>
-                <HostFields
-                  h={j}
-                  prefix={`jump.${i}`}
-                  secretPrefix={`jump.${j.id}`}
-                  errors={errors}
-                  saved={j.id ? saved : []}
-                  onEnter={onEnter}
-                  onChange={(h, key) => setJump(i, h, key)}
-                />
-              </div>
-            ))
-          )}
-        </Section>
-      )}
-    </>
   );
 }
 

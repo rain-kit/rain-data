@@ -152,6 +152,7 @@ impl Fixture {
         );
         let conns = Arc::new(ConnService::new(
             ConnStore::new(dir.join("connections.json")),
+            dir.join("ssh.json"),
             Secrets::new(Box::new(MemoryBackend::default())),
             Arc::new(NoopSink),
             TunnelService::new(host_keys),

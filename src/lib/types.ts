@@ -195,8 +195,8 @@ export interface Connection {
   keepalive?: number;
   /** 每个会话建立后执行的语句。 */
   initSql?: string;
-  /** 没有开启过时不出现。 */
-  ssh?: SshConfig;
+  /** 经过的 SSH 隧道（设置里的 SSH 配置 ID），不出现表示不用 SSH 隧道。 */
+  sshId?: string;
   ssl?: SslConfig;
   /** 不出现表示不用代理。 */
   proxyMode?: ProxyMode;
@@ -260,10 +260,21 @@ export interface SshHost {
   passphrase?: string;
 }
 
-export interface SshConfig extends SshHost {
-  enabled: boolean;
+/** 设置里保存的 SSH 隧道，连接按 ID 选择，多个连接可以共用一个。 */
+export interface SshProfile {
+  /** 新建时为空。 */
+  id: string;
+  /** 保存时为空会填成 用户@主机。 */
+  name: string;
+  server: SshHost;
   /** 依次经过的跳板机，最后一台连接隧道主机。 */
   jumps?: SshHost[];
+  createdAt?: string;
+}
+
+export interface SshView extends SshProfile {
+  /** 已保存的密码种类：ssh.password、ssh.passphrase、jump.<id>.password、jump.<id>.passphrase。 */
+  savedSecrets: string[];
 }
 
 export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";
@@ -293,7 +304,7 @@ export interface ProxyConfig {
 
 export interface ConnView extends Connection {
   hasPassword: boolean;
-  /** 已保存的密码种类：password、ssh.password、ssh.passphrase、jump.<id>.password、jump.<id>.passphrase、proxy.password、ssl.password、sentinel.password。 */
+  /** 已保存的密码种类：password、proxy.password、ssl.password、sentinel.password。 */
   savedSecrets: string[];
   caps: Capabilities;
 }

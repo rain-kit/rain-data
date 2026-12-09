@@ -102,6 +102,10 @@ pub const CONN_PASSWORD_REQUIRED: Code = Code(
     "err.connPasswordRequired",
     "没有保存密码，请输入密码",
 );
+pub const SSH_NOT_FOUND: Code = Code(100006, "err.sshNotFound", "SSH 配置不存在，可能已被删除");
+pub const SSH_INVALID: Code = Code(100007, "err.sshInvalid", "SSH 配置无效");
+pub const SSH_FILE_IO: Code = Code(100008, "err.sshFileIo", "读写 ssh.json 失败");
+pub const SSH_IN_USE: Code = Code(100009, "err.sshInUse", "还有连接在使用这个 SSH 配置");
 
 // -------------------- SSH 隧道、代理 200000 -------------------- //
 pub const SSH_FAILED: Code = Code(200001, "err.sshFailed", "SSH 隧道连接失败");

@@ -1,4 +1,4 @@
-import type { Cell, Connection, DbKind, ProxySettings } from "./types";
+import type { Cell, Connection, DbKind, ProxySettings, SshHost } from "./types";
 
 export const isMac = navigator.userAgent.includes("Mac");
 export const isWindows = navigator.userAgent.includes("Windows");
@@ -44,6 +44,12 @@ export function hostPort(host: string, port: number) {
 /** 设置里的默认代理：SOCKS5 127.0.0.1:1080；没有配置时为 undefined。 */
 export const proxyLabel = (p?: ProxySettings) =>
   p && p.kind !== "none" ? `${p.kind === "http" ? "HTTP" : "SOCKS5"} ${hostPort(p.host, p.port)}` : undefined;
+
+/** SSH 主机：用户@主机，端口不是 22 时带上端口。 */
+export function sshAddress(h: SshHost): string {
+  const host = h.port && h.port !== 22 ? hostPort(h.host, h.port) : h.host;
+  return h.user ? `${h.user}@${host}` : host;
+}
 
 /** 列表中连接名下面的一行：用户@主机，端口不是默认端口时带上端口；SQLite 显示文件名。 */
 export function connAddress(c: Connection): string {

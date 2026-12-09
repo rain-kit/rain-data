@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AppConfig, DataConfig, EditorConfig, Keymap, ProxySettings, UiConfig};
 use crate::error::{self, ApiError, ApiResult};
-use crate::model::Connection;
+use crate::i18n::Msg;
+use crate::model::{Connection, SshProfile};
 use crate::secrets::random;
 
 const EXPORT_APP: &str = "rain-data";
@@ -34,6 +35,9 @@ struct ExportFile {
     version: u32,
     exported_at: DateTime<Local>,
     connections: Vec<Connection>,
+    /// 设置里的 SSH 配置，连接按 ID 引用。导出全部时是全部配置，单独导出连接时是这些连接用到的。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ssh: Vec<SshProfile>,
     /// 只在导出全部时写入，单独导出连接时没有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settings: Option<Settings>,
@@ -98,24 +102,52 @@ struct Sealed {
 struct SecretPayload {
     /// 连接 ID → 凭据种类（见 Connection::secrets_mut）→ 值
     connections: BTreeMap<String, BTreeMap<String, String>>,
+    /// SSH 配置 ID → 凭据种类（见 SshProfile::secrets_mut）→ 值
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ssh: BTreeMap<String, BTreeMap<String, String>>,
     /// 设置里默认代理的密码。
     #[serde(skip_serializing_if = "String::is_empty")]
     proxy_password: String,
 }
 
-/// 读出的导入文件，连接已经填好密码并校验过，设置也校验过，由调用方保存。
+/// 读出的导入文件，连接和 SSH 配置已经填好密码并校验过，设置也校验过，由调用方保存。
 #[derive(Debug)]
 pub struct Imported {
     pub connections: Vec<Connection>,
+    /// 连接的 ssh_id 还是文件里的 ID。
+    pub ssh: Vec<SshProfile>,
     pub settings: Option<Settings>,
+}
+
+/// 取出密码类字段的值（不含空的），字段清空。
+fn take_secrets(fields: Vec<(String, &mut String)>) -> BTreeMap<String, String> {
+    fields
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| (k, std::mem::take(v)))
+        .collect()
+}
+
+/// 把 m 里的密码填回对应的字段。
+fn put_secrets(fields: Vec<(String, &mut String)>, mut m: BTreeMap<String, String>) {
+    for (k, v) in fields {
+        if let Some(x) = m.remove(&k) {
+            *v = x;
+        }
+    }
 }
 
 fn invalid_file() -> ApiError {
     error::CONN_FILE_UNKNOWN.err()
 }
 
-/// 导出为一个 JSON 文件。conns 带着已保存的密码；settings 只在导出全部时传入。
-pub fn export(conns: Vec<Connection>, mut settings: Option<Settings>, password: &str) -> ApiResult<String> {
+/// 导出为一个 JSON 文件。conns 和 ssh 带着已保存的密码；settings 只在导出全部时传入。
+pub fn export(
+    conns: Vec<Connection>,
+    ssh: Vec<SshProfile>,
+    mut settings: Option<Settings>,
+    password: &str,
+) -> ApiResult<String> {
     if password.is_empty() {
         return Err(error::EXPORT_PASSWORD_REQUIRED.err());
     }
@@ -129,12 +161,7 @@ pub fn export(conns: Vec<Connection>, mut settings: Option<Settings>, password: 
     let connections = conns
         .into_iter()
         .map(|mut c| {
-            let secrets: BTreeMap<String, String> = c
-                .secrets_mut()
-                .into_iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(k, v)| (k, std::mem::take(v)))
-                .collect();
+            let secrets = take_secrets(c.secrets_mut());
             if !secrets.is_empty() {
                 payload.connections.insert(c.id.clone(), secrets);
             }
@@ -143,11 +170,24 @@ pub fn export(conns: Vec<Connection>, mut settings: Option<Settings>, password: 
             c
         })
         .collect();
+    let ssh = ssh
+        .into_iter()
+        .map(|mut p| {
+            let secrets = take_secrets(p.secrets_mut());
+            if !secrets.is_empty() {
+                payload.ssh.insert(p.id.clone(), secrets);
+            }
+            p.clear_secrets();
+            p.created_at = None;
+            p
+        })
+        .collect();
     let file = ExportFile {
         app: EXPORT_APP.into(),
         version: EXPORT_VERSION,
         exported_at: Local::now(),
         connections,
+        ssh,
         settings,
         secrets: seal(password, &payload)?,
     };
@@ -180,19 +220,31 @@ pub fn import(text: &str, password: &str) -> ApiResult<Imported> {
     if let Some(s) = &mut file.settings {
         s.proxy_password = std::mem::take(&mut payload.proxy_password);
     }
+    // 文件里的明文密码不生效，只用加密的内容。
+    for p in &mut file.ssh {
+        p.clear_secrets();
+        if let Some(m) = payload.ssh.remove(&p.id) {
+            put_secrets(p.secrets_mut(), m);
+        }
+        p.normalize();
+        p.validate().map_err(|reason| {
+            let name = &p.name;
+            error::CONN_IMPORT_FAILED.msg(msg!(
+                "err.import.invalidSsh",
+                "SSH 配置“{name}”无效：{reason}",
+                name,
+                reason
+            ))
+        })?;
+    }
     for c in &mut file.connections {
-        // 文件里的明文密码不生效，只用加密的内容。
         c.clear_secrets();
-        if let Some(mut m) = payload.connections.remove(&c.id) {
-            for (k, v) in c.secrets_mut() {
-                if let Some(x) = m.remove(&k) {
-                    *v = x;
-                }
-            }
+        if let Some(m) = payload.connections.remove(&c.id) {
+            put_secrets(c.secrets_mut(), m);
         }
         c.upgrade();
         c.normalize();
-        c.validate().map_err(|reason| {
+        let invalid = |reason: Msg| {
             let name = &c.name;
             error::CONN_IMPORT_FAILED.msg(msg!(
                 "err.import.invalidConn",
@@ -200,10 +252,15 @@ pub fn import(text: &str, password: &str) -> ApiResult<Imported> {
                 name,
                 reason
             ))
-        })?;
+        };
+        c.validate().map_err(invalid)?;
+        if !c.ssh_id.is_empty() && !file.ssh.iter().any(|p| p.id == c.ssh_id) {
+            return Err(invalid(msg!("err.sshNotFound", "SSH 配置不存在，可能已被删除")));
+        }
     }
     Ok(Imported {
         connections: file.connections,
+        ssh: file.ssh,
         settings: file.settings,
     })
 }
@@ -274,17 +331,22 @@ mod tests {
     use crate::core::ssh::{SshAuth, SshHost};
     use crate::model::tests::mysql;
 
-    fn with_ssh() -> Connection {
+    fn with_ssh() -> (Connection, SshProfile) {
         let mut a = mysql("a", "g");
-        a.ssh.enabled = true;
-        a.ssh.server = SshHost {
-            host: "bastion".into(),
-            user: "u".into(),
-            auth: SshAuth::Password,
-            password: "sshpw".into(),
+        a.ssh_id = "s1".into();
+        let p = SshProfile {
+            id: "s1".into(),
+            name: "bastion".into(),
+            server: SshHost {
+                host: "bastion".into(),
+                user: "u".into(),
+                auth: SshAuth::Password,
+                password: "sshpw".into(),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        a
+        (a, p)
     }
 
     #[test]
@@ -299,8 +361,10 @@ mod tests {
             port: 3128,
             user: "pu".into(),
         };
+        let (conn, ssh) = with_ssh();
         let text = export(
-            vec![with_ssh()],
+            vec![conn],
+            vec![ssh],
             Some(Settings::from_config(&cfg, "proxypw".into())),
             "export-pw",
         )
@@ -309,7 +373,7 @@ mod tests {
             assert!(!text.contains(secret), "导出文件里没有明文 {secret}");
         }
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for k in ["app", "version", "exportedAt", "connections", "settings", "secrets"] {
+        for k in ["app", "version", "exportedAt", "connections", "ssh", "settings", "secrets"] {
             assert!(value.get(k).is_some(), "导出文件有 {k}");
         }
 
@@ -323,8 +387,14 @@ mod tests {
         );
         let r = import(&text, "export-pw").unwrap();
         let c = &r.connections[0];
-        assert_eq!((c.password.as_str(), c.ssh.server.password.as_str()), ("pw", "sshpw"));
-        assert_eq!(c.ssh.server.host, "bastion");
+        assert_eq!((c.password.as_str(), c.ssh_id.as_str()), ("pw", "s1"));
+        let p = &r.ssh[0];
+        assert_eq!((p.name.as_str(), p.server.host.as_str(), p.server.password.as_str()), ("bastion", "bastion", "sshpw"));
+
+        // 连接引用了文件里没有的 SSH 配置。
+        let mut bad = value.clone();
+        bad["ssh"] = serde_json::json!([]);
+        assert_eq!(import(&bad.to_string(), "export-pw").unwrap_err().msg.i18n, "err.import.invalidConn");
         let s = r.settings.unwrap();
         assert_eq!(s.ui.theme, "dark");
         assert_eq!(s.editor.font_size, 16);
@@ -336,7 +406,7 @@ mod tests {
     #[test]
     fn old_file_keeps_current_proxy() {
         let mut value: serde_json::Value = serde_json::from_str(
-            &export(vec![], Some(Settings::from_config(&AppConfig::default(), String::new())), "p").unwrap(),
+            &export(vec![], vec![], Some(Settings::from_config(&AppConfig::default(), String::new())), "p").unwrap(),
         )
         .unwrap();
         value["settings"].as_object_mut().unwrap().remove("proxy");
@@ -352,12 +422,13 @@ mod tests {
 
     #[test]
     fn selected_export_has_no_settings_and_needs_password() {
-        let text = export(vec![mysql("a", "")], None, "p").unwrap();
+        let text = export(vec![mysql("a", "")], vec![], None, "p").unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("settings").is_none());
+        assert!(value.get("ssh").is_none());
         assert_eq!(import(&text, "p").unwrap().settings, None);
         assert_eq!(
-            export(vec![mysql("a", "")], None, "").unwrap_err().code,
+            export(vec![mysql("a", "")], vec![], None, "").unwrap_err().code,
             error::EXPORT_PASSWORD_REQUIRED.0
         );
     }
@@ -366,6 +437,7 @@ mod tests {
     fn import_checks_everything_first() {
         let text = export(
             vec![mysql("a", ""), mysql("b", "")],
+            vec![],
             Some(Settings::from_config(&AppConfig::default(), String::new())),
             "p",
         )

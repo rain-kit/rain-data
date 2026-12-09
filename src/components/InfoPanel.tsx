@@ -3,10 +3,10 @@ import { Copy, Database, FolderTree, Info, Loader2, RefreshCw, X } from "lucide-
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { DEFAULT_PORT, formatBytes, formatNumber, hostPort, KIND_LABEL } from "../lib/format";
+import { DEFAULT_PORT, formatBytes, formatNumber, hostPort, KIND_LABEL, sshAddress } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, isRelation, OBJECT_KINDS } from "../lib/objects";
-import { useConns, useSettings, useToast } from "../lib/store";
+import { useConns, useSettings, useSshProfiles, useToast } from "../lib/store";
 import type { ConnView, DatabaseInfo, ObjectKind, ObjRef, TableStat } from "../lib/types";
 import ConnFlags from "./ConnFlags";
 import KindIcon from "./KindIcon";
@@ -52,6 +52,7 @@ export default function InfoPanel({
   const db = useDb();
   const actions = useObjectActions();
   const { conns } = useConns();
+  const { profiles: sshProfiles } = useSshProfiles();
   const { settings } = useSettings();
   const [width, setWidth, commitWidth] = size;
   const [tab, setTab] = useState<Tab>(() => (localStorage.getItem(TAB_KEY) === "general" ? "general" : "ddl"));
@@ -190,7 +191,8 @@ export default function InfoPanel({
     const status = state?.status ?? "closed";
     const kv = c.kind === "redis" ? c.kv : undefined;
     const deploy = c.kind === "redis" ? (server?.kv?.mode ?? (kv?.cluster?.enabled ? "cluster" : kv?.sentinel?.master ? "sentinel" : "standalone")) : null;
-    const ssh = c.ssh?.enabled ? c.ssh : null;
+    const ssh = c.sshId ? sshProfiles.find((p) => p.id === c.sshId) : undefined;
+    const sshAddr = ssh && sshAddress(ssh.server);
     const proxy = c.proxyMode && c.proxyMode !== "none" ? c.proxyMode : null;
     return [
       [t("info.connName"), withName ? c.name : ""],
@@ -209,7 +211,7 @@ export default function InfoPanel({
       [t("editor.port"), c.kind === "sqlite" ? "" : String(c.port || DEFAULT_PORT[c.kind])],
       [t("editor.user"), c.user],
       [t("editor.sentinelMaster"), kv?.sentinel?.master],
-      [t("info.ssh"), ssh && `${ssh.user ? `${ssh.user}@` : ""}${hostPort(ssh.host, ssh.port || 22)}${ssh.jumps?.length ? t("info.viaJumps", { n: ssh.jumps.length }) : ""}`],
+      [t("info.ssh"), ssh && `${ssh.name === sshAddr ? sshAddr : `${ssh.name} · ${sshAddr}`}${ssh.jumps?.length ? t("info.viaJumps", { n: ssh.jumps.length }) : ""}`],
       [t("info.ssl"), c.ssl && c.ssl.mode !== "disable" ? t(`ssl.mode.${c.ssl.mode}`) : ""],
       [
         t("info.proxy"),

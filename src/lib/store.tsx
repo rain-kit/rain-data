@@ -1,9 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { connApi, errorMessage, events, settingsApi, updateApi } from "./api";
+import { connApi, errorMessage, events, settingsApi, sshApi, updateApi } from "./api";
 import { DbProvider } from "./db";
 import { setLanguage, t } from "./i18n";
 import { KvProvider } from "./kvStore";
-import type { ConnView, DbGroup, ProxyInput, Settings, SettingsInput, UpdateInfo } from "./types";
+import type { ConnView, DbGroup, ProxyInput, Settings, SettingsInput, SshView, UpdateInfo } from "./types";
 
 // ---------- 提示 ----------
 
@@ -215,6 +215,41 @@ function ConnsProvider({ children }: { children: ReactNode }) {
   return <ConnsContext.Provider value={value}>{children}</ConnsContext.Provider>;
 }
 
+// ---------- SSH 配置 ----------
+
+interface SshCtx {
+  profiles: SshView[];
+  loaded: boolean;
+  refresh: () => Promise<void>;
+}
+
+const SshContext = createContext<SshCtx>(null!);
+export const useSshProfiles = () => useContext(SshContext);
+
+function SshProvider({ children }: { children: ReactNode }) {
+  const toast = useToast();
+  const [profiles, setProfiles] = useState<SshView[]>([]);
+  const [loaded, setLoaded] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      setProfiles(await sshApi.list());
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    return events.onSshChanged(refresh);
+  }, [refresh]);
+
+  const value = useMemo(() => ({ profiles, loaded, refresh }), [profiles, loaded, refresh]);
+  return <SshContext.Provider value={value}>{children}</SshContext.Provider>;
+}
+
 // ---------- 版本更新 ----------
 
 interface UpdateCtx {
@@ -303,11 +338,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     <ToastProvider>
       <SettingsProvider>
         <ConnsProvider>
-          <UpdateProvider>
-            <DbProvider>
-              <KvProvider>{children}</KvProvider>
-            </DbProvider>
-          </UpdateProvider>
+          <SshProvider>
+            <UpdateProvider>
+              <DbProvider>
+                <KvProvider>{children}</KvProvider>
+              </DbProvider>
+            </UpdateProvider>
+          </SshProvider>
         </ConnsProvider>
       </SettingsProvider>
     </ToastProvider>

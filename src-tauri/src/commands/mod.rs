@@ -8,6 +8,7 @@ pub mod kv;
 pub mod object;
 pub mod routine;
 pub mod settings;
+pub mod ssh;
 pub mod sync;
 pub mod transfer;
 pub mod update;

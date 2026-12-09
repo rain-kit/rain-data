@@ -1,15 +1,16 @@
-import { ArrowLeft, ArrowUpCircle, Database, Globe, Keyboard, Monitor, Moon, RefreshCw, Settings2, Sun } from "lucide-react";
+import { ArrowLeft, ArrowUpCircle, Database, Globe, Keyboard, Monitor, Moon, Network, Pencil, Plus, RefreshCw, Settings2, Sun, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import FontSelect from "../components/FontSelect";
 import KeymapSettings from "../components/KeymapSettings";
 import PageHeader from "../components/PageHeader";
+import SshEditor, { sshRoute } from "../components/SshEditor";
 import UpdateRouteMenu from "../components/UpdateRouteMenu";
-import { Button, Card, Confirm, cx, Field, Input, PasswordInput, Segmented, Select, Switch } from "../components/ui";
-import { errorMessage, settingsApi } from "../lib/api";
+import { Button, Card, Confirm, cx, Field, IconButton, Input, PasswordInput, Segmented, Select, Switch } from "../components/ui";
+import { errorMessage, settingsApi, sshApi } from "../lib/api";
 import { formatNumber } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
-import { useConns, useSettings, useToast, useUpdate } from "../lib/store";
-import type { DataSettings, EditorSettings, LintMode, ProxyInput, ProxyKind, ProxySettings, SettingsInput, ThemeMode } from "../lib/types";
+import { useConns, useSettings, useSshProfiles, useToast, useUpdate } from "../lib/store";
+import type { DataSettings, EditorSettings, LintMode, ProxyInput, ProxyKind, ProxySettings, SettingsInput, SshView, ThemeMode } from "../lib/types";
 
 /** 与后端 config.rs 的范围一致。 */
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
@@ -245,7 +246,73 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
   );
 }
 
-type Section = "system" | "data" | "proxy" | "keys";
+/** SSH 配置：连接在 SSH 页选择，多个连接可以共用一个。 */
+function SshSection() {
+  const { t } = useI18n();
+  const toast = useToast();
+  const { profiles, loaded, refresh } = useSshProfiles();
+  const { conns } = useConns();
+  // undefined 表示没有打开编辑窗口，null 表示新建。
+  const [editing, setEditing] = useState<SshView | null | undefined>(undefined);
+  const [removing, setRemoving] = useState<SshView | null>(null);
+  const usersOf = (id: string) => conns.filter((c) => c.sshId === id);
+
+  const askRemove = (p: SshView) => {
+    const users = usersOf(p.id);
+    if (users.length) toast.error(t("err.ssh.inUse", { count: users.length, names: users.map((c) => c.name).join(", ") }));
+    else setRemoving(p);
+  };
+  const remove = async (p: SshView) => {
+    try {
+      await sshApi.remove(p.id);
+      await refresh();
+      toast.success(t("settings.ssh.deleted"));
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  return (
+    <>
+      <Group title={t("settings.ssh")}>
+        {profiles.map((p) => {
+          const users = usersOf(p.id).length;
+          return (
+            <Row key={p.id} title={p.name} desc={`${sshRoute(p, t)} · ${t(users ? "settings.ssh.used" : "settings.ssh.unused", { count: users })}`}>
+              <div className="flex items-center gap-1">
+                <IconButton label={t("common.edit")} onClick={() => setEditing(p)}>
+                  <Pencil size={14} />
+                </IconButton>
+                <IconButton label={t("common.delete")} tone="danger" onClick={() => askRemove(p)}>
+                  <Trash2 size={14} />
+                </IconButton>
+              </div>
+            </Row>
+          );
+        })}
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1 text-xs text-muted">{loaded && profiles.length === 0 ? t("settings.ssh.empty") : null}</div>
+          <Button size="sm" icon={<Plus size={13} />} onClick={() => setEditing(null)}>
+            {t("ssh.new")}
+          </Button>
+        </div>
+      </Group>
+      <p className="-mt-3 px-1 text-xs leading-relaxed text-muted">{t("settings.sshDesc")}</p>
+      <SshEditor open={editing !== undefined} profile={editing ?? null} onClose={() => setEditing(undefined)} />
+      <Confirm
+        open={!!removing}
+        title={t("settings.ssh.deleteTitle")}
+        message={t("settings.ssh.deleteMessage", { name: removing?.name ?? "" })}
+        confirmText={t("common.delete")}
+        danger
+        onConfirm={() => removing && remove(removing)}
+        onClose={() => setRemoving(null)}
+      />
+    </>
+  );
+}
+
+type Section = "system" | "data" | "proxy" | "ssh" | "keys";
 
 /** 离开设置页再回来时停在上次看的分类。 */
 let lastSection: Section = "system";
@@ -393,6 +460,7 @@ export default function Settings({ section, onBack }: { section?: SettingsSectio
     { id: "system", icon: <Settings2 size={15} />, label: t("settings.system"), badge: !!newVersion, content: system },
     { id: "data", icon: <Database size={15} />, label: t("settings.data"), content: data },
     { id: "proxy", icon: <Globe size={15} />, label: t("settings.proxy"), content: <ProxySection proxy={s.proxy} /> },
+    { id: "ssh", icon: <Network size={15} />, label: t("settings.ssh"), content: <SshSection /> },
     { id: "keys", icon: <Keyboard size={15} />, label: t("keys.title"), content: <KeymapSettings /> },
   ];
   const current = sections.find((x) => x.id === currentId) ?? sections[0];

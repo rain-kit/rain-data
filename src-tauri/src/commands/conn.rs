@@ -180,6 +180,7 @@ pub async fn conn_export(
         return Ok(None);
     };
     let conns = s.conns.export(&ids)?;
+    let ssh = s.conns.export_ssh(&conns, ids.is_empty())?;
     let count = conns.len();
     let settings = if ids.is_empty() {
         let proxy_password = s.conns.proxy().password()?;
@@ -187,7 +188,7 @@ pub async fn conn_export(
     } else {
         None
     };
-    let text = tokio::task::spawn_blocking(move || connfile::export(conns, settings, &password))
+    let text = tokio::task::spawn_blocking(move || connfile::export(conns, ssh, settings, &password))
         .await
         .map_err(|e| error::SERVICE_ERROR.cause(e))??;
     write_file_atomic(&path, text.as_bytes()).map_err(|e| error::FILE_IO.cause(e))?;
@@ -234,10 +235,10 @@ pub async fn conn_import(
     let r = tokio::task::spawn_blocking(move || connfile::import(&text, &password))
         .await
         .map_err(|e| error::SERVICE_ERROR.cause(e))??;
-    let connections = if r.connections.is_empty() {
+    let connections = if r.connections.is_empty() && r.ssh.is_empty() {
         0
     } else {
-        let done = s.conns.import(r.connections)?;
+        let done = s.conns.import_with_ssh(r.connections, r.ssh)?;
         if let Some(f) = done.failed.into_iter().next() {
             return Err(f.error);
         }

@@ -22,7 +22,7 @@ use rain_data::core::ssh::{SshAuth, SshHost, keyfile};
 use rain_data::core::sync::diff::{DiffStatus, ObjectSelection, Step};
 use rain_data::events::{self, EventSink, NoopSink};
 use rain_data::config::ProxySettings;
-use rain_data::model::{Connection, ProxyMode, SaveConnReq};
+use rain_data::model::{Connection, ProxyMode, SaveConnReq, SshProfile};
 use rain_data::secrets::{MemoryBackend, Secrets};
 use rain_data::service::conn::ConnService;
 use rain_data::service::connfile;
@@ -104,6 +104,7 @@ impl Fixture {
         let tunnels = TunnelService::new(host_keys);
         let conns = Arc::new(ConnService::new(
             ConnStore::new(dir.join("connections.json")),
+            dir.join("ssh.json"),
             Secrets::new(Box::new(MemoryBackend::default())),
             Arc::new(NoopSink),
             tunnels.clone(),
@@ -126,6 +127,20 @@ impl Fixture {
             })
             .unwrap()
             .conn
+            .id
+    }
+
+    /// 保存一个 SSH 配置（jumps 是依次经过的跳板机），返回 ID。
+    fn ssh(&self, server: SshHost, jumps: Vec<SshHost>) -> String {
+        self.conns
+            .ssh()
+            .save(SshProfile {
+                server,
+                jumps,
+                ..Default::default()
+            })
+            .unwrap()
+            .profile
             .id
     }
 
@@ -2384,8 +2399,7 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
     let ssh_port = c.port("ssh", "22");
     let mut my = server(DbKind::Mysql, 3306, "root", "rootpw");
     my.host = "mysql".into();
-    my.ssh.enabled = true;
-    my.ssh.server = ssh_host(ssh_port);
+    my.ssh_id = f.ssh(ssh_host(ssh_port), vec![]);
     let id = f.save(my.clone());
     let info = f.pool.open(&id, None).await.unwrap();
     assert!(info.databases.iter().any(|d| d == "shop"));
@@ -2398,9 +2412,10 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
     assert_eq!(query_one(f, &tab, "SELECT 1", 0).await, "1");
     // 元数据会话和标签会话共用一条隧道。
     let (conn, _) = f.conns.connect_options(&id, None).unwrap();
+    let ssh = f.conns.ssh().resolve(&conn.ssh_id).unwrap();
     let t = f
         .tunnels
-        .get(&id, &conn.name, &TunnelSpec::from_conn(&conn, None).unwrap())
+        .get(&id, &conn.name, &TunnelSpec::from_conn(&conn, Some(&ssh), None).unwrap())
         .await
         .unwrap();
     assert!(Arc::strong_count(&t) >= 3, "会话没有共用隧道");
@@ -2447,9 +2462,7 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
     let jump_port = c.port("jump", "22");
     let mut pg = server(DbKind::Postgres, 5432, "postgres", "pgpw");
     pg.host = "postgres".into();
-    pg.ssh.enabled = true;
-    pg.ssh.jumps = vec![ssh_host(jump_port)];
-    pg.ssh.server = SshHost {
+    let tunnel = SshHost {
         host: "ssh".into(),
         port: 22,
         user: "tunnel".into(),
@@ -2458,6 +2471,7 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
         passphrase: "phrase".into(),
         ..Default::default()
     };
+    pg.ssh_id = f.ssh(tunnel, vec![ssh_host(jump_port)]);
     let pg_id = f.save(pg);
     f.pool.open(&pg_id, None).await.unwrap();
     assert_eq!(
@@ -2474,7 +2488,13 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
     cancel_long_query(f, &pg_id, "shop", "SELECT pg_sleep(30)").await;
 
     let mut bad = my.clone();
-    bad.ssh.server.password = "wrong".into();
+    bad.ssh_id = f.ssh(
+        SshHost {
+            password: "wrong".into(),
+            ..ssh_host(ssh_port)
+        },
+        vec![],
+    );
     let err = f.pool.open(&f.save(bad), None).await.unwrap_err();
     assert_eq!(
         (err.code, err.msg.i18n),
@@ -2572,8 +2592,7 @@ async fn proxy(f: &Fixture, c: &Containers) {
 
     let mut tunneled = server(DbKind::Postgres, 5432, "postgres", "pgpw");
     tunneled.host = "postgres".into();
-    tunneled.ssh.enabled = true;
-    tunneled.ssh.server = ssh_host(c.port("ssh", "22"));
+    tunneled.ssh_id = f.ssh(ssh_host(c.port("ssh", "22")), vec![]);
     tunneled.proxy_mode = ProxyMode::Custom;
     tunneled.proxy = socks;
     let before = count.load(Ordering::SeqCst);
@@ -3986,27 +4005,39 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
 fn conn_file(f: &Fixture) {
     let mut c = server(DbKind::Mysql, 3307, "root", "secret");
     c.name = "exported".into();
-    c.ssh.enabled = true;
-    c.ssh.server = SshHost {
-        host: "bastion".into(),
-        user: "ops".into(),
-        auth: SshAuth::Password,
-        password: "sshpw".into(),
-        ..Default::default()
-    };
+    c.ssh_id = f.ssh(
+        SshHost {
+            host: "bastion".into(),
+            user: "ops".into(),
+            auth: SshAuth::Password,
+            password: "sshpw".into(),
+            ..Default::default()
+        },
+        vec![],
+    );
     let id = f.save(c);
-    let before = f.conns.list().unwrap().len();
-    let data = connfile::export(f.conns.export(&[id]).unwrap(), None, "pw").unwrap();
+    let conns = f.conns.export(&[id.clone()]).unwrap();
+    let ssh = f.conns.export_ssh(&conns, false).unwrap();
+    let data = connfile::export(conns, ssh, None, "pw").unwrap();
     let parsed = connfile::import(&data, "pw").unwrap();
-    let r = f.conns.import(parsed.connections).unwrap();
+
+    // 导入到另一台电脑：SSH 配置和密码一起带过去。
+    let other = Fixture::new();
+    let r = other.conns.import_with_ssh(parsed.connections.clone(), parsed.ssh.clone()).unwrap();
     assert_eq!((r.imported, r.failed.len()), (1, 0));
+    let new = &other.conns.list().unwrap()[0];
+    assert_eq!(new.conn.name, "exported");
+    let (conn, opts) = other.conns.connect_options(&new.conn.id, None).unwrap();
+    assert_eq!(opts.password, "secret");
+    assert_eq!(other.conns.ssh().resolve(&conn.ssh_id).unwrap().server.password, "sshpw");
+
+    // 导入到同一台电脑：复用已有的 SSH 配置。
+    let before = f.conns.list().unwrap().len();
+    f.conns.import_with_ssh(parsed.connections, parsed.ssh).unwrap();
     let list = f.conns.list().unwrap();
     assert_eq!(list.len(), before + 1);
     let new = list.last().unwrap();
-    assert_eq!(new.conn.name, "exported");
-    let (conn, opts) = f.conns.connect_options(&new.conn.id, None).unwrap();
-    assert_eq!(opts.password, "secret");
-    assert_eq!(conn.ssh.server.password, "sshpw");
+    assert_eq!(new.conn.ssh_id, f.conns.get(&id).unwrap().conn.ssh_id);
     f.conns.delete(&new.conn.id).unwrap();
 }
 
@@ -5112,8 +5143,7 @@ async fn redis(f: &Fixture, c: &Containers) {
     let mut tun = server(DbKind::Redis, 6379, "", "redispw");
     tun.host = "redis".into();
     tun.database = "1".into();
-    tun.ssh.enabled = true;
-    tun.ssh.server = ssh_host(c.port("ssh", "22"));
+    tun.ssh_id = f.ssh(ssh_host(c.port("ssh", "22")), vec![]);
     let tun = f.save(tun);
     f.pool.open(&tun, None).await.unwrap();
     let page = f
@@ -5134,11 +5164,10 @@ fn redis_base(port: u16, password: &str) -> Connection {
 }
 
 /// 经 SSH 访问容器网络里的地址（Cluster 节点、Sentinel、主节点）。
-fn redis_ssh(host: &str, port: u16, password: &str, ssh_port: u16) -> Connection {
+fn redis_ssh(f: &Fixture, host: &str, port: u16, password: &str, ssh_port: u16) -> Connection {
     let mut conn = redis_base(port, password);
     conn.host = host.into();
-    conn.ssh.enabled = true;
-    conn.ssh.server = ssh_host(ssh_port);
+    conn.ssh_id = f.ssh(ssh_host(ssh_port), vec![]);
     conn
 }
 
@@ -5475,7 +5504,7 @@ async fn redis_tls(f: &Fixture, c: &Containers) {
 /// 经 SSH 连接 Cluster：跨节点扫描、跟随重定向读写，以及没勾选 Cluster 时自动按 Cluster 重连。
 async fn redis_cluster(f: &Fixture, c: &Containers) {
     let ssh_port = c.port("ssh", "22");
-    let mut conn = redis_ssh("c1", 6379, "", ssh_port);
+    let mut conn = redis_ssh(f, "c1", 6379, "", ssh_port);
     conn.kv.cluster.enabled = true;
     conn.kv.cluster.nodes = vec!["c2:6379".into()];
     let r = f
@@ -5563,7 +5592,7 @@ async fn redis_cluster(f: &Fixture, c: &Containers) {
     kv.tab_close(&tab);
     f.pool.close(&id);
 
-    let auto = f.save(redis_ssh("c1", 6379, "", ssh_port));
+    let auto = f.save(redis_ssh(f, "c1", 6379, "", ssh_port));
     let info = f.pool.open(&auto, None).await.unwrap();
     assert_eq!(info.database, "0");
     assert!(f.pool.kv().cluster_nodes(&auto).await.unwrap().is_some());
@@ -5576,7 +5605,7 @@ async fn redis_cluster(f: &Fixture, c: &Containers) {
 /// 经 SSH 向 Sentinel 查询主节点并读写；前面的 Sentinel 连不上时用后面的。
 async fn redis_sentinel(f: &Fixture, c: &Containers) {
     let ssh_port = c.port("ssh", "22");
-    let mut conn = redis_ssh("se1", 26379, "redispw", ssh_port);
+    let mut conn = redis_ssh(f, "se1", 26379, "redispw", ssh_port);
     conn.kv.sentinel.master = "mymaster".into();
     conn.kv.sentinel.nodes = vec!["se2:26379".into(), "se3:26379".into()];
     conn.kv.sentinel.password = "sentinelpw".into();
@@ -5602,7 +5631,7 @@ async fn redis_sentinel(f: &Fixture, c: &Containers) {
     f.pool.kv().tab_close(&tab);
     f.pool.close(&id);
 
-    let mut fallback = redis_ssh("no-such-sentinel", 26379, "redispw", ssh_port);
+    let mut fallback = redis_ssh(f, "no-such-sentinel", 26379, "redispw", ssh_port);
     fallback.connect_timeout = 2;
     fallback.kv.sentinel.master = "mymaster".into();
     fallback.kv.sentinel.nodes = vec!["se1:26379".into()];
@@ -5611,7 +5640,7 @@ async fn redis_sentinel(f: &Fixture, c: &Containers) {
     f.pool.open(&id, None).await.unwrap();
     f.pool.close(&id);
 
-    let mut bad = redis_ssh("se1", 26379, "redispw", ssh_port);
+    let mut bad = redis_ssh(f, "se1", 26379, "redispw", ssh_port);
     bad.kv.sentinel.master = "no-such-master".into();
     bad.kv.sentinel.password = "sentinelpw".into();
     let err = f.pool.open(&f.save(bad), None).await.unwrap_err();

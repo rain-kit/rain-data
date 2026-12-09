@@ -17,6 +17,8 @@ pub const PASSWORD: &str = "password";
 /// 设置里的默认代理的密码按这个 ID 保存，不会和连接 ID 重复。
 pub const DEFAULT_PROXY_ID: &str = "@settings";
 pub const DEFAULT_PROXY_PASS: &str = "proxy.password";
+/// 设置里的 SSH 配置的密码按“前缀 + 配置 ID”保存，见 [`crate::model::SshProfile::secret_id`]。
+pub const SSH_ID_PREFIX: &str = "@ssh:";
 
 /// 密码存储后端：正式运行用加密文件，测试用内存实现。
 pub trait SecretBackend: Send + Sync {
@@ -62,10 +64,37 @@ impl Secrets {
     /// 把已保存的密码填入连接中为空的密码类字段。
     pub fn fill(&self, conn: &mut Connection) -> Result<(), String> {
         let id = conn.id.clone();
-        for (kind, value) in conn.secrets_mut() {
+        self.fill_pairs(&id, conn.secrets_mut())
+    }
+
+    /// 把 id 下已保存的密码填入 fields 里为空的字段：(凭据种类, 值)。
+    pub fn fill_pairs(&self, id: &str, fields: Vec<(String, &mut String)>) -> Result<(), String> {
+        for (kind, value) in fields {
             if value.is_empty() {
-                *value = self.get(&id, &kind)?;
+                *value = self.get(id, &kind)?;
             }
+        }
+        Ok(())
+    }
+
+    /// 按 used（用到的种类和值）更新 id 下的密码：有值时保存，留空时保持原值，种类在 clear 里时删除；
+    /// 不在 used 里的种类删除。
+    pub fn replace(&self, id: &str, used: &[(String, String)], clear: &[&str]) -> Result<(), String> {
+        let mut writes: Vec<(String, &str)> = Vec::new();
+        for (kind, value) in used {
+            if !value.is_empty() {
+                writes.push((kind.clone(), value));
+            } else if clear.contains(&kind.as_str()) {
+                writes.push((kind.clone(), ""));
+            }
+        }
+        for kind in self.kinds(id) {
+            if !used.iter().any(|(k, _)| *k == kind) {
+                writes.push((kind, ""));
+            }
+        }
+        for (kind, value) in writes {
+            self.set(id, &kind, value)?;
         }
         Ok(())
     }

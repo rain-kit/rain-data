@@ -9,7 +9,7 @@ use sha1::{Digest, Sha1};
 
 use crate::core::db::{DbKind, SslMode, parse_hex};
 use crate::core::ssh::SshAuth;
-use crate::model::{Connection, MAX_KEEPALIVE};
+use crate::model::{Connection, MAX_KEEPALIVE, SshProfile};
 
 const AES_KEY: &[u8; 16] = b"libcckeylibcckey";
 const AES_IV: &[u8; 16] = b"libcciv libcciv ";
@@ -188,8 +188,7 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
             };
         }
         if yes("SSH") {
-            let s = &mut c.ssh;
-            s.enabled = true;
+            let mut s = SshProfile::default();
             s.server.host = a("SSH_Host");
             s.server.port = a("SSH_Port").parse().unwrap_or(0);
             s.server.user = a("SSH_UserName");
@@ -205,6 +204,7 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
                     s.server.password = secret("SSH_Password");
                 }
             }
+            c.ssh = Some(s);
         }
         out.push(c);
     }
@@ -263,9 +263,10 @@ mod tests {
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].password, "This is a test");
         assert_eq!(list[0].port, 3307);
-        assert!(list[0].ssh.enabled);
-        assert_eq!(list[0].ssh.server.auth, SshAuth::Key);
-        assert_eq!(list[0].ssh.server.key_file, "C:\\keys\\id_rsa");
+        let ssh = list[0].ssh.as_ref().unwrap();
+        assert_eq!(ssh.server.auth, SshAuth::Key);
+        assert_eq!(ssh.server.key_file, "C:\\keys\\id_rsa");
+        assert!(list[1].ssh.is_none());
         assert_eq!(list[1].kind, DbKind::Postgres);
         assert!(!list[1].save_password);
         assert_eq!(list[1].database, "app");

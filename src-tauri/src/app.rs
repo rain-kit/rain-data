@@ -71,6 +71,7 @@ pub fn setup(
     );
     let conns = Arc::new(ConnService::new(
         ConnStore::new(data_dir.join("connections.json")),
+        data_dir.join("ssh.json"),
         Secrets::new(Box::new(FileBackend::open(&data_dir)?)),
         sink,
         TunnelService::new(host_keys.clone()),

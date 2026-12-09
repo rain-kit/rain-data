@@ -86,8 +86,12 @@ pub struct Connection {
     /// 每个会话建立后执行的语句。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub init_sql: String,
-    #[serde(default, skip_serializing_if = "SshConfig::is_off")]
-    pub ssh: SshConfig,
+    /// 经过的 SSH 隧道（[`SshProfile`] 的 ID），为空表示不用 SSH 隧道。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ssh_id: String,
+    /// 只在导入其他软件的连接时出现：文件里的 SSH 设置，导入时存为 SSH 配置（已有相同的就复用）并填入 ssh_id。
+    #[serde(skip)]
+    pub ssh: Option<SshProfile>,
     #[serde(default, skip_serializing_if = "SslConfig::is_default")]
     pub ssl: SslConfig,
     /// 代理：连接 SSH 服务器（开启 SSH 隧道时）或数据库时经过。
@@ -276,22 +280,31 @@ impl KvConfig {
     }
 }
 
-/// SSH 隧道：登录 SSH 服务器（可经跳板机），由它连接数据库。
+pub const MAX_SSH_NAME_CHARS: usize = 100;
+
+/// 设置里保存的 SSH 隧道：登录 SSH 服务器（可经跳板机），由它连接数据库；多个连接可以选同一个。
+/// 密码不写入 ssh.json，由 secrets 按 [`SshProfile::secret_id`] 加密存进 secrets.json。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct SshConfig {
+pub struct SshProfile {
+    /// 新建时为空，保存时生成。
     #[serde(default)]
-    pub enabled: bool,
-    #[serde(flatten)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub server: SshHost,
     /// 依次经过的跳板机，最后一台连接 server。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jumps: Vec<SshHost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Local>>,
 }
 
-impl SshConfig {
-    pub fn is_off(&self) -> bool {
-        *self == SshConfig::default()
+impl SshProfile {
+    /// 在 secrets 里保存密码用的 ID，不会和连接 ID 重复。
+    pub fn secret_id(&self) -> String {
+        format!("{}{}", crate::secrets::SSH_ID_PREFIX, self.id)
     }
 
     /// 依次要登录的主机：跳板机在前，隧道主机在最后。
@@ -299,6 +312,69 @@ impl SshConfig {
         let mut hops = self.jumps.clone();
         hops.push(self.server.clone());
         hops
+    }
+
+    /// 去掉首尾空白，清掉认证方式用不到的字段，给跳板机补上 ID；名称为空时用 用户@主机。
+    pub fn normalize(&mut self) {
+        trim(&mut self.name);
+        normalize_host(&mut self.server);
+        self.server.id.clear();
+        self.jumps.truncate(MAX_JUMPS);
+        for j in &mut self.jumps {
+            normalize_host(j);
+            if j.id.is_empty() {
+                j.id = new_id();
+            }
+        }
+        if self.name.is_empty() {
+            let h = &self.server;
+            let addr = if h.port() == 22 { h.host.clone() } else { h.addr() };
+            self.name = if h.user.is_empty() { addr } else { format!("{}@{addr}", h.user) };
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Msg> {
+        if self.name.chars().count() > MAX_SSH_NAME_CHARS {
+            let max = MAX_SSH_NAME_CHARS;
+            return Err(msg!("err.ssh.nameTooLong", "名称最多 {max} 个字符", max));
+        }
+        validate_host(&self.server)?;
+        for (i, j) in self.jumps.iter().enumerate() {
+            validate_host(j).map_err(|reason| {
+                msg!("err.conn.jumpInvalid", "跳板机 {n}：{reason}", n = i + 1, reason)
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_secrets(&mut self) {
+        for h in std::iter::once(&mut self.server).chain(&mut self.jumps) {
+            h.password.clear();
+            h.passphrase.clear();
+        }
+    }
+
+    /// 要保存的密码：(凭据种类, 值)，只保存认证方式用到的；跳板机的种类带它的 ID，增删跳板机时不会错位。
+    pub fn secrets_mut(&mut self) -> Vec<(String, &mut String)> {
+        let hosts = std::iter::once(("ssh".to_string(), &mut self.server))
+            .chain(self.jumps.iter_mut().map(|j| (format!("jump.{}", j.id), j)));
+        let mut out = Vec::new();
+        for (prefix, h) in hosts {
+            match h.auth {
+                SshAuth::Password => out.push((format!("{prefix}.password"), &mut h.password)),
+                SshAuth::Key => out.push((format!("{prefix}.passphrase"), &mut h.passphrase)),
+                SshAuth::Agent => {}
+            }
+        }
+        out
+    }
+
+    /// 登录的主机、用户、认证方式和跳板机都相同（不比较名称和密码），导入时据此复用已有的配置。
+    pub fn same_target(&self, other: &SshProfile) -> bool {
+        let key = |h: &SshHost| (h.host.to_lowercase(), h.port(), h.user.clone(), h.auth, h.key_file.clone());
+        key(&self.server) == key(&other.server)
+            && self.jumps.len() == other.jumps.len()
+            && self.jumps.iter().zip(&other.jumps).all(|(a, b)| key(a) == key(b))
     }
 }
 
@@ -368,6 +444,7 @@ impl Connection {
             &mut self.file,
             &mut self.charset,
             &mut self.time_zone,
+            &mut self.ssh_id,
         ] {
             trim(s);
         }
@@ -434,7 +511,8 @@ impl Connection {
             self.show_databases.clear();
             self.save_password = true;
             self.keepalive = 0;
-            self.ssh = SshConfig::default();
+            self.ssh_id.clear();
+            self.ssh = None;
             self.ssl = SslConfig::default();
             self.proxy_mode = ProxyMode::None;
             self.proxy = ProxyConfig::default();
@@ -443,14 +521,8 @@ impl Connection {
             if self.port == self.kind.default_port() {
                 self.port = 0;
             }
-            normalize_host(&mut self.ssh.server);
-            self.ssh.server.id.clear();
-            self.ssh.jumps.truncate(MAX_JUMPS);
-            for j in &mut self.ssh.jumps {
-                normalize_host(j);
-                if j.id.is_empty() {
-                    j.id = new_id();
-                }
+            if let Some(p) = &mut self.ssh {
+                p.normalize();
             }
             for s in [
                 &mut self.ssl.ca_file,
@@ -524,13 +596,8 @@ impl Connection {
                     ));
                 }
             }
-            if self.ssh.enabled {
-                validate_host(&self.ssh.server)?;
-                for (i, j) in self.ssh.jumps.iter().enumerate() {
-                    validate_host(j).map_err(|reason| {
-                        msg!("err.conn.jumpInvalid", "跳板机 {n}：{reason}", n = i + 1, reason)
-                    })?;
-                }
+            if let Some(p) = &self.ssh {
+                p.validate()?;
             }
             if self.proxy.enabled() && (self.proxy.host.is_empty() || self.proxy.port == 0) {
                 return Err(msg!("err.conn.proxyRequired", "请填写代理的主机和端口"));
@@ -631,17 +698,16 @@ impl Connection {
 
     pub fn clear_secrets(&mut self) {
         self.password.clear();
-        for h in std::iter::once(&mut self.ssh.server).chain(&mut self.ssh.jumps) {
-            h.password.clear();
-            h.passphrase.clear();
+        if let Some(p) = &mut self.ssh {
+            p.clear_secrets();
         }
         self.proxy.password.clear();
         self.ssl.password.clear();
         self.kv.sentinel.password.clear();
     }
 
-    /// 要保存的密码类字段：(凭据种类, 值)。数据库密码只在勾选保存密码时保存；
-    /// SSH 和代理的密码只在用到时保存，跳板机的种类带它的 ID。
+    /// 要保存的密码类字段：(凭据种类, 值)。数据库密码只在勾选保存密码时保存，代理等的密码只在用到时保存。
+    /// SSH 的密码随 SSH 配置保存，见 [`SshProfile::secrets_mut`]。
     pub fn secrets_mut(&mut self) -> Vec<(String, &mut String)> {
         let mut out = Vec::new();
         if self.kind.is_file() {
@@ -649,21 +715,6 @@ impl Connection {
         }
         if self.save_password {
             out.push((crate::secrets::PASSWORD.to_string(), &mut self.password));
-        }
-        if self.ssh.enabled {
-            let hosts = std::iter::once(("ssh".to_string(), &mut self.ssh.server)).chain(
-                self.ssh
-                    .jumps
-                    .iter_mut()
-                    .map(|j| (format!("jump.{}", j.id), j)),
-            );
-            for (prefix, h) in hosts {
-                match h.auth {
-                    SshAuth::Password => out.push((format!("{prefix}.password"), &mut h.password)),
-                    SshAuth::Key => out.push((format!("{prefix}.passphrase"), &mut h.passphrase)),
-                    SshAuth::Agent => {}
-                }
-            }
         }
         if self.proxy_mode == ProxyMode::Custom && !self.proxy.user.is_empty() {
             out.push(("proxy.password".to_string(), &mut self.proxy.password));
@@ -999,6 +1050,56 @@ pub(crate) mod tests {
         };
         s.normalize();
         assert_eq!(s.proxy_mode, ProxyMode::None);
+    }
+
+    #[test]
+    fn ssh_profile() {
+        let host = |host: &str, auth| SshHost {
+            host: host.into(),
+            port: 22,
+            user: " ops ".into(),
+            auth,
+            key_file: "~/.ssh/id".into(),
+            password: "pw".into(),
+            passphrase: "kp".into(),
+            ..Default::default()
+        };
+        let mut p = SshProfile {
+            server: host(" bastion ", SshAuth::Password),
+            jumps: vec![host("j1", SshAuth::Key), host("j2", SshAuth::Agent)],
+            ..Default::default()
+        };
+        p.normalize();
+        assert_eq!(p.name, "ops@bastion");
+        assert_eq!((p.server.port, p.server.key_file.as_str(), p.server.passphrase.as_str()), (0, "", ""));
+        assert!(p.jumps.iter().all(|j| !j.id.is_empty()));
+        assert!(p.validate().is_ok());
+        let kinds: Vec<String> = p.secrets_mut().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(kinds, ["ssh.password".to_string(), format!("jump.{}.passphrase", p.jumps[0].id)]);
+
+        let mut q = p.clone();
+        q.name = "other".into();
+        q.server.host = "BASTION".into();
+        q.clear_secrets();
+        assert!(p.same_target(&q), "名称、大小写和密码不影响");
+        q.jumps.pop();
+        assert!(!p.same_target(&q));
+
+        p.server.user.clear();
+        assert_eq!(p.validate().unwrap_err().i18n, "err.conn.sshUserRequired");
+        p.server.user = "u".into();
+        p.jumps[1].host.clear();
+        assert_eq!(p.validate().unwrap_err().i18n, "err.conn.jumpInvalid");
+
+        // 文件类型的连接不用 SSH。
+        let mut s = Connection {
+            kind: DbKind::Sqlite,
+            file: "a.db".into(),
+            ssh_id: "x".into(),
+            ..Default::default()
+        };
+        s.normalize();
+        assert!(s.ssh_id.is_empty());
     }
 
     #[test]

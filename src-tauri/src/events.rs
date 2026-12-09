@@ -1,6 +1,8 @@
 /// 推送给前端的事件名，前端在 src/lib/api.ts 中订阅。
 /// 连接列表变化（新增、修改、删除、排序），前端收到后重新拉取列表。
 pub const CONN_CHANGED: &str = "conn:changed";
+/// 设置里的 SSH 配置变化（新增、修改、删除、导入），前端收到后重新拉取列表。
+pub const SSH_CHANGED: &str = "ssh:changed";
 /// 设置在设置页以外被修改（导入文件里带的设置），前端收到后重新读取设置。
 pub const SETTINGS_CHANGED: &str = "settings:changed";
 /// 检查更新的结果，载荷为 UpdateInfo。

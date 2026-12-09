@@ -6,8 +6,9 @@ import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, KIND_
 import { useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
 import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type SaveConnReq } from "../lib/types";
-import { netFromConn, netToReq, ProxyFields, SecretInput, SshPanel, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
+import { netFromConn, netToReq, ProxyFields, SecretInput, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
 import KindIcon from "./KindIcon";
+import { SshPanel } from "./SshEditor";
 import { Button, ComboInput, cx, Dialog, Field, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
 
 type EditorTab = "general" | "ssh" | "ssl" | "advanced";
@@ -17,9 +18,9 @@ const MAX_COMMAND_TIMEOUT = 3600;
 const MAX_SCAN_COUNT = 100_000;
 const MAX_SEPARATOR_LEN = 8;
 
-/** 错误键属于哪个页签：SSH、跳板机在 SSH 页，代理和连接参数在高级页。 */
+/** 错误键属于哪个页签：SSH 配置在 SSH 页，代理和连接参数在高级页。 */
 const tabOf = (key: string): EditorTab =>
-  key.startsWith("ssh.") || key.startsWith("jump.")
+  key.startsWith("ssh.")
     ? "ssh"
     : key.startsWith("ssl.")
       ? "ssl"

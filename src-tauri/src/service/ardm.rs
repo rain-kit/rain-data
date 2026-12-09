@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::core::db::{DbKind, SslMode};
 use crate::core::ssh::SshAuth;
-use crate::model::Connection;
+use crate::model::{Connection, SshProfile};
 
 fn text(v: Option<&Value>) -> String {
     match v {
@@ -80,8 +80,7 @@ pub fn parse(input: &str) -> Result<Vec<Connection>, String> {
             c.ssl.key_file = text(s.get("key"));
         }
         if let Some(s) = item.get("sshOptions").filter(|s| !text(s.get("host")).is_empty()) {
-            let h = &mut c.ssh.server;
-            c.ssh.enabled = true;
+            let h = &mut c.ssh.insert(SshProfile::default()).server;
             h.host = text(s.get("host"));
             h.port = text(s.get("port")).parse().unwrap_or(0);
             h.user = text(s.get("username"));
@@ -129,8 +128,9 @@ mod tests {
             assert_eq!((b.kv.sentinel.password.as_str(), b.password.as_str(), b.user.as_str()), ("spw", "npw", ""));
             assert_eq!((b.port, b.ssl.mode, b.ssl.ca_file.as_str()), (26379, SslMode::Require, "/ca.pem"));
             let c = &list[2];
-            assert!(c.kv.cluster.enabled && c.ssh.enabled);
-            assert_eq!((c.ssh.server.auth, c.ssh.server.passphrase.as_str()), (SshAuth::Key, "kp"));
+            let ssh = c.ssh.as_ref().unwrap();
+            assert!(c.kv.cluster.enabled);
+            assert_eq!((ssh.server.auth, ssh.server.passphrase.as_str()), (SshAuth::Key, "kp"));
             assert_eq!(c.kv.separator, ":");
         }
         let obj = r#"{"b": {"host": "h2", "order": 1}, "a": {"host": "h1", "order": 0}}"#;

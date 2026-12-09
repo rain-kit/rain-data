@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,17 +8,22 @@ use chrono::Local;
 use serde::Serialize;
 use tracing::{error, info, warn};
 
+use tokio_util::sync::CancellationToken;
+
 use super::proxy::ProxyService;
+use super::ssh::SshService;
 use super::tunnel::{ConnDialer, TunnelService, TunnelSpec};
 use crate::core::db::{self, ConnectOptions, Dialer, SentinelOptions, Session};
 use crate::core::proxy::ProxyConfig;
 use crate::core::redis::KvSession;
 use crate::core::redis::cluster::{Connector, format_addr};
+use crate::core::ssh::jump;
 use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
 use crate::i18n::pick;
 use crate::model::{
-    ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, TestResult, parse_addr,
+    ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, SshProfile, TestResult,
+    parse_addr,
 };
 use crate::secrets::{self, Secrets};
 use crate::store::{ConnStore, StoreError};
@@ -49,6 +55,7 @@ pub struct ConnService {
     store: ConnStore,
     secrets: Arc<Secrets>,
     proxy: ProxyService,
+    ssh: SshService,
     events: Arc<dyn EventSink>,
     tunnels: Arc<TunnelService>,
     /// 不保存密码的连接，本次运行中输入过的密码。
@@ -249,8 +256,10 @@ fn connect_timeout(opts: &ConnectOptions) -> ApiError {
 }
 
 impl ConnService {
+    /// ssh_file 是保存 SSH 配置的 ssh.json。
     pub fn new(
         store: ConnStore,
+        ssh_file: PathBuf,
         secrets: Secrets,
         events: Arc<dyn EventSink>,
         tunnels: Arc<TunnelService>,
@@ -259,6 +268,7 @@ impl ConnService {
         ConnService {
             store,
             proxy: ProxyService::new(secrets.clone()),
+            ssh: SshService::new(ssh_file, secrets.clone(), events.clone()),
             secrets,
             events,
             tunnels,
@@ -269,6 +279,63 @@ impl ConnService {
     /// 设置里的默认代理。
     pub fn proxy(&self) -> &ProxyService {
         &self.proxy
+    }
+
+    /// 设置里的 SSH 配置。
+    pub fn ssh(&self) -> &SshService {
+        &self.ssh
+    }
+
+    /// 使用这个 SSH 配置的连接：(ID, 名称)。
+    pub fn ssh_users(&self, ssh_id: &str) -> ApiResult<Vec<(String, String)>> {
+        Ok(self
+            .store
+            .list()?
+            .into_iter()
+            .filter(|c| c.ssh_id == ssh_id)
+            .map(|c| (c.id, c.name))
+            .collect())
+    }
+
+    /// 删除 SSH 配置。还有连接在用时拒绝，提示是哪些连接。
+    pub fn delete_ssh(&self, id: &str) -> ApiResult<()> {
+        let users = self.ssh_users(id)?;
+        if !users.is_empty() {
+            let (count, names) = (users.len(), users.iter().map(|u| u.1.as_str()).collect::<Vec<_>>().join(", "));
+            return Err(error::SSH_IN_USE.msg(msg!(
+                "err.ssh.inUse",
+                "还有 {count} 个连接在使用这个 SSH 配置：{names}",
+                count,
+                names
+            )));
+        }
+        self.ssh.delete(id)
+    }
+
+    /// 用编辑器里尚未保存的内容登录一次 SSH 服务器（经全部跳板机），返回耗时（毫秒）；密码留空时用已保存的。
+    pub async fn test_ssh(&self, mut p: SshProfile) -> ApiResult<u64> {
+        p.normalize();
+        p.validate().map_err(|e| error::SSH_INVALID.msg(e))?;
+        if !p.id.is_empty() {
+            self.ssh.fill(&mut p)?;
+        }
+        let begin = Instant::now();
+        let opts = self.tunnels.host_keys().dial_options("", &p.name);
+        let client = jump::connect_chain(&p.chain(), &opts, None, &CancellationToken::new())
+            .await
+            .map_err(|e| error::SSH_FAILED.msg(e.msg()))?;
+        client.close();
+        let elapsed_ms = begin.elapsed().as_millis() as u64;
+        info!(ssh = %p.name, elapsed_ms, "SSH 测试成功");
+        Ok(elapsed_ms)
+    }
+
+    /// 连接用的 SSH 配置（带密码），不用 SSH 时返回 None。
+    fn ssh_for(&self, c: &Connection) -> ApiResult<Option<SshProfile>> {
+        if c.kind.is_file() || c.ssh_id.is_empty() {
+            return Ok(None);
+        }
+        self.ssh.resolve(&c.ssh_id).map(Some)
     }
 
     /// 连接实际要经过的代理。选了默认代理但设置里没有启用时报错，不直接连接。
@@ -292,7 +359,8 @@ impl ConnService {
     }
 
     fn options(&self, c: &Connection) -> ApiResult<ConnectOptions> {
-        let dialer = TunnelSpec::from_conn(c, self.proxy_for(c)?).map(|spec| {
+        let ssh = self.ssh_for(c)?;
+        let dialer = TunnelSpec::from_conn(c, ssh.as_ref(), self.proxy_for(c)?).map(|spec| {
             Arc::new(ConnDialer {
                 svc: self.tunnels.clone(),
                 conn_id: c.id.clone(),
@@ -423,6 +491,7 @@ impl ConnService {
         let is_new = c.id.is_empty();
         c.normalize();
         c.validate().map_err(|e| error::CONN_INVALID.msg(e))?;
+        self.check_ssh(&c)?;
         let saved = self.store.modify(|list| {
             if is_new {
                 c.id = new_id();
@@ -449,35 +518,26 @@ impl ConnService {
         Ok(self.view(saved))
     }
 
+    /// 选了 SSH 配置时它必须存在。
+    fn check_ssh(&self, c: &Connection) -> ApiResult<()> {
+        if !c.ssh_id.is_empty() {
+            self.ssh.get(&c.ssh_id)?;
+        }
+        Ok(())
+    }
+
     /// 保存密码：有值时保存，留空时保持原值（数据库密码勾选清除时删除）；不再用到的种类删除。
     fn store_secrets(&self, c: &mut Connection, clear: bool) -> ApiResult<()> {
-        let id = c.id.clone();
-        let name = c.name.clone();
         let used: Vec<(String, String)> = c
             .secrets_mut()
             .into_iter()
             .map(|(k, v)| (k, std::mem::take(v)))
             .collect();
-        let mut writes: Vec<(String, &str)> = Vec::new();
-        for (kind, value) in &used {
-            if !value.is_empty() {
-                writes.push((kind.clone(), value));
-            } else if clear && kind == secrets::PASSWORD {
-                writes.push((kind.clone(), ""));
-            }
-        }
-        for kind in self.secrets.kinds(&id) {
-            if !used.iter().any(|(k, _)| *k == kind) {
-                writes.push((kind, ""));
-            }
-        }
-        for (kind, value) in writes {
-            self.secrets.set(&id, &kind, value).map_err(|e| {
-                error!(conn = %name, err = %e, "保存密码失败");
-                error::SECRET_STORE_FAILED.cause(e)
-            })?;
-        }
-        Ok(())
+        let clear: &[&str] = if clear { &[secrets::PASSWORD] } else { &[] };
+        self.secrets.replace(&c.id, &used, clear).map_err(|e| {
+            error!(conn = %c.name, err = %e, "保存密码失败");
+            error::SECRET_STORE_FAILED.cause(e)
+        })
     }
 
     /// 复制一个连接（含密码），名称加“副本”，放在原连接后面。
@@ -519,16 +579,23 @@ impl ConnService {
     }
 
     /// 导入连接，都作为新连接加在最后。配置不完整的跳过，返回跳过的连接名和原因。
+    /// 连接带着 SSH 设置时存为 SSH 配置，已有登录目标相同的就复用，同一个文件里的多个连接也共用一个。
     pub fn import(&self, conns: Vec<Connection>) -> ApiResult<ImportConnResult> {
         let mut failed = Vec::new();
         let mut valid = Vec::new();
         for mut c in conns {
             c.normalize();
-            match c.validate() {
+            let r = c.validate().map_err(|e| error::CONN_INVALID.msg(e)).and_then(|()| {
+                if let Some(p) = c.ssh.take() {
+                    c.ssh_id = self.ssh.import(p)?;
+                }
+                self.check_ssh(&c)
+            });
+            match r {
                 Ok(()) => valid.push(c),
-                Err(e) => failed.push(ImportConnFailure {
+                Err(error) => failed.push(ImportConnFailure {
                     name: c.name.clone(),
-                    error: error::CONN_INVALID.msg(e),
+                    error,
                 }),
             }
         }
@@ -547,6 +614,31 @@ impl ConnService {
             self.changed();
         }
         Ok(ImportConnResult { imported, failed })
+    }
+
+    /// 导入本应用导出的文件：先保存文件里的 SSH 配置（登录目标相同的复用已有的），
+    /// 把连接引用的 SSH 配置 ID 换成本机的，再导入连接。
+    pub fn import_with_ssh(&self, mut conns: Vec<Connection>, ssh: Vec<SshProfile>) -> ApiResult<ImportConnResult> {
+        let mut ids = HashMap::new();
+        for p in ssh {
+            let from = p.id.clone();
+            ids.insert(from, self.ssh.import(p)?);
+        }
+        for c in &mut conns {
+            if !c.ssh_id.is_empty() {
+                c.ssh_id = ids.get(&c.ssh_id).cloned().unwrap_or_default();
+            }
+        }
+        self.import(conns)
+    }
+
+    /// 导出连接时一起导出的 SSH 配置（带密码）：all 为 true 时导出全部，否则只导出 conns 用到的。
+    pub fn export_ssh(&self, conns: &[Connection], all: bool) -> ApiResult<Vec<SshProfile>> {
+        if all {
+            return self.ssh.export(None);
+        }
+        let ids: Vec<String> = conns.iter().filter(|c| !c.ssh_id.is_empty()).map(|c| c.ssh_id.clone()).collect();
+        self.ssh.export(Some(&ids))
     }
 
     pub fn delete(&self, id: &str) -> ApiResult<()> {
@@ -651,6 +743,7 @@ mod tests {
         );
         let s = ConnService::new(
             ConnStore::new(dir.join("connections.json")),
+            dir.join("ssh.json"),
             Secrets::new(Box::new(MemoryBackend::default())),
             Arc::new(NoopSink),
             TunnelService::new(host_keys),
@@ -658,58 +751,76 @@ mod tests {
         (s, dir)
     }
 
-    #[test]
-    fn ssh_secrets_follow_hosts() {
+    fn bastion(user: &str, password: &str) -> SshProfile {
         use crate::core::ssh::{SshAuth, SshHost};
-        let (s, dir) = service();
-        let host = |auth, password: &str, passphrase: &str| SshHost {
-            host: "bastion".into(),
-            user: "u".into(),
-            auth,
-            key_file: "~/.ssh/id_ed25519".into(),
-            password: password.into(),
-            passphrase: passphrase.into(),
+        SshProfile {
+            server: SshHost {
+                host: "bastion".into(),
+                user: user.into(),
+                auth: SshAuth::Password,
+                password: password.into(),
+                ..Default::default()
+            },
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn connections_share_ssh() {
+        let (s, dir) = service();
+        let ssh = s.ssh().save(bastion("u", "sshpw")).unwrap().profile.id;
         let mut c = mysql("", "");
-        c.save_password = false;
-        c.ssh.enabled = true;
-        c.ssh.server = host(SshAuth::Password, "sshpw", "ignored");
-        c.ssh.jumps = vec![
-            host(SshAuth::Key, "", "phrase1"),
-            host(SshAuth::Password, "jumppw", ""),
-        ];
-        let v = s.save(req(c)).unwrap();
-        let ids: Vec<String> = v.conn.ssh.jumps.iter().map(|j| j.id.clone()).collect();
-        assert!(ids.iter().all(|id| !id.is_empty()));
-        assert!(!v.has_password);
-        let mut want = vec![
-            format!("jump.{}.passphrase", ids[0]),
-            format!("jump.{}.password", ids[1]),
-            "ssh.password".to_string(),
-        ];
-        want.sort();
-        assert_eq!(v.saved_secrets, want);
-        assert!(v.conn.ssh.server.password.is_empty());
+        c.ssh_id = "missing".into();
+        assert_eq!(s.save(req(c.clone())).unwrap_err().code, error::SSH_NOT_FOUND.0);
+        c.ssh_id = ssh.clone();
+        let a = s.save(req(c.clone())).unwrap().conn.id;
+        c.name = "b".into();
+        let b = s.save(req(c)).unwrap().conn.id;
+        assert!(s.get(&a).unwrap().saved_secrets.iter().all(|k| !k.starts_with("ssh.")), "SSH 密码不按连接保存");
+        assert!(s.connect_options(&a, None).unwrap().1.dialer.is_some());
+        assert_eq!(s.ssh_users(&ssh).unwrap().len(), 2);
 
-        let (conn, opts) = s.connect_options(&v.conn.id, Some("dbpw".into())).unwrap();
-        assert_eq!(opts.password, "dbpw");
-        assert!(opts.dialer.is_some());
-        assert_eq!(conn.ssh.server.password, "sshpw");
-        assert_eq!(conn.ssh.jumps[0].passphrase, "phrase1");
-        assert_eq!(conn.ssh.jumps[1].password, "jumppw");
+        let err = s.delete_ssh(&ssh).unwrap_err();
+        assert_eq!((err.code, err.msg.i18n), (error::SSH_IN_USE.0, "err.ssh.inUse"));
+        let mut plain = s.get(&b).unwrap().conn;
+        plain.ssh_id.clear();
+        s.save(req(plain)).unwrap();
+        assert!(s.connect_options(&b, None).unwrap().1.dialer.is_none());
+        s.delete(&a).unwrap();
+        s.delete_ssh(&ssh).unwrap();
+        assert!(s.ssh().list().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // 删掉第一台跳板机：第二台的密码不受影响，第一台的密码删除。
-        let mut c = v.conn.clone();
-        c.ssh.jumps.remove(0);
-        let v = s.save(req(c)).unwrap();
-        assert_eq!(
-            v.saved_secrets,
-            vec![format!("jump.{}.password", ids[1]), "ssh.password".to_string()]
-        );
-        let mut c = v.conn.clone();
-        c.ssh.enabled = false;
-        assert!(s.save(req(c)).unwrap().saved_secrets.is_empty());
+    #[test]
+    fn import_turns_ssh_into_profiles() {
+        let (s, dir) = service();
+        let with = |name: &str, user: &str| {
+            let mut c = mysql("", "");
+            c.name = name.into();
+            c.ssh = Some(bastion(user, "sshpw"));
+            c
+        };
+        let mut bad = with("bad", "u");
+        bad.ssh.as_mut().unwrap().server.host.clear();
+        let r = s.import(vec![with("a", "u"), with("b", "u"), with("c", "root"), bad]).unwrap();
+        assert_eq!((r.imported, r.failed.len()), (3, 1));
+        assert_eq!(r.failed[0].error.code, error::CONN_INVALID.0);
+        let list = s.list().unwrap();
+        assert_eq!(list[0].conn.ssh_id, list[1].conn.ssh_id, "相同的 SSH 设置共用一个配置");
+        assert_ne!(list[0].conn.ssh_id, list[2].conn.ssh_id);
+        assert_eq!(s.ssh().list().unwrap().len(), 2);
+        assert_eq!(s.ssh().resolve(&list[0].conn.ssh_id).unwrap().server.password, "sshpw");
+
+        // 本应用导出的文件：连接按文件里的 ID 引用 SSH 配置，导入时换成本机的。
+        let mut from_file = bastion("u", "");
+        from_file.id = "file-ssh".into();
+        let mut c = mysql("", "");
+        c.ssh_id = "file-ssh".into();
+        let r = s.import_with_ssh(vec![c], vec![from_file]).unwrap();
+        assert_eq!(r.imported, 1);
+        assert_eq!(s.list().unwrap()[3].conn.ssh_id, list[0].conn.ssh_id);
+        assert_eq!(s.ssh().list().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

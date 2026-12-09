@@ -107,6 +107,8 @@ import type {
   SchemaRunReq,
   SchemaRunResult,
   SnapshotInfo,
+  SshProfile,
+  SshView,
   SyncStep,
   TransferEndpoint,
 } from "./types";
@@ -149,6 +151,16 @@ export const settingsApi = {
   fonts: () => invoke<FontFamily[]>("font_list"),
   /** 用系统浏览器打开 http / https 链接。 */
   openUrl: (url: string) => invoke<void>("open_url", { url }),
+};
+
+export const sshApi = {
+  list: () => invoke<SshView[]>("ssh_list"),
+  /** ID 为空时新建；密码留空表示保持原值。已经打开的连接重新打开后才用新的配置。 */
+  save: (profile: SshProfile) => invoke<SshView>("ssh_save", { profile }),
+  /** 还有连接在用时失败。 */
+  remove: (id: string) => invoke<void>("ssh_delete", { id }),
+  /** 登录一次 SSH 服务器（有跳板机时逐级登录），返回耗时（毫秒）。 */
+  test: (profile: SshProfile) => invoke<number>("ssh_test", { profile }),
 };
 
 export const connApi = {
@@ -499,6 +511,8 @@ export const updateApi = {
 /** 后端推送的事件，见 src-tauri/src/events.rs。 */
 export const events = {
   onConnChanged: (fn: () => void) => sub<null>("conn:changed", () => fn()),
+  /** SSH 配置新建、修改或删除，导入连接时也可能新建。 */
+  onSshChanged: (fn: () => void) => sub<null>("ssh:changed", () => fn()),
   /** 导入的文件带有设置，已经替换。 */
   onSettingsChanged: (fn: () => void) => sub<null>("settings:changed", () => fn()),
   onUpdate: (fn: (u: UpdateInfo) => void) => sub<UpdateInfo>("update:status", fn),

@@ -14,7 +14,7 @@ use crate::core::forward::{Forwarder, Upstream};
 use crate::core::proxy::ProxyConfig;
 use crate::core::ssh::{SshHost, jump};
 use crate::error::{self, ApiResult};
-use crate::model::Connection;
+use crate::model::{Connection, SshProfile};
 
 /// 建立隧道需要的信息，密码已经填好。配置变化时不再共用旧隧道。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,14 +29,15 @@ pub struct TunnelSpec {
 }
 
 impl TunnelSpec {
-    /// proxy 是这个连接实际要经过的代理（自定义的或设置里的）。没有开启 SSH 隧道也不经代理时返回 None。
-    pub fn from_conn(c: &Connection, proxy: Option<ProxyConfig>) -> Option<Self> {
+    /// ssh 是连接选的 SSH 配置（已填好密码），proxy 是这个连接实际要经过的代理（自定义的或设置里的）。
+    /// 不用 SSH 隧道也不经代理时返回 None。
+    pub fn from_conn(c: &Connection, ssh: Option<&SshProfile>, proxy: Option<ProxyConfig>) -> Option<Self> {
         let proxy = proxy.filter(ProxyConfig::enabled);
-        if c.kind.is_file() || !(c.ssh.enabled || proxy.is_some()) {
+        if c.kind.is_file() || !(ssh.is_some() || proxy.is_some()) {
             return None;
         }
         Some(TunnelSpec {
-            ssh: if c.ssh.enabled { c.ssh.chain() } else { vec![] },
+            ssh: ssh.map(SshProfile::chain).unwrap_or_default(),
             proxy,
             host: c.host.clone(),
             port: c.port(),

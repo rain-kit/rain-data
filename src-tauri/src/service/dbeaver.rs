@@ -12,7 +12,7 @@ use super::navicat::aes128_cbc_decrypt;
 use crate::core::db::{DbKind, SslMode};
 use crate::core::proxy::{ProxyConfig, ProxyKind};
 use crate::core::ssh::SshAuth;
-use crate::model::{Connection, MAX_KEEPALIVE, ProxyMode, parse_addr};
+use crate::model::{Connection, MAX_KEEPALIVE, ProxyMode, SshProfile, parse_addr};
 
 const CREDENTIALS_KEY: &[u8; 16] = &[
     0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53, 0xc9, 0x6c, 0x2d, 0x65, 0x3d, 0xfe, 0x54, 0x4a,
@@ -193,8 +193,7 @@ pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>,
             let password = first([text(hc.and_then(|m| m.get("password"))), text(h.get("password"))]);
             match hid.as_str() {
                 "ssh_tunnel" => {
-                    let s = &mut c.ssh;
-                    s.enabled = true;
+                    let s = c.ssh.insert(SshProfile::default());
                     s.server.host = p("host");
                     s.server.port = p("port").parse().unwrap_or(0);
                     s.server.user = user;
@@ -333,10 +332,10 @@ mod tests {
         assert_eq!((pg.user.as_str(), pg.password.as_str()), ("app", "pw"));
         assert!(pg.production && pg.read_only && pg.save_password);
         assert_eq!(pg.init_sql, "SET search_path = app;\nSET a = 1;");
-        assert!(pg.ssh.enabled);
-        assert_eq!(pg.ssh.server.auth, SshAuth::Key);
-        assert_eq!((pg.ssh.server.port, pg.ssh.server.user.as_str()), (2222, "ops"));
-        assert_eq!(pg.ssh.server.passphrase, "kp");
+        let ssh = pg.ssh.as_ref().unwrap();
+        assert_eq!(ssh.server.auth, SshAuth::Key);
+        assert_eq!((ssh.server.port, ssh.server.user.as_str()), (2222, "ops"));
+        assert_eq!(ssh.server.passphrase, "kp");
         assert_eq!((pg.ssl.mode, pg.ssl.ca_file.as_str()), (SslMode::VerifyFull, "/ca.pem"));
         assert!(pg.proxy_mode.is_none());
 
