@@ -417,7 +417,28 @@ impl MysqlSession {
             .collect())
     }
 
-    /// 数据库下表和视图的统计信息，指定 table 时只查这一张。
+    /// MySQL 8 的 information_schema.TABLES 会缓存自增值、行数和更新时间，
+    /// 改过之后要过 information_schema_stats_expiry 秒（默认一天）才变。
+    /// 临时把会话的值改成 0 读最新的（这个变量不能用 SET_VAR 提示），原来的值存进用户变量，
+    /// 返回 true 时要调用 `restore_stats` 恢复，连接的初始化 SQL 可能改过它。
+    async fn fresh_stats(&mut self) -> bool {
+        self.dictionary
+            && self
+                .text_rows(
+                    "SET @rain_data_stats_expiry = @@SESSION.information_schema_stats_expiry, \
+                     SESSION information_schema_stats_expiry = 0",
+                )
+                .await
+                .is_ok()
+    }
+
+    async fn restore_stats(&mut self, fresh: bool) {
+        if fresh {
+            let _ = self.text_rows("SET SESSION information_schema_stats_expiry = @rain_data_stats_expiry").await;
+        }
+    }
+
+    /// 数据库下表和视图的统计信息，指定 table 时只查这一张，并且不用缓存的统计信息。
     async fn stats(&mut self, database: &str, table: Option<&str>) -> DbResult<Vec<TableStat>> {
         let mut sql = "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, ENGINE, \
                        TABLE_COLLATION, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COMMENT \
@@ -429,9 +450,10 @@ impl MysqlSession {
             params.push(t.into());
         }
         sql.push_str(" ORDER BY TABLE_NAME");
-        Ok(self
-            .rows(&sql, params)
-            .await?
+        let fresh = table.is_some() && self.fresh_stats().await;
+        let rows = self.rows(&sql, params).await;
+        self.restore_stats(fresh).await;
+        Ok(rows?
             .into_iter()
             .map(|r| {
                 let mut it = r.into_iter();
@@ -1186,7 +1208,8 @@ impl Session for MysqlSession {
         };
         let mut defs: Vec<TableDef> = Vec::new();
         let mut at: HashMap<String, usize> = HashMap::new();
-        for r in self
+        let fresh = self.fresh_stats().await;
+        let tables_rows = self
             .rows(
                 &format!(
                     "SELECT t.TABLE_NAME, t.ENGINE, t.TABLE_COLLATION, t.AUTO_INCREMENT, t.TABLE_COMMENT, c.CHARACTER_SET_NAME, \
@@ -1197,8 +1220,9 @@ impl Session for MysqlSession {
                 ),
                 params(),
             )
-            .await?
-        {
+            .await;
+        self.restore_stats(fresh).await;
+        for r in tables_rows? {
             let mut it = r.into_iter();
             let mut next = || it.next().flatten();
             let name = next().unwrap_or_default();

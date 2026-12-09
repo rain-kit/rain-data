@@ -1874,6 +1874,22 @@ async fn table_design(f: &Fixture, id: &str, kind: DbKind, database: &str, schem
         .unwrap();
     assert!(same.is_empty(), "{same:?}");
 
+    // 改自增起始值后马上读回的是新值，不是 MySQL 8 缓存的统计信息。
+    let loaded = if kind == DbKind::Mysql {
+        let mut bumped = loaded.clone();
+        bumped.auto_increment = Some(100);
+        design::save(&f.pool, id, &req(Some(loaded), bumped)).await.unwrap();
+        let reread = design::load(&f.pool, id, database, schema, "d_child")
+            .await
+            .unwrap();
+        assert_eq!(reread.auto_increment, Some(100), "{reread:?}");
+        let stat = f.pool.table_stat(id, database, schema, "d_child").await.unwrap().expect("有 d_child");
+        assert_eq!(stat.auto_increment, Some(100), "{stat:?}");
+        reread
+    } else {
+        loaded
+    };
+
     // 改列名和类型、加列、换索引、删检查约束，并改表名。
     let mut changed = loaded.clone();
     changed.name = "d_child2".into();

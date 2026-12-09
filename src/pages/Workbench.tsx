@@ -46,8 +46,8 @@ type Tab =
   | { key: string; type: "table"; connId: string; database: string; schema: string; table: string; filter?: { text: string; n: number } }
   /** focus：要选中的表或视图，n 每次设置时递增。 */
   | { key: string; type: "objects"; connId: string; database: string; schema: string; focus?: { name: string; n: number } }
-  /** 表设计器，table 为空时是新建表。 */
-  | { key: string; type: "design"; connId: string; database: string; schema: string; table: string }
+  /** 表设计器，table 为空时是新建表。reload 每次要求重新读取表结构时递增。 */
+  | { key: string; type: "design"; connId: string; database: string; schema: string; table: string; reload?: number }
   /** 视图编辑器，view 为空时是新建视图。 */
   | { key: string; type: "view"; connId: string; database: string; schema: string; view: string }
   /** 函数、存储过程编辑器，obj 为 null 时是新建。 */
@@ -187,6 +187,10 @@ export default function Workbench({
       }
       if (x.type === "objects") {
         const { focus, ...rest } = x;
+        return rest;
+      }
+      if (x.type === "design") {
+        const { reload, ...rest } = x;
         return rest;
       }
       if (x.type === "kvcli") {
@@ -389,7 +393,11 @@ export default function Workbench({
     const hit =
       table &&
       tabsRef.current.find((x) => x.type === "design" && x.connId === conn.id && x.database === database && x.schema === schema && x.table === table);
-    if (hit) return setActive(hit.key);
+    if (hit) {
+      // 再次打开时重新读取表结构；有未保存的修改时保留修改，只切换过去。
+      if (!dirtyRef.current[hit.key]) setTabs((l) => l.map((x) => (x.key === hit.key && x.type === "design" ? { ...x, reload: (x.reload ?? 0) + 1 } : x)));
+      return setActive(hit.key);
+    }
     const tab: Tab = { key: newKey(), type: "design", connId: conn.id, database, schema, table };
     setTabs((l) => [...l, tab]);
     setActive(tab.key);
@@ -724,6 +732,7 @@ export default function Workbench({
                     database={x.database}
                     schema={x.schema}
                     table={x.table}
+                    reload={x.reload}
                     onDirty={setTabDirty(x.key)}
                     onSaved={(name) => setDesignTable(x.key, name)}
                   />

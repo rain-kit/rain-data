@@ -18,6 +18,8 @@ interface Props {
   schema: string;
   /** 为空时新建表。 */
   table: string;
+  /** 变化时重新读取表结构。 */
+  reload?: number;
   onDirty: (dirty: boolean) => void;
   /** 保存后表名（新建或改名）。 */
   onSaved: (table: string) => void;
@@ -165,7 +167,7 @@ function Td({ children, className }: { children?: ReactNode; className?: string 
 }
 
 /** 表设计器：字段、索引、外键、检查约束和表选项，保存前预览 CREATE / ALTER 语句。 */
-export default function TableDesigner({ conn, database, schema, table, onDirty, onSaved }: Props) {
+export default function TableDesigner({ conn, database, schema, table, reload, onDirty, onSaved }: Props) {
   const { t } = useI18n();
   const toast = useToast();
   const km = useKeymap();
@@ -202,10 +204,12 @@ export default function TableDesigner({ conn, database, schema, table, onDirty, 
   };
 
   useEffect(() => {
-    load(table);
     designApi.info(conn.id, database).then(setInfo, () => {});
     db.loadObjects(conn.id, database, schema, false, true);
   }, [conn.id, database, schema]);
+  useEffect(() => {
+    load(table);
+  }, [conn.id, database, schema, reload]);
 
   const defKey = JSON.stringify(def);
   const dirty = !!def && defKey !== JSON.stringify(initial);
