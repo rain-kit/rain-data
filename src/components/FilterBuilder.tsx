@@ -527,8 +527,6 @@ export default function FilterBuilder({
       );
     });
 
-  const fullPreview = [previewWhere && `WHERE ${previewWhere}`, previewOrder && `ORDER BY ${previewOrder}`].filter(Boolean).join(" ");
-
   return (
     <div
       className="flex shrink-0 flex-col border-b border-line bg-canvas/65 dark:bg-subtle/20"
@@ -647,12 +645,20 @@ export default function FilterBuilder({
           </div>
         ) : (
           <div className="border-t border-line/80 px-3 py-2">
-            <div className="mb-1.5 flex items-center gap-2">
-              <ArrowUpDown size={13} className="text-accent" />
-              <span className="text-xs font-semibold text-ink">{t("filter.sortTitle")}</span>
+            <div className="mb-1.5 flex min-w-0 items-center gap-2">
+              <ArrowUpDown size={13} className="shrink-0 text-accent" />
+              <span className="shrink-0 text-xs font-semibold text-ink">{t("filter.sortTitle")}</span>
               <AddBadgeButton label={t("filter.sortAdd")} disabled={!columns.length} onClick={appendSort}>
                 <Plus size={13} strokeWidth={2.2} />
               </AddBadgeButton>
+              {previewOrder && (
+                <code
+                  className="min-w-0 truncate rounded-md border border-line/70 bg-subtle/50 px-2 py-0.5 font-mono text-[11px] text-muted selectable"
+                  title={`ORDER BY ${previewOrder}`}
+                >
+                  <span className="font-semibold text-accent">ORDER BY</span> {previewOrder}
+                </code>
+              )}
             </div>
             <div className="flex flex-col gap-1">
               {sorts.map((s, i) => (
@@ -757,22 +763,12 @@ export default function FilterBuilder({
           </span>
         )}
         <span className="flex-1" />
-        {(previewWhere || previewOrder) && (
+        {previewWhere && (
           <code
             className="min-w-0 truncate rounded-md border border-line/70 bg-subtle/50 px-2 py-0.5 font-mono text-[11px] text-muted selectable"
-            title={fullPreview}
+            title={`WHERE ${previewWhere}`}
           >
-            {previewWhere && (
-              <>
-                <span className="font-semibold text-accent">WHERE</span> {previewWhere}
-              </>
-            )}
-            {previewWhere && previewOrder && " "}
-            {previewOrder && (
-              <>
-                <span className="font-semibold text-accent">ORDER BY</span> {previewOrder}
-              </>
-            )}
+            <span className="font-semibold text-accent">WHERE</span> {previewWhere}
           </code>
         )}
         {actions}
