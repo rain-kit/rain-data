@@ -1293,6 +1293,7 @@ const zhTW: Messages = {
   "table.addRow": "新增列",
   "table.deleteRow": "刪除列",
   "table.restoreRow": "還原列",
+  "table.rowCount": "{n} 列",
   "table.revertCell": "復原這個儲存格的修改",
   "table.commit": "提交",
   "table.revert": "復原",

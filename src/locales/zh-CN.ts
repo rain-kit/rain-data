@@ -1291,6 +1291,7 @@ const zhCN = {
   "table.addRow": "新增行",
   "table.deleteRow": "删除行",
   "table.restoreRow": "恢复行",
+  "table.rowCount": "{n} 行",
   "table.revertCell": "撤销这个单元格的修改",
   "table.commit": "提交",
   "table.revert": "撤销",

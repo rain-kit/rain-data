@@ -1317,6 +1317,7 @@ const en: Messages = {
   "table.addRow": "Add row",
   "table.deleteRow": "Delete row",
   "table.restoreRow": "Restore row",
+  "table.rowCount": "{n} rows",
   "table.revertCell": "Revert this cell",
   "table.commit": "Commit",
   "table.revert": "Revert",

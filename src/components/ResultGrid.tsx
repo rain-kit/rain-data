@@ -112,8 +112,8 @@ export interface GridEdit {
   rowMark: (r: number) => RowMark;
   cellMark: (r: number, c: number) => CellMark;
   onEdit: (r: number, c: number, v: EditValue) => void;
-  /** Ctrl+Delete 删除行。 */
-  onDeleteRow: (r: number) => void;
+  /** Ctrl+Delete 删除选区覆盖的行，rows 从小到大。 */
+  onDeleteRows: (rows: number[]) => void;
   /** 右键菜单里追加的项。 */
   menu?: (r: number, c: number) => MenuItem[];
   /** 读取二进制值的更多内容用于十六进制查看；返回 null 表示用表格里的值。 */
@@ -244,6 +244,8 @@ export interface GridHandle {
   selected: () => { r: number; c: number } | null;
   /** 选区只有第 c 列（列下标）时，选中的行；否则为空。 */
   selectedRows: (c: number) => number[];
+  /** 选区覆盖的行，从小到大；没有选区时为空。 */
+  rangeRows: () => number[];
 }
 
 interface Props {
@@ -423,6 +425,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     c1: Math.max(range.a.c, range.f.c),
   };
   const multi = !!bounds && (bounds.r0 !== bounds.r1 || bounds.c0 !== bounds.c1);
+  const rangeRows = () => (bounds ? Array.from({ length: Math.min(bounds.r1, rows.length - 1) - bounds.r0 + 1 }, (_, i) => bounds.r0 + i) : []);
   const inRange = (r: number, c: number) => !!bounds && r >= bounds.r0 && r <= bounds.r1 && c >= bounds.c0 && c <= bounds.c1;
   /** 按住鼠标拖动选择：cell 选单元格，row 点在行号上按整行选，col 点在列头上按整列选。 */
   const dragSel = useRef<"cell" | "row" | "col" | null>(null);
@@ -715,8 +718,9 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     selected: () => (sel && order[sel.c] !== undefined ? { r: sel.r, c: order[sel.c] } : null),
     selectedRows: (c) => {
       if (!bounds || bounds.c0 !== bounds.c1 || order[bounds.c0] !== c) return [];
-      return Array.from({ length: bounds.r1 - bounds.r0 + 1 }, (_, i) => bounds.r0 + i);
+      return rangeRows();
     },
+    rangeRows,
   }));
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -748,7 +752,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       }
       if (isHotkey(e, km, "deleteRow")) {
         e.preventDefault();
-        edit.onDeleteRow(sel.r);
+        edit.onDeleteRows(rangeRows());
         return;
       }
       if (isHotkey(e, km, "viewCell")) {

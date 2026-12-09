@@ -174,17 +174,30 @@ export default function EditableResult({ conn, session, database, columns, rows:
       return next;
     });
   };
-  const deleteRow = (r: number) => {
+  /** 已有的行标记删除，新增的行直接去掉。 */
+  const deleteRows = (rs: number[]) => {
     if (saving) return;
-    if (r >= n) setAdded((a) => a.filter((_, i) => i !== r - n));
-    else setDeleted((s) => new Set(s).add(r));
+    const drop = new Set(rs.filter((r) => r >= n).map((r) => r - n));
+    if (drop.size) setAdded((a) => a.filter((_, i) => !drop.has(i)));
+    const mark = rs.filter((r) => r < n);
+    if (mark.length)
+      setDeleted((s) => {
+        const next = new Set(s);
+        for (const r of mark) next.add(r);
+        return next;
+      });
   };
-  const restoreRow = (r: number) =>
+  const restoreRows = (rs: number[]) =>
     setDeleted((s) => {
       const next = new Set(s);
-      next.delete(r);
+      for (const r of rs) next.delete(r);
       return next;
     });
+  /** 右键的行在选区里时针对选区里的所有行，否则只针对这一行。 */
+  const menuRows = (r: number) => {
+    const rs = grid.current?.rangeRows() ?? [];
+    return rs.includes(r) ? rs : [r];
+  };
 
   /** 结果里没有的列不写，用表的默认值。 */
   const addRow = () => {
@@ -265,7 +278,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
           rowMark,
           cellMark,
           onEdit,
-          onDeleteRow: deleteRow,
+          onDeleteRows: deleteRows,
           readOnly: (c) => !editCols[c],
           loadCell: (r, c) => (unchanged(r, c) ? session.call((id) => tabApi.cell(id, cellReq(r, c), HEX_VIEW_BYTES)) : Promise.resolve(null)),
           canSaveCell: unchanged,
@@ -288,12 +301,16 @@ export default function EditableResult({ conn, session, database, columns, rows:
           canPick: (c) => !!pickFk(c),
           onPick: startPick,
           choice: (c) => (editCols[c] ? editChoice(choices.get(editCols[c])) : null),
-          menu: (r, c): MenuItem[] => [
-            ...(cellMark(r, c) && r < n ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
-            r < n && deleted.has(r)
-              ? { label: t("table.restoreRow"), icon: <Undo2 size={14} />, divider: !cellMark(r, c), onClick: () => restoreRow(r) }
-              : { label: t("table.deleteRow"), icon: <Minus size={14} />, danger: true, divider: !cellMark(r, c) || r >= n, onClick: () => deleteRow(r) },
-          ],
+          menu: (r, c): MenuItem[] => {
+            const rs = menuRows(r);
+            const hint = rs.length > 1 ? t("table.rowCount", { n: rs.length }) : undefined;
+            return [
+              ...(cellMark(r, c) && r < n ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
+              rs.every((x) => x < n && deleted.has(x))
+                ? { label: t("table.restoreRow"), icon: <Undo2 size={14} />, hint, divider: !cellMark(r, c), onClick: () => restoreRows(rs) }
+                : { label: t("table.deleteRow"), icon: <Minus size={14} />, hint, danger: true, divider: !cellMark(r, c) || r >= n, onClick: () => deleteRows(rs) },
+            ];
+          },
         }
       : undefined;
 
