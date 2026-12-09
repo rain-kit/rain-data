@@ -747,6 +747,7 @@ export default function Workbench({
                     onDirty={setTabDirty(x.key)}
                     onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
                     onStatus={(s) => setRunStatus(x.key, s)}
+                    onClose={() => remove([x.key])}
                   />
                 )}
               </div>

@@ -84,6 +84,14 @@ export function useTabSession(connId: string, initialDatabase: string) {
     [ensure],
   );
 
+  /** 丢掉当前会话，下次 call 重新连接。连接已经在后端关掉时用。 */
+  const reset = useCallback(() => {
+    const sid = id.current;
+    id.current = null;
+    opening.current = null;
+    if (sid) tabApi.close(sid).catch(() => {});
+  }, []);
+
   /** 切换数据库；还没有会话时只记下来，建立会话时使用。 */
   const switchDatabase = useCallback(
     async (name: string) => {
@@ -103,5 +111,5 @@ export function useTabSession(connId: string, initialDatabase: string) {
     };
   }, []);
 
-  return { ensure, call, database, setDatabase, switchDatabase, currentId: () => id.current };
+  return { ensure, call, reset, database, setDatabase, switchDatabase, currentId: () => id.current };
 }

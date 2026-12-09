@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FileCode2,
   Filter,
+  Hash,
   Link2,
   ListChecks,
   Loader2,
@@ -32,8 +33,9 @@ import FilterBuilder from "../components/FilterBuilder";
 import FkPicker, { type FkTarget } from "../components/FkPicker";
 import RecordForm from "../components/RecordForm";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
-import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, type MenuItem } from "../components/ui";
-import { dbApi, errorMessage, fileApi, tabApi } from "../lib/api";
+import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Menu, type MenuItem } from "../components/ui";
+import { dbApi, ErrorCode, errorCode, errorMessage, fileApi, tabApi } from "../lib/api";
+import { useDb } from "../lib/db";
 import {
   activeSorts,
   columnChoices,
@@ -51,7 +53,7 @@ import {
   type FilterOp,
   type SortRule,
 } from "../lib/filter";
-import { cellText, fileName, formatDuration, qualified } from "../lib/format";
+import { cellText, fileName, formatDuration, formatNumber, qualified } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap, withHotkey } from "../lib/keys";
 import type { RunStatus } from "../lib/runStatus";
@@ -72,6 +74,14 @@ interface Props {
   onOpenTable?: (database: string, schema: string, table: string, filter: string) => void;
   /** 读取当前页的语句、行数和用时，显示在底部栏。 */
   onStatus?: (status: RunStatus | null) => void;
+  /** 数据库已经不存在时关掉这个标签。 */
+  onClose?: () => void;
+}
+
+/** 连接或切到这个库失败，是因为库已经被删掉。MySQL 1049，PostgreSQL 则是 database does not exist。 */
+function missingDatabase(e: unknown): boolean {
+  const text = errorMessage(e);
+  return /\bERROR 1049\b/i.test(text) || /unknown database/i.test(text) || /database .+ does not exist/i.test(text) || /数据库.+不存在/.test(text);
 }
 
 const toCell = (v: EditValue): Cell => (v.t === "text" ? v.v : v.t === "file" ? { hex: v.v.hex, len: v.v.len } : null);
@@ -92,9 +102,10 @@ function countActiveConds(nodes: FilterNode[]): number {
 }
 
 /** 表数据标签：分页浏览、排序、过滤，有主键或唯一键时可以编辑，修改先暂存，提交时在一个事务里执行。 */
-export default function TableTab({ conn, database, schema, table, filterRequest, onBusy, onDirty, onOpenTable, onStatus }: Props) {
+export default function TableTab({ conn, database, schema, table, filterRequest, onBusy, onDirty, onOpenTable, onStatus, onClose }: Props) {
   const { t } = useI18n();
   const toast = useToast();
+  const db = useDb();
   const km = useKeymap();
   const { settings } = useSettings();
   const session = useTabSession(conn.id, database);
@@ -110,6 +121,10 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [appliedFilter, setAppliedFilter] = useState(filterRequest?.text.trim() ?? "");
   const [appliedSort, setAppliedSort] = useState<Sort[]>([]);
   const [exporting, setExporting] = useState(false);
+  const [countOpen, setCountOpen] = useState(false);
+  const [counting, setCounting] = useState(false);
+  const [countResult, setCountResult] = useState<{ n: number; ms: number; filter: string; unapplied: boolean } | null>(null);
+  const [countError, setCountError] = useState<string | null>(null);
   const [data, setData] = useState<PageResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -133,6 +148,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   /** 正在为第 r 行选择外键 fk 的参考值。 */
   const [picking, setPicking] = useState<{ r: number; c: number; fk: ForeignKeyDef } | null>(null);
   const grid = useRef<GridHandle>(null);
+  const countSeq = useRef(0);
+  /** 表结构读失败是因为连接会话已经没了；下次读取数据前先重新连接。 */
+  const metaGone = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   /** 隐藏和冻结的列；切换到记录表单时表格会卸载，放在这里保留。 */
   const [gridLayout, setGridLayout] = useState<GridLayout | null>(null);
   const seq = useRef(0);
@@ -153,7 +173,23 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     setAdded([]);
   };
 
+  /** 数据库已经不在了就关掉标签。重复进入时不再提示；打开连接失败时提示已经弹出过。 */
+  const closedForMissing = useRef(false);
+  const closeIfMissing = (e: unknown, toasted = false) => {
+    if (!missingDatabase(e)) return false;
+    if (closedForMissing.current) return true;
+    closedForMissing.current = true;
+    if (!toasted) toast.error(e);
+    onCloseRef.current?.();
+    return true;
+  };
+
   const load = async (p = page, filter = appliedFilter, sort = appliedSort) => {
+    // 会话已经没了：先丢掉界面上的打开状态，再按当前库重新连上。
+    if (metaGone.current) {
+      db.forget(conn.id);
+      session.reset();
+    }
     const n = ++seq.current;
     setLoading(true);
     try {
@@ -163,8 +199,14 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
       setError(null);
       clearChanges();
       setForm((f) => (f === null ? null : Math.min(f, Math.max(0, r.rows.length - 1))));
+      if (metaGone.current) void loadMeta();
     } catch (e) {
-      if (n !== seq.current || isCancelled(e)) return;
+      if (n !== seq.current) return;
+      if (isCancelled(e)) {
+        closeIfMissing(db.openError(conn.id), true);
+        return;
+      }
+      if (closeIfMissing(e)) return;
       setError(errorMessage(e));
     } finally {
       if (n === seq.current) setLoading(false);
@@ -185,16 +227,39 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     });
   }, [data, loading, error]);
 
-  const loadMeta = () =>
-    dbApi
-      .tableMeta(conn.id, database, schema, table)
-      .then((m) => {
+  const loadMeta = async () => {
+    // 连接还没打开时直接读表结构会报“会话不存在”，先打开再读。
+    let info = await db.open(conn.id);
+    if (!info) {
+      closeIfMissing(db.openError(conn.id), true);
+      return;
+    }
+    for (let retried = false; ; retried = true) {
+      try {
+        const m = await dbApi.tableMeta(conn.id, database, schema, table);
         setMeta(m);
         setMetaError(null);
-      })
-      .catch((e) => setMetaError(errorMessage(e)));
+        metaGone.current = false;
+        return;
+      } catch (e) {
+        if (!retried && errorCode(e) === ErrorCode.sessionNotFound) {
+          db.forget(conn.id);
+          info = await db.open(conn.id);
+          if (!info) {
+            closeIfMissing(db.openError(conn.id), true);
+            return;
+          }
+          continue;
+        }
+        if (closeIfMissing(e)) return;
+        metaGone.current = errorCode(e) === ErrorCode.sessionNotFound;
+        setMetaError(errorMessage(e));
+        return;
+      }
+    }
+  };
   useEffect(() => {
-    loadMeta();
+    void loadMeta();
   }, []);
 
   const base = data?.rows ?? [];
@@ -738,10 +803,61 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     else setPageInput(String(page + 1));
   };
 
+  const closeCount = () => {
+    countSeq.current += 1;
+    setCountOpen(false);
+    setCounting(false);
+  };
+
+  /** 按筛选面板里当前的条件统计，不要求先点应用。排序不影响行数。 */
+  const countRows = async () => {
+    const filter = draftFilter;
+    const pending = filter !== appliedFilter;
+    const n = ++countSeq.current;
+    setCountOpen(true);
+    setCounting(true);
+    setCountResult(null);
+    setCountError(null);
+    const started = performance.now();
+    try {
+      const total = await session.call((id) => tabApi.count(id, req(0, filter)));
+      if (n !== countSeq.current) return;
+      setCountResult({ n: total, ms: Math.round(performance.now() - started), filter, unapplied: pending });
+    } catch (e) {
+      if (n !== countSeq.current || isCancelled(e)) return;
+      setCountError(errorMessage(e));
+    } finally {
+      if (n === countSeq.current) setCounting(false);
+    }
+  };
+
   const exportButton = (
     <Button size="sm" variant="ghost" className="shrink-0" icon={<Download size={13} />} title={t("export.tableHint")} onClick={() => setExporting(true)}>
       {t("export.title")}
     </Button>
+  );
+
+  const tableActions = (
+    <span className="inline-flex shrink-0 items-center gap-0.5">
+      <Menu
+        align="end"
+        items={[
+          {
+            label: t("table.count"),
+            icon: counting ? <Loader2 size={14} className="animate-spin" /> : <Hash size={14} />,
+            disabled: counting,
+            onClick: () => void countRows(),
+          },
+        ]}
+        trigger={(open, isOpen) => (
+          <Button size="sm" variant="ghost" className={cx("shrink-0", isOpen && "bg-subtle")} onClick={open}>
+            {t("table.more")}
+            <ChevronDown size={13} className={cx("text-muted transition-transform", isOpen && "rotate-180")} />
+          </Button>
+        )}
+      />
+      {exportButton}
+    </span>
   );
 
   return (
@@ -793,7 +909,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         )}
         <span className="flex-1" />
         <ConnFlags conn={conn} />
-        {!panelOpen && exportButton}
+        {!panelOpen && tableActions}
         <span className="mx-0.5 h-3.5 w-px bg-line" />
         <IconButton label={t("table.gridView")} size="sm" onClick={() => setForm(null)}>
           <Rows3 size={14} className={form === null ? "text-accent" : undefined} />
@@ -828,7 +944,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           onClear={clearAll}
           onRefresh={refresh}
           refreshing={refreshing}
-          actions={exportButton}
+          actions={tableActions}
         />
       )}
 
@@ -1002,6 +1118,47 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           onClose={() => setPicking(null)}
         />
       )}
+      <Dialog
+        open={countOpen}
+        onClose={closeCount}
+        title={t("table.count")}
+        width="max-w-sm"
+        footer={
+          <Button variant="primary" onClick={closeCount}>
+            {t("common.close")}
+          </Button>
+        }
+      >
+        {counting ? (
+          <div className="flex items-center gap-2 py-3 text-sm text-muted">
+            <Loader2 size={16} className="animate-spin" />
+            {t("table.counting")}
+          </div>
+        ) : countError ? (
+          <div className="py-1 text-sm whitespace-pre-wrap text-red-600 dark:text-red-400">{countError}</div>
+        ) : (
+          countResult && (
+            <div className="py-1">
+              <div className="flex items-center gap-1.5">
+                <span className="selectable text-2xl font-semibold tabular-nums">{formatNumber(countResult.n)}</span>
+                <span className="text-sm text-muted">{t("table.countRows", { n: countResult.n })}</span>
+                <IconButton label={t("common.copy")} size="sm" onClick={() => copy(String(countResult.n))}>
+                  <Copy size={14} />
+                </IconButton>
+              </div>
+              <div className="mt-1 text-xs text-muted">{t("table.countTime", { time: formatDuration(countResult.ms) })}</div>
+              {countResult.filter ? (
+                <code className="mt-3 block max-h-24 overflow-auto rounded-md border border-line/70 bg-subtle/50 px-2 py-1 font-mono text-[11px] break-all whitespace-pre-wrap text-muted selectable">
+                  <span className="font-semibold text-accent">WHERE</span> {countResult.filter}
+                </code>
+              ) : (
+                <div className="mt-3 text-xs text-muted">{t("table.countAll")}</div>
+              )}
+              {countResult.unapplied && <div className="mt-2 text-xs text-amber-600 dark:text-amber-400">{t("table.countUnapplied")}</div>}
+            </div>
+          )
+        )}
+      </Dialog>
       <ExportDialog
         open={exporting}
         onClose={() => setExporting(false)}

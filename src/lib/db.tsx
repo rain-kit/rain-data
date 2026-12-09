@@ -37,6 +37,8 @@ interface DbCtx {
   loading: Record<string, boolean>;
   /** 用户关闭连接时通知，用来关掉它的标签。 */
   onClosed: (fn: (connId: string) => void) => () => void;
+  /** 最近一次打开这个连接失败的错误；成功或取消后为空。 */
+  openError: (connId: string) => unknown;
   prompt: PasswordPrompt | null;
 }
 
@@ -60,6 +62,8 @@ export function DbProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState<Record<string, boolean>>({});
   const [prompt, setPrompt] = useState<PasswordPrompt | null>(null);
   const pending = useRef(new Map<string, Promise<OpenInfo | null>>());
+  /** 打开失败时留给调用方判断原因（例如数据库已被删除）；成功或取消后清掉。 */
+  const openErrors = useRef(new Map<string, unknown>());
   const closedListeners = useRef(new Set<(id: string) => void>());
 
   /** 同时更新 ref，紧接着调用 open 时能看到最新状态。 */
@@ -106,6 +110,7 @@ export function DbProvider({ children }: { children: ReactNode }) {
       for (;;) {
         try {
           const info = await dbApi.open(id, password);
+          openErrors.current.delete(id);
           setState(id, { status: "open", info });
           return info;
         } catch (e) {
@@ -113,12 +118,14 @@ export function DbProvider({ children }: { children: ReactNode }) {
           const retry = code === ErrorCode.connPasswordRequired || (password !== undefined && code === ErrorCode.dbConnectFailed);
           if (!retry) {
             setState(id, null);
+            openErrors.current.set(id, e);
             toast.error(e);
             return null;
           }
           const pw = await ask(conn, password !== undefined ? errorMessage(e) : undefined);
           if (pw === null) {
             setState(id, null);
+            openErrors.current.delete(id);
             return null;
           }
           password = pw;
@@ -225,7 +232,23 @@ export function DbProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ states, open, close, forget, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, prompt }),
+    () => ({
+      states,
+      open,
+      close,
+      forget,
+      refresh,
+      schemas,
+      loadSchemas,
+      objects,
+      comments,
+      loadObjects,
+      reloadObjects,
+      loading,
+      onClosed,
+      openError: (id: string) => openErrors.current.get(id),
+      prompt,
+    }),
     [states, open, close, forget, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, prompt],
   );
   return <DbContext.Provider value={value}>{children}</DbContext.Provider>;
