@@ -39,13 +39,16 @@ export default function ExportDialog({
   session,
   source,
   name,
+  fileName: suggested,
 }: {
   open: boolean;
   onClose: () => void;
   session: ReturnType<typeof useTabSession>;
   source: ExportSource;
-  /** 建议的文件名，也是 SQL 格式默认的表名。 */
+  /** SQL 格式默认的表名，没有 fileName 时也是建议的文件名。 */
   name: string;
+  /** 建议的文件名（不含扩展名），如查询结果的名称。 */
+  fileName?: string;
 }) {
   const { t } = useI18n();
   const toast = useToast();
@@ -79,7 +82,7 @@ export default function ExportDialog({
 
   const start = async () => {
     try {
-      const path = await fileApi.exportPick(name, format);
+      const path = await fileApi.exportPick(suggested?.replace(/[\\/:*?"<>|]/g, "_").trim() || name, format);
       if (!path) return;
       setRows(0);
       const r = await session.call((id) =>

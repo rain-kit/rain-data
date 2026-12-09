@@ -38,7 +38,7 @@ import type { RunStatus } from "../lib/runStatus";
 import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useConns, useSettings, useToast } from "../lib/store";
-import type { ApiErrorBody, Cell, Column, ConnView, Danger, Plan, QueryEvent, Relation } from "../lib/types";
+import type { ApiErrorBody, Cell, Column, ConnView, Danger, DbKind, Plan, QueryEvent, Relation } from "../lib/types";
 
 const RESULTS: SizeSpec = { key: "query.results", initial: 0.45, min: 0.15, max: 0.85 };
 
@@ -59,6 +59,8 @@ interface StmtResult {
   cancelled?: boolean;
   /** 执行时的数据库。 */
   database?: string;
+  /** 语句前面注释的最后一行，用作结果标签的名称。 */
+  name?: string;
 }
 
 interface Summary {
@@ -127,6 +129,23 @@ const preview = (sql: string) => {
 
 /** 去掉开头的注释。 */
 const stripLeading = (sql: string) => sql.replace(/^(\s*(--[^\n]*(\n|$)|#[^\n]*(\n|$)|\/\*[\s\S]*?\*\/))*/, "");
+
+/** 紧挨在语句前面、独占一行的注释的最后一行，没有时为空；拆分语句时开头的注释不算在语句里，所以从语句起点往前找。 */
+function commentName(doc: string, start: number, kind: DbKind): string {
+  const head = doc.slice(0, start).trimEnd();
+  const line = head.slice(head.lastIndexOf("\n") + 1).trim();
+  if (line.startsWith("--")) return line.slice(2).trim();
+  if (kind === "mysql" && line.startsWith("#")) return line.slice(1).trim();
+  if (!head.endsWith("*/")) return "";
+  const open = head.lastIndexOf("/*");
+  if (open < 0 || head.slice(head.lastIndexOf("\n", open) + 1, open).trim()) return "";
+  const lines = head
+    .slice(open + 2, -2)
+    .split("\n")
+    .map((l) => l.trim().replace(/^\*+\s*/, ""))
+    .filter(Boolean);
+  return lines[lines.length - 1] ?? "";
+}
 
 /** 会改变对象树的语句。 */
 const isDdl = (sql: string) => /^\s*(create|drop|alter|rename)\b/i.test(stripLeading(sql));
@@ -405,7 +424,7 @@ export default function QueryTab({
   }, []);
 
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [exportSql, setExportSql] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<{ sql: string; name?: string } | null>(null);
 
   /** 格式化选中部分，没有选中时格式化全部。 */
   const formatSql = () => {
@@ -517,6 +536,7 @@ export default function QueryTab({
               elapsedMs: null,
               error: null,
               database: runDb,
+              name: commentName(doc.current, e.start, conn.kind) || undefined,
             });
             editor.current?.markRunning({ from: e.start, to: e.end });
             break;
@@ -603,7 +623,7 @@ export default function QueryTab({
         setCancelling(false);
       }
     },
-    [running, manual, session.call, database],
+    [running, manual, session.call, database, conn.kind],
   );
 
   const endTx = async (commit: boolean) => {
@@ -911,7 +931,7 @@ export default function QueryTab({
             </ResultTab>
             {resultTabs.map(({ r, i }, n) => (
               <ResultTab key={i} active={view === i} onClick={() => view !== i && guardEdits(() => setView(i))} title={preview(r.sql)}>
-                {t("query.result", { n: n + 1 })}
+                {r.name ? <span className="max-w-[12rem] truncate">{r.name}</span> : t("query.result", { n: n + 1 })}
                 {r.truncated && <AlertTriangle size={12} className="text-amber-500" />}
               </ResultTab>
             ))}
@@ -928,7 +948,7 @@ export default function QueryTab({
               variant="ghost"
               icon={<Download size={13} />}
               disabled={running || !shown?.columns}
-              onClick={() => shown?.columns && setExportSql(shown.sql)}
+              onClick={() => shown?.columns && setExporting({ sql: shown.sql, name: shown.name })}
             >
               {t("export.title")}
             </Button>
@@ -1016,11 +1036,12 @@ export default function QueryTab({
       <HistoryDialog open={historyOpen} connId={conn.id} onClose={() => setHistoryOpen(false)} onPick={insertSql} />
       <SavedQueryDialog task={queryTask} onClose={() => setQueryTask(null)} />
       <ExportDialog
-        open={exportSql !== null}
-        onClose={() => setExportSql(null)}
+        open={exporting !== null}
+        onClose={() => setExporting(null)}
         session={session}
-        name={referencedTables(exportSql ?? "")[0] ?? "result"}
-        source={{ sql: exportSql ?? "" }}
+        name={referencedTables(exporting?.sql ?? "")[0] ?? "result"}
+        fileName={exporting?.name}
+        source={{ sql: exporting?.sql ?? "" }}
       />
       <Confirm
         open={!!confirm}
