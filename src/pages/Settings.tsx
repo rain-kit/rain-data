@@ -1,16 +1,35 @@
-import { ArrowLeft, ArrowUpCircle, Database, Globe, Keyboard, Monitor, Moon, Network, Pencil, Plus, RefreshCw, Settings2, Sun, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowUpCircle,
+  Database,
+  FileUp,
+  Globe,
+  Keyboard,
+  KeyRound,
+  Lock,
+  Monitor,
+  Moon,
+  Network,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Settings2,
+  Sun,
+  Trash2,
+} from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import FontSelect from "../components/FontSelect";
+import KeyImportDialog from "../components/KeyImportDialog";
 import KeymapSettings from "../components/KeymapSettings";
 import PageHeader from "../components/PageHeader";
 import SshEditor, { sshRoute } from "../components/SshEditor";
 import UpdateRouteMenu from "../components/UpdateRouteMenu";
-import { Button, Card, Confirm, cx, Field, IconButton, Input, PasswordInput, Segmented, Select, Switch } from "../components/ui";
-import { errorMessage, settingsApi, sshApi } from "../lib/api";
-import { formatNumber } from "../lib/format";
+import { Button, Card, Confirm, cx, Dialog, Field, IconButton, Input, PasswordInput, Segmented, Select, Switch, Tag } from "../components/ui";
+import { errorMessage, keyApi, settingsApi, sshApi } from "../lib/api";
+import { formatDateTime, formatNumber, keyTypeLabel } from "../lib/format";
 import { useI18n, type Language } from "../lib/i18n";
-import { useConns, useSettings, useSshProfiles, useToast, useUpdate } from "../lib/store";
-import type { DataSettings, EditorSettings, LintMode, ProxyInput, ProxyKind, ProxySettings, SettingsInput, SshView, ThemeMode } from "../lib/types";
+import { useConns, useKeys, useSettings, useSshProfiles, useToast, useUpdate } from "../lib/store";
+import type { DataSettings, EditorSettings, LintMode, ProxyInput, ProxyKind, ProxySettings, SettingsInput, SshKey, SshView, ThemeMode } from "../lib/types";
 
 /** 与后端 config.rs 的范围一致。 */
 const FONT_SIZES = Array.from({ length: 25 }, (_, i) => i + 8);
@@ -72,10 +91,14 @@ function NumberInput({ value, min, max, onCommit }: { value: number; min: number
   );
 }
 
-function Group({ title, children }: { title: string; children: ReactNode }) {
+/** extra 显示在标题右边，如切换页的按钮；没有标题时只显示 extra。 */
+function Group({ title, extra, children }: { title?: string; extra?: ReactNode; children: ReactNode }) {
   return (
     <section>
-      <h2 className="mb-2 px-1 text-xs font-semibold tracking-wide text-muted">{title}</h2>
+      <div className="mb-2 flex items-center gap-3 px-1">
+        {title && <h2 className="text-xs font-semibold tracking-wide text-muted">{title}</h2>}
+        {extra}
+      </div>
       <Card className="divide-y divide-line [&>*]:px-4 [&>*]:py-3.5">{children}</Card>
     </section>
   );
@@ -246,8 +269,44 @@ function ProxySection({ proxy }: { proxy: ProxySettings }) {
   );
 }
 
-/** SSH 配置：连接在 SSH 页选择，多个连接可以共用一个。 */
+type SshTab = "profiles" | "keys";
+
+/** 离开设置页再回来时停在上次看的页。 */
+let lastSshTab: SshTab = "profiles";
+
+/** SSH 分类：上方切换 SSH 配置和密钥管理。 */
 function SshSection() {
+  const { t } = useI18n();
+  const { profiles } = useSshProfiles();
+  const { keys } = useKeys();
+  const [tab, setTab] = useState<SshTab>(lastSshTab);
+  const switchTab = (v: SshTab) => {
+    lastSshTab = v;
+    setTab(v);
+  };
+  const label = (icon: ReactNode, text: string, count: number) => (
+    <>
+      {icon}
+      <span>{text}</span>
+      {count > 0 && <span className="text-[11px] text-muted tabular-nums">{count}</span>}
+    </>
+  );
+  const tabs = (
+    <Segmented<SshTab>
+      value={tab}
+      onChange={switchTab}
+      className="h-7 [&>button]:px-2.5 [&>button]:text-xs"
+      options={[
+        { value: "profiles", label: label(<Network size={12} />, t("settings.ssh"), profiles.length) },
+        { value: "keys", label: label(<KeyRound size={12} />, t("sshKey.title"), keys.length) },
+      ]}
+    />
+  );
+  return tab === "profiles" ? <SshProfiles tabs={tabs} /> : <SshKeys tabs={tabs} />;
+}
+
+/** SSH 配置：连接在 SSH 页选择，多个连接可以共用一个。 */
+function SshProfiles({ tabs }: { tabs: ReactNode }) {
   const { t } = useI18n();
   const toast = useToast();
   const { profiles, loaded, refresh } = useSshProfiles();
@@ -274,7 +333,7 @@ function SshSection() {
 
   return (
     <>
-      <Group title={t("settings.ssh")}>
+      <Group extra={tabs}>
         {profiles.map((p) => {
           const users = usersOf(p.id).length;
           return (
@@ -303,6 +362,132 @@ function SshSection() {
         open={!!removing}
         title={t("settings.ssh.deleteTitle")}
         message={t("settings.ssh.deleteMessage", { name: removing?.name ?? "" })}
+        confirmText={t("common.delete")}
+        danger
+        onConfirm={() => removing && remove(removing)}
+        onClose={() => setRemoving(null)}
+      />
+    </>
+  );
+}
+
+/** 用这个密钥登录的 SSH 配置（隧道主机或任一跳板机）。 */
+const keyUsers = (profiles: SshView[], id: string) =>
+  profiles.filter((p) => [p.server, ...(p.jumps ?? [])].some((h) => h.auth === "key" && h.keyId === id));
+
+/** 密钥管理：导入、改名和删除私钥，私钥内容不能导出或查看。 */
+function SshKeys({ tabs }: { tabs: ReactNode }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const { keys, loaded, refresh } = useKeys();
+  const { profiles } = useSshProfiles();
+  const [importing, setImporting] = useState(false);
+  const [renaming, setRenaming] = useState<SshKey | null>(null);
+  const [newName, setNewName] = useState("");
+  const [removing, setRemoving] = useState<SshKey | null>(null);
+
+  const askRemove = (k: SshKey) => {
+    const users = keyUsers(profiles, k.id);
+    if (users.length) toast.error(t("err.key.inUse", { count: users.length, names: users.map((p) => p.name).join(", ") }));
+    else setRemoving(k);
+  };
+  const remove = async (k: SshKey) => {
+    try {
+      await keyApi.remove(k.id);
+      await refresh();
+      toast.success(t("sshKey.deleted"));
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+  const startRename = (k: SshKey) => {
+    setNewName(k.name);
+    setRenaming(k);
+  };
+  const rename = async () => {
+    if (!renaming || !newName.trim()) return;
+    try {
+      await keyApi.rename(renaming.id, newName.trim());
+      await refresh();
+      setRenaming(null);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  return (
+    <>
+      <Group extra={tabs}>
+        {keys.map((k) => {
+          const users = keyUsers(profiles, k.id);
+          return (
+            <div key={k.id} className="flex items-center gap-3" onDoubleClick={() => startRename(k)}>
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:bg-amber-400/15 dark:text-amber-400">
+                <KeyRound size={15} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-sm">{k.name}</span>
+                  <Tag>{keyTypeLabel(k)}</Tag>
+                  {k.encrypted && (
+                    <Tag>
+                      <Lock size={9} />
+                      {t("sshKey.encrypted")}
+                    </Tag>
+                  )}
+                </div>
+                <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted">
+                  <span className="truncate font-mono" title={k.fingerprint}>
+                    {k.fingerprint}
+                  </span>
+                  {k.createdAt && <span className="shrink-0 tabular-nums">· {formatDateTime(Date.parse(k.createdAt))}</span>}
+                  <span className="shrink-0" title={users.map((p) => p.name).join(", ") || undefined}>
+                    · {t(users.length ? "sshKey.used" : "sshKey.unused", { count: users.length })}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                <IconButton label={t("sshKey.rename")} onClick={() => startRename(k)}>
+                  <Pencil size={14} />
+                </IconButton>
+                <IconButton label={t("common.delete")} tone="danger" onClick={() => askRemove(k)}>
+                  <Trash2 size={14} />
+                </IconButton>
+              </div>
+            </div>
+          );
+        })}
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1 text-xs text-muted">{loaded && keys.length === 0 ? t("sshKey.empty") : null}</div>
+          <Button size="sm" icon={<FileUp size={13} />} onClick={() => setImporting(true)}>
+            {t("sshKey.importTitle")}
+          </Button>
+        </div>
+      </Group>
+      <p className="-mt-3 px-1 text-xs leading-relaxed text-muted">{t("sshKey.desc")}</p>
+      <KeyImportDialog open={importing} onClose={() => setImporting(false)} />
+      <Dialog
+        open={!!renaming}
+        onClose={() => setRenaming(null)}
+        title={t("sshKey.rename")}
+        width="max-w-sm"
+        footer={
+          <>
+            <Button onClick={() => setRenaming(null)}>{t("common.cancel")}</Button>
+            <Button variant="primary" onClick={rename} disabled={!newName.trim()}>
+              {t("common.save")}
+            </Button>
+          </>
+        }
+      >
+        <Field label={t("sshKey.name")} className="pb-2">
+          <Input autoFocus value={newName} onChange={(e) => setNewName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && rename()} />
+        </Field>
+      </Dialog>
+      <Confirm
+        open={!!removing}
+        title={t("sshKey.deleteTitle")}
+        message={t("sshKey.deleteMessage", { name: removing?.name ?? "" })}
         confirmText={t("common.delete")}
         danger
         onConfirm={() => removing && remove(removing)}

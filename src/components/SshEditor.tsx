@@ -1,11 +1,12 @@
-import { Loader2, Pencil, PlugZap, Plus, Trash2 } from "lucide-react";
+import { FileUp, Loader2, Pencil, PlugZap, Plus, Trash2 } from "lucide-react";
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { sshApi } from "../lib/api";
-import { sshAddress } from "../lib/format";
+import { keyTypeLabel, sshAddress } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { useConns, useSshProfiles, useToast } from "../lib/store";
-import type { SshAuth, SshHost, SshProfile, SshView } from "../lib/types";
-import { FileInput, isPort, SecretInput, Section, type NetErrors, type PanelProps } from "./ConnNetwork";
+import { useConns, useKeys, useSshProfiles, useToast } from "../lib/store";
+import type { SshAuth, SshHost, SshKey, SshProfile, SshView } from "../lib/types";
+import { isPort, SecretInput, Section, type NetErrors, type PanelProps } from "./ConnNetwork";
+import KeyImportDialog from "./KeyImportDialog";
 import { Button, Dialog, Field, IconButton, Input, Segmented, Select, SwitchRow } from "./ui";
 
 /** 跳板机最多几级，与 src-tauri/src/core/ssh/mod.rs 一致。 */
@@ -19,9 +20,8 @@ interface HostForm {
   port: string;
   user: string;
   auth: SshAuth;
-  keyFile: string;
+  keyId: string;
   password: string;
-  passphrase: string;
 }
 
 interface Form {
@@ -36,9 +36,8 @@ const hostForm = (h?: SshHost): HostForm => ({
   port: h?.port ? String(h.port) : "",
   user: h?.user ?? "",
   auth: h?.auth ?? "password",
-  keyFile: h?.keyFile ?? "",
+  keyId: h?.keyId ?? "",
   password: "",
-  passphrase: "",
 });
 
 const toHost = (h: HostForm): SshHost => ({
@@ -47,9 +46,8 @@ const toHost = (h: HostForm): SshHost => ({
   port: h.port.trim() ? Number(h.port) : 0,
   user: h.user.trim(),
   auth: h.auth,
-  keyFile: h.keyFile.trim(),
+  keyId: h.auth === "key" ? h.keyId : "",
   password: h.password,
-  passphrase: h.passphrase,
 });
 
 const formOf = (p: SshView | null): Form => ({ name: p?.name ?? "", server: hostForm(p?.server), jumps: (p?.jumps ?? []).map(hostForm) });
@@ -62,14 +60,14 @@ const toProfile = (f: Form, id: string): SshProfile => ({
 });
 
 /** 错误的键：name、ssh.*、jump.<序号>.*。 */
-function validate(f: Form, t: ReturnType<typeof useI18n>["t"]): NetErrors {
+function validate(f: Form, keys: SshKey[], t: ReturnType<typeof useI18n>["t"]): NetErrors {
   const e: NetErrors = {};
   if ([...f.name.trim()].length > MAX_NAME_CHARS) e.name = t("err.ssh.nameTooLong", { max: MAX_NAME_CHARS });
   const host = (h: HostForm, p: string) => {
     if (!h.host.trim()) e[`${p}.host`] = t("err.conn.sshHostRequired");
     if (h.port.trim() && !isPort(h.port)) e[`${p}.port`] = t("editor.portInvalid");
     if (!h.user.trim()) e[`${p}.user`] = t("err.conn.sshUserRequired");
-    if (h.auth === "key" && !h.keyFile.trim()) e[`${p}.keyFile`] = t("err.conn.sshKeyRequired");
+    if (h.auth === "key" && !keys.some((k) => k.id === h.keyId)) e[`${p}.keyId`] = t(h.keyId ? "err.keyNotFound" : "err.conn.sshKeyRequired");
   };
   host(f.server, "ssh");
   f.jumps.forEach((j, i) => host(j, `jump.${i}`));
@@ -95,6 +93,8 @@ function HostFields({
   onChange: (h: HostForm, key: string) => void;
 }) {
   const { t } = useI18n();
+  const { keys } = useKeys();
+  const [importing, setImporting] = useState(false);
   const set = <K extends keyof HostForm>(k: K, v: HostForm[K]) => onChange({ ...h, [k]: v }, `${prefix}.${k}`);
   return (
     <>
@@ -133,28 +133,24 @@ function HostFields({
         />
       )}
       {h.auth === "key" && (
-        <div className="flex items-start gap-3">
-          <Field label={t("ssh.keyFile")} error={errors[`${prefix}.keyFile`]} className="min-w-0 flex-[3]">
-            <FileInput
-              pick="sshKey"
-              value={h.keyFile}
-              invalid={!!errors[`${prefix}.keyFile`]}
-              placeholder="~/.ssh/id_ed25519"
-              onChange={(v) => set("keyFile", v)}
-              onEnter={onEnter}
+        <Field label={t("ssh.key")} error={errors[`${prefix}.keyId`]} hint={keys.length === 0 ? t("ssh.keyEmpty") : undefined}>
+          <div className="flex gap-2">
+            <Select
+              className="min-w-0 flex-1"
+              value={h.keyId}
+              invalid={!!errors[`${prefix}.keyId`]}
+              placeholder={t("ssh.keyPlaceholder")}
+              searchPlaceholder={keys.length > 8 ? t("sshKey.search") : undefined}
+              options={keys.map((k) => ({ value: k.id, label: k.name, sub: keyTypeLabel(k) }))}
+              onChange={(v) => set("keyId", v)}
             />
-          </Field>
-          <div className="flex min-w-0 flex-[2]">
-            <SecretInput
-              label={t("ssh.passphrase")}
-              value={h.passphrase}
-              saved={saved.includes(`${secretPrefix}.passphrase`)}
-              onChange={(v) => set("passphrase", v)}
-              onEnter={onEnter}
-            />
+            <Button icon={<FileUp size={14} />} onClick={() => setImporting(true)}>
+              {t("sshKey.importTitle")}
+            </Button>
           </div>
-        </div>
+        </Field>
       )}
+      <KeyImportDialog open={importing} onClose={() => setImporting(false)} onDone={(k) => set("keyId", k.id)} />
       {h.auth === "agent" && <p className="text-xs text-muted">{t("ssh.agentHint")}</p>}
     </>
   );
@@ -176,6 +172,7 @@ export default function SshEditor({
   const toast = useToast();
   const { conns } = useConns();
   const { refresh } = useSshProfiles();
+  const { keys } = useKeys();
   const [f, setF] = useState<Form>(() => formOf(profile));
   const [errors, setErrors] = useState<NetErrors>({});
   const [busy, setBusy] = useState<"save" | "test" | null>(null);
@@ -199,7 +196,7 @@ export default function SshEditor({
   const removeJump = (i: number) => change({ ...f, jumps: f.jumps.filter((_, k) => k !== i) });
 
   const check = () => {
-    const errs = validate(f, t);
+    const errs = validate(f, keys, t);
     setErrors(errs);
     return !Object.values(errs).some(Boolean);
   };

@@ -12,6 +12,7 @@ pub mod fonts;
 pub mod history;
 pub mod hostkey;
 pub mod import;
+pub mod keys;
 pub mod kv;
 pub mod lint;
 pub mod navicat;

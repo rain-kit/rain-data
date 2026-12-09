@@ -4,6 +4,7 @@ pub mod conn;
 pub mod db;
 pub mod design;
 pub mod file;
+pub mod keys;
 pub mod kv;
 pub mod object;
 pub mod routine;

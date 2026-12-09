@@ -3,6 +3,8 @@
 pub const CONN_CHANGED: &str = "conn:changed";
 /// 设置里的 SSH 配置变化（新增、修改、删除、导入），前端收到后重新拉取列表。
 pub const SSH_CHANGED: &str = "ssh:changed";
+/// 密钥管理的密钥变化（导入、改名、删除），前端收到后重新拉取列表。
+pub const KEYS_CHANGED: &str = "keys:changed";
 /// 设置在设置页以外被修改（导入文件里带的设置），前端收到后重新读取设置。
 pub const SETTINGS_CHANGED: &str = "settings:changed";
 /// 检查更新的结果，载荷为 UpdateInfo。

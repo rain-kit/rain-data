@@ -89,7 +89,7 @@ export function FileInput({
   value: string;
   invalid?: boolean;
   placeholder?: string;
-  pick: "sshKey" | "cert" | "key";
+  pick: "cert" | "key";
   onChange: (v: string) => void;
   onEnter: PanelProps["onEnter"];
 }) {

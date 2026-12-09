@@ -255,9 +255,9 @@ export interface SshHost {
   port: number;
   user: string;
   auth: SshAuth;
-  keyFile?: string;
+  /** 私钥认证时用的密钥（密钥管理里的 ID）。 */
+  keyId?: string;
   password?: string;
-  passphrase?: string;
 }
 
 /** 设置里保存的 SSH 隧道，连接按 ID 选择，多个连接可以共用一个。 */
@@ -273,8 +273,30 @@ export interface SshProfile {
 }
 
 export interface SshView extends SshProfile {
-  /** 已保存的密码种类：ssh.password、ssh.passphrase、jump.<id>.password、jump.<id>.passphrase。 */
+  /** 已保存的密码种类：ssh.password、jump.<id>.password。 */
   savedSecrets: string[];
+}
+
+/** 密钥管理里的私钥，私钥内容和密码只保存在后端。 */
+export interface SshKey {
+  id: string;
+  name: string;
+  /** 如 ssh-ed25519、ssh-rsa、ecdsa-sha2-nistp256。 */
+  algorithm: string;
+  /** RSA 密钥的位数。 */
+  bits?: number;
+  /** SHA256:xxxx */
+  fingerprint: string;
+  /** 私钥设置了密码。 */
+  encrypted: boolean;
+  createdAt?: string;
+}
+
+export interface KeyImportReq {
+  /** 为空时用私钥的备注，没有备注时用类型。 */
+  name: string;
+  content: string;
+  passphrase: string;
 }
 
 export type SslMode = "disable" | "prefer" | "require" | "verifyCa" | "verifyFull";

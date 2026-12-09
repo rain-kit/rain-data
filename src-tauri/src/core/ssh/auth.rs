@@ -9,7 +9,6 @@ use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
 
 use super::{ClientHandler, SshAuth, SshError, SshHost, keyfile};
 use crate::i18n::Msg;
-use crate::util::expand_home;
 
 type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
 
@@ -23,31 +22,18 @@ pub enum AuthMethod {
 pub async fn prepare(t: &SshHost) -> Result<AuthMethod, SshError> {
     match t.auth {
         SshAuth::Password => Ok(AuthMethod::Password(t.password.clone())),
-        SshAuth::Key => load_key(t).await.map(|k| AuthMethod::Key(Arc::new(k))),
+        SshAuth::Key => load_key(t).map(|k| AuthMethod::Key(Arc::new(k))),
         SshAuth::Agent => connect_agent().await.map(AuthMethod::Agent),
     }
 }
 
-async fn load_key(t: &SshHost) -> Result<PrivateKey, SshError> {
-    if t.key_file.is_empty() {
-        return Err(SshError::Failed(msg!(
-            "err.ssh.keyMissing",
-            "没有选择私钥文件"
-        )));
+fn load_key(t: &SshHost) -> Result<PrivateKey, SshError> {
+    if t.key_data.is_empty() {
+        return Err(SshError::Failed(msg!("err.ssh.keyMissing", "没有选择密钥")));
     }
-    let path = expand_home(&t.key_file);
-    let file = path.display().to_string();
-    let read_failed = |e: &dyn std::fmt::Display| {
-        SshError::Failed(msg!("err.ssh.keyReadFailed", "读取私钥文件 {file} 失败", file).with_cause(e))
-    };
-    let meta = tokio::fs::metadata(&path).await.map_err(|e| read_failed(&e))?;
-    if meta.len() > keyfile::MAX_KEY_SIZE as u64 {
-        return Err(read_failed(&"文件太大，不是私钥"));
-    }
-    let text = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| read_failed(&e))?;
-    keyfile::decode(&text, &t.passphrase).map_err(SshError::Failed)
+    keyfile::decode(&t.key_data, &t.passphrase)
+        .map(|(k, _)| k)
+        .map_err(SshError::Failed)
 }
 
 #[cfg(windows)]

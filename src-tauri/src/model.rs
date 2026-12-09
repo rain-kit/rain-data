@@ -347,31 +347,43 @@ impl SshProfile {
         Ok(())
     }
 
+    /// 清掉密码和登录前填入的私钥；导入时的私钥文件路径不动。
     pub fn clear_secrets(&mut self) {
-        for h in std::iter::once(&mut self.server).chain(&mut self.jumps) {
+        for h in self.hosts_mut() {
             h.password.clear();
-            h.passphrase.clear();
+            h.key_data.clear();
+            if h.key_file.is_empty() {
+                h.passphrase.clear();
+            }
         }
     }
 
-    /// 要保存的密码：(凭据种类, 值)，只保存认证方式用到的；跳板机的种类带它的 ID，增删跳板机时不会错位。
+    pub fn hosts_mut(&mut self) -> impl Iterator<Item = &mut SshHost> {
+        std::iter::once(&mut self.server).chain(&mut self.jumps)
+    }
+
+    /// 用到的密钥（密钥管理里的 ID）。
+    pub fn key_ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.server)
+            .chain(&self.jumps)
+            .filter(|h| h.auth == SshAuth::Key && !h.key_id.is_empty())
+            .map(|h| h.key_id.as_str())
+    }
+
+    /// 要保存的密码：(凭据种类, 值)，只有密码认证的主机有；跳板机的种类带它的 ID，增删跳板机时不会错位。
+    /// 私钥密码跟着密钥保存在密钥管理里。
     pub fn secrets_mut(&mut self) -> Vec<(String, &mut String)> {
         let hosts = std::iter::once(("ssh".to_string(), &mut self.server))
             .chain(self.jumps.iter_mut().map(|j| (format!("jump.{}", j.id), j)));
-        let mut out = Vec::new();
-        for (prefix, h) in hosts {
-            match h.auth {
-                SshAuth::Password => out.push((format!("{prefix}.password"), &mut h.password)),
-                SshAuth::Key => out.push((format!("{prefix}.passphrase"), &mut h.passphrase)),
-                SshAuth::Agent => {}
-            }
-        }
-        out
+        hosts
+            .filter(|(_, h)| h.auth == SshAuth::Password)
+            .map(|(prefix, h)| (format!("{prefix}.password"), &mut h.password))
+            .collect()
     }
 
-    /// 登录的主机、用户、认证方式和跳板机都相同（不比较名称和密码），导入时据此复用已有的配置。
+    /// 登录的主机、用户、认证方式、密钥和跳板机都相同（不比较名称和密码），导入时据此复用已有的配置。
     pub fn same_target(&self, other: &SshProfile) -> bool {
-        let key = |h: &SshHost| (h.host.to_lowercase(), h.port(), h.user.clone(), h.auth, h.key_file.clone());
+        let key = |h: &SshHost| (h.host.to_lowercase(), h.port(), h.user.clone(), h.auth, h.key_id.clone());
         key(&self.server) == key(&other.server)
             && self.jumps.len() == other.jumps.len()
             && self.jumps.iter().zip(&other.jumps).all(|(a, b)| key(a) == key(b))
@@ -381,6 +393,7 @@ impl SshProfile {
 fn normalize_host(h: &mut SshHost) {
     trim(&mut h.host);
     trim(&mut h.user);
+    trim(&mut h.key_id);
     trim(&mut h.key_file);
     if h.port == 22 {
         h.port = 0;
@@ -389,7 +402,9 @@ fn normalize_host(h: &mut SshHost) {
         h.password.clear();
     }
     if h.auth != SshAuth::Key {
+        h.key_id.clear();
         h.key_file.clear();
+        h.key_data.clear();
         h.passphrase.clear();
     }
 }
@@ -401,10 +416,47 @@ fn validate_host(h: &SshHost) -> Result<(), Msg> {
     if h.user.is_empty() {
         return Err(msg!("err.conn.sshUserRequired", "SSH 用户名不能为空"));
     }
-    if h.auth == SshAuth::Key && h.key_file.is_empty() {
-        return Err(msg!("err.conn.sshKeyRequired", "请选择私钥文件"));
+    if h.auth == SshAuth::Key && h.key_id.is_empty() && h.key_file.is_empty() {
+        return Err(msg!("err.conn.sshKeyRequired", "请选择密钥"));
     }
     Ok(())
+}
+
+/// 密钥管理里的一个私钥。私钥内容和私钥密码不写入 keys.json，由 secrets 按 [`SshKey::secret_id`] 加密保存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SshKey {
+    pub id: String,
+    pub name: String,
+    /// 如 ssh-ed25519、ssh-rsa、ecdsa-sha2-nistp256。
+    pub algorithm: String,
+    /// RSA 密钥的位数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u32>,
+    /// SHA256:xxxx，同一个私钥只保存一次。
+    pub fingerprint: String,
+    /// 私钥设置了密码。
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Local>>,
+}
+
+impl SshKey {
+    pub fn secret_id(id: &str) -> String {
+        format!("{}{id}", crate::secrets::KEY_ID_PREFIX)
+    }
+}
+
+/// 导入私钥：从文件读出或粘贴的内容。name 为空时用私钥的备注，没有备注时用类型。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyImportReq {
+    #[serde(default)]
+    pub name: String,
+    pub content: String,
+    #[serde(default)]
+    pub passphrase: String,
 }
 
 fn trim(s: &mut String) {
@@ -1059,9 +1111,8 @@ pub(crate) mod tests {
             port: 22,
             user: " ops ".into(),
             auth,
-            key_file: "~/.ssh/id".into(),
+            key_id: " k1 ".into(),
             password: "pw".into(),
-            passphrase: "kp".into(),
             ..Default::default()
         };
         let mut p = SshProfile {
@@ -1071,17 +1122,22 @@ pub(crate) mod tests {
         };
         p.normalize();
         assert_eq!(p.name, "ops@bastion");
-        assert_eq!((p.server.port, p.server.key_file.as_str(), p.server.passphrase.as_str()), (0, "", ""));
+        assert_eq!((p.server.port, p.server.key_id.as_str()), (0, ""));
+        assert_eq!((p.jumps[0].key_id.as_str(), p.jumps[0].password.as_str()), ("k1", ""));
         assert!(p.jumps.iter().all(|j| !j.id.is_empty()));
         assert!(p.validate().is_ok());
+        assert_eq!(p.key_ids().collect::<Vec<_>>(), ["k1"]);
         let kinds: Vec<String> = p.secrets_mut().into_iter().map(|(k, _)| k).collect();
-        assert_eq!(kinds, ["ssh.password".to_string(), format!("jump.{}.passphrase", p.jumps[0].id)]);
+        assert_eq!(kinds, ["ssh.password"], "私钥密码跟着密钥保存");
 
         let mut q = p.clone();
         q.name = "other".into();
         q.server.host = "BASTION".into();
         q.clear_secrets();
         assert!(p.same_target(&q), "名称、大小写和密码不影响");
+        let mut other_key = q.clone();
+        other_key.jumps[0].key_id = "k2".into();
+        assert!(!p.same_target(&other_key));
         q.jumps.pop();
         assert!(!p.same_target(&q));
 

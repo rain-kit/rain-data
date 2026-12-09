@@ -40,13 +40,13 @@ pub const MAX_JUMPS: usize = 5;
 pub enum SshAuth {
     #[default]
     Password,
-    /// 私钥文件。
+    /// 密钥管理里的私钥。
     Key,
     /// ssh-agent 里的密钥。
     Agent,
 }
 
-/// 一台 SSH 主机：隧道主机或跳板机。密码和私钥密码不写入 connections.json，由 secrets 保存。
+/// 一台 SSH 主机：隧道主机或跳板机。密码不写入 ssh.json，由 secrets 保存；私钥按 ID 引用密钥管理里的密钥。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SshHost {
@@ -62,14 +62,20 @@ pub struct SshHost {
     pub user: String,
     #[serde(default)]
     pub auth: SshAuth,
-    /// 私钥文件路径，可以用 ~ 表示用户目录。
+    /// 私钥认证时用的密钥（密钥管理里的 ID）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub key_file: String,
+    pub key_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
-    /// 私钥密码。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// 登录前从密钥管理填入的私钥内容，不保存。
+    #[serde(skip)]
+    pub key_data: String,
+    /// 私钥密码：登录前从密钥管理填入；导入其他软件的连接时和 key_file 一起出现。不保存。
+    #[serde(skip)]
     pub passphrase: String,
+    /// 只在导入其他软件的连接时出现：私钥文件路径（可以用 ~），导入时读进密钥管理，换成 key_id。
+    #[serde(skip)]
+    pub key_file: String,
 }
 
 impl SshHost {

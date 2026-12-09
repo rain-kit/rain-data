@@ -2436,9 +2436,7 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
 
     // PostgreSQL 经跳板机，隧道主机用加了密码的私钥登录。
     let (key, public) = keyfile::generate("phrase").unwrap();
-    std::fs::create_dir_all(&f.dir).unwrap();
-    let key_file = f.dir.join("id_ed25519");
-    std::fs::write(&key_file, key).unwrap();
+    let key_id = f.conns.ssh().keys().add("tunnel", &key, "phrase").unwrap().0.id;
     let out = compose(&[
         "exec",
         "-T",
@@ -2467,8 +2465,7 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
         port: 22,
         user: "tunnel".into(),
         auth: SshAuth::Key,
-        key_file: key_file.display().to_string(),
-        passphrase: "phrase".into(),
+        key_id,
         ..Default::default()
     };
     pg.ssh_id = f.ssh(tunnel, vec![ssh_host(jump_port)]);

@@ -114,15 +114,10 @@ pub async fn pick_sqlite_file(app: AppHandle) -> ApiResult<Option<String>> {
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
 }
 
-/// 选择 SSH 私钥、证书或证书私钥文件（kind 为 sshKey / cert / key），取消时返回 None。
-/// SSH 私钥默认打开 ~/.ssh。
+/// 选择 SSL 证书或证书私钥文件（kind 为 cert / key），取消时返回 None。
 #[tauri::command]
 pub async fn pick_key_file(app: AppHandle, kind: String) -> ApiResult<Option<String>> {
     let (title, exts): (_, &[&str]) = match kind.as_str() {
-        "sshKey" => (
-            pick(["选择私钥文件", "選擇私鑰檔案", "Choose a private key file"]),
-            &[],
-        ),
         "cert" => (
             pick(["选择证书文件", "選擇憑證檔案", "Choose a certificate file"]),
             &["pem", "crt", "cer"],
@@ -132,12 +127,7 @@ pub async fn pick_key_file(app: AppHandle, kind: String) -> ApiResult<Option<Str
             &["pem", "key"],
         ),
     };
-    let mut dlg = open_filters(app.dialog().file().set_title(title), "PEM", exts);
-    if kind == "sshKey"
-        && let Some(dir) = dirs::home_dir().map(|h| h.join(".ssh")).filter(|d| d.is_dir())
-    {
-        dlg = dlg.set_directory(dir);
-    }
+    let dlg = open_filters(app.dialog().file().set_title(title), "PEM", exts);
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
 }
 

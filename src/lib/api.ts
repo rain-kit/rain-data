@@ -34,6 +34,7 @@ import type {
   EditReq,
   RowsReq,
   KindInfo,
+  KeyImportReq,
   Grid,
   ImportConnResult,
   ImportPreview,
@@ -107,6 +108,7 @@ import type {
   SchemaRunReq,
   SchemaRunResult,
   SnapshotInfo,
+  SshKey,
   SshProfile,
   SshView,
   SyncStep,
@@ -163,6 +165,17 @@ export const sshApi = {
   test: (profile: SshProfile) => invoke<number>("ssh_test", { profile }),
 };
 
+export const keyApi = {
+  list: () => invoke<SshKey[]>("key_list"),
+  /** 同一个私钥已经导入过时失败。 */
+  import: (req: KeyImportReq) => invoke<SshKey>("key_import", { req }),
+  rename: (id: string, name: string) => invoke<SshKey>("key_rename", { id, name }),
+  /** 还有 SSH 配置在用时失败。 */
+  remove: (id: string) => invoke<void>("key_delete", { id }),
+  /** 选择私钥文件并读出内容（name 是不含扩展名的文件名），取消时返回 null。 */
+  readFile: () => invoke<{ name: string; content: string } | null>("key_read_file"),
+};
+
 export const connApi = {
   list: () => invoke<ConnView[]>("conn_list"),
   get: (id: string) => invoke<ConnView>("conn_get", { id }),
@@ -181,8 +194,8 @@ export const connApi = {
   kinds: () => invoke<KindInfo[]>("conn_kinds"),
   /** 选择 SQLite 数据库文件，取消时返回 null。 */
   pickSqliteFile: () => invoke<string | null>("pick_sqlite_file"),
-  /** 选择 SSH 私钥、证书或证书私钥文件，取消时返回 null。 */
-  pickKeyFile: (kind: "sshKey" | "cert" | "key") => invoke<string | null>("pick_key_file", { kind }),
+  /** 选择 SSL 证书或证书私钥文件，取消时返回 null。 */
+  pickKeyFile: (kind: "cert" | "key") => invoke<string | null>("pick_key_file", { kind }),
 };
 
 export const hostKeyApi = {
@@ -513,6 +526,7 @@ export const events = {
   onConnChanged: (fn: () => void) => sub<null>("conn:changed", () => fn()),
   /** SSH 配置新建、修改或删除，导入连接时也可能新建。 */
   onSshChanged: (fn: () => void) => sub<null>("ssh:changed", () => fn()),
+  onKeysChanged: (fn: () => void) => sub<null>("keys:changed", () => fn()),
   /** 导入的文件带有设置，已经替换。 */
   onSettingsChanged: (fn: () => void) => sub<null>("settings:changed", () => fn()),
   onUpdate: (fn: (u: UpdateInfo) => void) => sub<UpdateInfo>("update:status", fn),

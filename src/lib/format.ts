@@ -51,6 +51,16 @@ export function sshAddress(h: SshHost): string {
   return h.user ? `${h.user}@${host}` : host;
 }
 
+/** 私钥类型：ED25519、RSA 4096、ECDSA P-256 等。 */
+export function keyTypeLabel(k: { algorithm: string; bits?: number }): string {
+  const a = k.algorithm;
+  if (a === "ssh-ed25519") return "ED25519";
+  if (a === "ssh-rsa" || a.startsWith("rsa-")) return k.bits ? `RSA ${k.bits}` : "RSA";
+  if (a === "ssh-dss") return "DSA";
+  const curve = /^ecdsa-sha2-nistp(\d+)$/.exec(a)?.[1];
+  return curve ? `ECDSA P-${curve}` : a;
+}
+
 /** 列表中连接名下面的一行：用户@主机，端口不是默认端口时带上端口；SQLite 显示文件名。 */
 export function connAddress(c: Connection): string {
   if (c.kind === "sqlite") return c.file ?? "";

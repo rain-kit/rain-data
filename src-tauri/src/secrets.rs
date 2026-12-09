@@ -19,6 +19,10 @@ pub const DEFAULT_PROXY_ID: &str = "@settings";
 pub const DEFAULT_PROXY_PASS: &str = "proxy.password";
 /// 设置里的 SSH 配置的密码按“前缀 + 配置 ID”保存，见 [`crate::model::SshProfile::secret_id`]。
 pub const SSH_ID_PREFIX: &str = "@ssh:";
+/// 密钥管理里的私钥和私钥密码按“前缀 + 密钥 ID”保存。
+pub const KEY_ID_PREFIX: &str = "@key:";
+pub const PRIVATE_KEY: &str = "privateKey";
+pub const KEY_PASSPHRASE: &str = "passphrase";
 
 /// 密码存储后端：正式运行用加密文件，测试用内存实现。
 pub trait SecretBackend: Send + Sync {

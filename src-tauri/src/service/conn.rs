@@ -11,7 +11,7 @@ use tracing::{error, info, warn};
 use tokio_util::sync::CancellationToken;
 
 use super::proxy::ProxyService;
-use super::ssh::SshService;
+use super::ssh::{SshBundle, SshService};
 use super::tunnel::{ConnDialer, TunnelService, TunnelSpec};
 use crate::core::db::{self, ConnectOptions, Dialer, SentinelOptions, Session};
 use crate::core::proxy::ProxyConfig;
@@ -319,6 +319,7 @@ impl ConnService {
         if !p.id.is_empty() {
             self.ssh.fill(&mut p)?;
         }
+        self.ssh.load_keys(&mut p)?;
         let begin = Instant::now();
         let opts = self.tunnels.host_keys().dial_options("", &p.name);
         let client = jump::connect_chain(&p.chain(), &opts, None, &CancellationToken::new())
@@ -616,11 +617,21 @@ impl ConnService {
         Ok(ImportConnResult { imported, failed })
     }
 
-    /// 导入本应用导出的文件：先保存文件里的 SSH 配置（登录目标相同的复用已有的），
-    /// 把连接引用的 SSH 配置 ID 换成本机的，再导入连接。
-    pub fn import_with_ssh(&self, mut conns: Vec<Connection>, ssh: Vec<SshProfile>) -> ApiResult<ImportConnResult> {
+    /// 导入本应用导出的文件：先保存文件里的密钥（同一个私钥复用已有的）和 SSH 配置（登录目标相同的复用已有的），
+    /// 把引用的密钥 ID 和 SSH 配置 ID 换成本机的，再导入连接。
+    pub fn import_with_ssh(&self, mut conns: Vec<Connection>, ssh: SshBundle) -> ApiResult<ImportConnResult> {
+        let mut key_ids = HashMap::new();
+        for k in ssh.keys {
+            let (saved, _) = self.ssh.keys().add(&k.key.name, &k.private_key, &k.passphrase)?;
+            key_ids.insert(k.key.id, saved.id);
+        }
         let mut ids = HashMap::new();
-        for p in ssh {
+        for mut p in ssh.profiles {
+            for h in p.hosts_mut() {
+                if let Some(id) = key_ids.get(&h.key_id) {
+                    h.key_id = id.clone();
+                }
+            }
             let from = p.id.clone();
             ids.insert(from, self.ssh.import(p)?);
         }
@@ -632,13 +643,19 @@ impl ConnService {
         self.import(conns)
     }
 
-    /// 导出连接时一起导出的 SSH 配置（带密码）：all 为 true 时导出全部，否则只导出 conns 用到的。
-    pub fn export_ssh(&self, conns: &[Connection], all: bool) -> ApiResult<Vec<SshProfile>> {
+    /// 导出连接时一起导出的 SSH 配置（带密码）和密钥（带私钥）：all 为 true 时导出全部，否则只导出 conns 用到的。
+    pub fn export_ssh(&self, conns: &[Connection], all: bool) -> ApiResult<SshBundle> {
         if all {
-            return self.ssh.export(None);
+            return Ok(SshBundle {
+                profiles: self.ssh.export(None)?,
+                keys: self.ssh.keys().export(None)?,
+            });
         }
         let ids: Vec<String> = conns.iter().filter(|c| !c.ssh_id.is_empty()).map(|c| c.ssh_id.clone()).collect();
-        self.ssh.export(Some(&ids))
+        let profiles = self.ssh.export(Some(&ids))?;
+        let key_ids: Vec<&str> = profiles.iter().flat_map(|p| p.key_ids()).collect();
+        let keys = self.ssh.keys().export(Some(&key_ids))?;
+        Ok(SshBundle { profiles, keys })
     }
 
     pub fn delete(&self, id: &str) -> ApiResult<()> {
@@ -817,7 +834,15 @@ mod tests {
         from_file.id = "file-ssh".into();
         let mut c = mysql("", "");
         c.ssh_id = "file-ssh".into();
-        let r = s.import_with_ssh(vec![c], vec![from_file]).unwrap();
+        let r = s
+            .import_with_ssh(
+                vec![c],
+                SshBundle {
+                    profiles: vec![from_file],
+                    keys: vec![],
+                },
+            )
+            .unwrap();
         assert_eq!(r.imported, 1);
         assert_eq!(s.list().unwrap()[3].conn.ssh_id, list[0].conn.ssh_id);
         assert_eq!(s.ssh().list().unwrap().len(), 2);

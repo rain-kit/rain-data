@@ -106,6 +106,11 @@ pub const SSH_NOT_FOUND: Code = Code(100006, "err.sshNotFound", "SSH 配置不�
 pub const SSH_INVALID: Code = Code(100007, "err.sshInvalid", "SSH 配置无效");
 pub const SSH_FILE_IO: Code = Code(100008, "err.sshFileIo", "读写 ssh.json 失败");
 pub const SSH_IN_USE: Code = Code(100009, "err.sshInUse", "还有连接在使用这个 SSH 配置");
+pub const KEY_NOT_FOUND: Code = Code(100010, "err.keyNotFound", "密钥不存在，可能已被删除");
+pub const KEY_INVALID: Code = Code(100011, "err.keyInvalid", "密钥无效");
+pub const KEY_EXISTS: Code = Code(100012, "err.keyExists", "这个密钥已经导入过");
+pub const KEY_FILE_IO: Code = Code(100013, "err.keyFileIo", "读写 keys.json 失败");
+pub const KEY_IN_USE: Code = Code(100014, "err.keyInUse", "还有 SSH 配置在使用这个密钥");
 
 // -------------------- SSH 隧道、代理 200000 -------------------- //
 pub const SSH_FAILED: Code = Code(200001, "err.sshFailed", "SSH 隧道连接失败");
