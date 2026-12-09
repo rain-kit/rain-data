@@ -424,17 +424,17 @@ export default function QueryTab({
     v.focus();
   };
 
-  // 新的查询放在当前连接的当前数据库下，没有数据库一层的连接是 main。
+  // 新的查询默认放在当前连接的当前数据库下，保存时可以改；没选数据库时要在对话框里选。
   const [queryTask, setQueryTask] = useState<SavedQueryTask | null>(null);
   const saveAsQuery = () => {
-    if (!objectsDb) return toast.error(t("query.needDatabase"));
+    const here = { connId: conn.id, database: objectsDb };
     setQueryTask({
       title: t("savedQuery.saveTitle"),
       name: saved?.name ?? name.replace(/\.sql$/i, ""),
-      where: conn.caps.databases ? `${conn.name} · ${objectsDb}` : conn.name,
-      submit: async (queryName) => {
+      location: here,
+      submit: async (queryName, at = here) => {
         const content = doc.current;
-        const info = await savedQueries.save({ id: "", connId: conn.id, database: objectsDb, name: queryName, sql: content });
+        const info = await savedQueries.save({ id: "", connId: at.connId, database: at.database, name: queryName, sql: content });
         savedDoc.current = content;
         setDirty(false);
         onSaved({ id: info.id, name: info.name });
@@ -800,7 +800,14 @@ export default function QueryTab({
             <Select size="sm" value={conn.id} disabled={running || inTx} options={connOptions} onChange={changeConn} />
           </div>
           <div className="w-44 min-w-28 shrink" title={t("query.database")}>
-            <Select size="sm" value={database} disabled={running || inTx || !conn.caps.databases} options={dbOptions} onChange={changeDatabase} />
+            <Select
+              size="sm"
+              value={database}
+              disabled={running || inTx || !conn.caps.databases}
+              options={dbOptions}
+              placeholder={conn.caps.databases ? t("query.noDatabase") : undefined}
+              onChange={changeDatabase}
+            />
           </div>
           <span className="mx-1 h-4 w-px bg-line" />
           <Button

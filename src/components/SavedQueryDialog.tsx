@@ -1,36 +1,78 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { errorMessage } from "../lib/api";
+import { useDb } from "../lib/db";
 import { useI18n } from "../lib/i18n";
-import { Button, Dialog, Field, Input } from "./ui";
+import { useConns } from "../lib/store";
+import KindIcon from "./KindIcon";
+import { Button, Dialog, Field, Input, Select } from "./ui";
 
-/** 填写查询名称：新建时 where 是保存到的位置（连接 · 数据库）。submit 失败时把错误显示在名称下方。 */
+/** 查询保存到的连接和数据库，没有数据库一层的连接是 main。 */
+export interface QueryLocation {
+  connId: string;
+  database: string;
+}
+
+/** 填写查询名称；新建时传 location，可以改保存到的连接和数据库，database 为空时要选择。submit 失败时把错误显示在名称下方。 */
 export interface SavedQueryTask {
   title: string;
   name: string;
-  where?: string;
-  submit: (name: string) => Promise<unknown>;
+  location?: QueryLocation;
+  submit: (name: string, location?: QueryLocation) => Promise<unknown>;
 }
 
 export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTask | null; onClose: () => void }) {
   const { t } = useI18n();
+  const db = useDb();
+  const { conns } = useConns();
   const [name, setName] = useState("");
   const [error, setError] = useState("");
+  const [connId, setConnId] = useState("");
+  const [database, setDatabase] = useState("");
+  const [dbError, setDbError] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!task) return;
     setName(task.name);
     setError("");
+    setConnId(task.location?.connId ?? "");
+    setDatabase(task.location?.database ?? "");
+    setDbError("");
     setBusy(false);
   }, [task]);
+
+  const conn = conns.find((c) => c.id === connId);
+  const pickDatabase = !!conn?.caps.databases;
+  const databases = db.states[connId]?.info?.databases ?? [];
+  const connOptions = useMemo(
+    () =>
+      conns
+        .filter((c) => c.caps.model === "sql" || c.id === connId)
+        .map((c) => ({ value: c.id, label: c.name, icon: <KindIcon kind={c.kind} size={14} /> })),
+    [conns, connId],
+  );
+  const dbOptions = databases.map((d) => ({ value: d, label: d }));
+
+  /** 换连接时先打开它取数据库列表，数据库换成它的默认数据库。 */
+  const changeConn = async (id: string) => {
+    if (id === connId) return;
+    const next = conns.find((c) => c.id === id);
+    setConnId(id);
+    setDatabase(next?.caps.databases ? "" : "main");
+    setDbError("");
+    const info = await db.open(id);
+    if (info && next?.caps.databases) setDatabase((cur) => cur || info.database);
+  };
 
   const submit = async () => {
     if (!task || busy) return;
     const v = name.trim();
     if (!v) return setError(t("err.objectNameEmpty"));
+    const location = task.location && { connId, database: pickDatabase ? database : "main" };
+    if (location && !location.database) return setDbError(t("savedQuery.needDatabase"));
     setBusy(true);
     try {
-      await task.submit(v);
+      await task.submit(v, location);
       onClose();
     } catch (e) {
       setError(errorMessage(e));
@@ -44,7 +86,7 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
       open={!!task}
       onClose={onClose}
       title={task?.title ?? ""}
-      width="max-w-sm"
+      width={task?.location ? "max-w-md" : "max-w-sm"}
       footer={
         <>
           <Button onClick={onClose}>{t("common.cancel")}</Button>
@@ -54,21 +96,45 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
         </>
       }
     >
-      <Field label={t("savedQuery.name")} error={error} hint={task?.where ? t("savedQuery.location", { where: task.where }) : undefined}>
-        <Input
-          autoFocus
-          value={name}
-          invalid={!!error}
-          onFocus={(e) => e.currentTarget.select()}
-          onChange={(e) => {
-            setName(e.target.value);
-            if (error) setError("");
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") submit();
-          }}
-        />
-      </Field>
+      <div className="flex flex-col gap-3">
+        <Field label={t("savedQuery.name")} error={error} hint={task?.location ? t("savedQuery.hint") : undefined}>
+          <Input
+            autoFocus
+            value={name}
+            invalid={!!error}
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => {
+              setName(e.target.value);
+              if (error) setError("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submit();
+            }}
+          />
+        </Field>
+        {task?.location && (
+          <>
+            <Field label={t("query.connection")}>
+              <Select value={connId} options={connOptions} onChange={changeConn} />
+            </Field>
+            {pickDatabase && (
+              <Field label={t("query.database")} error={dbError}>
+                <Select
+                  value={database}
+                  options={dbOptions}
+                  invalid={!!dbError}
+                  placeholder={t("query.noDatabase")}
+                  searchPlaceholder={databases.length > 10 ? t("savedQuery.searchDatabase") : undefined}
+                  onChange={(d) => {
+                    setDatabase(d);
+                    setDbError("");
+                  }}
+                />
+              </Field>
+            )}
+          </>
+        )}
+      </div>
     </Dialog>
   );
 }

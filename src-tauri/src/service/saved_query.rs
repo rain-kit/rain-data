@@ -136,7 +136,7 @@ impl SavedQueries {
         if q.name.is_empty() {
             return Err(error::OBJECT_NAME_EMPTY.err());
         }
-        if q.name.chars().count() > MAX_NAME_CHARS || q.conn_id.is_empty() {
+        if q.name.chars().count() > MAX_NAME_CHARS || q.conn_id.is_empty() || (q.id.is_empty() && q.database.is_empty()) {
             return Err(error::PARAM_INVALID.err());
         }
         q.updated_at = chrono::Utc::now().timestamp_millis();
@@ -220,6 +220,7 @@ mod tests {
         let err = s.save(query("a", "shop", "ORDERS", "x")).unwrap_err();
         assert_eq!(err.code, error::SAVED_QUERY_EXISTS.0);
         assert_eq!(s.save(query("a", "shop", "  ", "x")).unwrap_err().code, error::OBJECT_NAME_EMPTY.0);
+        assert_eq!(s.save(query("a", "", "q", "x")).unwrap_err().code, error::PARAM_INVALID.0);
 
         let names: Vec<_> = s.list("a").unwrap().into_iter().map(|q| format!("{}/{}", q.database, q.name)).collect();
         assert_eq!(names, ["crm/orders", "shop/Archive", "shop/orders"]);

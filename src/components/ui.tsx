@@ -224,6 +224,7 @@ export function Select<T extends string>({
   className,
   searchPlaceholder,
   emptyText,
+  placeholder,
 }: {
   value: T;
   options: SelectOption<T>[];
@@ -236,6 +237,8 @@ export function Select<T extends string>({
   searchPlaceholder?: string;
   /** 搜索没有结果时显示的文字。 */
   emptyText?: string;
+  /** value 不在选项里时显示的灰色文字；不设置时显示第一项。 */
+  placeholder?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -246,8 +249,9 @@ export function Select<T extends string>({
   const [pos, setPos] = useState<{ top: number; left: number; width: number }>({ top: 0, left: 0, width: 0 });
   const searchable = searchPlaceholder !== undefined;
 
-  const currentIdx = Math.max(0, options.findIndex((o) => o.value === value));
-  const current = options[currentIdx] ?? options[0];
+  const found = options.findIndex((o) => o.value === value);
+  const currentIdx = Math.max(0, found);
+  const current = found < 0 && placeholder !== undefined ? undefined : (options[currentIdx] ?? options[0]);
   const q = query.trim().toLowerCase();
   const shown = q ? options.filter((o) => [o.label, o.sub, o.value].some((s) => s?.toLowerCase().includes(q))) : options;
 
@@ -339,8 +343,8 @@ export function Select<T extends string>({
         )}
       >
         {current?.icon && <span className="shrink-0 text-muted">{current.icon}</span>}
-        <span className={cx("min-w-0 flex-1 truncate", !current?.value && options[0]?.value === "" && "text-muted")}>
-          {current?.label ?? ""}
+        <span className={cx("min-w-0 flex-1 truncate", ((!current?.value && options[0]?.value === "") || (!current && placeholder)) && "text-muted")}>
+          {current?.label ?? placeholder ?? ""}
         </span>
         {current?.sub && <span className="shrink-0 truncate max-w-36 font-mono text-xs text-muted">{current.sub}</span>}
       </button>
