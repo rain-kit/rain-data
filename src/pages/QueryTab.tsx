@@ -786,7 +786,17 @@ export default function QueryTab({
     () => (shownSql === undefined ? undefined : { kind: conn.kind, name: quoteIdent(conn.kind, referencedTables(shownSql)[0] ?? "result"), key: [] }),
     [conn.kind, shownSql],
   );
-  const resultTabs = results.map((r, i) => ({ r, i })).filter(({ r }) => r.columns);
+  // 没有注释的结果用保存的查询名称，有多个时从第二个起加序号。
+  let unnamed = 0;
+  const resultTabs = results
+    .map((r, i) => ({ r, i }))
+    .filter(({ r }) => r.columns)
+    .map(({ r, i }) => {
+      if (r.name || !saved) return { r, i, label: r.name };
+      unnamed++;
+      return { r, i, label: unnamed > 1 ? `${saved.name} (${unnamed})` : saved.name };
+    });
+  const shownLabel = resultTabs.find((x) => x.i === view)?.label;
   const maxRows = settings?.data.maxRows ?? 0;
 
   // 底部栏显示正在看的结果；看消息时显示出错的那条，没有出错时显示最后一条。
@@ -929,9 +939,9 @@ export default function QueryTab({
             <ResultTab active={view === "messages"} onClick={() => view !== "messages" && guardEdits(() => setView("messages"))}>
               {t("query.messages")}
             </ResultTab>
-            {resultTabs.map(({ r, i }, n) => (
+            {resultTabs.map(({ r, i, label }, n) => (
               <ResultTab key={i} active={view === i} onClick={() => view !== i && guardEdits(() => setView(i))} title={preview(r.sql)}>
-                {r.name ? <span className="max-w-[12rem] truncate">{r.name}</span> : t("query.result", { n: n + 1 })}
+                {label ? <span className="max-w-[12rem] truncate">{label}</span> : t("query.result", { n: n + 1 })}
                 {r.truncated && <AlertTriangle size={12} className="text-amber-500" />}
               </ResultTab>
             ))}
@@ -948,7 +958,7 @@ export default function QueryTab({
               variant="ghost"
               icon={<Download size={13} />}
               disabled={running || !shown?.columns}
-              onClick={() => shown?.columns && setExporting({ sql: shown.sql, name: shown.name })}
+              onClick={() => shown?.columns && setExporting({ sql: shown.sql, name: shownLabel })}
             >
               {t("export.title")}
             </Button>
