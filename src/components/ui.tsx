@@ -632,6 +632,39 @@ export function Card({ className, children }: { className?: string; children: Re
   return <div className={cx("rounded-xl border border-line bg-surface", className)}>{children}</div>;
 }
 
+/** 把文本里出现的关键字（不区分大小写，`words` 为小写）标亮。 */
+export function Highlight({ text, words }: { text: string; words: string[] }) {
+  const lower = text.toLowerCase();
+  // 转小写后长度变了的字符会让位置对不上，这时不标亮。
+  if (!words.length || lower.length !== text.length) return <>{text}</>;
+  const ranges: [number, number][] = [];
+  for (const w of words) {
+    if (!w) continue;
+    for (let i = lower.indexOf(w); i >= 0; i = lower.indexOf(w, i + w.length)) ranges.push([i, i + w.length]);
+  }
+  if (!ranges.length) return <>{text}</>;
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const r of ranges) {
+    const last = merged[merged.length - 1];
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+    else merged.push([...r]);
+  }
+  const out: ReactNode[] = [];
+  let at = 0;
+  for (const [s, e] of merged) {
+    if (s > at) out.push(text.slice(at, s));
+    out.push(
+      <mark key={s} className="rounded-sm bg-amber-300/80 text-inherit dark:bg-amber-300/45">
+        {text.slice(s, e)}
+      </mark>,
+    );
+    at = e;
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return <>{out}</>;
+}
+
 /** 名称旁边的灰色小标签。 */
 export function Tag({ children }: { children: ReactNode }) {
   return <span className="flex shrink-0 items-center gap-0.5 rounded bg-subtle px-1.5 text-[10px] leading-4 font-medium text-muted">{children}</span>;

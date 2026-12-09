@@ -62,7 +62,7 @@ import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import SavedQueryDialog, { type SavedQueryTask } from "./SavedQueryDialog";
-import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Menu, type MenuItem } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, Highlight, IconButton, Input, Menu, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
 export interface TreeTarget {
@@ -420,10 +420,11 @@ export default function ObjectTree({
   };
 
   const qn = q.trim().toLowerCase().replace(/\s+/g, " ");
+  const words = useMemo(() => (qn ? qn.split(" ") : []), [qn]);
+  const hl = (text: string) => <Highlight text={text} words={words} />;
   const rows = useMemo(() => {
     const out: Row[] = [];
     // 空格分开的几个关键字都出现在名称里就算匹配，顺序不限。
-    const words = qn ? qn.split(" ") : [];
     const match = (v: string) => {
       const s = v.toLowerCase();
       return words.every((w) => s.includes(w));
@@ -583,7 +584,7 @@ export default function ObjectTree({
     }
     for (const c of groups.get("") ?? []) pushConn(c, 0);
     return out;
-  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, kvList]);
+  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, words, kvList]);
   /** 下面紧跟着子节点的行：搜索时没展开也会列出匹配的子节点，箭头按展开显示。 */
   const shownParents = useMemo(() => new Set(rows.filter((r, i) => (rows[i + 1]?.depth ?? -1) > r.depth).map((r) => r.id)), [rows]);
 
@@ -1171,7 +1172,7 @@ export default function ObjectTree({
         );
         return (
           <>
-            <span className="truncate text-[11px] font-semibold tracking-wide text-muted">{row.name}</span>
+            <span className="truncate text-[11px] font-semibold tracking-wide text-muted">{hl(row.name)}</span>
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
             {!drag && action(t("conn.newInGroup"), () => setEditor({ open: true, conn: null, group: row.name }), <Plus size={12} />)}
             {!drag && !usedGroups.has(row.name) && action(t("conn.deleteGroup"), () => removeGroup(row.name), <X size={12} />)}
@@ -1185,7 +1186,7 @@ export default function ObjectTree({
           <>
             {color && <span className={cx("size-2 shrink-0 rounded-full", color)} />}
             <span className={cx("min-w-0 truncate", st?.status === "open" && "font-medium", row.conn.production && "text-red-600 dark:text-red-400")}>
-              {row.conn.name}
+              {hl(row.conn.name)}
             </span>
             {row.conn.production && (
               <span title={t("conn.production")}>
@@ -1210,7 +1211,7 @@ export default function ObjectTree({
         );
       }
       case "db": {
-        if (!isKv(row.conn)) return <span className="truncate">{row.database}</span>;
+        if (!isKv(row.conn)) return <span className="truncate">{hl(row.database)}</span>;
         const count = kv.counts[row.conn.id]?.[Number(row.database)];
         return (
           <>
@@ -1222,7 +1223,7 @@ export default function ObjectTree({
       case "dbgroup":
         return (
           <>
-            <span className="truncate">{row.name}</span>
+            <span className="truncate">{hl(row.name)}</span>
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
           </>
         );
@@ -1236,7 +1237,7 @@ export default function ObjectTree({
       case "kvkey":
         return (
           <span className="truncate" title={bytesLabel(row.entry.key)}>
-            {row.name || t("kv.emptySegment")}
+            {row.name ? hl(row.name) : t("kv.emptySegment")}
           </span>
         );
       case "kvlimit":
@@ -1244,7 +1245,7 @@ export default function ObjectTree({
       case "kvmore":
         return <ScanStatus row={row} />;
       case "schema":
-        return <span className="truncate">{row.schema}</span>;
+        return <span className="truncate">{hl(row.schema)}</span>;
       case "cat":
         return (
           <>
@@ -1262,7 +1263,7 @@ export default function ObjectTree({
       case "query":
         return (
           <span className="truncate" title={row.query.name}>
-            {row.query.name}
+            {hl(row.query.name)}
           </span>
         );
       case "obj": {
@@ -1271,7 +1272,7 @@ export default function ObjectTree({
         return (
           <>
             <span className="truncate" title={comment || undefined}>
-              {objLabel(row.obj)}
+              {hl(objLabel(row.obj))}
             </span>
             {row.obj.table && <span className="truncate text-[11px] text-muted">{row.obj.table}</span>}
           </>
