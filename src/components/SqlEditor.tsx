@@ -34,12 +34,37 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { editorFont } from "../lib/fonts";
 import { MOD } from "../lib/format";
-import { useI18n } from "../lib/i18n";
+import { t, useI18n } from "../lib/i18n";
 import { hotkey, useKeymap, type CommandId, type Keymap } from "../lib/keys";
 import { redisCompletion, type RedisCompleter } from "../lib/redisComplete";
 import { useSettings } from "../lib/store";
 import type { DbKind } from "../lib/types";
+import type { MessageKey } from "../locales/zh-CN";
 import { ContextMenu, cx, type MenuItem } from "./ui";
+
+/** CodeMirror 自带的界面文字（查找替换面板、跳转到行、读屏提示），键是 CodeMirror 里的英文原文，`$` 是它填入的参数。 */
+const PHRASES: Record<string, MessageKey> = {
+  Find: "sqlEditor.find",
+  Replace: "sqlEditor.searchReplace",
+  next: "sqlEditor.searchNext",
+  previous: "sqlEditor.searchPrev",
+  all: "sqlEditor.searchAll",
+  "match case": "sqlEditor.matchCase",
+  regexp: "sqlEditor.regexp",
+  "by word": "sqlEditor.byWord",
+  replace: "sqlEditor.replaceOne",
+  "replace all": "sqlEditor.replaceAll",
+  close: "sqlEditor.close",
+  "Go to line": "sqlEditor.gotoLine",
+  go: "sqlEditor.gotoGo",
+  "current match": "sqlEditor.currentMatch",
+  "on line": "sqlEditor.onLine",
+  "replaced $ matches": "sqlEditor.replacedMatches",
+  "replaced match on line $": "sqlEditor.replacedLine",
+  "Control character": "sqlEditor.controlChar",
+  Completions: "sqlEditor.completions",
+};
+const phrasesExt = () => EditorState.phrases.of(Object.fromEntries(Object.entries(PHRASES).map(([en, key]) => [en, t(key)])));
 
 const MYSQL = SQLDialect.define({
   ...MySQL.spec,
@@ -426,6 +451,7 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
   const font = useRef(new Compartment());
   const keys = useRef(new Compartment());
   const lintC = useRef(new Compartment());
+  const phrases = useRef(new Compartment());
   const getLint = () => latest.current.lint;
 
   const langExt = (p: Props) => {
@@ -503,6 +529,7 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
           lang.current.of(langExt(p)),
           font.current.of(fontExt(p)),
           lintC.current.of(lintExt(getLint)),
+          phrases.current.of(phrasesExt()),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) latest.current.onChange(u.state.doc.toString());
             if ((u.docChanged || u.selectionSet) && latest.current.onCursor) {
@@ -563,7 +590,10 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
     [],
   );
 
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  useEffect(() => {
+    view.current?.dispatch({ effects: phrases.current.reconfigure(phrasesExt()) });
+  }, [locale]);
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
 
   const menuItems = (): MenuItem[] => {
@@ -664,7 +694,7 @@ export function SqlViewer({
   className?: string;
   onOpenQuery?: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { settings } = useSettings();
   const km = useKeymap();
   const host = useRef<HTMLDivElement>(null);
@@ -674,6 +704,7 @@ export function SqlViewer({
   const lang = useRef(new Compartment());
   const font = useRef(new Compartment());
   const keys = useRef(new Compartment());
+  const phrases = useRef(new Compartment());
   const size = fontSize ?? settings?.editor.fontSize ?? 13;
   const family = settings?.editor.fontFamily ?? "";
 
@@ -706,6 +737,7 @@ export function SqlViewer({
           viewerTheme,
           lang.current.of(DIALECT[kind].language),
           font.current.of(fontExt(size, family, compact)),
+          phrases.current.of(phrasesExt()),
         ],
       }),
     });
@@ -736,6 +768,10 @@ export function SqlViewer({
   useEffect(() => {
     view.current?.dispatch({ effects: keys.current.reconfigure(keysExt(km)) });
   }, [km]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: phrases.current.reconfigure(phrasesExt()) });
+  }, [locale]);
 
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const menuItems = (): MenuItem[] => {
