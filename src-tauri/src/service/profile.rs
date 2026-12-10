@@ -1,6 +1,6 @@
 //! 保存的配置：数据传输、结构同步、数据同步的设置保存在数据目录的 profiles/<id>.json，下次直接载入运行。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -20,6 +20,9 @@ pub struct Profile {
     /// 最后保存的时间（毫秒时间戳）。
     #[serde(default)]
     pub updated_at: i64,
+    /// 列表里的位置，小的在前。新建时排到最后，保存时保留原来的位置，只由 [`Profiles::reorder`] 修改。
+    #[serde(default)]
+    pub order: i64,
     /// 各功能自己的设置，由前端解释。
     pub config: serde_json::Value,
 }
@@ -45,7 +48,17 @@ impl Profiles {
         Ok(self.dir.join(format!("{id}.json")))
     }
 
-    /// 某一种的全部配置，按名称排序。读不了的文件跳过。
+    fn read(path: &Path) -> Result<Profile, String> {
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&data).map_err(|e| e.to_string())
+    }
+
+    fn write(path: &Path, p: &Profile) -> ApiResult<()> {
+        let data = serde_json::to_vec_pretty(p).map_err(|e| error::PROFILE_IO.cause(e))?;
+        write_file_atomic(path, &data).map_err(|e| error::PROFILE_IO.cause(e))
+    }
+
+    /// 某一种的全部配置，按拖动排好的顺序，顺序相同的按名称。读不了的文件跳过。
     pub fn list(&self, kind: &str) -> ApiResult<Vec<Profile>> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
@@ -58,13 +71,13 @@ impl Profiles {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Profile>(&b).map_err(|e| e.to_string())) {
+            match Self::read(&path) {
                 Ok(p) if kind.is_empty() || p.kind == kind => out.push(p),
                 Ok(_) => {}
                 Err(e) => warn!(path = %path.display(), error = %e, "读取配置失败"),
             }
         }
-        out.sort_by_key(|p| p.name.to_lowercase());
+        out.sort_by_cached_key(|p| (p.order, p.name.to_lowercase()));
         Ok(out)
     }
 
@@ -73,15 +86,33 @@ impl Profiles {
         if p.name.trim().is_empty() {
             return Err(error::OBJECT_NAME_EMPTY.err());
         }
-        if p.id.is_empty() {
+        let old = if p.id.is_empty() {
             p.id = new_id();
-        }
+            None
+        } else {
+            Self::read(&self.path(&p.id)?).ok()
+        };
+        p.order = match old {
+            Some(old) => old.order,
+            None => self.list("")?.iter().map(|x| x.order + 1).max().unwrap_or(0),
+        };
         p.name = p.name.trim().to_string();
         p.updated_at = chrono::Utc::now().timestamp_millis();
-        let path = self.path(&p.id)?;
-        let data = serde_json::to_vec_pretty(&p).map_err(|e| error::PROFILE_IO.cause(e))?;
-        write_file_atomic(&path, &data).map_err(|e| error::PROFILE_IO.cause(e))?;
+        Self::write(&self.path(&p.id)?, &p)?;
         Ok(p)
+    }
+
+    /// 按 ids 的先后重新排列，不改修改时间；已经不存在的 ID 跳过。
+    pub fn reorder(&self, ids: &[String]) -> ApiResult<()> {
+        for (i, id) in ids.iter().enumerate() {
+            let path = self.path(id)?;
+            let Ok(mut p) = Self::read(&path) else { continue };
+            if p.order != i as i64 {
+                p.order = i as i64;
+                Self::write(&path, &p)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> ApiResult<()> {
@@ -108,6 +139,7 @@ mod tests {
                 name: " nightly ".into(),
                 kind: "transfer".into(),
                 updated_at: 0,
+                order: 0,
                 config: serde_json::json!({ "a": 1 }),
             })
             .unwrap();
@@ -122,6 +154,37 @@ mod tests {
         assert_eq!(p.delete("../x").unwrap_err().code, error::PARAM_INVALID.0);
         p.delete(&saved.id).unwrap();
         assert_eq!(p.delete(&saved.id).unwrap_err().code, error::PROFILE_NOT_FOUND.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reorder_keeps_position() {
+        let dir = std::env::temp_dir().join(format!("rdata-profiles-{}", new_id()));
+        let p = Profiles::new(dir.clone());
+        let add = |name: &str| {
+            p.save(Profile { id: String::new(), name: name.into(), kind: "dataSync".into(), updated_at: 0, order: 0, config: serde_json::json!({}) })
+                .unwrap()
+        };
+        let names = |p: &Profiles| p.list("dataSync").unwrap().into_iter().map(|x| x.name).collect::<Vec<_>>();
+        // 新建的排在最后，不按名称。
+        let c = add("c");
+        let a = add("a");
+        let b = add("b");
+        assert_eq!(names(&p), ["c", "a", "b"]);
+
+        let before = p.list("dataSync").unwrap();
+        p.reorder(&[b.id.clone(), "gone".into(), c.id.clone(), a.id.clone()]).unwrap();
+        assert_eq!(names(&p), ["b", "c", "a"]);
+        let after = p.list("dataSync").unwrap();
+        let stamp = |l: &[Profile], id: &str| l.iter().find(|x| x.id == id).unwrap().updated_at;
+        assert_eq!(stamp(&after, &a.id), stamp(&before, &a.id));
+
+        // 保存时不传位置也保留原来的位置。
+        p.save(Profile { name: "a2".into(), order: 0, ..a.clone() }).unwrap();
+        assert_eq!(names(&p), ["b", "c", "a2"]);
+        add("d");
+        assert_eq!(names(&p), ["b", "c", "a2", "d"]);
+        assert_eq!(p.reorder(&["../x".into()]).unwrap_err().code, error::PARAM_INVALID.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

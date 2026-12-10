@@ -1473,6 +1473,8 @@ export interface Profile<T = unknown> {
   name: string;
   kind: "transfer" | "structureSync" | "dataSync";
   updatedAt: number;
+  /** 列表里的位置，由后端维护，保存时不用填。 */
+  order?: number;
   config: T;
 }
 

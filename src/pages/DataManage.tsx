@@ -1,9 +1,9 @@
 import { ArrowLeft, ArrowRight, ArrowRightLeft, Bookmark, CopyPlus, DatabaseZap, Ellipsis, GitCompareArrows, Pencil, Play, Plus, ScrollText, Search, Trash2, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useObjectActions, type ObjTarget } from "../components/ObjectActions";
 import PageHeader from "../components/PageHeader";
 import { endpointText } from "../components/TransferWizard";
-import { Button, Card, Confirm, Dialog, Empty, Field, IconButton, Input, Menu } from "../components/ui";
+import { Button, Card, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Menu } from "../components/ui";
 import { profileApi, runLogApi, syncApi } from "../lib/api";
 import { fileName, fileStamp, formatDateTime, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -13,6 +13,8 @@ import type { ConnView, DataSyncConfig, Profile, RunLog, SchemaSyncConfig, Trans
 type Kind = Profile["kind"];
 
 const KINDS: Kind[] = ["transfer", "structureSync", "dataSync"];
+
+const DRAG_THRESHOLD = 4;
 
 const TOOL = {
   transfer: { Icon: ArrowRightLeft, title: "transfer.dataTransfer", desc: "dataManage.transferDesc" },
@@ -150,6 +152,71 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
     const s = q.trim().toLowerCase();
     return ofKind.filter((p) => !s || p.name.toLowerCase().includes(s));
   }, [ofKind, q]);
+
+  // ---------- 拖动排序 ----------
+
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [dropAt, setDropAt] = useState<{ id: string; after: boolean } | null>(null);
+  /** 拖动结束后紧接着的 click 不打开配置。 */
+  const justDragged = useRef(false);
+
+  /** 先改本地顺序，拖动时界面不闪动；保存后按后端的结果重新读取。 */
+  const reorder = async (ids: string[]) => {
+    const rank = new Map(ids.map((id, i) => [id, i]));
+    setProfiles((list) => list && [...list].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)));
+    try {
+      await profileApi.reorder(ids);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  /** 按下鼠标后移动超过阈值开始拖动，松开时放下，Esc 取消。搜索时不能拖动。 */
+  const startDrag = (p: Profile, e: React.PointerEvent) => {
+    if (e.button !== 0 || q.trim()) return;
+    const order = ofKind.map((x) => x.id);
+    const sx = e.clientX;
+    const sy = e.clientY;
+    let active = false;
+    let at: { id: string; after: boolean } | null = null;
+    const target = (x: number, y: number) => {
+      const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-profile]");
+      const id = row?.dataset.profile;
+      if (!row || !id || id === p.id || !order.includes(id)) return null;
+      const rect = row.getBoundingClientRect();
+      return { id, after: y >= rect.top + rect.height / 2 };
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < DRAG_THRESHOLD) return;
+        active = true;
+        setDragging(p.id);
+      }
+      at = target(ev.clientX, ev.clientY);
+      setDropAt(at);
+    };
+    const end = (commit: boolean) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("keydown", onKey);
+      if (active) {
+        justDragged.current = true;
+        setTimeout(() => (justDragged.current = false));
+        if (commit && at) {
+          const ids = order.filter((id) => id !== p.id);
+          ids.splice(ids.indexOf(at.id) + (at.after ? 1 : 0), 0, p.id);
+          if (ids.some((id, i) => id !== order[i])) reorder(ids);
+        }
+      }
+      setDragging(null);
+      setDropAt(null);
+    };
+    const onUp = () => end(true);
+    const onKey = (ev: KeyboardEvent) => ev.key === "Escape" && end(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("keydown", onKey);
+  };
   let list: ReactNode;
   if (!profiles) list = null;
   else if (!ofKind.length)
@@ -161,14 +228,25 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
   else if (!shown.length) list = <div className="px-1 py-6 text-center text-xs text-muted">{t("dataManage.noMatch")}</div>;
   else
     list = (
-      <Card className="divide-y divide-line overflow-hidden">
+      <Card className={cx("divide-y divide-line overflow-hidden", dragging && "cursor-grabbing")}>
         {shown.map((p) => {
           const [src, dst] = ends(p, conns);
           const missing = src === null || dst === null;
           const end = (label: string | null) => label ?? <span className="text-red-600 dark:text-red-400">{t("dataManage.connDeleted")}</span>;
           const Icon = TOOL[p.kind].Icon;
           return (
-            <div key={p.id} className="group flex cursor-pointer items-center gap-3 px-4 py-2.5 hover:bg-subtle/60" onClick={() => open(p)}>
+            <div
+              key={p.id}
+              data-profile={p.id}
+              className={cx(
+                "group flex items-center gap-3 px-4 py-2.5 select-none",
+                !dragging && "cursor-pointer hover:bg-subtle/60",
+                dragging === p.id && "opacity-50",
+                dropAt?.id === p.id && (dropAt.after ? "shadow-[inset_0_-2px_0_var(--color-accent)]" : "shadow-[inset_0_2px_0_var(--color-accent)]"),
+              )}
+              onPointerDown={(e) => startDrag(p, e)}
+              onClick={() => !justDragged.current && open(p)}
+            >
               <span className="shrink-0 text-muted">
                 <Icon size={16} />
               </span>
@@ -188,7 +266,7 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
                     </div>
                   </div>
                   <span className="shrink-0 text-xs text-muted tabular-nums">{t("dataManage.updated", { time: formatDateTime(p.updatedAt) })}</span>
-                  <div className="flex shrink-0 items-center" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex shrink-0 items-center" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
                     <IconButton label={t("dataManage.run")} size="sm" disabled={missing} onClick={() => open(p, true)}>
                       <Play size={14} />
                     </IconButton>

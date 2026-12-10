@@ -235,6 +235,7 @@ pub fn run() {
             commands::sync::profile_list,
             commands::sync::profile_save,
             commands::sync::profile_delete,
+            commands::sync::profile_reorder,
             commands::sync::run_log_list,
             commands::sync::run_log_get,
             commands::sync::run_log_add,

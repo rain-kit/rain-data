@@ -222,10 +222,16 @@ pub async fn data_sync_close(s: S<'_>, id: String) -> ApiResult<()> {
     Ok(())
 }
 
-/// 某一种的全部配置，按名称排序。
+/// 某一种的全部配置，按拖动排好的顺序。
 #[tauri::command]
 pub async fn profile_list(s: S<'_>, kind: String) -> ApiResult<Vec<Profile>> {
     s.profiles.list(&kind)
+}
+
+/// 按 ids 的先后调整配置的顺序。
+#[tauri::command]
+pub async fn profile_reorder(s: S<'_>, ids: Vec<String>) -> ApiResult<()> {
+    s.profiles.reorder(&ids)
 }
 
 /// 保存配置，ID 为空时新建；返回保存后的配置。

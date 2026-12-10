@@ -467,11 +467,13 @@ export const runLogApi = {
 /** 保存的配置。 */
 export const profileApi = {
   list: <T,>(kind: Profile["kind"]) => invoke<Profile<T>[]>("profile_list", { kind }),
-  /** 三种工具的全部配置，按名称排序。 */
+  /** 三种工具的全部配置，按拖动排好的顺序。 */
   listAll: () => invoke<Profile[]>("profile_list", { kind: "" }),
-  /** id 为空时新建，返回保存后的配置。 */
+  /** id 为空时新建，排到最后；返回保存后的配置。 */
   save: <T,>(profile: Profile<T>) => invoke<Profile<T>>("profile_save", { profile }).finally(profilesChanged),
   remove: (id: string) => invoke<void>("profile_delete", { id }).finally(profilesChanged),
+  /** 按 ids 的先后调整顺序。 */
+  reorder: (ids: string[]) => invoke<void>("profile_reorder", { ids }).finally(profilesChanged),
   /** 保存或删除配置后通知，返回取消订阅的函数。 */
   onChanged: (fn: () => void) => {
     profileListeners.add(fn);
