@@ -354,6 +354,8 @@ const en: Messages = {
   "password.title": "Enter password",
   "password.hint": "This connection does not save its password. The password is remembered until the app exits.",
 
+  "editor.titlePick": "New connection",
+  "editor.pickKind": "Choose the database type, then enter the connection details in the next step.",
   "editor.titleNew": "New {kind} connection",
   "editor.titleEdit": "Edit {kind} connection",
   "editor.tab.general": "General",

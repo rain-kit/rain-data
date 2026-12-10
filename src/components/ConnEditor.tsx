@@ -1,4 +1,4 @@
-import { Check, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, Check, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { connApi } from "../lib/api";
 import { loadGroups } from "../lib/groups";
@@ -244,6 +244,8 @@ export default function ConnEditor({
   const [f, setF] = useState<Form>(() => fromConn(conn, kind, group));
   const [errors, setErrors] = useState<Errors>({});
   const [tab, setTab] = useState<EditorTab>("general");
+  /** 新建时先选数据库类型，再填写连接信息。 */
+  const [step, setStep] = useState<"kind" | "form">(conn ? "form" : "kind");
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
   const [kinds, setKinds] = useState<KindInfo[]>([]);
 
@@ -256,6 +258,7 @@ export default function ConnEditor({
     setF(fromConn(conn, kind, group));
     setErrors({});
     setTab("general");
+    setStep(conn ? "form" : "kind");
   }, [open, conn, kind, group]);
 
   const groups = useMemo(() => [...new Set([...loadGroups(), ...conns.map((c) => c.group).filter((g): g is string => !!g)])], [conns, open]);
@@ -418,6 +421,52 @@ export default function ConnEditor({
   );
   const netProps = { net: f.net, onChange: setNet, errors, saved: conn?.savedSecrets ?? [], onEnter };
 
+  if (step === "kind")
+    return (
+      <Dialog
+        open={open}
+        onClose={onClose}
+        divided
+        bodyClassName="px-5 py-4"
+        title={t("editor.titlePick")}
+        width="max-w-xl"
+        footer={
+          <>
+            <span className="flex-1" />
+            <Button onClick={onClose}>{t("common.cancel")}</Button>
+            <Button variant="primary" onClick={() => setStep("form")}>
+              {t("transfer.next")}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <span className="text-xs text-muted">{t("editor.pickKind")}</span>
+          <div className="grid grid-cols-3 gap-2.5">
+            {KINDS.map((k) => {
+              const active = f.kind === k;
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  autoFocus={active}
+                  onClick={() => setKind(k)}
+                  onDoubleClick={() => setStep("form")}
+                  className={cx(
+                    "flex flex-col items-center gap-2 rounded-xl border px-3 py-4 transition-all",
+                    active ? "border-accent bg-accent/6 ring-1 ring-accent/25" : "border-line bg-surface hover:bg-subtle/60",
+                  )}
+                >
+                  <KindIcon kind={k} size={32} />
+                  <span className="max-w-full truncate text-sm font-medium">{KIND_LABEL[k]}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </Dialog>
+    );
+
   return (
     <Dialog
       open={open}
@@ -438,6 +487,11 @@ export default function ConnEditor({
             {t(busy === "test" ? "editor.testing" : "editor.test")}
           </Button>
           <span className="flex-1" />
+          {!conn && (
+            <Button icon={<ArrowLeft size={14} />} onClick={() => setStep("kind")} disabled={!!busy}>
+              {t("transfer.back")}
+            </Button>
+          )}
           <Button onClick={onClose} disabled={!!busy}>
             {t("common.cancel")}
           </Button>
@@ -448,28 +502,6 @@ export default function ConnEditor({
       }
     >
       <div className="flex flex-col gap-3">
-        {!conn && (
-          <div className="grid grid-cols-3 gap-2">
-            {KINDS.map((k) => {
-              const active = f.kind === k;
-              return (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => setKind(k)}
-                  className={cx(
-                    "flex items-center gap-2 rounded-xl border px-2.5 py-2.5 text-left transition-all",
-                    active ? "border-accent bg-accent/6 ring-1 ring-accent/25" : "border-line bg-surface hover:bg-subtle/60",
-                  )}
-                >
-                  <KindIcon kind={k} size={20} />
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{KIND_LABEL[k]}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
         <Segmented<EditorTab>
           value={tab}
           onChange={setTab}

@@ -351,6 +351,8 @@ const zhTW: Messages = {
   "password.title": "輸入密碼",
   "password.hint": "這個連線沒有儲存密碼，本次執行期間會記住輸入的密碼。",
 
+  "editor.titlePick": "新增連線",
+  "editor.pickKind": "選擇要連線的資料庫類型，下一步填寫連線資訊。",
   "editor.titleNew": "新增 {kind} 連線",
   "editor.titleEdit": "編輯 {kind} 連線",
   "editor.tab.general": "一般",

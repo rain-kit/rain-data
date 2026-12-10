@@ -349,6 +349,8 @@ const zhCN = {
   "password.title": "输入密码",
   "password.hint": "这个连接没有保存密码，本次运行期间会记住输入的密码。",
 
+  "editor.titlePick": "新建连接",
+  "editor.pickKind": "选择要连接的数据库类型，下一步填写连接信息。",
   "editor.titleNew": "新建 {kind} 连接",
   "editor.titleEdit": "编辑 {kind} 连接",
   "editor.tab.general": "常规",
