@@ -21,8 +21,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage, profileApi, runLogApi, syncApi, transferApi } from "../lib/api";
 import { roundProgress, useRunSlot } from "../lib/runs";
 import { useDb } from "../lib/db";
-import { fileName, fileStamp, formatClock, formatDuration, formatNumber, KIND_LABEL } from "../lib/format";
-import { connsByGroup, dbsByGroup } from "../lib/groups";
+import { fileName, fileStamp, formatClock, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, objRef } from "../lib/objects";
 import { useSqlConns, useToast } from "../lib/store";
@@ -44,11 +43,11 @@ import type {
   TransferTableState,
   TransferTarget,
 } from "../lib/types";
-import KindIcon from "./KindIcon";
+import { useConnOptions, useDbOptions } from "./ConnOptions";
 import type { ObjTarget } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
-import { Button, Confirm, cx, Dialog, Field, Input, Menu, Segmented, Select, SwitchRow, Tag } from "./ui";
+import { Button, Confirm, cx, Dialog, Field, Input, Menu, Segmented, Select, SwitchRow, Tag, type SelectOption } from "./ui";
 
 /** 与后端 TransferOptions 的默认值一致。 */
 const DEFAULT_OPTIONS: TransferOptions = {
@@ -114,16 +113,13 @@ function transferProgress(running: boolean, rows: RunRow[] | null): number | nul
   return finished / rows.length;
 }
 
-/** 数据库下拉：还没选时给出空项。源已选的库在目标里标成同名，排在最前面；其余的按数据库分组显示，有分组时未分组的归到 ungrouped 下。 */
-function databaseOptions(conn: ConnView, databases: string[], current: string, sameName: string, labels: { idle: string; same: string; ungrouped: string }) {
-  const list = dbsByGroup(conn, withValue(databases, current));
-  const grouped = list.some((d) => d.group);
+/** 数据库下拉：还没选时给出空项。源已选的库在目标里标成同名，排在最前面；其余的按对象树的顺序和分组。 */
+function databaseOptions(options: SelectOption[], current: string, sameName: string, labels: { idle: string; same: string }): SelectOption[] {
+  const same = options.find((o) => o.value === sameName);
   return [
     ...(current ? [] : [{ value: "", label: labels.idle }]),
-    ...(sameName ? [{ value: sameName, label: sameName, sub: labels.same }] : []),
-    ...list
-      .filter((d) => d.name !== sameName)
-      .map((d) => ({ value: d.name, label: d.name, group: grouped ? d.group || labels.ungrouped : undefined })),
+    ...(same ? [{ ...same, sub: labels.same, group: undefined }] : []),
+    ...options.filter((o) => o !== same),
   ];
 }
 
@@ -153,17 +149,8 @@ export function EndPicker({
   const databaseRef = useRef(value.database);
   databaseRef.current = value.database;
   const sameName = follow && peer.database && databases.includes(peer.database) ? peer.database : "";
-  const connOptions = useMemo(() => {
-    const list = connsByGroup(conns);
-    const grouped = list.some((c) => c.group);
-    return list.map((c) => ({
-      value: c.id,
-      label: c.name,
-      sub: KIND_LABEL[c.kind],
-      icon: <KindIcon kind={c.kind} size={14} />,
-      group: grouped ? c.group || t("conn.ungrouped") : undefined,
-    }));
-  }, [conns, t]);
+  const connOptions = useConnOptions(conns);
+  const dbOptions = useDbOptions(conn, withValue(databases, value.database));
 
   useEffect(() => {
     if (!conn) return;
@@ -215,10 +202,9 @@ export function EndPicker({
         <Field label={t("transfer.database")}>
           <Select
             value={value.database}
-            options={databaseOptions(conn, databases, value.database, sameName, {
+            options={databaseOptions(dbOptions, value.database, sameName, {
               idle: opened && !databases.length ? t("transfer.noDb") : t("transfer.pickDb"),
               same: t("transfer.sameDb"),
-              ungrouped: t("conn.ungrouped"),
             })}
             onChange={(database) => onChange({ database, schema: "" })}
           />

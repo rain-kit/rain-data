@@ -24,7 +24,7 @@ import EditableResult from "../components/EditableResult";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
 import SqlEditor, { type LintItem, type SqlEditorHandle } from "../components/SqlEditor";
 import ConnFlags from "../components/ConnFlags";
-import KindIcon from "../components/KindIcon";
+import { useConnOptions, useDbOptions } from "../components/ConnOptions";
 import ExportDialog from "../components/ExportDialog";
 import SavedQueryDialog, { type SavedQueryTask } from "../components/SavedQueryDialog";
 import { Button, Confirm, cx, Select, Switch } from "../components/ui";
@@ -770,14 +770,9 @@ export default function QueryTab({
     if (opened) onConn(id, opened.database);
   };
 
-  const connOptions = useMemo(
-    () =>
-      conns
-        .filter((c) => c.caps.model === "sql" || c.id === conn.id)
-        .map((c) => ({ value: c.id, label: c.name, icon: <KindIcon kind={c.kind} size={14} /> })),
-    [conns, conn.id],
-  );
-  const dbOptions = (databases.includes(database) || !database ? databases : [database, ...databases]).map((d) => ({ value: d, label: d }));
+  const sqlConns = useMemo(() => conns.filter((c) => c.caps.model === "sql" || c.id === conn.id), [conns, conn.id]);
+  const connOptions = useConnOptions(sqlConns);
+  const dbOptions = useDbOptions(conn, databases.includes(database) || !database ? databases : [database, ...databases]);
 
   const shown = typeof view === "number" ? results[view] : null;
   // 复制为 INSERT / UPDATE 时用语句里的第一个表名，和导出 SQL 的默认表名一致。

@@ -3,7 +3,7 @@ import { errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
 import { useI18n } from "../lib/i18n";
 import { useConns } from "../lib/store";
-import KindIcon from "./KindIcon";
+import { useConnOptions, useDbOptions } from "./ConnOptions";
 import { Button, Dialog, Field, Input, Select } from "./ui";
 
 /** 查询保存到的连接和数据库，没有数据库一层的连接是 main。 */
@@ -44,14 +44,9 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
   const conn = conns.find((c) => c.id === connId);
   const pickDatabase = !!conn?.caps.databases;
   const databases = db.states[connId]?.info?.databases ?? [];
-  const connOptions = useMemo(
-    () =>
-      conns
-        .filter((c) => c.caps.model === "sql" || c.id === connId)
-        .map((c) => ({ value: c.id, label: c.name, icon: <KindIcon kind={c.kind} size={14} /> })),
-    [conns, connId],
-  );
-  const dbOptions = databases.map((d) => ({ value: d, label: d }));
+  const sqlConns = useMemo(() => conns.filter((c) => c.caps.model === "sql" || c.id === connId), [conns, connId]);
+  const connOptions = useConnOptions(sqlConns);
+  const dbOptions = useDbOptions(conn, databases);
 
   /** 换连接时先打开它取数据库列表，数据库换成它的默认数据库。 */
   const changeConn = async (id: string) => {

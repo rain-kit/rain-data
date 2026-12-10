@@ -2,10 +2,11 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Check, Copy, FileCode, Loader2, Lock, Plus, RefreshCw, Save, Search, ShieldCheck, Trash2, User, UserPlus, Users, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
+import { DbIcon, sortDbs, useDbOptions } from "../components/ConnOptions";
 import { SqlViewer } from "../components/SqlEditor";
 import { Button, ComboInput, Confirm, cx, Dialog, Empty, Field, IconButton, Input, PasswordInput, Segmented, Select, SwitchRow, Tag } from "../components/ui";
 import { dbApi, errorMessage, fileApi, userApi } from "../lib/api";
-import { cacheKey, systemLast, useDb } from "../lib/db";
+import { cacheKey, useDb } from "../lib/db";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -661,6 +662,7 @@ function ObjectPrivileges({
   set: (patch: Partial<UserDef>) => void;
 }) {
   const { t } = useI18n();
+  const dbOptions = useDbOptions(conn, databases);
   const update = (key: string, patch: Partial<Grant>) => set({ grants: def.grants.map((g) => (grantKey(g) === key ? { ...g, ...patch } : g)) });
   const quote = (s: string) => (conn.kind === "mysql" ? `\`${s}\`` : `"${s}"`);
   const order = (l: GrantLevel) => info.levels.findIndex((x) => x.level === l);
@@ -678,7 +680,7 @@ function ObjectPrivileges({
           <>
             <span className="ml-3 text-xs text-muted">{t("users.tablesIn")}</span>
             <div className="w-52">
-              <Select size="sm" value={database} options={databases.map((d) => ({ value: d, label: d }))} onChange={onDatabase} />
+              <Select size="sm" value={database} options={dbOptions} onChange={onDatabase} />
             </div>
           </>
         )}
@@ -771,7 +773,9 @@ function AddGrant({
   const pickUngranted = level === "database" && !fixedDb;
   // 按授权里写的库名比较，% 这类通配不算授权了某个库。
   const granted = new Set(grants.filter((x) => x.level === "database").map((x) => (info.perDatabase ? x.database : x.database.replace(/\\([%_])/g, "$1"))));
-  const dbOptions = systemLast(conn.caps, databases.filter((d) => !(pickUngranted && ungranted && granted.has(d))));
+  const dbList = sortDbs(conn, databases.filter((d) => !(pickUngranted && ungranted && granted.has(d))));
+  const dbGrouped = dbList.some((d) => d.group);
+  const dbGroupOf = new Map(dbList.map((d) => [d.name, d.group || t("conn.ungrouped")]));
   const objDb = (fixedDb ? database : dbName).trim();
   const needSchema = conn.caps.schemas && level !== "database";
   const filter = objectFilter[level];
@@ -857,7 +861,9 @@ function AddGrant({
           >
             <ComboInput
               value={dbName}
-              options={dbOptions}
+              options={dbList.map((d) => d.name)}
+              icon={() => <DbIcon />}
+              group={dbGrouped ? (d) => dbGroupOf.get(d) : undefined}
               badge={(d) => (
                 <>
                   {conn.caps.systemDatabases.includes(d) && <Tag outline>{t("common.system")}</Tag>}
@@ -1122,6 +1128,7 @@ function DefaultPrivileges({
   const [owner, setOwner] = useState(me);
   const [schema, setSchema] = useState("");
   const [object, setObject] = useState<DefaultObject>(info.defaultPrivileges[0]?.object ?? "tables");
+  const dbOptions = useDbOptions(conn, databases);
   const schemas = db.schemas[cacheKey(conn.id, database)] ?? [];
   useEffect(() => {
     if (database) db.loadSchemas(conn.id, database);
@@ -1157,7 +1164,7 @@ function DefaultPrivileges({
         <span className="flex-1" />
         <span className="text-xs text-muted">{t("users.tablesIn")}</span>
         <div className="w-52">
-          <Select size="sm" value={database} options={databases.map((d) => ({ value: d, label: d }))} onChange={onDatabase} />
+          <Select size="sm" value={database} options={dbOptions} onChange={onDatabase} />
         </div>
       </div>
       {exists && <div className="mb-2 text-xs text-amber-600 dark:text-amber-400">{t("users.grantExists")}</div>}

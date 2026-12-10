@@ -208,6 +208,10 @@ export interface SelectOption<T extends string = string> {
   /** 下拉列表右侧用这个 CSS font-family 显示一段示例文字，用于选字体。 */
   preview?: string;
   icon?: ReactNode;
+  /** 下拉列表里名称后面的标记（如只读、系统）。 */
+  badges?: ReactNode;
+  /** 名称标红，如生产环境的连接。 */
+  danger?: boolean;
   /** 分组标题，和上一项不同时显示在这一项上方。 */
   group?: string;
 }
@@ -346,7 +350,13 @@ export function Select<T extends string>({
         )}
       >
         {current?.icon && <span className="shrink-0 text-muted">{current.icon}</span>}
-        <span className={cx("min-w-0 flex-1 truncate", ((!current?.value && options[0]?.value === "") || (!current && placeholder)) && "text-muted")}>
+        <span
+          className={cx(
+            "min-w-0 flex-1 truncate",
+            ((!current?.value && options[0]?.value === "") || (!current && placeholder)) && "text-muted",
+            current?.danger && "text-red-600 dark:text-red-400",
+          )}
+        >
           {current?.label ?? placeholder ?? ""}
         </span>
         {current?.sub && <span className="shrink-0 truncate max-w-36 font-mono text-xs text-muted">{current.sub}</span>}
@@ -408,7 +418,10 @@ export function Select<T extends string>({
                       )}
                     >
                       {o.icon && <span className="shrink-0 text-muted">{o.icon}</span>}
-                      <span className={cx("min-w-0 flex-1 truncate", !o.value && i === 0 && "text-muted")}>{o.label}</span>
+                      <span className={cx("min-w-0 flex-1 truncate", !o.value && i === 0 && "text-muted", o.danger && "text-red-600 dark:text-red-400")}>
+                        {o.label}
+                      </span>
+                      {o.badges}
                       {o.sub && <span className="shrink-0 truncate max-w-44 font-mono text-[11px] text-muted">{o.sub}</span>}
                       {o.preview && (
                         <span className="shrink-0 whitespace-nowrap text-[13px] text-muted" style={{ fontFamily: o.preview }}>
@@ -436,6 +449,8 @@ export function ComboInput({
   placeholder,
   emptyLabel,
   badge,
+  icon,
+  group,
   onChange,
   className,
 }: {
@@ -446,6 +461,10 @@ export function ComboInput({
   emptyLabel?: string;
   /** 下拉项右侧的标记。 */
   badge?: (option: string) => ReactNode;
+  /** 下拉项左侧的图标。 */
+  icon?: (option: string) => ReactNode;
+  /** 下拉项的分组标题，和上一项不同时显示在这一项上方。 */
+  group?: (option: string) => string | undefined;
   onChange: (v: string) => void;
   className?: string;
 }) {
@@ -506,25 +525,32 @@ export function ComboInput({
                 <span className="flex w-4 shrink-0 justify-center text-accent">{!value.trim() && <Check size={14} />}</span>
               </button>
             )}
-            {options.map((g) => {
+            {options.map((g, i) => {
               const selected = value.trim() === g;
+              const title = group?.(g);
+              const mark = icon?.(g);
               return (
-                <button
-                  key={g}
-                  type="button"
-                  onClick={() => {
-                    onChange(g);
-                    setOpen(false);
-                  }}
-                  className={cx(
-                    "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-subtle",
-                    selected && "font-medium",
+                <Fragment key={g}>
+                  {title && (i === 0 || title !== group?.(options[i - 1])) && (
+                    <div className="px-2.5 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-muted">{title}</div>
                   )}
-                >
-                  <span className="min-w-0 flex-1 truncate">{g}</span>
-                  {badge?.(g)}
-                  <span className="flex w-4 shrink-0 justify-center text-accent">{selected && <Check size={14} />}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChange(g);
+                      setOpen(false);
+                    }}
+                    className={cx(
+                      "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-subtle",
+                      selected && "font-medium",
+                    )}
+                  >
+                    {mark && <span className="shrink-0 text-muted">{mark}</span>}
+                    <span className="min-w-0 flex-1 truncate">{g}</span>
+                    {badge?.(g)}
+                    <span className="flex w-4 shrink-0 justify-center text-accent">{selected && <Check size={14} />}</span>
+                  </button>
+                </Fragment>
               );
             })}
           </div>,
