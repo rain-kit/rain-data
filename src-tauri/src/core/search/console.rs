@@ -226,6 +226,7 @@ const READ_POST: &[&[&str]] = &[
     &["_validate", "query"],
     &["_eql", "search"],
     &["_async_search"],
+    &["_cluster", "allocation", "explain"],
 ];
 
 /// 只读的 DELETE：释放 PIT 和滚动上下文。
@@ -354,6 +355,7 @@ mod tests {
             ("POST", "/idx/_search/point_in_time?keep_alive=1m"),
             ("POST", "/_search/scroll"),
             ("POST", "/idx/_explain/1"),
+            ("POST", "/_cluster/allocation/explain"),
             ("DELETE", "/_pit"),
             ("DELETE", "/_search/scroll/abc"),
         ] {

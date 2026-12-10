@@ -20,6 +20,7 @@ import {
   Ellipsis,
   Eraser,
   FileCode2,
+  FileUp,
   Filter,
   FilterX,
   Folder,
@@ -84,7 +85,7 @@ import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import SavedQueryDialog, { type SavedQueryTask } from "./SavedQueryDialog";
-import SearchDialog, { type SearchTask } from "./SearchDialogs";
+import SearchDialog, { indexMenu, type SearchTask } from "./SearchDialogs";
 import { Button, Confirm, ContextMenu, cx, Dialog, Field, Highlight, IconButton, Input, Menu, Select, Tag, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
@@ -1257,6 +1258,7 @@ export default function ObjectTree({
           return [
             overview,
             { label: t("search.index.create"), icon: <Plus size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "createIndex", conn: c }) },
+            { label: t("search.transfer.import"), icon: <FileUp size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "importDocs", conn: c }) },
             showHidden,
             { ...reload, divider: true },
           ];
@@ -1264,23 +1266,7 @@ export default function ObjectTree({
           return [{ label: t("search.alias.add"), icon: <Plus size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "addAlias", conn: c }) }, reload];
         return [showHidden, { ...reload, divider: true }];
       case "sidx": {
-        const name = row.index.name;
-        const closed = row.index.status === "close";
-        return [
-          ...named(name),
-          { label: t("search.alias.add"), icon: <Plus size={14} />, divider: true, disabled: ro, onClick: () => setSearchTask({ type: "addAlias", conn: c, index: name }) },
-          closed
-            ? { label: t("search.index.openIndex"), icon: <Plug size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "indexOp", conn: c, index: name, op: "open" }) }
-            : { label: t("search.index.closeIndex"), icon: <Unplug size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "indexOp", conn: c, index: name, op: "close" }) },
-          {
-            label: t("search.index.refreshIndex"),
-            icon: <RefreshCw size={14} />,
-            disabled: ro || closed,
-            onClick: () => setSearchTask({ type: "indexOp", conn: c, index: name, op: "refresh" }),
-          },
-          { label: t("search.index.delete"), icon: <Trash2 size={14} />, danger: true, disabled: ro, onClick: () => setSearchTask({ type: "deleteIndex", conn: c, index: name }) },
-          { ...reload, divider: true },
-        ];
+        return [...named(row.index.name), ...indexMenu(t, c, row.index, setSearchTask), { ...reload, divider: true }];
       }
       case "salias":
         return [

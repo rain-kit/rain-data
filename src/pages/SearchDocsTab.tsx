@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Copy, ListChecks, Loader2, PanelRight, Pencil, Plus, RefreshCw, Sigma, Trash2, TriangleAlert, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, FileDown, FileUp, ListChecks, Loader2, PanelRight, Pencil, Plus, RefreshCw, Sigma, Trash2, TriangleAlert, X } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
 import DocGrid from "../components/DocGrid";
@@ -311,6 +311,27 @@ export default function SearchDocsTab({
         <span className="flex-1" />
         <IconButton label={t("common.refresh")} size="sm" onClick={reload} disabled={loading}>
           {loading ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
+        </IconButton>
+        <IconButton
+          label={t("search.transfer.export")}
+          size="sm"
+          onClick={() =>
+            setTask({
+              type: "exportDocs",
+              conn,
+              index,
+              query: applied.query,
+              filter: applied.filter,
+              sort,
+              fields: source,
+              count: page?.exact ? page.total : undefined,
+            })
+          }
+        >
+          <FileDown size={15} />
+        </IconButton>
+        <IconButton label={t("search.transfer.import")} size="sm" disabled={ro} onClick={() => setTask({ type: "importDocs", conn, index, onDone: () => first() })}>
+          <FileUp size={15} />
         </IconButton>
         <Button size="sm" icon={<Plus size={14} />} disabled={ro} onClick={() => edit()}>
           {t("search.doc.new")}

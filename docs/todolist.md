@@ -1,6 +1,6 @@
 # 待办：接入更多数据库
 
-已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入 SQL Server、Oracle、ClickHouse 和 MongoDB，Elasticsearch / OpenSearch 还有下面没勾上的几项。
+已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入 SQL Server、Oracle、ClickHouse 和 MongoDB，Elasticsearch / OpenSearch 还有下面没勾上的 P2。
 
 优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。
 
@@ -98,12 +98,12 @@ HTTP 接口。约 3 周：全部 P0，加上表设计和导入导出的 P1。`UP
 - [x] P0 类型：`text`、`keyword`、`date`、数值、`boolean`、`object`、`nested`、`geo_point`
 - [x] P0 查询编辑器执行 Query DSL；取消走任务接口
 - [x] P1 按 `_id` 新增、更新、删除文档
-- [ ] P1 新建、删除索引，查看和修改映射；别名（已有新建、删除、打开、关闭、刷新索引和别名；还差映射和设置的修改、flush、合并、清缓存、清空索引）
-- [ ] P1 Elasticsearch 的 SQL（默认发行版）和 ES|QL（8.11 及以上）的控制台模式，结果用表格显示（现在可以在控制台里直接发 `_sql`、`_query` 请求）
-- [ ] P1 OpenSearch 的 SQL、PPL 的控制台模式（同上，现在可以直接发 `_plugins/_sql`、`_plugins/_ppl` 请求）
-- [x] P1 服务器监控标签里显示集群健康、节点、分片、任务和集群设置
-- [ ] P1 导入导出 JSON、NDJSON（`_bulk`），显示进度
-- [ ] P1 控制台补全字段名；`_search` 结果切换成表格、`_cat` 显示为表格、聚合结果显示为树
+- [x] P1 新建、删除索引，查看和修改映射、设置；别名；打开、关闭、刷新、flush、合并、清缓存、清空索引
+- [x] P1 Elasticsearch 的 SQL（默认发行版）和 ES|QL（8.11 及以上）的控制台模式，结果用表格显示
+- [x] P1 OpenSearch 的 SQL、PPL 的控制台模式
+- [x] P1 服务器监控标签里显示集群健康、节点、分片、任务和集群设置；未分配分片的原因
+- [x] P1 导出 NDJSON、JSON、CSV、Excel，导入 NDJSON、JSON、CSV、Excel（`_bulk`），显示进度
+- [x] P1 控制台补全字段名；`_search` 结果切换成表格、`_cat` 显示为表格、聚合结果显示为树
 - [ ] P2 索引模板；Elasticsearch 的 ILM，OpenSearch 的 ISM
 - [ ] P2 用户和角色
 
@@ -158,5 +158,5 @@ HTTP 接口。约 3 周：全部 P0，加上表设计和导入导出的 P1。`UP
 - [ ] SQL Server：`GO` 拆分、多结果集和消息的顺序、`datetimeoffset` 和 `uniqueidentifier` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
 - [ ] Oracle：`/` 拆分、`DBMS_OUTPUT` 的顺序、`NUMBER` 精度和 `TIMESTAMP WITH TIME ZONE` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
 - [x] Elasticsearch、OpenSearch：`keyword` 与 `text`、`date`、`nested`、`geo_point` 往返，`search_after` 分页；Elasticsearch 7.10.2 OSS 和 OpenSearch 1.x 再测没有 PIT 时的翻页上限；OpenSearch 再测 SQL、PPL
-- [ ] Elasticsearch、OpenSearch：导出（没有 PIT 时用 `scroll`）和 `_bulk` 导入的往返
+- [x] Elasticsearch、OpenSearch：导出（没有 PIT 时用 `scroll`）和 `_bulk` 导入的往返
 - [ ] MongoDB：`ObjectId`、`Long`、`Decimal128`、`Date`、`Binary`、嵌套文档和数组往返

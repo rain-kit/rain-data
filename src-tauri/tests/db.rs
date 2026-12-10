@@ -16,6 +16,8 @@ use rain_data::core::schema::{
     CheckDef, ColumnDef, DefaultGrant, DefaultObject, ForeignKeyDef, Grant, GrantLevel, IndexDef, IndexPart,
     RoleGrant, RoutineParam, TableDef, UserDef, ViewDef,
 };
+use rain_data::core::import::{Format as ImportFormat, SourceOptions};
+use rain_data::core::search::bulk::Action as BulkAction;
 use rain_data::core::search::query::{Filter, Op as QueryOp, Rule, SortKey};
 use rain_data::core::sql::ddl::Maintain;
 use rain_data::core::sql::dml;
@@ -47,7 +49,7 @@ use rain_data::service::routine::{self, CallReq, RoutineReq};
 use rain_data::service::schema_sync::{
     self, CompareReq, CompareResult, RunReq, SchemaSyncs, SnapshotReq,
 };
-use rain_data::service::search::{ConsoleCall, DocsReq};
+use rain_data::service::search::{ConsoleCall, DocExportReq, DocFormat, DocImportReq, DocsReq};
 use rain_data::service::sqlfile::{self, RunFileReq, RunFileResult};
 use rain_data::service::task::Tasks;
 use rain_data::service::tunnel::{TunnelService, TunnelSpec};
@@ -6224,6 +6226,100 @@ async fn search_exercise(f: &Fixture, case: &SearchCase, conn: Connection) {
         );
     }
 
+    // 导出导入：全部文档导出成 NDJSON（超过结果窗口，没有 PIT 时用 scroll），导入新索引后数量一致；
+    // 只新建时 ID 都已存在，全部失败；按条件导出 CSV。
+    std::fs::create_dir_all(&f.dir).unwrap();
+    let tasks = Tasks::default();
+    let nd = f.dir.join(format!("{svc}-docs.ndjson"));
+    let export_req = DocExportReq {
+        index: "rd_items".into(),
+        query: None,
+        filter: Filter::default(),
+        sort: vec![],
+        fields: vec![],
+        with_id: true,
+        format: DocFormat::Ndjson,
+        path: nd.display().to_string(),
+    };
+    let g = tasks.start("export").unwrap();
+    let r = sp
+        .export_docs(&id, &g.ctl, &export_req, Channel::new(|_| Ok(())))
+        .await
+        .unwrap_or_else(|e| panic!("{svc}: {e}"));
+    drop(g);
+    assert_eq!((r.docs, r.cancelled), (total, false), "{svc}");
+    let text = std::fs::read_to_string(&nd).unwrap();
+    assert_eq!(text.lines().count() as u64, total, "{svc}");
+    let line = text.lines().find(|l| l.contains("\"full\"")).unwrap();
+    let v: Value = serde_json::from_str(line).unwrap();
+    assert_eq!((&v["_id"], &v["tag"]), (&json!("full"), &json!("标签")), "{svc}");
+
+    let _ = sp.exec(&id, "DELETE", "/rd_copy", None).await;
+    let import_req = DocImportReq {
+        index: "rd_copy".into(),
+        path: nd.display().to_string(),
+        source: SourceOptions {
+            format: ImportFormat::Json,
+            ..Default::default()
+        },
+        action: BulkAction::Index,
+        batch_size: 5000,
+        infer: false,
+        stop_on_error: false,
+    };
+    let g = tasks.start("import").unwrap();
+    let r = sp
+        .import_docs(&id, &g.ctl, &import_req, Channel::new(|_| Ok(())))
+        .await
+        .unwrap_or_else(|e| panic!("{svc}: {e}"));
+    drop(g);
+    assert_eq!((r.read, r.ok, r.failed), (total, total, 0), "{svc}: {:?}", r.errors);
+    assert_eq!(sp.count(&id, "rd_copy", None, Filter::default()).await.unwrap(), total, "{svc}");
+    let got = sp.get(&id, "/rd_copy/_doc/full").await.unwrap();
+    assert_eq!(got["_source"]["items"], full["items"], "{svc}");
+
+    let g = tasks.start("import").unwrap();
+    let r = sp
+        .import_docs(
+            &id,
+            &g.ctl,
+            &DocImportReq {
+                action: BulkAction::Create,
+                ..import_req.clone()
+            },
+            Channel::new(|_| Ok(())),
+        )
+        .await
+        .unwrap();
+    drop(g);
+    assert_eq!((r.ok, r.failed), (0, total), "{svc}");
+    assert!(r.errors[0].reason.contains("version_conflict"), "{svc}: {}", r.errors[0].reason);
+
+    let csv = f.dir.join(format!("{svc}-docs.csv"));
+    let g = tasks.start("export").unwrap();
+    let r = sp
+        .export_docs(
+            &id,
+            &g.ctl,
+            &DocExportReq {
+                filter: filter(vec![rule("tag", "keyword", QueryOp::Eq, "t1", None)]),
+                fields: vec!["n".into(), "tag".into()],
+                format: DocFormat::Csv,
+                path: csv.display().to_string(),
+                ..export_req.clone()
+            },
+            Channel::new(|_| Ok(())),
+        )
+        .await
+        .unwrap();
+    drop(g);
+    assert_eq!(r.docs, SEARCH_DOCS / 3, "{svc}");
+    let text = std::fs::read_to_string(&csv).unwrap();
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    assert_eq!(lines.next(), Some("_id,n,tag"), "{svc}");
+    assert!(lines.all(|l| l.ends_with(",t1")), "{svc}");
+    sp.exec(&id, "DELETE", "/rd_copy", None).await.unwrap();
+
     // 只读连接：控制台和写入接口都拒绝写请求，查询照常。
     let ro = f.save(Connection {
         name: format!("search-{svc}-ro"),
@@ -6240,6 +6336,13 @@ async fn search_exercise(f: &Fixture, case: &SearchCase, conn: Connection) {
         .exec(&ro, "PUT", "/rd_items/_doc/x", Some(json!({ "n": 1 })))
         .await
         .unwrap_err();
+    assert_eq!(err.code, rain_data::error::READ_ONLY.0, "{svc}");
+    let g = tasks.start("import").unwrap();
+    let err = sp
+        .import_docs(&ro, &g.ctl, &import_req, Channel::new(|_| Ok(())))
+        .await
+        .unwrap_err();
+    drop(g);
     assert_eq!(err.code, rain_data::error::READ_ONLY.0, "{svc}");
     let res = sp
         .request(

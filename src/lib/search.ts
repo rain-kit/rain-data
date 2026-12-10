@@ -1,7 +1,7 @@
 /** 搜索引擎（Elasticsearch、OpenSearch）：接口和共用的处理，见 src-tauri/src/commands/search.rs。 */
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
-import type { Cell, Column, Connection, SearchInfo } from "./types";
+import type { ApiErrorBody, Cell, Column, Connection, SearchFeatures, SearchInfo, SourceOptions } from "./types";
 import { DEFAULT_PORT, hostPort } from "./format";
 
 export interface IndexInfo {
@@ -184,6 +184,74 @@ export interface ConsoleResult {
   warnings?: string[];
 }
 
+export type DocFormat = "ndjson" | "json" | "csv" | "xlsx";
+
+export interface DocExportReq {
+  index: string;
+  query?: unknown;
+  filter?: DocFilter;
+  sort?: SortKey[];
+  /** 要导出的字段（可以是点号路径），为空时导出完整的 _source。 */
+  fields: string[];
+  withId: boolean;
+  format: DocFormat;
+  path: string;
+}
+
+export interface DocExportProgress {
+  docs: number;
+  total: number;
+}
+
+export interface DocExportResult {
+  docs: number;
+  elapsedMs: number;
+  cancelled: boolean;
+}
+
+export interface DocImportReq {
+  index: string;
+  path: string;
+  source: SourceOptions;
+  action: "index" | "create";
+  batchSize: number;
+  /** CSV、Excel：数字和 true / false 写成对应的类型。 */
+  infer: boolean;
+  stopOnError: boolean;
+}
+
+export interface DocImportProgress {
+  read: number;
+  ok: number;
+  failed: number;
+  done: number;
+  total: number;
+}
+
+export interface DocImportFailure {
+  /** 在文件里的序号，从 1 开始。 */
+  item: number;
+  id?: string;
+  reason: string;
+}
+
+export interface DocImportResult {
+  read: number;
+  ok: number;
+  failed: number;
+  elapsedMs: number;
+  cancelled: boolean;
+  halted: boolean;
+  errors: DocImportFailure[];
+  fileError?: ApiErrorBody;
+}
+
+function channel<T>(fn: (p: T) => void) {
+  const c = new Channel<T>();
+  c.onmessage = fn;
+  return c;
+}
+
 export const searchApi = {
   info: (id: string) => invoke<SearchInfo>("search_info", { id }),
   indices: (id: string) => invoke<IndexList>("search_indices", { id }),
@@ -202,6 +270,12 @@ export const searchApi = {
   exec: <T = unknown>(id: string, method: string, path: string, body?: unknown) =>
     invoke<T>("search_exec", { id, method, path, body: body ?? null }),
   cancelTask: (id: string, task: string) => invoke<void>("search_task_cancel", { id, task }),
+  /** 导出和导入是后台任务：task 由前端生成，用 transferApi.cancel(task) 停止。 */
+  exportPick: (name: string, format: DocFormat) => invoke<string | null>("search_export_pick", { name, format }),
+  exportDocs: (task: string, id: string, req: DocExportReq, onProgress: (p: DocExportProgress) => void) =>
+    invoke<DocExportResult>("search_export", { task, id, req, channel: channel(onProgress) }),
+  importDocs: (task: string, id: string, req: DocImportReq, onProgress: (p: DocImportProgress) => void) =>
+    invoke<DocImportResult>("search_import", { task, id, req, channel: channel(onProgress) }),
 };
 
 /** 与 src-tauri/src/error.rs 一致。 */
@@ -317,6 +391,64 @@ export function curlOf(c: Connection, method: string, path: string, body?: strin
     parts.push(ndjson ? `--data-binary ${shellQuote(body)}` : `-d ${shellQuote(body)}`);
   }
   return parts.join(" \\\n  ");
+}
+
+/** 控制台的模式：REST 请求，或按 features 可用的 SQL、ES|QL、PPL 查询。 */
+export type QueryMode = "rest" | "sql" | "esql" | "ppl";
+
+export const QUERY_MODE_LABEL: Record<QueryMode, string> = { rest: "REST", sql: "SQL", esql: "ES|QL", ppl: "PPL" };
+
+export function queryModes(f: SearchFeatures | undefined): QueryMode[] {
+  return ["rest", ...(f?.sql ? (["sql"] as const) : []), ...(f?.esql ? (["esql"] as const) : []), ...(f?.ppl ? (["ppl"] as const) : [])];
+}
+
+/** 查询模式的接口路径，结果都是 JSON 的列和行。 */
+export function queryPath(mode: Exclude<QueryMode, "rest">, distribution: SearchInfo["distribution"]): string {
+  if (mode === "esql") return "/_query?format=json";
+  if (mode === "ppl") return "/_plugins/_ppl";
+  return distribution === "opensearch" ? "/_plugins/_sql" : "/_sql?format=json";
+}
+
+export function queryExample(mode: Exclude<QueryMode, "rest">, index = "my-index"): string {
+  if (mode === "esql") return `FROM ${index}\n| LIMIT 10\n`;
+  if (mode === "ppl") return `source=${index} | head 10\n`;
+  return `SELECT * FROM "${index}" LIMIT 10;\n`;
+}
+
+/** 拆分查询语句：分号或空行隔开，引号里和 -- 注释里的不算；位置是 UTF-16 偏移。只有注释的语句跳过。 */
+export function splitQueries(text: string): { from: number; to: number; query: string }[] {
+  const out: { from: number; to: number; query: string }[] = [];
+  let start = 0;
+  const push = (end: number) => {
+    const raw = text.slice(start, end);
+    // 开头的注释行不发给服务器（PPL 不支持注释）。
+    const lead = /^(\s*(--|\/\/)[^\n]*\n)*\s*/.exec(raw)![0].length;
+    const query = raw.slice(lead).trimEnd();
+    if (query && !/^(--|\/\/)/.test(query)) out.push({ from: start + lead, to: start + lead + query.length, query });
+  };
+  const blank = /[ \t\r]*\n/y;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === "'" || c === '"' || c === "`") {
+      const close = text.indexOf(c, i + 1);
+      i = close < 0 ? text.length : close;
+    } else if ((c === "-" && text[i + 1] === "-") || (c === "/" && text[i + 1] === "/")) {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl - 1;
+    } else if (c === ";") {
+      push(i);
+      start = i + 1;
+    } else if (c === "\n") {
+      blank.lastIndex = i + 1;
+      if (blank.exec(text)) {
+        push(i);
+        start = blank.lastIndex;
+        i = start - 1;
+      }
+    }
+  }
+  push(text.length);
+  return out;
 }
 
 /** 在控制台里查询一个索引的请求。 */

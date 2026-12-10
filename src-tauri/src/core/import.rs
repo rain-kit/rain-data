@@ -152,7 +152,7 @@ fn read_csv(path: &Path, opts: &SourceOptions, sink: &mut dyn RowSink) -> Result
 }
 
 /// 保持键的顺序读取 JSON 对象，值保留原文（数字不经过浮点数转换）。
-struct Ordered(Vec<(String, Box<RawValue>)>);
+pub struct Ordered(pub Vec<(String, Box<RawValue>)>);
 
 impl<'de> Deserialize<'de> for Ordered {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -190,13 +190,10 @@ fn json_text(v: &RawValue) -> Option<String> {
 struct JsonRows<'a> {
     sink: &'a mut dyn RowSink,
     columns: Vec<String>,
-    count: Arc<AtomicU64>,
-    total: u64,
-    stopped: bool,
 }
 
 impl JsonRows<'_> {
-    fn push(&mut self, v: &RawValue) -> Result<(), serde_json::Error> {
+    fn push(&mut self, v: &RawValue, done: u64, total: u64) -> Result<bool, serde_json::Error> {
         let s = v.get().trim_start();
         let row: Row = match s.as_bytes().first() {
             Some(b'{') => {
@@ -225,8 +222,24 @@ impl JsonRows<'_> {
                 vec![json_text(v)]
             }
         };
+        Ok(self.sink.row(&self.columns, row, done, total))
+    }
+}
+
+/// 读到一个 JSON 值时调用，参数是值和按字节的进度；返回 false 停止读取。
+pub type JsonValueFn<'a> = dyn FnMut(&RawValue, u64, u64) -> Result<bool, serde_json::Error> + 'a;
+
+struct Each<'a, 'b> {
+    f: &'a mut JsonValueFn<'b>,
+    count: Arc<AtomicU64>,
+    total: u64,
+    stopped: bool,
+}
+
+impl Each<'_, '_> {
+    fn push(&mut self, v: &RawValue) -> Result<(), serde_json::Error> {
         let done = self.count.load(Ordering::Relaxed);
-        if !self.sink.row(&self.columns, row, done, self.total) {
+        if !(self.f)(v, done, self.total)? {
             self.stopped = true;
         }
         Ok(())
@@ -234,16 +247,16 @@ impl JsonRows<'_> {
 }
 
 /// 逐个读取顶层数组的元素，不把整个文件读进内存。
-struct Elements<'a, 'b>(&'a mut JsonRows<'b>);
+struct Elements<'a, 'b, 'c>(&'a mut Each<'b, 'c>);
 
-impl<'de> DeserializeSeed<'de> for Elements<'_, '_> {
+impl<'de> DeserializeSeed<'de> for Elements<'_, '_, '_> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         d.deserialize_seq(self)
     }
 }
 
-impl<'de> Visitor<'de> for Elements<'_, '_> {
+impl<'de> Visitor<'de> for Elements<'_, '_, '_> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("an array")
@@ -263,6 +276,15 @@ impl<'de> Visitor<'de> for Elements<'_, '_> {
 const STOPPED: &str = "\u{0}stopped";
 
 fn read_json(path: &Path, sink: &mut dyn RowSink) -> Result<(), ReadError> {
+    let mut rows = JsonRows {
+        sink,
+        columns: Vec::new(),
+    };
+    read_json_values(path, &mut |v, done, total| rows.push(v, done, total))
+}
+
+/// 逐个读出 JSON 文件里的值：顶层数组的元素，或者每行一个值（NDJSON，也兼容整个文件只有一个对象）。
+pub fn read_json_values(path: &Path, f: &mut JsonValueFn<'_>) -> Result<(), ReadError> {
     let (file, count, total) = open_counting(path)?;
     let mut r = BufReader::with_capacity(1 << 16, file);
     // 跳过 BOM 和开头的空白，看第一个字符是不是 [。
@@ -281,9 +303,8 @@ fn read_json(path: &Path, sink: &mut dyn RowSink) -> Result<(), ReadError> {
         }
         r.consume(skip);
     };
-    let mut rows = JsonRows {
-        sink,
-        columns: Vec::new(),
+    let mut rows = Each {
+        f,
         count,
         total,
         stopped: false,
@@ -297,7 +318,6 @@ fn read_json(path: &Path, sink: &mut dyn RowSink) -> Result<(), ReadError> {
         de.end()?;
         return Ok(());
     }
-    // 每行一个 JSON 值（NDJSON），也兼容整个文件只有一个对象。
     let stream = serde_json::Deserializer::from_reader(r).into_iter::<Box<RawValue>>();
     for v in stream {
         rows.push(&v?)?;

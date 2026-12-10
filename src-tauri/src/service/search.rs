@@ -25,6 +25,13 @@ use crate::core::search::{Body, SearchClient, SearchInfo};
 use crate::error::{self, ApiError, ApiResult};
 use crate::model::Connection;
 
+mod transfer;
+
+pub use transfer::{
+    DocExportProgress, DocExportReq, DocExportResult, DocFormat, DocImportProgress, DocImportReq,
+    DocImportResult,
+};
+
 /// 文档分页的 PIT 保留时间，每次翻页都会延长。
 const PIT_KEEP_ALIVE: &str = "5m";
 /// 不精确计数时最多数到这么多（track_total_hits）。

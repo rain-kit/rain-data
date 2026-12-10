@@ -1,11 +1,11 @@
-import { Loader2, RefreshCw, Search, Square } from "lucide-react";
+import { CircleHelp, Loader2, RefreshCw, Search, Square } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { formatBytes, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { healthClass, searchApi } from "../lib/search";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
-import { Confirm, cx, IconButton, Input, Segmented, SwitchRow } from "./ui";
+import { Button, Confirm, cx, Dialog, IconButton, Input, Segmented, SwitchRow } from "./ui";
 
 type View = "overview" | "nodes" | "shards" | "tasks" | "settings";
 const AUTO_MS = 5000;
@@ -32,6 +32,7 @@ export default function SearchServer({ conn, active }: { conn: ConnView; active:
   const [data, setData] = useState<Partial<Record<View, unknown>>>({});
   const [loading, setLoading] = useState(false);
   const [cancelling, setCancelling] = useState<Row | null>(null);
+  const [explaining, setExplaining] = useState<Row | null>(null);
 
   const load = async (v: View, quiet = false) => {
     setLoading(true);
@@ -108,6 +109,15 @@ export default function SearchServer({ conn, active }: { conn: ConnView; active:
       { key: "store", label: t("search.cluster.size"), right: true, render: (r) => bytes(r.store) },
       { key: "node", label: t("search.server.col.node") },
       { key: "unassigned.reason", label: t("search.server.col.reason") },
+      {
+        key: "explain",
+        label: "",
+        render: (r) => (
+          <IconButton label={t("search.server.explain")} size="sm" onClick={() => setExplaining(r)}>
+            <CircleHelp size={13} />
+          </IconButton>
+        ),
+      },
     ],
     tasks: [
       { key: "action", label: t("search.server.col.action"), render: (r) => <span className="font-mono">{String(r.action ?? "")}</span> },
@@ -211,7 +221,110 @@ export default function SearchServer({ conn, active }: { conn: ConnView; active:
         onConfirm={() => cancelling && cancelTask(cancelling)}
         onClose={() => setCancelling(null)}
       />
+      {explaining && <ExplainDialog conn={conn} shard={explaining} onClose={() => setExplaining(null)} />}
     </div>
+  );
+}
+
+interface Decider {
+  decider: string;
+  decision: string;
+  explanation: string;
+}
+
+interface Explain {
+  index: string;
+  shard: number;
+  primary: boolean;
+  current_state: string;
+  current_node?: { name: string };
+  unassigned_info?: { reason: string; at?: string; details?: string; last_allocation_status?: string };
+  can_allocate?: string;
+  allocate_explanation?: string;
+  can_remain_on_current_node?: string;
+  can_rebalance_cluster?: string;
+  rebalance_explanation?: string;
+  node_allocation_decisions?: { node_name: string; node_decision: string; weight_ranking?: number; deciders?: Decider[] }[];
+}
+
+/** 分片为什么没有分配（或为什么在当前节点）：_cluster/allocation/explain 的结果。 */
+function ExplainDialog({ conn, shard, onClose }: { conn: ConnView; shard: Row; onClose: () => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [value, setValue] = useState<Explain | null>(null);
+  useEffect(() => {
+    const body = { index: shard.index, shard: Number(shard.shard), primary: shard.prirep === "p" };
+    searchApi
+      .exec<Explain>(conn.id, "POST", "/_cluster/allocation/explain", body)
+      .then(setValue)
+      .catch((e) => {
+        toast.error(e);
+        onClose();
+      });
+  }, []);
+  const line = (label: string, v: ReactNode) =>
+    v ? (
+      <div className="flex gap-3">
+        <span className="w-32 shrink-0 text-muted">{label}</span>
+        <span className="min-w-0 break-words">{v}</span>
+      </div>
+    ) : null;
+  const decisionClass = (d: string) =>
+    /^(yes|throttle|worse_balance)$/i.test(d) ? "text-emerald-600 dark:text-emerald-400" : /^(no|no_valid_shard_copy|no_attempt)$/i.test(d) ? "text-red-600 dark:text-red-400" : "text-amber-600 dark:text-amber-400";
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={t("search.server.explainTitle", { index: String(shard.index), shard: String(shard.shard), kind: t(shard.prirep === "p" ? "search.server.primary" : "search.server.replica") })}
+      width="max-w-3xl"
+      footer={<Button onClick={onClose}>{t("common.close")}</Button>}
+    >
+      {!value ? (
+        <div className="flex items-center justify-center gap-2 py-16 text-xs text-muted">
+          <Loader2 size={14} className="animate-spin" />
+          {t("common.loading")}
+        </div>
+      ) : (
+        <div className="selectable flex flex-col gap-4 text-[13px]">
+          <div className="flex flex-col gap-1.5">
+            {line(t("search.indices.col.status"), value.current_state)}
+            {line(t("search.server.col.node"), value.current_node?.name)}
+            {line(t("search.server.col.reason"), value.unassigned_info && [value.unassigned_info.reason, value.unassigned_info.at].filter(Boolean).join(" · "))}
+            {line(t("search.server.explainDetails"), value.unassigned_info?.details)}
+            {line(t("search.server.canAllocate"), value.can_allocate && <span className={decisionClass(value.can_allocate)}>{value.can_allocate}</span>)}
+            {line(t("search.server.canRemain"), value.can_remain_on_current_node && <span className={decisionClass(value.can_remain_on_current_node)}>{value.can_remain_on_current_node}</span>)}
+            {line(t("search.server.explanation"), value.allocate_explanation ?? value.rebalance_explanation)}
+          </div>
+          {!!value.node_allocation_decisions?.length && (
+            <div className="flex flex-col gap-2">
+              <span className="text-xs font-medium text-muted">{t("search.server.nodeDecisions")}</span>
+              {value.node_allocation_decisions.map((n) => {
+                const blocking = (n.deciders ?? []).filter((d) => d.decision.toUpperCase() !== "YES");
+                return (
+                  <div key={n.node_name} className="rounded-lg border border-line p-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-medium">{n.node_name}</span>
+                      <span className={cx("text-xs", decisionClass(n.node_decision))}>{n.node_decision}</span>
+                    </div>
+                    {blocking.map((d) => (
+                      <div key={d.decider} className="mt-1.5 text-xs">
+                        <span className="font-mono text-muted">{d.decider}</span>
+                        <span className={cx("ml-2", decisionClass(d.decision))}>{d.decision}</span>
+                        <p className="mt-0.5 break-words">{d.explanation}</p>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <details>
+            <summary className="cursor-pointer text-xs text-muted select-none">JSON</summary>
+            <pre className="mt-2 max-h-80 overflow-auto rounded-lg bg-subtle p-2 font-mono text-xs">{JSON.stringify(value, null, 2)}</pre>
+          </details>
+        </div>
+      )}
+    </Dialog>
   );
 }
 

@@ -1,13 +1,17 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { Copy, Download, Loader2, Maximize2, Minimize2, Pin, PinOff, TriangleAlert, X } from "lucide-react";
+import { Braces, ChevronDown, ChevronRight, Copy, Download, ListTree, Loader2, Maximize2, Minimize2, Pin, PinOff, Table2, TriangleAlert, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
-import { formatBytes, formatDuration } from "../lib/format";
+import { formatBytes, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { prettyJson, type ConsoleCall } from "../lib/search";
+import { aggsOf, tableOf, type AggNode } from "../lib/searchResult";
 import { useToast } from "../lib/store";
 import type { DbKind } from "../lib/types";
+import ResultGrid from "./ResultGrid";
 import { SqlViewer } from "./SqlEditor";
 import { cx, IconButton } from "./ui";
+
+type ViewMode = "json" | "table" | "aggs";
 
 /** 同时显示的结果最多几列，超过时关掉最早的未固定的一列。 */
 export const MAX_RESULTS = 8;
@@ -130,6 +134,21 @@ function Column({
     const body = item.body ?? "";
     return !item.truncated && body.length <= PRETTY_LIMIT && (item.contentType ?? "").includes("json") ? prettyJson(body) : body;
   }, [item.body, item.error, item.truncated, item.contentType]);
+  const parsed = useMemo(() => {
+    const body = item.body ?? "";
+    if (item.error || item.running || item.truncated || !body || body.length > PRETTY_LIMIT) return null;
+    let json: unknown;
+    if ((item.contentType ?? "").includes("json"))
+      try {
+        json = JSON.parse(body);
+      } catch {
+        json = undefined;
+      }
+    return { table: tableOf(item.call.path, body, json), aggs: aggsOf(json) };
+  }, [item.body, item.error, item.running, item.truncated, item.contentType, item.call.path]);
+  const [picked, setPicked] = useState<ViewMode | null>(null);
+  const modes: ViewMode[] = ["json", ...(parsed?.table ? (["table"] as const) : []), ...(parsed?.aggs ? (["aggs"] as const) : [])];
+  const mode: ViewMode = picked && modes.includes(picked) ? picked : parsed?.table?.preferred ? "table" : "json";
 
   const startResize = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -167,6 +186,15 @@ function Column({
         {item.status !== undefined && <span className={cx("shrink-0 rounded px-1.5 py-px font-mono text-[11px]", statusClass(item.status))}>{item.status}</span>}
         {item.elapsedMs !== undefined && <span className="shrink-0 text-muted tabular-nums">{formatDuration(item.elapsedMs)}</span>}
         {item.size !== undefined && <span className="shrink-0 text-muted tabular-nums">{formatBytes(item.size)}</span>}
+        {modes.length > 1 && (
+          <span className="flex shrink-0 items-center rounded-md border border-line">
+            {modes.map((m) => (
+              <IconButton key={m} label={t(`search.console.view.${m}`)} size="sm" className={cx("size-6 rounded-[5px]", mode === m && "bg-accent/15 text-accent")} onClick={() => setPicked(m)}>
+                {m === "json" ? <Braces size={13} /> : m === "table" ? <Table2 size={13} /> : <ListTree size={13} />}
+              </IconButton>
+            ))}
+          </span>
+        )}
         <IconButton
           label={t("common.copy")}
           size="sm"
@@ -197,6 +225,12 @@ function Column({
       )}
       {item.error ? (
         <div className="selectable min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[12.5px] whitespace-pre-wrap break-all text-red-600 dark:text-red-400">{item.error}</div>
+      ) : mode === "table" && parsed?.table ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <ResultGrid columns={parsed.table.columns} rows={parsed.table.rows} />
+        </div>
+      ) : mode === "aggs" && parsed?.aggs ? (
+        <AggTree nodes={parsed.aggs} />
       ) : (
         <SqlViewer kind={kind} language="json" compact value={text} className="min-h-0 flex-1" />
       )}
@@ -206,6 +240,59 @@ function Column({
         </div>
       ))}
       {row && !single && <div className="absolute inset-y-0 -right-0.5 z-10 w-1 cursor-col-resize hover:bg-accent/40" onPointerDown={startResize} />}
+    </div>
+  );
+}
+
+/** 聚合结果：聚合名、桶的 key、文档数和指标值，按层级缩进，可以展开和收起。 */
+function AggTree({ nodes }: { nodes: AggNode[] }) {
+  const { t } = useI18n();
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const rows: { node: AggNode; depth: number; id: string }[] = [];
+  const walk = (list: AggNode[], depth: number, prefix: string) =>
+    list.forEach((n, i) => {
+      const id = `${prefix}/${i}`;
+      rows.push({ node: n, depth, id });
+      if (!collapsed.has(id)) walk(n.children, depth + 1, id);
+    });
+  walk(nodes, 0, "");
+  const toggle = (id: string) =>
+    setCollapsed((s) => {
+      const next = new Set(s);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  return (
+    <div className="selectable min-h-0 flex-1 overflow-auto">
+      <table className="w-full border-collapse text-[12.5px]">
+        <thead className="sticky top-0 bg-surface text-[11px] text-muted">
+          <tr className="border-b border-line text-left">
+            <th className="px-2 py-1 font-medium">{t("search.console.agg.key")}</th>
+            <th className="w-28 px-2 py-1 text-right font-medium">doc_count</th>
+            <th className="px-2 py-1 font-medium">{t("search.console.agg.value")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(({ node, depth, id }) => (
+            <tr key={id} className="border-b border-line/50 hover:bg-subtle">
+              <td className="px-2 py-1" style={{ paddingLeft: 8 + depth * 16 }}>
+                <span className="flex items-center gap-1">
+                  {node.children.length ? (
+                    <button className="text-muted" onClick={() => toggle(id)}>
+                      {collapsed.has(id) ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                  ) : (
+                    <span className="w-3" />
+                  )}
+                  <span className={cx("font-mono", !node.bucket && "font-medium")}>{node.label}</span>
+                </span>
+              </td>
+              <td className="px-2 py-1 text-right tabular-nums">{node.docCount === undefined ? "" : formatNumber(node.docCount)}</td>
+              <td className="px-2 py-1 font-mono break-all">{node.value ?? ""}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

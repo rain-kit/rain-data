@@ -1,21 +1,30 @@
-import { Loader2 } from "lucide-react";
+import { Braces, Eraser, FileDown, FileUp, Loader2, Plug, Plus, RefreshCw, Settings2, Trash2, Unplug, Wrench } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { useI18n } from "../lib/i18n";
-import { enc, notifySearchChanged, searchApi, searchStore, type AliasInfo, type SearchHit } from "../lib/search";
+import { enc, notifySearchChanged, searchApi, searchStore, type AliasInfo, type IndexInfo, type SearchHit } from "../lib/search";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
-import { Button, Confirm, Dialog, Field, Input, Select, SwitchRow, TextArea } from "./ui";
+import { ExportDocs, ImportDocs, type DocExportTask } from "./SearchTransfer";
+import { Button, Confirm, Dialog, Field, Input, Select, SwitchRow, TextArea, type MenuItem } from "./ui";
+
+type IndexOpKind = "open" | "close" | "refresh" | "flush" | "clearCache";
 
 /** 搜索引擎的修改对话框：索引、别名和文档。 */
 export type SearchTask =
   | { type: "createIndex"; conn: ConnView }
   | { type: "deleteIndex"; conn: ConnView; index: string }
-  | { type: "indexOp"; conn: ConnView; index: string; op: "open" | "close" | "refresh" }
+  | { type: "indexOp"; conn: ConnView; index: string; op: IndexOpKind }
+  | { type: "forceMerge"; conn: ConnView; index: string }
+  | { type: "emptyIndex"; conn: ConnView; index: string }
+  | { type: "editSettings"; conn: ConnView; index: string }
+  | { type: "editMapping"; conn: ConnView; index: string }
   | { type: "addAlias"; conn: ConnView; index?: string }
   | { type: "deleteAlias"; conn: ConnView; alias: AliasInfo }
   /** hit 为空时新建文档。 */
   | { type: "editDoc"; conn: ConnView; index: string; hit?: SearchHit; onSaved?: (id: string) => void }
-  | { type: "deleteDocs"; conn: ConnView; hits: SearchHit[]; onDone?: () => void };
+  | { type: "deleteDocs"; conn: ConnView; hits: SearchHit[]; onDone?: () => void }
+  | ({ type: "exportDocs" } & DocExportTask)
+  | { type: "importDocs"; conn: ConnView; index?: string; onDone?: () => void };
 
 /** 索引名不能包含的字符，也不能以 -、_、+ 开头。 */
 const BAD_INDEX = /[\\/*?"<>| ,#:A-Z]/;
@@ -48,6 +57,14 @@ export default function SearchDialog({ task, onClose }: { task: SearchTask | nul
       return <DeleteIndex task={task} onClose={onClose} />;
     case "indexOp":
       return <IndexOp task={task} onClose={onClose} />;
+    case "forceMerge":
+      return <ForceMerge task={task} onClose={onClose} />;
+    case "emptyIndex":
+      return <EmptyIndex task={task} onClose={onClose} />;
+    case "editSettings":
+      return <EditSettings task={task} onClose={onClose} />;
+    case "editMapping":
+      return <EditMapping task={task} onClose={onClose} />;
     case "addAlias":
       return <AddAlias task={task} onClose={onClose} />;
     case "deleteAlias":
@@ -56,6 +73,10 @@ export default function SearchDialog({ task, onClose }: { task: SearchTask | nul
       return <EditDoc task={task} onClose={onClose} />;
     case "deleteDocs":
       return <DeleteDocs task={task} onClose={onClose} />;
+    case "exportDocs":
+      return <ExportDocs task={task} onClose={onClose} />;
+    case "importDocs":
+      return <ImportDocs conn={task.conn} index={task.index} onClose={onClose} onDone={task.onDone} />;
   }
 }
 
@@ -183,15 +204,48 @@ function DeleteIndex({ task, onClose }: Props<"deleteIndex">) {
   );
 }
 
-/** 打开和刷新索引直接执行，关闭索引先确认。 */
+const OP_PATH: Record<IndexOpKind, string> = { open: "_open", close: "_close", refresh: "_refresh", flush: "_flush", clearCache: "_cache/clear" };
+
+/** 索引的修改菜单，对象树和索引列表共用。 */
+export function indexMenu(t: ReturnType<typeof useI18n>["t"], conn: ConnView, ix: IndexInfo, setTask: (task: SearchTask) => void): MenuItem[] {
+  const ro = !!conn.readOnly;
+  const closed = ix.status === "close";
+  const index = ix.name;
+  const op = (op: IndexOpKind) => () => setTask({ type: "indexOp", conn, index, op });
+  return [
+    { label: t("search.alias.add"), icon: <Plus size={14} />, divider: true, disabled: ro, onClick: () => setTask({ type: "addAlias", conn, index }) },
+    { label: t("search.index.settings"), icon: <Settings2 size={14} />, onClick: () => setTask({ type: "editSettings", conn, index }) },
+    { label: t("search.index.mapping"), icon: <Braces size={14} />, disabled: closed, onClick: () => setTask({ type: "editMapping", conn, index }) },
+    closed
+      ? { label: t("search.index.openIndex"), icon: <Plug size={14} />, divider: true, disabled: ro, onClick: op("open") }
+      : { label: t("search.index.closeIndex"), icon: <Unplug size={14} />, divider: true, disabled: ro, onClick: op("close") },
+    { label: t("search.index.refreshIndex"), icon: <RefreshCw size={14} />, disabled: ro || closed, onClick: op("refresh") },
+    {
+      label: t("search.index.maintain"),
+      icon: <Wrench size={14} />,
+      disabled: ro || closed,
+      items: [
+        { label: t("search.index.flushIndex"), onClick: op("flush") },
+        { label: t("search.index.forceMerge"), onClick: () => setTask({ type: "forceMerge", conn, index }) },
+        { label: t("search.index.clearCache"), onClick: op("clearCache") },
+      ],
+    },
+    { label: t("search.transfer.export"), icon: <FileDown size={14} />, divider: true, disabled: closed, onClick: () => setTask({ type: "exportDocs", conn, index }) },
+    { label: t("search.transfer.import"), icon: <FileUp size={14} />, disabled: ro || closed, onClick: () => setTask({ type: "importDocs", conn, index }) },
+    { label: t("search.index.empty"), icon: <Eraser size={14} />, divider: true, danger: true, disabled: ro || closed, onClick: () => setTask({ type: "emptyIndex", conn, index }) },
+    { label: t("search.index.delete"), icon: <Trash2 size={14} />, danger: true, disabled: ro, onClick: () => setTask({ type: "deleteIndex", conn, index }) },
+  ];
+}
+
+/** 打开、刷新、flush 和清缓存直接执行，关闭索引先确认。 */
 function IndexOp({ task, onClose }: Props<"indexOp">) {
   const { t } = useI18n();
   const toast = useToast();
   const run = async () => {
     try {
-      await searchApi.exec(task.conn.id, "POST", `/${enc(task.index)}/_${task.op}`);
+      await searchApi.exec(task.conn.id, "POST", `/${enc(task.index)}/${OP_PATH[task.op]}`);
       toast.success(t(`search.index.${task.op}Done`, { name: task.index }));
-      if (task.op !== "refresh") notifySearchChanged(task.conn.id);
+      if (task.op === "open" || task.op === "close") notifySearchChanged(task.conn.id);
       else searchStore.loadIndices(task.conn.id, true).catch(() => {});
     } catch (e) {
       toast.error(e);
@@ -213,6 +267,224 @@ function IndexOp({ task, onClose }: Props<"indexOp">) {
       onConfirm={run}
       onClose={onClose}
     />
+  );
+}
+
+/** 合并段可能执行很久：关闭对话框后在后台等待，完成时提示。 */
+function ForceMerge({ task, onClose }: Props<"forceMerge">) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [segments, setSegments] = useState("1");
+  const [expunge, setExpunge] = useState(false);
+  const [flush, setFlush] = useState(true);
+  const [error, setError] = useState("");
+  const ok = () => {
+    const n = segments.trim();
+    if (!expunge && n && (!/^\d+$/.test(n) || Number(n) < 1)) return setError(t("search.index.numberInvalid"));
+    const q = expunge ? "only_expunge_deletes=true" : n ? `max_num_segments=${n}` : "";
+    const path = `/${enc(task.index)}/_forcemerge?${[q, flush ? "" : "flush=false"].filter(Boolean).join("&")}`;
+    onClose();
+    toast.info(t("search.index.forceMergeStarted", { name: task.index }));
+    searchApi
+      .exec(task.conn.id, "POST", path)
+      .then(() => {
+        toast.success(t("search.index.forceMergeDone", { name: task.index }));
+        searchStore.loadIndices(task.conn.id, true).catch(() => {});
+      })
+      .catch(toast.error);
+  };
+  return (
+    <Dialog open onClose={onClose} title={t("search.index.forceMerge")} footer={<Footer busy={false} onClose={onClose} onOk={ok} okText={t("search.index.forceMergeRun")} />}>
+      <div className="flex flex-col gap-3">
+        <p className="text-sm text-muted">{t("search.index.forceMergeDesc", { name: task.index })}</p>
+        <Field label={t("search.index.maxSegments")} error={error} hint={t("search.index.maxSegmentsHint")}>
+          <Input mono autoFocus value={segments} disabled={expunge} invalid={!!error} onChange={(e) => setSegments(e.target.value)} />
+        </Field>
+        <SwitchRow title={t("search.index.expungeDeletes")} desc={t("search.index.expungeDeletesDesc")} checked={expunge} onChange={setExpunge} />
+        <SwitchRow title={t("search.index.flushAfter")} checked={flush} onChange={setFlush} />
+      </div>
+    </Dialog>
+  );
+}
+
+/** 清空索引：按条件删除全部文档，保留映射和设置。要输入索引名确认。 */
+function EmptyIndex({ task, onClose }: Props<"emptyIndex">) {
+  const { t, tx } = useI18n();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const [typed, setTyped] = useState("");
+  const ok = async () => {
+    if (busy || typed !== task.index) return;
+    setBusy(true);
+    try {
+      const r = await searchApi.exec<{ deleted?: number; failures?: unknown[] }>(
+        task.conn.id,
+        "POST",
+        `/${enc(task.index)}/_delete_by_query?conflicts=proceed&refresh=true`,
+        { query: { match_all: {} } },
+      );
+      toast.success(t("search.index.emptied", { name: task.index, count: r?.deleted ?? 0 }));
+      searchStore.loadIndices(task.conn.id, true).catch(() => {});
+      onClose();
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open
+      onClose={busy ? undefined : onClose}
+      title={t("search.index.empty")}
+      footer={<Footer busy={busy} onClose={onClose} onOk={ok} okText={t("search.index.empty")} danger disabled={typed !== task.index} />}
+    >
+      <div className="flex flex-col gap-3 text-sm">
+        <p>{tx("search.index.emptyMessage", { name: <span className="font-mono font-medium text-ink">{task.index}</span> })}</p>
+        <Field label={t("search.index.typeName")}>
+          <Input mono autoFocus value={typed} onChange={(e) => setTyped(e.target.value)} onKeyDown={(e) => e.key === "Enter" && ok()} />
+        </Field>
+      </div>
+    </Dialog>
+  );
+}
+
+/** 不能修改、也不需要显示的设置（前缀以 . 结尾）。 */
+const FIXED_SETTINGS = [
+  "index.uuid",
+  "index.creation_date",
+  "index.provided_name",
+  "index.version.",
+  "index.number_of_shards",
+  "index.history.uuid",
+  "index.resize.",
+  "index.routing.allocation.initial_recovery.",
+  "index.verified_before_close",
+  "index.routing_partition_size",
+  "index.soft_deletes.enabled",
+];
+const isFixedSetting = (k: string) => FIXED_SETTINGS.some((p) => (p.endsWith(".") ? k.startsWith(p) : k === p));
+
+/** 读出索引的 JSON（设置或映射），失败时提示并关闭对话框。 */
+function useIndexJson<T>(task: { conn: ConnView; index: string }, path: string, pick: (v: Record<string, T>) => T | undefined, onClose: () => void) {
+  const toast = useToast();
+  const [value, setValue] = useState<T | null>(null);
+  useEffect(() => {
+    searchApi
+      .get<Record<string, T>>(task.conn.id, path)
+      .then((v) => setValue(pick(v) ?? null))
+      .catch((e) => {
+        toast.error(e);
+        onClose();
+      });
+  }, []);
+  return value;
+}
+
+/** 修改索引设置：只提交改过的项，删掉的项恢复默认值。 */
+function EditSettings({ task, onClose }: Props<"editSettings">) {
+  const { t } = useI18n();
+  const { busy, submit } = useSubmit(onClose);
+  const ro = !!task.conn.readOnly;
+  const loaded = useIndexJson<{ settings: Record<string, unknown> }>(task, `/${enc(task.index)}/_settings?flat_settings=true`, (v) => v[task.index] ?? Object.values(v)[0], onClose);
+  const [orig, setOrig] = useState<Record<string, unknown> | null>(null);
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!loaded) return;
+    const o = Object.fromEntries(
+      Object.entries(loaded.settings ?? {})
+        .filter(([k]) => !isFixedSetting(k))
+        .sort(([a], [b]) => a.localeCompare(b)),
+    );
+    setOrig(o);
+    setText(JSON.stringify(o, null, 2));
+  }, [loaded]);
+  const ok = () => {
+    if (!orig) return;
+    const v = parseJson(text);
+    if (!v.ok || typeof v.value !== "object" || v.value === null || Array.isArray(v.value)) return setError(t("err.searchBodyInvalid"));
+    setError("");
+    const next = v.value as Record<string, unknown>;
+    const changed: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(next)) if (JSON.stringify(x) !== JSON.stringify(orig[k])) changed[k] = x;
+    for (const k of Object.keys(orig)) if (!(k in next)) changed[k] = null;
+    if (!Object.keys(changed).length) return onClose();
+    submit(async () => {
+      await searchApi.exec(task.conn.id, "PUT", `/${enc(task.index)}/_settings`, changed);
+      notifySearchChanged(task.conn.id);
+    }, t("search.index.settingsSaved", { name: task.index }));
+  };
+  return (
+    <Dialog
+      open
+      onClose={busy ? undefined : onClose}
+      title={t("search.index.settingsTitle", { name: task.index })}
+      width="max-w-2xl"
+      footer={<Footer busy={busy} onClose={onClose} onOk={ok} okText={t("common.save")} disabled={!orig || ro} />}
+    >
+      {!orig ? (
+        <Loading />
+      ) : (
+        <Field label={t("search.index.settings")} error={error} hint={t("search.index.settingsHint")}>
+          <TextArea rows={20} autoFocus className="font-mono text-[13px]" value={text} readOnly={ro} invalid={!!error} onChange={(e) => setText(e.target.value)} />
+        </Field>
+      )}
+    </Dialog>
+  );
+}
+
+/** 修改映射：提交整个映射，服务器合并新增的字段和可以修改的参数，已有字段的类型不能改。 */
+function EditMapping({ task, onClose }: Props<"editMapping">) {
+  const { t } = useI18n();
+  const { busy, submit } = useSubmit(onClose);
+  const ro = !!task.conn.readOnly;
+  const loaded = useIndexJson<{ mappings: unknown }>(task, `/${enc(task.index)}/_mapping`, (v) => v[task.index] ?? Object.values(v)[0], onClose);
+  const [orig, setOrig] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!loaded) return;
+    const s = JSON.stringify(loaded.mappings ?? {}, null, 2);
+    setOrig(s);
+    setText(s);
+  }, [loaded]);
+  const ok = () => {
+    const v = parseJson(text);
+    if (!v.ok || typeof v.value !== "object" || v.value === null || Array.isArray(v.value)) return setError(t("err.searchBodyInvalid"));
+    setError("");
+    if (JSON.stringify(v.value, null, 2) === orig) return onClose();
+    submit(async () => {
+      await searchApi.exec(task.conn.id, "PUT", `/${enc(task.index)}/_mapping`, v.value);
+      notifySearchChanged(task.conn.id);
+    }, t("search.index.mappingSaved", { name: task.index }));
+  };
+  return (
+    <Dialog
+      open
+      onClose={busy ? undefined : onClose}
+      title={t("search.index.mappingTitle", { name: task.index })}
+      width="max-w-2xl"
+      footer={<Footer busy={busy} onClose={onClose} onOk={ok} okText={t("common.save")} disabled={orig === null || ro} />}
+    >
+      {orig === null ? (
+        <Loading />
+      ) : (
+        <Field label={t("search.index.mapping")} error={error} hint={t("search.index.mappingHint")}>
+          <TextArea rows={22} autoFocus className="font-mono text-[13px]" value={text} readOnly={ro} invalid={!!error} onChange={(e) => setText(e.target.value)} />
+        </Field>
+      )}
+    </Dialog>
+  );
+}
+
+function Loading() {
+  const { t } = useI18n();
+  return (
+    <div className="flex items-center justify-center gap-2 py-16 text-xs text-muted">
+      <Loader2 size={14} className="animate-spin" />
+      {t("common.loading")}
+    </div>
   );
 }
 

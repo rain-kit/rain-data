@@ -7,12 +7,29 @@ import HistoryDialog from "../components/HistoryDialog";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
 import SearchResults, { MAX_RESULTS, type ResultItem, type ResultLayout } from "../components/SearchResults";
 import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
-import { Button, Confirm, Dialog, Field, IconButton, Input } from "../components/ui";
+import { Button, Confirm, Dialog, Field, IconButton, Input, Segmented } from "../components/ui";
 import { errorCode, errorMessage, fileApi } from "../lib/api";
+import { useDb } from "../lib/db";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, useKeymap } from "../lib/keys";
-import { curlOf, formatBody, notifySearchChanged, searchApi, SearchError, searchStore, useSearchStore, type ConsoleRequest } from "../lib/search";
+import {
+  curlOf,
+  filterFields,
+  formatBody,
+  notifySearchChanged,
+  QUERY_MODE_LABEL,
+  queryExample,
+  queryModes,
+  queryPath,
+  searchApi,
+  SearchError,
+  searchStore,
+  splitQueries,
+  useSearchStore,
+  type ConsoleRequest,
+  type QueryMode,
+} from "../lib/search";
 import { useSettings, useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
 
@@ -61,6 +78,21 @@ export default function SearchConsole({
   const stopRef = useRef(false);
   const current = useRef<string | null>(null);
   const indices = useMemo(() => store.lists[conn.id]?.indices.map((i) => i.name) ?? [], [store.lists[conn.id]]);
+  const info = useDb().states[conn.id]?.info?.search;
+  const modes = queryModes(info?.features);
+  const [mode, setModeState] = useState<QueryMode>("rest");
+  /** 各模式的编辑内容，切换模式时保存和恢复。 */
+  const drafts = useRef<Partial<Record<QueryMode, string>>>({});
+  const switchMode = (next: QueryMode, text?: string) => {
+    drafts.current[mode] = doc.current;
+    const firstIndex = indices.find((i) => !i.startsWith("."));
+    doc.current = text ?? drafts.current[next] ?? (next === "rest" ? EXAMPLE : queryExample(next, firstIndex));
+    ranges.current.clear();
+    setFocused(null);
+    setModeState(next);
+  };
+  const indexTables = useMemo(() => Object.fromEntries(indices.map((i) => [i, [] as string[]])), [indices]);
+  const fieldsOf = (index: string) => searchStore.loadMapping(conn.id, index).then((m) => filterFields(m.fields).map((f) => ({ path: f.path, type: f.type })));
 
   useEffect(() => onBusy(running), [running]);
   useEffect(() => {
@@ -68,13 +100,17 @@ export default function SearchConsole({
   }, [conn.id]);
   useEffect(() => {
     if (active) requestAnimationFrame(() => editor.current?.focus());
-  }, [active]);
+  }, [active, mode]);
 
   // 追加请求：放在末尾，空一行，选中并滚动到那里。
   const appended = useRef(0);
   useEffect(() => {
     if (!append || append.n === appended.current) return;
     appended.current = append.n;
+    if (mode !== "rest") {
+      const cur = drafts.current.rest ?? doc.current;
+      return switchMode("rest", cur.trim() ? `${cur.trimEnd()}\n\n${append.text}` : append.text);
+    }
     const v = editor.current?.view();
     if (!v) return;
     const end = v.state.doc.length;
@@ -173,12 +209,16 @@ export default function SearchConsole({
     if (!v) return null;
     editor.current?.markError(null);
     let list: ConsoleRequest[];
-    try {
-      list = await searchApi.split(doc.current);
-    } catch (e) {
-      toast.error(e);
-      return null;
-    }
+    if (mode !== "rest") {
+      const path = queryPath(mode, info?.distribution ?? "elasticsearch");
+      list = splitQueries(doc.current).map((q) => ({ method: "POST", path, body: JSON.stringify({ query: q.query }), ndjson: false, from: q.from, to: q.to, line: 0, read: true }));
+    } else
+      try {
+        list = await searchApi.split(doc.current);
+      } catch (e) {
+        toast.error(e);
+        return null;
+      }
     if (!all) {
       const sel = v.state.selection.main;
       if (sel.empty) {
@@ -217,7 +257,7 @@ export default function SearchConsole({
   /** 把请求体格式化成缩进两格的 JSON（NDJSON 每行一个）。 */
   const format = async () => {
     const v = editor.current?.view();
-    if (!v) return;
+    if (!v || mode !== "rest") return;
     let list: ConsoleRequest[];
     try {
       list = await searchApi.split(doc.current);
@@ -274,6 +314,12 @@ export default function SearchConsole({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+        {modes.length > 1 && (
+          <>
+            <Segmented value={mode} onChange={(m) => m !== mode && !running && switchMode(m)} options={modes.map((m) => ({ value: m, label: QUERY_MODE_LABEL[m] }))} />
+            <span className="mx-1 h-4 w-px bg-line" />
+          </>
+        )}
         <Button size="sm" variant="primary" icon={<Play size={13} />} disabled={running} onClick={() => run(false)} title={hotkey(km, "run")}>
           {t("query.run")}
         </Button>
@@ -291,7 +337,7 @@ export default function SearchConsole({
           {t("query.stop")}
         </Button>
         <span className="mx-1 h-4 w-px bg-line" />
-        <IconButton label={t("query.format")} size="sm" onClick={format}>
+        <IconButton label={t("query.format")} size="sm" disabled={mode !== "rest"} onClick={format}>
           <WandSparkles size={15} />
         </IconButton>
         <IconButton label={t("search.console.copyCurl")} size="sm" onClick={copyCurl}>
@@ -316,18 +362,20 @@ export default function SearchConsole({
 
       <div className="relative min-h-0 flex-1">
         <SqlEditor
+          key={mode}
           ref={editor}
           kind={conn.kind}
-          language="search"
+          language={mode === "rest" ? "search" : "sql"}
           searchIndices={indices}
+          searchFields={fieldsOf}
           initial={doc.current}
-          tables={NO_TABLES}
+          tables={mode === "rest" ? NO_TABLES : indexTables}
           fontSize={settings?.editor.fontSize ?? 13}
           fontFamily={settings?.editor.fontFamily}
-          placeholder={t("search.console.placeholder", { run: hotkey(km, "run") || "Ctrl+Enter" })}
+          placeholder={t(mode === "rest" ? "search.console.placeholder" : "search.console.queryPlaceholder", { run: hotkey(km, "run") || "Ctrl+Enter", mode: QUERY_MODE_LABEL[mode] })}
           onChange={(v) => {
             doc.current = v;
-            onDraft?.(v);
+            if (mode === "rest") onDraft?.(v);
           }}
           onChanges={mapRanges}
           onCursor={followCursor}

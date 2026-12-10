@@ -364,8 +364,23 @@ const SEARCH_KEYS = [
   "alias",
 ];
 
-function searchCompletion(indices: () => string[] | undefined) {
-  return (ctx: CompletionContext) => {
+/** 搜索引擎控制台补全字段名用：索引的字段路径和类型。 */
+export type SearchFieldsOf = (index: string) => Promise<{ path: string; type: string }[]>;
+
+/** 值是字段名的键（"field": "..."、"_source": [...] 等）。 */
+const FIELD_VALUE = /"(field|fields|path|_source|includes|excludes|sort|default_field|docvalue_fields|stored_fields)"\s*:\s*(\[\s*("[^"]*"\s*,\s*)*)?$/;
+
+/** 光标所在请求的索引：往上找到请求行，取路径的第一段（不是 _ 开头的接口名时）。 */
+function requestIndex(ctx: CompletionContext): string | null {
+  for (let n = ctx.state.doc.lineAt(ctx.pos).number; n >= 1; n--) {
+    const m = /^\s*(GET|POST|PUT|DELETE|HEAD|PATCH)\s+\/?([^/?\s]*)/i.exec(ctx.state.doc.line(n).text);
+    if (m) return m[2] && !m[2].startsWith("_") ? decodeURIComponent(m[2]) : null;
+  }
+  return null;
+}
+
+function searchCompletion(indices: () => string[] | undefined, fieldsOf: () => SearchFieldsOf | undefined) {
+  return async (ctx: CompletionContext) => {
     const line = ctx.state.doc.lineAt(ctx.pos);
     const before = line.text.slice(0, ctx.pos - line.from);
     if (/^\s*[A-Za-z]*$/.test(before)) {
@@ -385,13 +400,23 @@ function searchCompletion(indices: () => string[] | undefined) {
       ];
       return { from, options, validFor: /^[^/\s]*$/ };
     }
-    const w = ctx.matchBefore(/"?[\w.]*$/);
+    const w = ctx.matchBefore(/"?[\w.@-]*$/);
     if (!w || (w.from === w.to && !ctx.explicit)) return null;
     const quoted = w.text.startsWith('"');
+    const pre = ctx.state.sliceDoc(Math.max(0, w.from - 300), w.from);
+    const fieldValue = FIELD_VALUE.test(pre);
+    const keyPos = !fieldValue && !/(:|\[)\s*$/.test(pre) && !/\[\s*("[^"]*"\s*,\s*)+$/.test(pre);
+    const index = fieldValue || keyPos ? requestIndex(ctx) : null;
+    const fetch = index ? fieldsOf() : undefined;
+    const fields = fetch ? await fetch(index!).catch(() => []) : [];
+    const quote = (label: string) => (quoted ? label : `"${label}"`);
     return {
       from: quoted ? w.from + 1 : w.from,
-      options: SEARCH_KEYS.map((label) => ({ label, type: "property", apply: quoted ? label : `"${label}"` })),
-      validFor: /^[\w.]*$/,
+      options: [
+        ...fields.map((f) => ({ label: f.path, type: "variable", detail: f.type, apply: quote(f.path), boost: 1 })),
+        ...(fieldValue ? [] : SEARCH_KEYS.map((label) => ({ label, type: "property", apply: quote(label) }))),
+      ],
+      validFor: /^[\w.@-]*$/,
     };
   };
 }
@@ -656,6 +681,8 @@ interface Props {
   language?: "sql" | "redis" | "lua" | "search";
   /** 搜索引擎控制台补全用的索引名。 */
   searchIndices?: string[];
+  /** 搜索引擎控制台补全用的字段名。 */
+  searchFields?: SearchFieldsOf;
   initial: string;
   /** 补全用的表名和它们的列；也可以是「库或模式 → 表 → 列」三层，配合 defaultSchema。 */
   tables: SQLNamespace;
@@ -709,7 +736,9 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
       return new LanguageSupport(redisLanguage, [redisLanguage.data.of({ autocomplete: redisCompletion(() => latest.current.redis) })]);
     if (p.language === "lua") return new LanguageSupport(luaLanguage, [luaLanguage.data.of({ autocomplete: luaCompletion })]);
     if (p.language === "search")
-      return new LanguageSupport(searchLanguage, [searchLanguage.data.of({ autocomplete: searchCompletion(() => latest.current.searchIndices) })]);
+      return new LanguageSupport(searchLanguage, [
+        searchLanguage.data.of({ autocomplete: searchCompletion(() => latest.current.searchIndices, () => latest.current.searchFields) }),
+      ]);
     const dialect = DIALECT[p.kind];
     const keywords = keywordCompletionSource(dialect, true);
     return new LanguageSupport(dialect.language, [

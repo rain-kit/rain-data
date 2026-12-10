@@ -126,7 +126,7 @@ export function FilePicker({ path, disabled, onPick }: { path: string; disabled?
 }
 
 /** 出错记录：位置（行号）和数据库返回的错误。 */
-function ErrorLog({ items }: { items: { at: string; sql?: string; error: string }[] }) {
+export function ErrorLog({ items }: { items: { at: string; sql?: string; error: string }[] }) {
   if (!items.length) return null;
   return (
     <div className="max-h-56 overflow-auto rounded-lg border border-line text-xs">
@@ -415,7 +415,7 @@ export function DumpDialog({ target, selected, onClose }: { target: ObjTarget; s
   );
 }
 
-function formatOf(path: string): Partial<SourceOptions> {
+export function formatOf(path: string): Partial<SourceOptions> {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
   if (["json", "ndjson", "jsonl"].includes(ext)) return { format: "json" };
   if (["xlsx", "xls", "xlsm", "ods"].includes(ext)) return { format: "excel", sheet: "" };

@@ -1,6 +1,6 @@
-import { Layers, LayoutGrid, List, Loader2, Plus, RefreshCw, Search, SquareTerminal, Table2, Trash2 } from "lucide-react";
+import { FileUp, Layers, LayoutGrid, List, Loader2, Plus, RefreshCw, Search, SquareTerminal, Table2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import SearchDialog, { type SearchTask } from "../components/SearchDialogs";
+import SearchDialog, { indexMenu, type SearchTask } from "../components/SearchDialogs";
 import { Button, ContextMenu, cx, Empty, IconButton, Input, Segmented, Select, Tag, type MenuItem } from "../components/ui";
 import { useDb } from "../lib/db";
 import { formatBytes, formatDateTime, formatNumber } from "../lib/format";
@@ -122,12 +122,7 @@ export default function SearchIndicesTab({
     return [
       { label: t("search.docs.open"), icon: <Table2 size={14} />, disabled: closed, onClick: () => onOpenDocs(ix.name) },
       { label: t("search.tree.queryInConsole"), icon: <SquareTerminal size={14} />, onClick: () => onOpenConsole(searchRequestText(ix.name)) },
-      { label: t("search.alias.add"), icon: <Plus size={14} />, divider: true, disabled: ro, onClick: () => setTask({ type: "addAlias", conn, index: ix.name }) },
-      closed
-        ? { label: t("search.index.openIndex"), disabled: ro, onClick: () => setTask({ type: "indexOp", conn, index: ix.name, op: "open" }) }
-        : { label: t("search.index.closeIndex"), disabled: ro, onClick: () => setTask({ type: "indexOp", conn, index: ix.name, op: "close" }) },
-      { label: t("search.index.refreshIndex"), disabled: ro || closed, onClick: () => setTask({ type: "indexOp", conn, index: ix.name, op: "refresh" }) },
-      { label: t("search.index.delete"), icon: <Trash2 size={14} />, danger: true, disabled: ro, onClick: () => setTask({ type: "deleteIndex", conn, index: ix.name }) },
+      ...indexMenu(t, conn, ix, setTask),
     ];
   };
 
@@ -210,6 +205,9 @@ export default function SearchIndicesTab({
             { value: "cards" as const, label: <LayoutGrid size={14} /> },
           ]}
         />
+        <Button size="sm" icon={<FileUp size={14} />} disabled={ro} onClick={() => setTask({ type: "importDocs", conn })}>
+          {t("search.transfer.import")}
+        </Button>
         <Button size="sm" variant="primary" icon={<Plus size={14} />} disabled={ro} onClick={() => setTask({ type: "createIndex", conn })}>
           {t("search.index.create")}
         </Button>
