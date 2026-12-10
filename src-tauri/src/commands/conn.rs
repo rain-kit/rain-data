@@ -11,7 +11,7 @@ use crate::core::db::{Capabilities, DbKind};
 use crate::error::{self, ApiResult};
 use crate::i18n::pick;
 use crate::model::{ConnView, Connection, DbGroup, HostKeyPrompt, SaveConnReq, TestResult};
-use crate::service::conn::ImportConnResult;
+use crate::service::conn::{ImportConnFailure, ImportConnResult};
 use crate::service::connfile::{self, Settings};
 use crate::service::{ardm, dbeaver, navicat};
 use crate::util::write_file_atomic;
@@ -210,10 +210,12 @@ pub struct ImportResult {
     connections: usize,
     /// 文件里带有设置，已经替换。
     settings: bool,
+    /// 没有导入的连接和原因。
+    failed: Vec<ImportConnFailure>,
 }
 
 /// 用导出密码导入 conn_import_pick 选好的文件；文件里带有设置时一并替换。
-/// 先检查全部内容，有一项无效时什么都不导入。
+/// 文件解不开时什么都不导入；无效的连接跳过，在 failed 里给出原因。
 #[tauri::command]
 pub async fn conn_import(
     app: AppHandle,
@@ -225,14 +227,11 @@ pub async fn conn_import(
     let r = tokio::task::spawn_blocking(move || connfile::import(&text, &password))
         .await
         .map_err(|e| error::SERVICE_ERROR.cause(e))??;
-    let connections = if r.connections.is_empty() && r.ssh.is_empty() {
-        0
+    let (connections, failed) = if r.connections.is_empty() && r.ssh.is_empty() {
+        (0, Vec::new())
     } else {
         let done = s.conns.import_with_ssh(r.connections, r.ssh)?;
-        if let Some(f) = done.failed.into_iter().next() {
-            return Err(f.error);
-        }
-        done.imported
+        (done.imported, done.failed)
     };
     let settings = r.settings.is_some();
     if let Some(cfg) = r.settings {
@@ -241,6 +240,7 @@ pub async fn conn_import(
     Ok(ImportResult {
         connections,
         settings,
+        failed,
     })
 }
 

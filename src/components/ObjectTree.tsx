@@ -54,6 +54,7 @@ import type { ConnView, DbObject, ObjectKind, SavedQueryInfo } from "../lib/type
 import BackupDialog, { type BackupTask } from "./BackupDialog";
 import ConnEditor from "./ConnEditor";
 import ImportOthersDialog from "./ImportOthersDialog";
+import ImportResultDialog, { type ImportOutcome } from "./ImportResultDialog";
 import type { InfoTarget } from "./InfoPanel";
 import KeyTypeIcon from "./KeyTypeIcon";
 import KindIcon from "./KindIcon";
@@ -291,6 +292,7 @@ export default function ObjectTree({
   const [deleting, setDeleting] = useState<ConnView | null>(null);
   const [backup, setBackup] = useState<BackupTask | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [importResult, setImportResult] = useState<ImportOutcome | null>(null);
   const [width, setWidth, commitWidth] = size;
   const [storedGroups, setStoredGroups] = useState(loadGroups);
   const [groupOrder, setGroupOrder] = useState(loadGroupOrder);
@@ -894,11 +896,14 @@ export default function ObjectTree({
     return dropAt.pos === "before" ? "shadow-[inset_0_2px_0_var(--color-accent)]" : "shadow-[inset_0_-2px_0_var(--color-accent)]";
   };
 
-  const importBackup = () =>
-    run(async () => {
+  const importBackup = async () => {
+    try {
       const path = await connFileApi.pickImport();
       if (path) setBackup({ mode: "import", path });
-    });
+    } catch (e) {
+      setImportResult({ error: e });
+    }
+  };
 
   const connFileItems: MenuItem[] = [
     { label: t("backup.exportAll"), icon: <Upload size={14} />, disabled: !conns.length, onClick: () => setBackup({ mode: "export", ids: [] }) },
@@ -1536,8 +1541,9 @@ export default function ObjectTree({
         }
         onClose={() => setDeleting(null)}
       />
-      <BackupDialog task={backup} onClose={() => setBackup(null)} />
-      <ImportOthersDialog open={importOpen} onClose={() => setImportOpen(false)} />
+      <BackupDialog task={backup} onClose={() => setBackup(null)} onImported={setImportResult} />
+      <ImportOthersDialog open={importOpen} onClose={() => setImportOpen(false)} onImported={setImportResult} />
+      <ImportResultDialog result={importResult} onClose={() => setImportResult(null)} />
       <Confirm
         open={!!droppingGroup}
         title={t("dbgroup.delete")}

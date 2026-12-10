@@ -4,13 +4,23 @@ import { connFileApi, ErrorCode, errorCode } from "../lib/api";
 import { fileName } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
+import type { ImportOutcome } from "./ImportResultDialog";
 import { Button, Dialog, Field, PasswordInput } from "./ui";
 
 /** 导出时 ids 为空表示全部；导入时 path 是已经选好并检查过格式的文件。 */
 export type BackupTask = { mode: "export"; ids: string[] } | { mode: "import"; path: string };
 
-/** 导出时设置、导入时输入导出密码：连接里的密码用它加密后放在导出文件里。 */
-export default function BackupDialog({ task, onClose }: { task: BackupTask | null; onClose: () => void }) {
+/** 导出时设置、导入时输入导出密码：连接里的密码用它加密后放在导出文件里。
+ *  导入时密码错误留在对话框里重新输入，其他结果关闭对话框后交给 onImported。 */
+export default function BackupDialog({
+  task,
+  onClose,
+  onImported,
+}: {
+  task: BackupTask | null;
+  onClose: () => void;
+  onImported: (r: ImportOutcome) => void;
+}) {
   const { t } = useI18n();
   const toast = useToast();
   const [password, setPassword] = useState("");
@@ -45,12 +55,15 @@ export default function BackupDialog({ task, onClose }: { task: BackupTask | nul
         toast.success(t("backup.exported", { count: r.connections, file: fileName(r.path) }));
       } else {
         const r = await connFileApi.importFrom(task.path, password);
-        toast.success(t(r.settings ? "backup.importedWithSettings" : "backup.imported", { count: r.connections }));
+        onImported({ imported: r.connections, settings: r.settings, failed: r.failed });
       }
       onClose();
     } catch (e) {
       if (errorCode(e) === ErrorCode.connFilePasswordWrong) setError(t("err.connFilePasswordWrong"));
-      else toast.error(e);
+      else if (task.mode === "import") {
+        onClose();
+        onImported({ error: e });
+      } else toast.error(e);
     } finally {
       setBusy(false);
     }

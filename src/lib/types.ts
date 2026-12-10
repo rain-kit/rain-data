@@ -1585,15 +1585,22 @@ export interface ConnExportResult {
   connections: number;
 }
 
+export interface ImportConnFailure {
+  name: string;
+  error: ApiErrorBody;
+}
+
 export interface ConnImportResult {
   connections: number;
   /** 文件里带有设置，已经替换。 */
   settings: boolean;
+  /** 没有导入的连接和原因。 */
+  failed: ImportConnFailure[];
 }
 
 export interface ImportConnResult {
   imported: number;
-  failed: { name: string; error: ApiErrorBody }[];
+  failed: ImportConnFailure[];
 }
 
 export interface UpdateInfo {
