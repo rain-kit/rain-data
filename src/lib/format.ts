@@ -10,12 +10,28 @@ export const KIND_LABEL: Record<DbKind, string> = {
   postgres: "PostgreSQL",
   sqlite: "SQLite",
   redis: "Redis",
+  elasticsearch: "Elasticsearch",
+  opensearch: "OpenSearch",
 };
-export const KINDS: DbKind[] = ["mysql", "postgres", "sqlite", "redis"];
+export const KINDS: DbKind[] = ["mysql", "postgres", "sqlite", "redis", "elasticsearch", "opensearch"];
 
 /** 与后端 core/db/mod.rs 的 default_port 一致。 */
-export const DEFAULT_PORT: Record<DbKind, number> = { mysql: 3306, postgres: 5432, sqlite: 0, redis: 6379 };
-export const DEFAULT_USER: Record<DbKind, string> = { mysql: "root", postgres: "postgres", sqlite: "", redis: "" };
+export const DEFAULT_PORT: Record<DbKind, number> = {
+  mysql: 3306,
+  postgres: 5432,
+  sqlite: 0,
+  redis: 6379,
+  elasticsearch: 9200,
+  opensearch: 9200,
+};
+export const DEFAULT_USER: Record<DbKind, string> = {
+  mysql: "root",
+  postgres: "postgres",
+  sqlite: "",
+  redis: "",
+  elasticsearch: "",
+  opensearch: "admin",
+};
 /** 与后端 model.rs 一致。 */
 export const DEFAULT_CONNECT_TIMEOUT = 10;
 export const MAX_CONNECT_TIMEOUT = 300;

@@ -32,7 +32,76 @@ x-cluster-node: &cluster-node
     interval: 1s
     retries: 30
 
+# 搜索引擎单节点，只在 search profile 里（tests/db.rs 的 search_servers 用单独的项目名启动）。
+# 关掉磁盘水位检查，避免本机磁盘快满时分片分配不出去。
+x-search-env: &search-env
+  discovery.type: single-node
+  cluster.routing.allocation.disk.threshold_enabled: "false"
+  ES_JAVA_OPTS: -Xms512m -Xmx512m
+  OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+
 services:
+  # 8.x 默认开启认证和 HTTPS，证书在首次启动时生成（config/certs/http_ca.crt），包含主机名 es8 和 127.0.0.1。
+  # elastic / espw。
+  es8:
+    image: elasticsearch:8.17.0
+    hostname: es8
+    profiles: [search]
+    environment:
+      <<: *search-env
+      ELASTIC_PASSWORD: espw
+    ports: ["127.0.0.1::9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sk -u elastic:espw 'https://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s' | grep -q cluster_name"]
+      interval: 3s
+      retries: 80
+  # 7.x 最新版，开启认证但用 HTTP。elastic / espw。
+  es7:
+    image: elasticsearch:7.17.25
+    profiles: [search]
+    environment:
+      <<: *search-env
+      xpack.security.enabled: "true"
+      ELASTIC_PASSWORD: espw
+    ports: ["127.0.0.1::9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:espw 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s' | grep -q cluster_name"]
+      interval: 3s
+      retries: 80
+  # OSS 发行版：没有 X-Pack、没有 PIT，不认证。
+  es7oss:
+    image: docker.elastic.co/elasticsearch/elasticsearch-oss:7.10.2
+    profiles: [search]
+    environment: *search-env
+    ports: ["127.0.0.1::9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s' | grep -q cluster_name"]
+      interval: 3s
+      retries: 80
+  # 2.12 起首次启动必须用 OPENSEARCH_INITIAL_ADMIN_PASSWORD 设置 admin 的密码（要求强密码）。
+  # 安全插件默认开启 HTTPS，证书是演示用的自签证书。
+  os2:
+    image: opensearchproject/opensearch:2.19.1
+    profiles: [search]
+    environment:
+      <<: *search-env
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: Rain-Data-Os2#Test
+    ports: ["127.0.0.1::9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sk -u 'admin:Rain-Data-Os2#Test' 'https://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s' | grep -q cluster_name"]
+      interval: 3s
+      retries: 80
+  # 1.x：admin / admin，没有 PIT。
+  os1:
+    image: opensearchproject/opensearch:1.3.20
+    profiles: [search]
+    environment: *search-env
+    ports: ["127.0.0.1::9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sk -u admin:admin 'https://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s' | grep -q cluster_name"]
+      interval: 3s
+      retries: 80
+
   mysql:
     image: mysql:8.4
     environment:

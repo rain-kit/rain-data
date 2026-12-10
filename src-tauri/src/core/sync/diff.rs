@@ -244,7 +244,7 @@ impl Side<'_> {
         match kind {
             DbKind::Mysql => self.database,
             DbKind::Postgres => self.schema,
-            DbKind::Sqlite | DbKind::Redis => "",
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "",
         }
     }
 }
@@ -441,7 +441,7 @@ pub fn script(kind: DbKind, database: &str, schema: &str, steps: &[Step]) -> Str
             format!("SET search_path TO {}, public;\nSET check_function_bodies = false;\n\n", q(schema)),
             "\n".to_string(),
         ),
-        DbKind::Sqlite | DbKind::Redis => ("PRAGMA foreign_keys = OFF;\n\n".to_string(), "\n\nPRAGMA foreign_keys = ON;\n".to_string()),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => ("PRAGMA foreign_keys = OFF;\n\n".to_string(), "\n\nPRAGMA foreign_keys = ON;\n".to_string()),
     };
     format!("{head}{}{foot}", body.join("\n"))
 }

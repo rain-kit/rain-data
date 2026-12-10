@@ -253,3 +253,24 @@ pub const KV_SCRIPT_UNKILLABLE: Code = Code(
 pub const KV_DECODE_FAILED: Code = Code(900009, "err.kvDecodeFailed", "值解码失败");
 pub const KV_ACL_PERSIST_FAILED: Code =
     Code(900010, "err.kvAclPersistFailed", "用户已经修改，但写入配置文件失败，服务器重启后会丢失");
+
+// -------------------- 搜索引擎 1000000 -------------------- //
+pub const SEARCH_FAILED: Code = Code(1000001, "err.searchFailed", "请求失败");
+pub const SEARCH_UNSUPPORTED: Code = Code(
+    1000002,
+    "err.searchUnsupported",
+    "不是 Elasticsearch 或 OpenSearch 服务器",
+);
+pub const SEARCH_CONFLICT: Code = Code(
+    1000003,
+    "err.searchConflict",
+    "文档在打开后被修改过，这次保存已放弃，请刷新后重试",
+);
+pub const SEARCH_CANCELLED: Code = Code(1000004, "err.searchCancelled", "已停止");
+pub const SEARCH_BODY_INVALID: Code =
+    Code(1000005, "err.searchBodyInvalid", "请求体不是有效的 JSON");
+pub const SEARCH_WINDOW: Code = Code(
+    1000006,
+    "err.searchWindow",
+    "已经到了 index.max_result_window 的上限，不能继续往后翻页",
+);

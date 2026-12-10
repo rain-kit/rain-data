@@ -443,7 +443,7 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
         (DbKind::Postgres, _) => "text".into(),
         (DbKind::Sqlite, "int") => "INTEGER".into(),
         (DbKind::Sqlite, "float") => "REAL".into(),
-        (DbKind::Sqlite | DbKind::Redis, _) => "TEXT".into(),
+        (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) => "TEXT".into(),
     }
 }
 
@@ -531,7 +531,7 @@ impl Target<'_> {
                     };
                     s.push_str(&format!(" ON DUPLICATE KEY UPDATE {}", set.join(", ")));
                 }
-                DbKind::Postgres | DbKind::Sqlite | DbKind::Redis => {
+                DbKind::Postgres | DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                     let keys: Vec<String> = self.key.iter().map(|c| self.q(c)).collect();
                     if rest.is_empty() {
                         s.push_str(&format!(" ON CONFLICT ({}) DO NOTHING", keys.join(", ")));

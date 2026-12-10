@@ -3,9 +3,9 @@ import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from
 import { connApi } from "../lib/api";
 import { loadGroups } from "../lib/groups";
 import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, type ConnColor } from "../lib/format";
-import { useI18n } from "../lib/i18n";
+import { tm, useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
-import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type SaveConnReq } from "../lib/types";
+import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type SaveConnReq, type SearchAuth, type SslMode } from "../lib/types";
 import { netFromConn, netToReq, ProxyFields, SecretInput, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
 import KindIcon from "./KindIcon";
 import { SshPanel } from "./SshEditor";
@@ -73,8 +73,18 @@ interface Form {
   cluster: boolean;
   /** 其他种子节点，一行一个。 */
   clusterNodes: string;
+  /** 搜索引擎的认证方式和路径前缀。 */
+  searchAuth: SearchAuth;
+  searchPath: string;
   net: NetForm;
 }
+
+const isSearchKind = (k: DbKind) => k === "elasticsearch" || k === "opensearch";
+/** 新建搜索引擎连接时的默认值：Elasticsearch 用 HTTP、不认证；OpenSearch 默认开启安全插件，用 HTTPS 和 admin。 */
+const SEARCH_DEFAULTS: Partial<Record<DbKind, { auth: SearchAuth; ssl: SslMode }>> = {
+  elasticsearch: { auth: "none", ssl: "disable" },
+  opensearch: { auth: "basic", ssl: "require" },
+};
 
 type Deploy = "direct" | "sentinel" | "cluster";
 const deployOf = (f: Form): Deploy => (f.sentinel ? "sentinel" : f.cluster ? "cluster" : "direct");
@@ -151,8 +161,16 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     sentinelPassword: "",
     cluster: !kvConf.sentinel?.master && !!kvConf.cluster?.enabled,
     clusterNodes: (kvConf.cluster?.nodes ?? []).join("\n"),
-    net: netFromConn(c),
+    searchAuth: c ? (c.search?.auth ?? "basic") : (SEARCH_DEFAULTS[k]?.auth ?? "basic"),
+    searchPath: c?.search?.path ?? "",
+    net: withSearchSsl(netFromConn(c), c ? null : k),
   };
+}
+
+/** 新建搜索引擎连接时按类型设好 HTTP 或 HTTPS。 */
+function withSearchSsl(net: NetForm, kind: DbKind | null): NetForm {
+  const d = kind && SEARCH_DEFAULTS[kind];
+  return d ? { ...net, ssl: { ...net.ssl, mode: d.ssl } } : net;
 }
 
 const lines = (s: string) =>
@@ -199,6 +217,7 @@ function toReq(f: Form, id: string): SaveConnReq {
         : undefined,
       cluster: f.cluster && !f.sentinel ? { enabled: true, nodes: clusterNodes(f) } : undefined,
     },
+    search: isSearchKind(f.kind) ? { auth: f.searchAuth, path: f.searchPath.trim() } : undefined,
     ...netToReq(f.net),
   };
 }
@@ -244,6 +263,9 @@ export default function ConnEditor({
   const info = kinds.find((k) => k.kind === f.kind);
   const charsets = info?.charsets ?? [];
   const kv = info?.caps.model === "keyValue";
+  const search = isSearchKind(f.kind);
+  const sql = !kv && !search;
+  const https = f.net.ssl.mode !== "disable" && f.net.ssl.mode !== "prefer";
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => {
     setF((cur) => ({ ...cur, [k]: v }));
@@ -257,14 +279,27 @@ export default function ConnEditor({
 
   const setKind = (k: DbKind) => {
     if (k === "sqlite" && (tab === "ssh" || tab === "ssl")) setTab("general");
-    setF((cur) => ({
-      ...cur,
-      kind: k,
-      // 用户名、端口还是上一种数据库的默认值时跟着换。
-      user: cur.user === DEFAULT_USER[cur.kind] ? DEFAULT_USER[k] : cur.user,
-      port: !cur.port.trim() || Number(cur.port) === DEFAULT_PORT[cur.kind] ? portText(k) : cur.port,
-      host: k !== "sqlite" && !cur.host ? "localhost" : cur.host,
-    }));
+    setF((cur) => {
+      const d = SEARCH_DEFAULTS[k];
+      const was = SEARCH_DEFAULTS[cur.kind];
+      // 认证方式和协议还是上一种的默认值时跟着换。
+      const keepNet = was ? cur.net.ssl.mode !== was.ssl : !d;
+      return {
+        ...cur,
+        kind: k,
+        // 用户名、端口还是上一种数据库的默认值时跟着换。
+        user: cur.user === DEFAULT_USER[cur.kind] ? DEFAULT_USER[k] : cur.user,
+        port: !cur.port.trim() || Number(cur.port) === DEFAULT_PORT[cur.kind] ? portText(k) : cur.port,
+        host: k !== "sqlite" && !cur.host ? "localhost" : cur.host,
+        searchAuth: d && (!was || cur.searchAuth === was.auth) ? d.auth : cur.searchAuth === "apiKey" && k !== "elasticsearch" ? "basic" : cur.searchAuth,
+        net: keepNet ? cur.net : d ? withSearchSsl(cur.net, k) : { ...cur.net, ssl: { ...cur.net.ssl, mode: "prefer" } },
+      };
+    });
+  };
+
+  const setHttps = (on: boolean) => {
+    const mode: SslMode = on ? "require" : "disable";
+    setNet({ ...f.net, ssl: { ...f.net.ssl, mode } });
   };
 
   /** 切换连接方式；端口还是原来方式的默认值时跟着换。 */
@@ -288,6 +323,7 @@ export default function ConnEditor({
       if (!f.host.trim()) e.host = t("err.conn.hostRequired");
       if (f.port.trim() && !isInt(f.port, 1, 65535)) e.port = t("editor.portInvalid");
       if (!f.user.trim() && !info?.caps.optionalUser) e.user = t("err.conn.userRequired");
+      if (search && !/^[A-Za-z0-9/\-_.~%]*$/.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
       if (kv) {
         const bad = (v: string) => v && !/^\d+$/.test(v);
         if (!f.cluster && bad(f.database.trim())) e.database = t("err.conn.dbNumberInvalid", { value: f.database.trim() });
@@ -351,6 +387,7 @@ export default function ConnEditor({
           ? t("editor.testOkMode", { ms: r.elapsedMs, version: r.serverVersion, mode: t(`kv.mode.${r.mode}`) })
           : t("editor.testOk", { ms: r.elapsedMs, version: r.serverVersion }),
       );
+      for (const w of r.warnings ?? []) toast.info(tm(w));
     } catch (e) {
       toast.error(e);
     } finally {
@@ -412,7 +449,7 @@ export default function ConnEditor({
     >
       <div className="flex flex-col gap-3">
         {!conn && (
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             {KINDS.map((k) => {
               const active = f.kind === k;
               return (
@@ -566,6 +603,43 @@ export default function ConnEditor({
                       </div>
                     </>
                   )}
+                  {search && (
+                    <>
+                      <div className="flex items-start gap-3">
+                        <Field label={t("search.editor.protocol")} hint={t(https ? "search.editor.httpsHint" : "search.editor.httpHint")}>
+                          <Segmented
+                            className="self-start"
+                            value={https ? "https" : "http"}
+                            options={[
+                              { value: "http", label: "HTTP" },
+                              { value: "https", label: "HTTPS" },
+                            ]}
+                            onChange={(v) => setHttps(v === "https")}
+                          />
+                        </Field>
+                        <Field label={t("search.editor.path")} error={errors.searchPath} hint={t("search.editor.pathHint")} className="min-w-0 flex-1">
+                          <Input
+                            mono
+                            placeholder="/"
+                            value={f.searchPath}
+                            invalid={!!errors.searchPath}
+                            onChange={(e) => set("searchPath", e.target.value)}
+                            onKeyDown={onEnter}
+                          />
+                        </Field>
+                      </div>
+                      <Field label={t("search.editor.auth")}>
+                        <Select<SearchAuth>
+                          value={f.searchAuth}
+                          onChange={(v) => set("searchAuth", v)}
+                          options={(["none", "basic", ...(f.kind === "elasticsearch" ? ["apiKey" as const] : []), "bearer"] as SearchAuth[]).map((a) => ({
+                            value: a,
+                            label: t(`search.auth.${a}`),
+                          }))}
+                        />
+                      </Field>
+                    </>
+                  )}
                   {f.cluster && (
                     <Field label={t("editor.clusterNodes")} error={errors.clusterNodes} hint={t("editor.clusterNodesHint")}>
                       <textarea
@@ -581,41 +655,53 @@ export default function ConnEditor({
                       />
                     </Field>
                   )}
-                  <div className="flex items-start gap-3">
-                    <Field label={t("editor.user")} error={errors.user} className="min-w-0 flex-1">
-                      <Input
-                        mono
-                        placeholder={info?.caps.optionalUser ? t("editor.userOptional") : undefined}
-                        value={f.user}
-                        invalid={!!errors.user}
-                        onChange={(e) => set("user", e.target.value)}
-                        onKeyDown={onEnter}
+                  {!(search && f.searchAuth === "none") && (
+                    <>
+                      <div className="flex items-start gap-3">
+                        {!(search && f.searchAuth !== "basic") && (
+                          <Field label={t("editor.user")} error={errors.user} className="min-w-0 flex-1">
+                            <Input
+                              mono
+                              placeholder={info?.caps.optionalUser ? t("editor.userOptional") : undefined}
+                              value={f.user}
+                              invalid={!!errors.user}
+                              onChange={(e) => set("user", e.target.value)}
+                              onKeyDown={onEnter}
+                            />
+                          </Field>
+                        )}
+                        <Field
+                          label={search && f.searchAuth === "apiKey" ? "API Key" : search && f.searchAuth === "bearer" ? t("search.auth.token") : t("conn.password")}
+                          className="min-w-0 flex-1"
+                          hint={
+                            conn?.hasPassword && f.savePassword && !f.clearPassword
+                              ? t("editor.passwordKeep")
+                              : search && f.searchAuth === "apiKey"
+                                ? t("search.editor.apiKeyHint")
+                                : undefined
+                          }
+                        >
+                          <PasswordInput
+                            value={f.password}
+                            disabled={f.clearPassword}
+                            placeholder={!f.savePassword ? t("editor.passwordTestOnly") : conn?.hasPassword ? "••••••" : ""}
+                            onChange={(e) => set("password", e.target.value)}
+                            onKeyDown={onEnter}
+                          />
+                        </Field>
+                      </div>
+                      <SwitchRow
+                        title={t("editor.savePassword")}
+                        desc={t(f.savePassword ? "editor.savePasswordDesc" : "editor.askPasswordDesc")}
+                        checked={f.savePassword}
+                        onChange={(v) => set("savePassword", v)}
                       />
-                    </Field>
-                    <Field
-                      label={t("conn.password")}
-                      className="min-w-0 flex-1"
-                      hint={conn?.hasPassword && f.savePassword && !f.clearPassword ? t("editor.passwordKeep") : undefined}
-                    >
-                      <PasswordInput
-                        value={f.password}
-                        disabled={f.clearPassword}
-                        placeholder={!f.savePassword ? t("editor.passwordTestOnly") : conn?.hasPassword ? "••••••" : ""}
-                        onChange={(e) => set("password", e.target.value)}
-                        onKeyDown={onEnter}
-                      />
-                    </Field>
-                  </div>
-                  <SwitchRow
-                    title={t("editor.savePassword")}
-                    desc={t(f.savePassword ? "editor.savePasswordDesc" : "editor.askPasswordDesc")}
-                    checked={f.savePassword}
-                    onChange={(v) => set("savePassword", v)}
-                  />
-                  {conn?.hasPassword && f.savePassword && (
-                    <SwitchRow title={t("editor.clearPassword")} checked={f.clearPassword} onChange={(v) => set("clearPassword", v)} />
+                      {conn?.hasPassword && f.savePassword && (
+                        <SwitchRow title={t("editor.clearPassword")} checked={f.clearPassword} onChange={(v) => set("clearPassword", v)} />
+                      )}
+                    </>
                   )}
-                  {kv && f.cluster ? null : kv ? (
+                  {search ? null : kv && f.cluster ? null : kv ? (
                     <Field label={t("editor.dbNumber")} error={errors.database} hint={t("editor.dbNumberHint")}>
                       <Input
                         mono
@@ -768,7 +854,7 @@ export default function ConnEditor({
                 )}
               </div>
             )}
-            {!kv && (
+            {sql && (
               <Field label={t("editor.initSql")} hint={t("editor.initSqlHint")}>
                 <textarea
                   rows={3}
@@ -779,7 +865,7 @@ export default function ConnEditor({
                 />
               </Field>
             )}
-            {!file && (
+            {!file && !search && (
               <Field
                 label={t("editor.showDatabases")}
                 error={errors.showDatabases}

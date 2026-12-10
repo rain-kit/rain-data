@@ -246,7 +246,7 @@ fn create_sql(kind: DbKind, table: &str, n: u64) -> Vec<String> {
                  FROM generate_series(1, {n}) n"
             ),
         ],
-        DbKind::Sqlite | DbKind::Redis => vec![
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![
             format!(
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, code VARCHAR(20) NOT NULL UNIQUE, qty INT NOT NULL, \
                  price DECIMAL(12,2), created DATETIME, note VARCHAR(200))"
@@ -279,7 +279,7 @@ fn analyze_sql(kind: DbKind, table: &str) -> Vec<String> {
     match kind {
         DbKind::Mysql => vec![format!("ANALYZE TABLE {table}")],
         DbKind::Postgres => vec![format!("ANALYZE {table}")],
-        DbKind::Sqlite | DbKind::Redis => vec![],
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
     }
 }
 
@@ -386,7 +386,9 @@ async fn data_sync_perf(f: &Fixture, kind: DbKind, s: End<'_>, t: End<'_>, setup
     let qualified = |e: End| match kind {
         DbKind::Mysql => format!("{}.big", e.database),
         DbKind::Postgres => format!("{}.big", e.schema),
-        DbKind::Sqlite | DbKind::Redis => "big".to_string(),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            "big".to_string()
+        }
     };
     let (st, tt) = (qualified(s), qualified(t));
     let started = Instant::now();
@@ -400,7 +402,9 @@ async fn data_sync_perf(f: &Fixture, kind: DbKind, s: End<'_>, t: End<'_>, setup
                 format!("DROP SCHEMA IF EXISTS {0} CASCADE", e.schema),
                 format!("CREATE SCHEMA {0}", e.schema),
             ],
-            DbKind::Sqlite | DbKind::Redis => vec!["DROP TABLE IF EXISTS big".into()],
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+                vec!["DROP TABLE IF EXISTS big".into()]
+            }
         };
         stmts.extend(create_sql(kind, table, n));
         if extra {
@@ -631,7 +635,7 @@ fn reset_sql(kind: DbKind, e: End<'_>) -> Vec<String> {
             format!("DROP SCHEMA IF EXISTS {0} CASCADE", e.schema),
             format!("CREATE SCHEMA {0}", e.schema),
         ],
-        DbKind::Sqlite | DbKind::Redis => vec![],
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
     }
 }
 
@@ -640,7 +644,7 @@ fn drop_sql(kind: DbKind, e: End<'_>) -> Vec<String> {
     match kind {
         DbKind::Mysql => vec![format!("DROP DATABASE IF EXISTS {0}", e.database)],
         DbKind::Postgres => vec![format!("DROP SCHEMA IF EXISTS {0} CASCADE", e.schema)],
-        DbKind::Sqlite | DbKind::Redis => vec![],
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
     }
 }
 

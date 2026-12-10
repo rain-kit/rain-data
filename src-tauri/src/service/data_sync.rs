@@ -246,7 +246,7 @@ async fn setup(s: &mut dyn Session, kind: DbKind) -> DbResult<()> {
             "SET IntervalStyle = 'postgres'",
             "SET bytea_output = 'hex'",
         ],
-        DbKind::Sqlite | DbKind::Redis => &[],
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &[],
     };
     for sql in stmts {
         s.execute(sql, &mut Discard).await?;
@@ -259,7 +259,7 @@ fn snapshot(kind: DbKind) -> &'static str {
     match kind {
         DbKind::Mysql => "START TRANSACTION WITH CONSISTENT SNAPSHOT",
         DbKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-        DbKind::Sqlite | DbKind::Redis => "BEGIN",
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "BEGIN",
     }
 }
 
@@ -1040,12 +1040,12 @@ fn prelude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
             "SET SESSION sql_mode = TRIM(BOTH ',' FROM CONCAT(@@SESSION.sql_mode, ',NO_AUTO_VALUE_ON_ZERO'))",
         ],
         DbKind::Postgres => vec!["SET TIME ZONE 'UTC'"],
-        DbKind::Sqlite | DbKind::Redis => vec![],
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
     };
     if opts.disable_fk_checks {
         match kind {
             DbKind::Mysql => v.push("SET FOREIGN_KEY_CHECKS = 0"),
-            DbKind::Sqlite | DbKind::Redis => v.push("PRAGMA foreign_keys = OFF"),
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => v.push("PRAGMA foreign_keys = OFF"),
             DbKind::Postgres => {}
         }
     }

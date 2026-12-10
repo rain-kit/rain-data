@@ -116,7 +116,7 @@ impl Scope<'_> {
                     out.push(insert(" OVERRIDING SYSTEM VALUE"));
                 }
             }
-            DbKind::Sqlite | DbKind::Redis => {
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 let stmts: Vec<&str> = split(sqlite_ddl, DbKind::Sqlite)
                     .iter()
                     .map(|s| s.text(sqlite_ddl))
@@ -184,7 +184,7 @@ pub fn create_database(kind: DbKind, name: &str, charset: &str, collation: &str)
                 sql.push_str(" TEMPLATE template0");
             }
         }
-        DbKind::Sqlite | DbKind::Redis => return None,
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => return None,
     }
     Some(sql)
 }

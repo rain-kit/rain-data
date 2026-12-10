@@ -192,7 +192,7 @@ pub fn view_statements(
     let renamed = old.name != new.name;
     let mut out = Vec::new();
     match scope.kind {
-        DbKind::Sqlite | DbKind::Redis => {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             out.push(format!("DROP VIEW {}", scope.name(&old.name)));
             out.push(create(scope, &new, &new.name, false));
             for trigger in sqlite_triggers {

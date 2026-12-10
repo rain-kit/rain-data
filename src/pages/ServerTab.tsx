@@ -1,7 +1,8 @@
-import { Activity, Eraser, Loader2, OctagonX, Pencil, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react";
+﻿import { Activity, Eraser, Loader2, OctagonX, Pencil, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import AclUserDialog from "../components/AclUserDialog";
 import KvDashboard from "../components/KvDashboard";
+import SearchServer from "../components/SearchServer";
 import { Button, ContextMenu, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, SwitchRow, Tag, type MenuItem } from "../components/ui";
 import { serverApi } from "../lib/api";
 import { kvApi, type AclUser, type AclUsers } from "../lib/kv";
@@ -27,6 +28,11 @@ function useLabel(conn: ConnView) {
 
 /** 服务器监控：进程列表（可以结束进程、自动刷新）、服务器变量和状态；Redis 还有慢查询日志和集群节点。 */
 export default function ServerTab({ conn, active }: { conn: ConnView; active: boolean }) {
+  if (conn.caps.model === "search") return <SearchServer conn={conn} active={active} />;
+  return <DbServerTab conn={conn} active={active} />;
+}
+
+function DbServerTab({ conn, active }: { conn: ConnView; active: boolean }) {
   const { t } = useI18n();
   const db = useDb();
   const label = useLabel(conn);

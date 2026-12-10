@@ -2,7 +2,7 @@
 
 # Rain Data
 
-以 Tauri 打造的輕量資料庫用戶端，支援 MySQL（含 MariaDB）、PostgreSQL、SQLite 和 Redis。
+以 Tauri 打造的輕量資料庫用戶端，支援 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch 和 OpenSearch。
 
 Languages: [English](../README.md) · [简体中文](./README_zh-CN.md) · 繁體中文
 
@@ -33,7 +33,7 @@ Languages: [English](../README.md) · [简体中文](./README_zh-CN.md) · 繁�
 
 ## 功能
 
-- **連線管理**：MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis，群組（可以新增空群組，拖曳調整連線和群組的順序）、顏色標記、備註、複製連線，儲存前測試連線；SSH 通道（含多層跳板）在「設定 → SSH」裡統一儲存，編輯連線時從清單選擇，多個連線可以共用一個；私鑰在同一頁的「金鑰」裡匯入，加密儲存在程式裡，SSH 設定直接選擇；SSL、HTTP / SOCKS5 代理（每個連線可以不用代理、使用設定裡的預設代理或另外填寫）；正式環境和唯讀標記；匯入匯出連線，可以從其他用戶端匯入（Navicat 匯出的 `.ncx` 檔案、DBeaver 工作區的 `data-sources.json`、Another Redis Desktop Manager 匯出的 `.ano` 檔案）。
+- **連線管理**：MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch（7.0 以上）、OpenSearch（1.0 以上），群組（可以新增空群組，拖曳調整連線和群組的順序）、顏色標記、備註、複製連線，儲存前測試連線；SSH 通道（含多層跳板）在「設定 → SSH」裡統一儲存，編輯連線時從清單選擇，多個連線可以共用一個；私鑰在同一頁的「金鑰」裡匯入，加密儲存在程式裡，SSH 設定直接選擇；SSL、HTTP / SOCKS5 代理（每個連線可以不用代理、使用設定裡的預設代理或另外填寫）；正式環境和唯讀標記；匯入匯出連線，可以從其他用戶端匯入（Navicat 匯出的 `.ncx` 檔案、DBeaver 工作區的 `data-sources.json`、Another Redis Desktop Manager 匯出的 `.ano` 檔案）。
 - **物件樹**：連線 → 資料庫 → 結構描述 → 物件，資料表、檢視、函式、預存程序、觸發程序、事件、序列，以及每個資料庫下列出已儲存 SQL 的「查詢」；MySQL、PostgreSQL 連線下可以新增資料庫群組，用右鍵選單或拖曳把資料庫放進群組，群組可以重新命名、刪除和拖曳排序；檢視 DDL，重新命名、複製、清空、刪除；點選資料表或資料庫時，中間的物件清單顯示整個資料庫的資料表及列數、大小等資訊；右側資訊面板顯示所選連線的狀態、位址、SSH 通道和代理等連線資訊，所選資料庫的字元集、大小和物件數量，或所選資料表的列數、大小、引擎和 DDL。底部列顯示目前連線的狀態和延遲（每 5 秒重新整理），以及目前分頁最近執行的 SQL 和執行狀態，最右側的按鈕可以顯示或隱藏連線清單和資訊面板。
 - **SQL 查詢**
   - 語法醒目提示，關鍵字、資料庫名稱（結構描述名稱）、資料表名稱、欄位名稱自動完成（含同一連線下其他資料庫的資料表），格式化，查詢記錄；查詢可以命名儲存到所在資料庫下（`Ctrl+S`，不儲存為檔案），在物件樹的「查詢」裡開啟、重新命名和刪除。
@@ -48,6 +48,7 @@ Languages: [English](../README.md) · [简体中文](./README_zh-CN.md) · 繁�
 - **伺服器監控**：處理程序清單、伺服器變數和狀態。
 - **使用者與權限**（MySQL、PostgreSQL）：新增、修改和刪除使用者和角色，設定密碼、驗證外掛、密碼有效期、帳戶鎖定和 MySQL 的資源限制（PostgreSQL 為角色屬性），授予伺服器、資料庫、結構描述、資料表、欄位、序列和常式的權限，授予角色、設定預設角色和管理角色成員（PostgreSQL 16 起可以設定 INHERIT 和 SET 選項）；設定 PostgreSQL 日後新建物件的預設權限；刪除 PostgreSQL 角色時可以先在每個資料庫裡轉移它擁有的物件。儲存和刪除前預覽要執行的陳述式，可以把使用者匯出成 SQL。
 - **Redis**：依前置詞瀏覽鍵，依名稱搜尋鍵（預設模糊比對，可以勾選精確搜尋），檢視和編輯各類型的值，命令列、Lua、發佈訂閱、大鍵分析和伺服器監控；支援 ACL（可以新增、編輯和刪除 ACL 使用者）、Sentinel、Cluster 和 TLS。不參與資料傳輸、結構同步和資料同步。
+- **Elasticsearch / OpenSearch**：HTTP 或 HTTPS，可以加路徑前綴；不驗證、使用者名稱和密碼、API Key（Elasticsearch）或 Bearer Token；SSH 通道和代理。連線時辨識版本和發行版，伺服器沒有的功能不顯示。物件樹列出索引（健康狀態、文件數和大小）、別名、資料流和每個索引的欄位對應。索引概覽顯示叢集健康狀態，索引可以用清單或卡片檢視。文件分頁用時間點快照翻頁，文件再多也能翻到底（不支援的版本最多翻到結果視窗上限），可以依欄位新增條件或手寫 Query DSL，排序、選擇取回的 `_source` 欄位，表格或 JSON 檢視，右側顯示詳細資料；可以新增、編輯（期間被別人改過時儲存會失敗）和刪除文件。主控台執行「方法 路徑」加 JSON 請求內容寫成的請求，帶自動完成，多個請求的結果並排顯示（可以固定、最大化或上下堆疊），可以複製為 curl，大型回應可以儲存到檔案。可以新增、刪除、開啟、關閉和重新整理索引，新增和刪除別名；伺服器監控顯示叢集概覽、節點、分片、工作（可以取消）和叢集設定。唯讀連線拒絕寫入請求，刪除索引要輸入索引名稱確認。
 - **工具**：右上角的扳手按鈕開啟工具視窗，有 JSON 格式化、Base64 / Hex / URL / Unicode 編解碼、JWT 解析、QR 碼產生和辨識、文字比對、雜湊計算（文字和檔案）、UUID、隨機密碼、時間戳轉換和進位轉換，全部在本機計算。
 - **快捷鍵**：設定頁可以檢視和修改全部快捷鍵，`Ctrl+P` 快速開啟資料表、檢視和 SQL 檔案。
 - **安全**：密碼加密後儲存在本機，與連線設定分開；也可以選擇不儲存密碼。
@@ -70,7 +71,7 @@ npx tsc --noEmit
 cd src-tauri && cargo test
 ```
 
-整合測試會用 Docker 啟動 MySQL、PostgreSQL 和 Redis（含 Redis 5、TLS、Cluster 和 Sentinel）；沒有 Docker 時只測試 SQLite，設定 `RAIN_DATA_SKIP_DOCKER=1` 可以略過。
+整合測試會用 Docker 啟動 MySQL、PostgreSQL 和 Redis（含 Redis 5、TLS、Cluster 和 Sentinel），以及 Elasticsearch 8、7.17、7.10.2 OSS 和 OpenSearch 2、1；沒有 Docker 時只測試 SQLite，設定 `RAIN_DATA_SKIP_DOCKER=1` 可以略過。
 
 產生一個包含各種物件和型別的 SQLite 範例資料庫，並加入連線清單（`--rows` 是大型資料表的列數，`--tables` 額外產生幾張空資料表）。本機已經有 Redis 時，加上 `--redis 主機:連接埠` 會寫入範例鍵並加入連線：
 

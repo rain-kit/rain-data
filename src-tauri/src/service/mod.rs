@@ -25,6 +25,7 @@ pub mod routine;
 pub mod run_log;
 pub mod saved_query;
 pub mod schema_sync;
+pub mod search;
 pub mod sqlfile;
 pub mod ssh;
 pub mod task;

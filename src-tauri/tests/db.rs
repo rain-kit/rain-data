@@ -1,13 +1,14 @@
 //! 从连接配置到执行结果的完整流程：连接服务、会话池、查询服务一起测。
-//! SQLite 总是运行；MySQL、PostgreSQL 和 Redis 在 docker（tests/docker）里运行，需要 docker compose v2，
-//! 本机没有 docker 或设置了 RAIN_DATA_SKIP_DOCKER 时跳过。结束时删除容器。
+//! SQLite 总是运行；MySQL、PostgreSQL、Redis、Elasticsearch 和 OpenSearch 在 docker（tests/docker）里运行，
+//! 需要 docker compose v2，本机没有 docker 或设置了 RAIN_DATA_SKIP_DOCKER 时跳过。结束时删除容器。
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslMode, ValueKind};
+use rain_data::config::ProxySettings;
+use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslConfig, SslMode, ValueKind};
 use rain_data::core::proxy::{ProxyConfig, ProxyKind};
 use rain_data::core::redis::server::AclEdit;
 use rain_data::core::redis::{Bytes, Expect, KvOp, NewValue};
@@ -15,14 +16,15 @@ use rain_data::core::schema::{
     CheckDef, ColumnDef, DefaultGrant, DefaultObject, ForeignKeyDef, Grant, GrantLevel, IndexDef, IndexPart,
     RoleGrant, RoutineParam, TableDef, UserDef, ViewDef,
 };
+use rain_data::core::search::query::{Filter, Op as QueryOp, Rule, SortKey};
 use rain_data::core::sql::ddl::Maintain;
 use rain_data::core::sql::dml;
+use rain_data::core::sql::lint::LintMode;
 use rain_data::core::ssh::known_hosts::HostKeyStore;
 use rain_data::core::ssh::{SshAuth, SshHost, keyfile};
 use rain_data::core::sync::diff::{DiffStatus, ObjectSelection, Step};
 use rain_data::events::{self, EventSink, NoopSink};
-use rain_data::config::ProxySettings;
-use rain_data::model::{Connection, ProxyMode, SaveConnReq, SshProfile};
+use rain_data::model::{Connection, ProxyMode, SaveConnReq, SearchAuth, SearchConfig, SshProfile};
 use rain_data::secrets::{MemoryBackend, Secrets};
 use rain_data::service::conn::ConnService;
 use rain_data::service::connfile;
@@ -36,9 +38,8 @@ use rain_data::service::edit::{self, CellReq, EditReq, RowsReq};
 use rain_data::service::export::{self, ExportReq};
 use rain_data::service::hostkey::HostKeyService;
 use rain_data::service::import::{self, ImportReq, ImportResult};
-use rain_data::core::sql::lint::LintMode;
-use rain_data::service::lint::{LintReq, LintService};
 use rain_data::service::kv::{BatchAction, BatchReq, MemberRef, ScanReq, ZsetQuery};
+use rain_data::service::lint::{LintReq, LintService};
 use rain_data::service::object::{self, ObjectReq};
 use rain_data::service::pool::{DbPool, Tab};
 use rain_data::service::query::{PageReq, QueryService, Sort};
@@ -46,13 +47,14 @@ use rain_data::service::routine::{self, CallReq, RoutineReq};
 use rain_data::service::schema_sync::{
     self, CompareReq, CompareResult, RunReq, SchemaSyncs, SnapshotReq,
 };
+use rain_data::service::search::{ConsoleCall, DocsReq};
 use rain_data::service::sqlfile::{self, RunFileReq, RunFileResult};
 use rain_data::service::task::Tasks;
 use rain_data::service::tunnel::{TunnelService, TunnelSpec};
 use rain_data::service::user::{self, DropReq, UserReq};
 use rain_data::service::view::{self, ViewReq};
 use rain_data::store::ConnStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -294,21 +296,31 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
 
     // 枚举、SET、布尔列的可选值，按定义顺序。
     let script = match kind {
-        DbKind::Mysql => "DROP TABLE IF EXISTS opt;\n\
-             CREATE TABLE opt (id INT PRIMARY KEY, mood ENUM('sad','it''s ok','happy'), perm SET('r','w','x'), flag TINYINT(1));",
-        DbKind::Postgres => "DROP TABLE IF EXISTS opt;\n\
+        DbKind::Mysql => {
+            "DROP TABLE IF EXISTS opt;\n\
+             CREATE TABLE opt (id INT PRIMARY KEY, mood ENUM('sad','it''s ok','happy'), perm SET('r','w','x'), flag TINYINT(1));"
+        }
+        DbKind::Postgres => {
+            "DROP TABLE IF EXISTS opt;\n\
              DROP DOMAIN IF EXISTS mood_d;\n\
              DROP TYPE IF EXISTS mood;\n\
              CREATE TYPE mood AS ENUM ('sad', 'it''s ok', 'happy');\n\
              CREATE DOMAIN mood_d AS mood;\n\
-             CREATE TABLE opt (id INT PRIMARY KEY, mood mood, mood2 mood_d, flag BOOLEAN);",
-        _ => "DROP TABLE IF EXISTS opt;\n\
-             CREATE TABLE opt (id INT PRIMARY KEY, flag BOOLEAN);",
+             CREATE TABLE opt (id INT PRIMARY KEY, mood mood, mood2 mood_d, flag BOOLEAN);"
+        }
+        _ => {
+            "DROP TABLE IF EXISTS opt;\n\
+             CREATE TABLE opt (id INT PRIMARY KEY, flag BOOLEAN);"
+        }
     };
     let ev = f.run(&tab.id, script, 1000).await;
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
     let opt = f.pool.columns(id, database, schema, "opt").await.unwrap();
-    let col = |name: &str| opt.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("没有列 {name}"));
+    let col = |name: &str| {
+        opt.iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("没有列 {name}"))
+    };
     let moods = vec!["sad".to_string(), "it's ok".into(), "happy".into()];
     assert_eq!(col("id").value_kind, ValueKind::Plain);
     match kind {
@@ -530,7 +542,9 @@ async fn edit_result(f: &Fixture, id: &str, tab: &Tab, database: &str, schema: &
     assert!(cols[2].get("source").is_none(), "{cols}");
     match tab.kind {
         DbKind::Postgres => assert_eq!(src["schema"], schema),
-        DbKind::Sqlite | DbKind::Redis => assert_eq!(src["database"], "main"),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            assert_eq!(src["database"], "main")
+        }
         _ => assert_eq!(src["database"], database),
     }
 
@@ -627,7 +641,7 @@ async fn edit_result(f: &Fixture, id: &str, tab: &Tab, database: &str, schema: &
             "CREATE TABLE auto_item (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20))"
         }
         DbKind::Postgres => "CREATE TABLE auto_item (id SERIAL PRIMARY KEY, name VARCHAR(20))",
-        DbKind::Sqlite | DbKind::Redis => {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             "CREATE TABLE auto_item (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(20))"
         }
     };
@@ -1192,7 +1206,7 @@ async fn type_coverage(f: &Fixture, id: &str, kind: DbKind, database: &str, sche
             ("txt", "TEXT", dml::text_literal(kind, text, false), s(text)),
             ("empty", "VARCHAR(10)", "''".into(), s("")),
         ],
-        DbKind::Sqlite | DbKind::Redis => vec![
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![
             (
                 "i64",
                 "INTEGER",
@@ -1420,7 +1434,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
              CREATE SEQUENCE seq_x START 10;\n\
              INSERT INTO src (id, name) VALUES (1, ' a '), (2, 'bb');"
         }
-        DbKind::Sqlite | DbKind::Redis => {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             "DROP TABLE IF EXISTS src; DROP TABLE IF EXISTS src_copy; DROP TABLE IF EXISTS src_new;\n\
              DROP TABLE IF EXISTS src_renamed; DROP VIEW IF EXISTS v_src;\n\
              CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT NOT NULL, \
@@ -1471,7 +1485,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             ]);
             expected.extend(objects.iter().filter(|o| o.name == "f_add").cloned());
         }
-        DbKind::Sqlite | DbKind::Redis => {}
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
     }
     let obj_ref = |o: &rain_data::core::db::DbObject| ObjRef {
         kind: o.kind,
@@ -1540,7 +1554,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             assert!(src.data_size.is_some());
             assert_eq!(src.owner, "postgres");
         }
-        DbKind::Sqlite | DbKind::Redis => {}
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
     }
     let one = f.pool.table_stat(id, database, schema, "src").await.unwrap().expect("有 src");
     assert_eq!((one.kind, &one.engine, &one.owner, &one.comment), (src.kind, &src.engine, &src.owner, &src.comment));
@@ -1563,7 +1577,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             assert_eq!(info.charset, "UTF-8");
             assert!(info.size.is_some_and(|n| n > 0), "{info:?}");
         }
-        DbKind::Redis => {}
+        DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
     }
 
     let op = |v: Value| -> ObjectReq {
@@ -1759,7 +1773,9 @@ async fn table_design(f: &Fixture, id: &str, kind: DbKind, database: &str, schem
     let (int, big, text) = match kind {
         DbKind::Mysql => ("int", "bigint", "varchar(20)"),
         DbKind::Postgres => ("integer", "bigint", "varchar(20)"),
-        DbKind::Sqlite | DbKind::Redis => ("INTEGER", "BIGINT", "TEXT"),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            ("INTEGER", "BIGINT", "TEXT")
+        }
     };
     let col = |name: &str, ty: &str| ColumnDef {
         name: name.into(),
@@ -2779,7 +2795,7 @@ async fn migration(
              CREATE VIEW m_va AS SELECT id FROM m_vb;\n\
              CREATE FUNCTION m_fn(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1; $$;\n"
             .to_string(),
-        DbKind::Sqlite | DbKind::Redis => "DROP VIEW IF EXISTS m_va;\nDROP VIEW IF EXISTS m_vb;\n\
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "DROP VIEW IF EXISTS m_va;\nDROP VIEW IF EXISTS m_vb;\n\
              DROP TABLE IF EXISTS m_child;\nDROP TABLE IF EXISTS m_parent;\n\
              DROP TABLE IF EXISTS m_imp;\nDROP TABLE IF EXISTS m_new;\n\
              CREATE TABLE m_parent (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, note TEXT, \
@@ -2857,7 +2873,7 @@ async fn migration(
     let extra = match kind {
         DbKind::Mysql => 2,
         DbKind::Postgres => 4,
-        DbKind::Sqlite | DbKind::Redis => 0,
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => 0,
     };
     assert_eq!(d.rows, 4 + extra);
     assert!(!dir.join("dump.sql.part").exists());
@@ -2954,7 +2970,7 @@ async fn migration(
             assert_eq!(idx.len(), 3, "{idx:?}");
             assert_eq!(all_rows(f, &src, sql).await, idx);
         }
-        DbKind::Sqlite | DbKind::Redis => {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             let t = all_rows(
                 f,
                 &dst,
@@ -3118,7 +3134,7 @@ async fn transfer_source(f: &Fixture, e: End<'_>) {
              INSERT INTO t_child VALUES (10, 1, 5), (11, 2, 7);\n\
              CREATE VIEW v_parent AS SELECT id, name FROM t_parent;\n"
         }
-        DbKind::Sqlite | DbKind::Redis => {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             "DROP VIEW IF EXISTS v_parent;\nDROP TABLE IF EXISTS t_child;\nDROP TABLE IF EXISTS t_parent;\n\
              CREATE TABLE t_parent (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(50) NOT NULL DEFAULT 'x', \
                price NUMERIC(10,2), flag BOOLEAN, created DATETIME, data BLOB, note TEXT);\n\
@@ -3164,7 +3180,7 @@ async fn transfer_check(f: &Fixture, t: End<'_>, same: bool, label: &str) {
     let hex = match t.kind {
         DbKind::Mysql => "HEX(data)",
         DbKind::Postgres => "upper(encode(data, 'hex'))",
-        DbKind::Sqlite | DbKind::Redis => "hex(data)",
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "hex(data)",
     };
     let rows = all_rows(
         f,
@@ -3438,7 +3454,7 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
              INSERT INTO customer VALUES (1, 'a', 0);\n\
              INSERT INTO orders (customer_id, total, note) VALUES (1, 5, 'x');\n",
         ),
-        DbKind::Sqlite | DbKind::Redis => (
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => (
             "CREATE TABLE customer (id INTEGER PRIMARY KEY, name VARCHAR(50) NOT NULL, email VARCHAR(100));\n\
              CREATE INDEX idx_email ON customer (email);\n\
              CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INT NOT NULL REFERENCES customer (id), \
@@ -3491,7 +3507,7 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
             assert_eq!(status("trg_fn"), DiffStatus::Create);
             assert_eq!(status("seq_a"), DiffStatus::Create);
         }
-        DbKind::Sqlite | DbKind::Redis => {}
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
     }
 
     let target_end = data_transfer::Endpoint {
@@ -3617,7 +3633,7 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
     let prefix = match kind {
         DbKind::Mysql => "sync_b.",
         DbKind::Postgres => "sync_b.",
-        DbKind::Sqlite | DbKind::Redis => "",
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "",
     };
     let db = if setup_db.is_empty() {
         t.database
@@ -3724,7 +3740,9 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
     let (blob, ts) = match kind {
         DbKind::Mysql => ("BLOB", "DATETIME"),
         DbKind::Postgres => ("BYTEA", "TIMESTAMP"),
-        DbKind::Sqlite | DbKind::Redis => ("BLOB", "DATETIME"),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            ("BLOB", "DATETIME")
+        }
     };
     let bin = |hex: &str| match kind {
         DbKind::Postgres => format!("'\\x{hex}'"),
@@ -3786,7 +3804,7 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
             "DROP SCHEMA IF EXISTS ds_a CASCADE; CREATE SCHEMA ds_a; SET search_path TO ds_a;\n",
             "DROP SCHEMA IF EXISTS ds_b CASCADE; CREATE SCHEMA ds_b; SET search_path TO ds_b;\n",
         ),
-        DbKind::Sqlite | DbKind::Redis => ("", ""),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => ("", ""),
     };
     let mut scripts = [format!("{src_db}{source}"), format!("{dst_db}{target}")];
     if big {
@@ -4220,10 +4238,18 @@ async fn sqlite_end_to_end() {
 }
 
 fn compose(args: &[&str]) -> Command {
+    compose_in(&[], args)
+}
+
+/// project 是项目名、profile 等放在子命令前面的参数。
+fn compose_in(project: &[&str], args: &[&str]) -> Command {
     let mut c = Command::new("docker");
-    c.args(["compose", "-f", COMPOSE]).args(args);
+    c.args(["compose", "-f", COMPOSE]).args(project).args(args);
     c
 }
+
+/// 搜索引擎的容器用单独的项目名，和 servers 同时运行时互不删除对方的容器。
+const SEARCH_PROJECT: &[&str] = &["-p", "rain-data-it-search", "--profile", "search"];
 
 fn docker_available() -> bool {
     let ok = |args: &[&str]| {
@@ -4240,23 +4266,37 @@ fn docker_available() -> bool {
 }
 
 /// 离开作用域时（包括测试失败）删除容器。
-struct Containers;
+struct Containers {
+    project: &'static [&'static str],
+}
 
 impl Containers {
     fn up() -> Containers {
-        let out = compose(&["up", "-d", "--wait"])
+        Self::start(&[], &[])
+    }
+
+    /// services 为空时启动默认的全部服务。
+    fn start(project: &'static [&'static str], services: &[&str]) -> Containers {
+        let mut args = vec!["up", "-d", "--wait"];
+        args.extend_from_slice(services);
+        let out = compose_in(project, &args)
             .output()
             .expect("无法运行 docker compose");
+        let c = Containers { project };
         assert!(
             out.status.success(),
             "docker compose up 失败：{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        Containers
+        c
+    }
+
+    fn compose(&self, args: &[&str]) -> Command {
+        compose_in(self.project, args)
     }
 
     fn port(&self, service: &str, port: &str) -> u16 {
-        let out = compose(&["port", service, port]).output().unwrap();
+        let out = self.compose(&["port", service, port]).output().unwrap();
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         s.rsplit(':')
             .next()
@@ -4267,7 +4307,7 @@ impl Containers {
 
 impl Drop for Containers {
     fn drop(&mut self) {
-        let _ = compose(&["down", "--timeout", "1"]).output();
+        let _ = self.compose(&["down", "--timeout", "1"]).output();
     }
 }
 
@@ -5113,9 +5153,15 @@ async fn redis(f: &Fixture, c: &Containers) {
         passwords: vec![],
         ..user.clone()
     };
-    assert_eq!(kv.acl_preview(&id, "rd_acl", &renamed).unwrap()[1], "ACL DELUSER rd_acl");
     assert_eq!(
-        kv.acl_save(&id, "rd_acl", &renamed, true).await.unwrap_err().code,
+        kv.acl_preview(&id, "rd_acl", &renamed).unwrap()[1],
+        "ACL DELUSER rd_acl"
+    );
+    assert_eq!(
+        kv.acl_save(&id, "rd_acl", &renamed, true)
+            .await
+            .unwrap_err()
+            .code,
         900010
     );
     let names: Vec<String> = kv.acl_users(&id).await.unwrap().users.into_iter().map(|u| u.name).collect();
@@ -5650,4 +5696,695 @@ async fn redis_sentinel(f: &Fixture, c: &Containers) {
     bad.kv.sentinel.password = "sentinelpw".into();
     let err = f.pool.open(&f.save(bad), None).await.unwrap_err();
     assert_eq!(err.code, 300001, "{err}");
+}
+
+/// 一个搜索引擎容器和它应有的版本、功能。
+struct SearchCase {
+    service: &'static str,
+    kind: DbKind,
+    /// 测试连接显示的版本的开头。
+    label: &'static str,
+    auth: SearchAuth,
+    user: &'static str,
+    password: &'static str,
+    ssl: SslMode,
+    pit: bool,
+    sql: bool,
+    ppl: bool,
+    esql: bool,
+}
+
+const OS2_PASSWORD: &str = "Rain-Data-Os2#Test";
+
+const SEARCH_CASES: &[SearchCase] = &[
+    SearchCase {
+        service: "es8",
+        kind: DbKind::Elasticsearch,
+        label: "Elasticsearch 8.",
+        auth: SearchAuth::Basic,
+        user: "elastic",
+        password: "espw",
+        ssl: SslMode::Require,
+        pit: true,
+        sql: true,
+        ppl: false,
+        esql: true,
+    },
+    SearchCase {
+        service: "es7",
+        kind: DbKind::Elasticsearch,
+        label: "Elasticsearch 7.17",
+        auth: SearchAuth::Basic,
+        user: "elastic",
+        password: "espw",
+        ssl: SslMode::Disable,
+        pit: true,
+        sql: true,
+        ppl: false,
+        esql: false,
+    },
+    SearchCase {
+        service: "es7oss",
+        kind: DbKind::Elasticsearch,
+        label: "Elasticsearch 7.10.2 (OSS)",
+        auth: SearchAuth::None,
+        user: "",
+        password: "",
+        ssl: SslMode::Disable,
+        pit: false,
+        sql: false,
+        ppl: false,
+        esql: false,
+    },
+    SearchCase {
+        service: "os2",
+        kind: DbKind::Opensearch,
+        label: "OpenSearch 2.",
+        auth: SearchAuth::Basic,
+        user: "admin",
+        password: OS2_PASSWORD,
+        ssl: SslMode::Require,
+        pit: true,
+        sql: true,
+        ppl: true,
+        esql: false,
+    },
+    SearchCase {
+        service: "os1",
+        kind: DbKind::Opensearch,
+        label: "OpenSearch 1.",
+        auth: SearchAuth::Basic,
+        user: "admin",
+        password: "admin",
+        ssl: SslMode::Require,
+        pit: false,
+        sql: true,
+        ppl: true,
+        esql: false,
+    },
+];
+
+fn search_conn(case: &SearchCase, host: &str, port: u16) -> Connection {
+    Connection {
+        name: format!("search-{}", case.service),
+        kind: case.kind,
+        host: host.into(),
+        port,
+        user: case.user.into(),
+        password: case.password.into(),
+        save_password: true,
+        ssl: SslConfig {
+            mode: case.ssl,
+            ..Default::default()
+        },
+        search: SearchConfig {
+            auth: case.auth,
+            path: String::new(),
+        },
+        ..Default::default()
+    }
+}
+
+/// 默认线程栈放不下这个测试的异步状态。
+#[test]
+fn search_servers() {
+    if !docker_available() {
+        eprintln!("没有 docker，跳过 Elasticsearch / OpenSearch 测试");
+        return;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 << 20)
+        .enable_all()
+        .build()
+        .unwrap();
+    std::thread::Builder::new()
+        .name("search_servers".into())
+        .stack_size(8 << 20)
+        .spawn(move || rt.block_on(search_servers_body()))
+        .unwrap()
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+async fn search_servers_body() {
+    let mut services: Vec<&str> = SEARCH_CASES.iter().map(|c| c.service).collect();
+    services.push("ssh");
+    let c = Containers::start(SEARCH_PROJECT, &services);
+    let f = Fixture::new();
+    for case in SEARCH_CASES {
+        let port = c.port(case.service, "9200");
+        search_exercise(&f, case, search_conn(case, "127.0.0.1", port)).await;
+    }
+    search_auth(&f, &c).await;
+    search_tunnel(&f, &c).await;
+}
+
+/// bulk 写入的文档数，超过默认的 max_result_window（1 万）。
+const SEARCH_DOCS: u64 = 12_000;
+
+fn rule(field: &str, ty: &str, op: QueryOp, value: &str, nested: Option<&str>) -> Rule {
+    Rule {
+        field: field.into(),
+        ty: ty.into(),
+        op,
+        value: value.into(),
+        value2: String::new(),
+        nested: nested.map(str::to_string),
+        disabled: false,
+    }
+}
+
+fn filter(rules: Vec<Rule>) -> Filter {
+    Filter {
+        rules,
+        ..Default::default()
+    }
+}
+
+fn console_call(method: &str, path: &str, body: Option<&str>) -> ConsoleCall {
+    ConsoleCall {
+        id: rain_data::util::new_id(),
+        method: method.into(),
+        path: path.into(),
+        body: body.map(str::to_string),
+        ndjson: false,
+    }
+}
+
+/// 每个容器都跑一遍：测试连接、版本和功能、映射、类型往返、分页、条件、编辑冲突、控制台、只读、SQL / PPL。
+async fn search_exercise(f: &Fixture, case: &SearchCase, conn: Connection) {
+    let svc = case.service;
+    let r = f
+        .conns
+        .test(SaveConnReq {
+            conn: conn.clone(),
+            clear_password: false,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{svc}: {e}"));
+    assert!(
+        r.server_version.starts_with(case.label),
+        "{svc}: {}",
+        r.server_version
+    );
+    let warnings: Vec<&str> = r.warnings.iter().map(|m| m.i18n).collect();
+    assert_eq!(
+        warnings.contains(&"search.warn.noPit"),
+        !case.pit,
+        "{svc}: {warnings:?}"
+    );
+    assert!(!warnings.contains(&"search.warn.kindMismatch"), "{svc}");
+
+    let id = f.save(conn.clone());
+    let info = f.pool.open(&id, None).await.unwrap();
+    let s = info.search.expect("搜索引擎的连接信息");
+    assert_eq!(s.distribution.kind(), case.kind, "{svc}");
+    let feat = &s.features;
+    assert_eq!(
+        (feat.pit, feat.sql, feat.ppl, feat.esql),
+        (case.pit, case.sql, case.ppl, case.esql),
+        "{svc}: {feat:?}"
+    );
+    let sp = f.pool.search();
+
+    // 建索引：2 个分片，覆盖常用的字段类型。
+    let _ = sp.exec(&id, "DELETE", "/rd_items", None).await;
+    sp.exec(
+        &id,
+        "PUT",
+        "/rd_items",
+        Some(json!({
+            "settings": { "number_of_shards": 2, "number_of_replicas": 0 },
+            "mappings": { "properties": {
+                "tag": { "type": "keyword" },
+                "title": { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+                "body": { "type": "text" },
+                "at": { "type": "date" },
+                "n": { "type": "long" },
+                "price": { "type": "double" },
+                "ok": { "type": "boolean" },
+                "loc": { "type": "geo_point" },
+                "items": { "type": "nested", "properties": {
+                    "sku": { "type": "keyword" },
+                    "qty": { "type": "integer" }
+                } }
+            } }
+        })),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{svc}: {e}"));
+
+    let mut bulk = String::new();
+    for i in 0..SEARCH_DOCS {
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_id\":\"d{i}\"}}}}\n{{\"tag\":\"t{}\",\"title\":\"item {i}\",\"n\":{i},\"ok\":{}}}\n",
+            i % 3,
+            i % 2 == 0
+        ));
+    }
+    let v = sp
+        .exec(
+            &id,
+            "POST",
+            "/rd_items/_bulk?refresh=true",
+            Some(Value::String(bulk)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v["errors"], false, "{svc}: bulk 有失败的项");
+
+    // 类型往返：中文、emoji、日期、大整数、小数、布尔、坐标、nested 数组读出来不变。
+    let full = json!({
+        "tag": "标签",
+        "title": "Hello 世界 😀",
+        "at": "2026-12-10T08:30:00.123Z",
+        "n": 9_007_199_254_740_991i64,
+        "price": 12.5,
+        "ok": true,
+        "loc": { "lat": 31.23, "lon": 121.47 },
+        "items": [{ "sku": "a", "qty": 1 }, { "sku": "b", "qty": 2 }]
+    });
+    sp.exec(
+        &id,
+        "PUT",
+        "/rd_items/_doc/full?refresh=true",
+        Some(full.clone()),
+    )
+    .await
+    .unwrap();
+    let got = sp.get(&id, "/rd_items/_doc/full").await.unwrap();
+    assert_eq!(got["_source"], full, "{svc}");
+    let total = SEARCH_DOCS + 1;
+
+    let m = sp.mapping(&id, "rd_items", true).await.unwrap();
+    let field = |path: &str| {
+        m.fields
+            .iter()
+            .find(|x| x.path == path)
+            .unwrap_or_else(|| panic!("{svc}: 映射里没有 {path}"))
+    };
+    assert_eq!(field("title").sort_field.as_deref(), Some("title.keyword"));
+    assert_eq!(field("body").sort_field, None);
+    assert_eq!(field("n").sort_field.as_deref(), Some("n"));
+    let items = field("items");
+    assert_eq!(items.ty, "nested");
+    assert!(items.children.iter().any(|x| x.path == "items.sku"));
+
+    let list = sp.indices(&id).await.unwrap();
+    let idx = list
+        .indices
+        .iter()
+        .find(|i| i.name == "rd_items")
+        .unwrap_or_else(|| panic!("{svc}: 索引列表里没有 rd_items"));
+    // _cat 的文档数包含 nested 的子文档（full 里有两个）。
+    assert_eq!(
+        (idx.status.as_str(), idx.docs),
+        ("open", Some(total + 2)),
+        "{svc}"
+    );
+
+    // 分页：有 PIT 时用 search_after 翻完全部且不重复；没有时翻到结果窗口上限后报错。
+    let req = DocsReq {
+        browse: format!("it-{svc}"),
+        index: "rd_items".into(),
+        query: None,
+        filter: Filter::default(),
+        sort: vec![],
+        source: vec![],
+        size: 1000,
+        after: None,
+        from: 0,
+        exact: false,
+        fresh: false,
+    };
+    let first = sp.docs(&id, req.clone()).await.unwrap();
+    assert_eq!(first.pit, case.pit, "{svc}");
+    assert_eq!((first.total, first.exact), (10_000, false), "{svc}");
+    let mut seen = std::collections::HashSet::new();
+    let mut fetched = 0u64;
+    if case.pit {
+        let mut page = first;
+        loop {
+            fetched += page.hits.len() as u64;
+            seen.extend(page.hits.iter().map(|h| h["_id"].to_string()));
+            let Some(next) = page.next else { break };
+            page = sp
+                .docs(
+                    &id,
+                    DocsReq {
+                        after: Some(next),
+                        ..req.clone()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!((fetched, seen.len() as u64), (total, total), "{svc}");
+    } else {
+        assert_eq!(first.window, Some(10_000), "{svc}");
+        let mut from = 0;
+        while from < 10_000 {
+            let page = sp
+                .docs(
+                    &id,
+                    DocsReq {
+                        from,
+                        ..req.clone()
+                    },
+                )
+                .await
+                .unwrap();
+            fetched += page.hits.len() as u64;
+            seen.extend(page.hits.iter().map(|h| h["_id"].to_string()));
+            from += 1000;
+        }
+        assert_eq!((fetched, seen.len() as u64), (10_000, 10_000), "{svc}");
+        let err = sp
+            .docs(
+                &id,
+                DocsReq {
+                    from: 10_000,
+                    ..req.clone()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, rain_data::error::SEARCH_WINDOW.0, "{svc}: {err}");
+    }
+    sp.docs_close(&id, &req.browse);
+
+    let exact = sp
+        .docs(
+            &id,
+            DocsReq {
+                browse: format!("it-{svc}-exact"),
+                exact: true,
+                size: 1,
+                sort: vec![SortKey {
+                    field: "n".into(),
+                    desc: true,
+                }],
+                ..req.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!((exact.total, exact.exact), (total, true), "{svc}");
+    assert_eq!(exact.hits[0]["_id"], "full", "{svc}");
+    sp.docs_close(&id, &format!("it-{svc}-exact"));
+
+    // 条件：keyword 等于、nested 字段、快速搜索。
+    let count = |flt: Filter| sp.count(&id, "rd_items", None, flt);
+    assert_eq!(
+        count(filter(vec![rule(
+            "tag",
+            "keyword",
+            QueryOp::Eq,
+            "t1",
+            None
+        )]))
+        .await
+        .unwrap(),
+        SEARCH_DOCS / 3,
+        "{svc}"
+    );
+    assert_eq!(
+        count(filter(vec![rule(
+            "items.sku",
+            "keyword",
+            QueryOp::Eq,
+            "b",
+            Some("items")
+        )]))
+        .await
+        .unwrap(),
+        1,
+        "{svc}"
+    );
+    assert_eq!(
+        count(filter(vec![Rule {
+            value2: "19".into(),
+            ..rule("n", "long", QueryOp::Between, "10", None)
+        }]))
+        .await
+        .unwrap(),
+        10,
+        "{svc}"
+    );
+    assert_eq!(
+        count(Filter {
+            text: "title:hello".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+        1,
+        "{svc}"
+    );
+
+    // 编辑冲突：按读到的 _seq_no / _primary_term 保存一次成功，再用旧的保存时冲突。
+    let (seq, term) = (got["_seq_no"].clone(), got["_primary_term"].clone());
+    let path = format!("/rd_items/_doc/full?if_seq_no={seq}&if_primary_term={term}&refresh=true");
+    let mut changed = full.clone();
+    changed["price"] = json!(13.5);
+    sp.exec(&id, "PUT", &path, Some(changed.clone()))
+        .await
+        .unwrap();
+    let err = sp.exec(&id, "PUT", &path, Some(changed)).await.unwrap_err();
+    assert_eq!(
+        err.code,
+        rain_data::error::SEARCH_CONFLICT.0,
+        "{svc}: {err}"
+    );
+
+    // 控制台：一次拆出多个请求，按顺序执行，404 也返回结果。
+    let text = "GET /rd_items/_count\n\n\
+                POST /rd_items/_search\n{ \"size\": 1, \"query\": { \"term\": { \"tag\": \"t2\" } } }\n\n\
+                DELETE /rd_items_missing\n";
+    let reqs = rain_data::core::search::console::split(text);
+    assert_eq!(
+        reqs.iter().map(|r| r.read).collect::<Vec<_>>(),
+        [true, true, false],
+        "{svc}"
+    );
+    let mut statuses = Vec::new();
+    for r in &reqs {
+        let res = sp
+            .request(
+                &id,
+                ConsoleCall {
+                    id: rain_data::util::new_id(),
+                    method: r.method.clone(),
+                    path: r.path.clone(),
+                    body: r.body.clone(),
+                    ndjson: r.ndjson,
+                },
+            )
+            .await
+            .unwrap();
+        statuses.push(res.status);
+        if r.path == "/rd_items/_count" {
+            let v: Value = serde_json::from_str(&res.body).unwrap();
+            assert_eq!(v["count"], total, "{svc}");
+        }
+    }
+    assert_eq!(statuses, [200, 200, 404], "{svc}");
+
+    // SQL、ES|QL、PPL：功能打开时能执行。
+    let mut extra = Vec::new();
+    if case.sql {
+        let path = match case.kind {
+            DbKind::Opensearch => "/_plugins/_sql",
+            _ => "/_sql?format=json",
+        };
+        extra.push((path, r#"{"query":"SELECT COUNT(*) FROM rd_items"}"#));
+    }
+    if case.ppl {
+        extra.push((
+            "/_plugins/_ppl",
+            r#"{"query":"source=rd_items | stats count()"}"#,
+        ));
+    }
+    if case.esql {
+        extra.push((
+            "/_query",
+            r#"{"query":"FROM rd_items | STATS c = COUNT(*)"}"#,
+        ));
+    }
+    for (path, body) in extra {
+        let res = sp
+            .request(&id, console_call("POST", path, Some(body)))
+            .await
+            .unwrap();
+        assert_eq!(res.status, 200, "{svc} {path}: {}", res.body);
+        assert!(
+            res.body.contains(&total.to_string()),
+            "{svc} {path}: {}",
+            res.body
+        );
+    }
+
+    // 只读连接：控制台和写入接口都拒绝写请求，查询照常。
+    let ro = f.save(Connection {
+        name: format!("search-{svc}-ro"),
+        read_only: true,
+        ..conn.clone()
+    });
+    f.pool.open(&ro, None).await.unwrap();
+    let err = sp
+        .request(&ro, console_call("DELETE", "/rd_items", None))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, rain_data::error::READ_ONLY.0, "{svc}");
+    let err = sp
+        .exec(&ro, "PUT", "/rd_items/_doc/x", Some(json!({ "n": 1 })))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, rain_data::error::READ_ONLY.0, "{svc}");
+    let res = sp
+        .request(
+            &ro,
+            console_call("POST", "/rd_items/_search", Some(r#"{"size":0}"#)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, 200, "{svc}");
+    f.pool.close(&ro);
+
+    sp.exec(&id, "DELETE", "/rd_items", None).await.unwrap();
+    f.pool.close(&id);
+}
+
+/// 认证和证书：密码错误、ES 的 API Key、校验 CA 和主机名、HTTPS 服务器用 HTTP 连不上、类型不一致的提示。
+async fn search_auth(f: &Fixture, c: &Containers) {
+    let es8 = &SEARCH_CASES[0];
+    let port = c.port("es8", "9200");
+    let base = search_conn(es8, "127.0.0.1", port);
+
+    let bad = f.save(Connection {
+        password: "wrong".into(),
+        ..base.clone()
+    });
+    assert!(f.pool.open(&bad, None).await.is_err(), "密码错误应连不上");
+    let plain = f.save(Connection {
+        ssl: SslConfig {
+            mode: SslMode::Disable,
+            ..Default::default()
+        },
+        ..base.clone()
+    });
+    assert!(
+        f.pool.open(&plain, None).await.is_err(),
+        "HTTPS 服务器用 HTTP 应连不上"
+    );
+
+    let id = f.save(base.clone());
+    f.pool.open(&id, None).await.unwrap();
+    let key = f
+        .pool
+        .search()
+        .exec(
+            &id,
+            "POST",
+            "/_security/api_key",
+            Some(json!({ "name": "rain-data-it" })),
+        )
+        .await
+        .unwrap();
+    f.pool.close(&id);
+    let api = f.save(Connection {
+        user: String::new(),
+        password: key["encoded"].as_str().unwrap().into(),
+        search: SearchConfig {
+            auth: SearchAuth::ApiKey,
+            path: String::new(),
+        },
+        ..base.clone()
+    });
+    f.pool.open(&api, None).await.unwrap();
+    assert!(f.pool.search().indices(&api).await.is_ok());
+    f.pool.close(&api);
+
+    std::fs::create_dir_all(&f.dir).unwrap();
+    let ca = f.dir.join("es8_ca.crt");
+    let out = c
+        .compose(&[
+            "cp",
+            "es8:/usr/share/elasticsearch/config/certs/http_ca.crt",
+            &ca.display().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let verified = f.save(Connection {
+        ssl: SslConfig {
+            mode: SslMode::VerifyFull,
+            ca_file: ca.display().to_string(),
+            ..Default::default()
+        },
+        ..base.clone()
+    });
+    f.pool.open(&verified, None).await.unwrap();
+    f.pool.close(&verified);
+    // 系统根证书不认自签的 CA。
+    let untrusted = f.save(Connection {
+        ssl: SslConfig {
+            mode: SslMode::VerifyCa,
+            ..Default::default()
+        },
+        ..base.clone()
+    });
+    assert!(f.pool.open(&untrusted, None).await.is_err());
+
+    // OSS 服务器配成 OpenSearch 类型：能连上，但提示类型不一致。
+    let oss = &SEARCH_CASES[2];
+    let r = f
+        .conns
+        .test(SaveConnReq {
+            conn: Connection {
+                kind: DbKind::Opensearch,
+                ..search_conn(oss, "127.0.0.1", c.port("es7oss", "9200"))
+            },
+            clear_password: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|m| m.i18n == "search.warn.kindMismatch"),
+        "{:?}",
+        r.warnings.iter().map(|m| m.i18n).collect::<Vec<_>>()
+    );
+}
+
+/// SSH 隧道：HTTP 和 HTTPS 都能经隧道连接；校验主机名时用隧道主机看到的名字（es8）。
+async fn search_tunnel(f: &Fixture, c: &Containers) {
+    let ssh_port = c.port("ssh", "22");
+    let ssh_id = f.ssh(ssh_host(ssh_port), vec![]);
+    let es7 = f.save(Connection {
+        ssh_id: ssh_id.clone(),
+        ..search_conn(&SEARCH_CASES[1], "es7", 9200)
+    });
+    f.pool.open(&es7, None).await.unwrap();
+    assert!(f.pool.search().indices(&es7).await.is_ok());
+    f.pool.close(&es7);
+
+    let ca = f.dir.join("es8_ca.crt");
+    let es8 = f.save(Connection {
+        ssh_id,
+        ssl: SslConfig {
+            mode: SslMode::VerifyFull,
+            ca_file: ca.display().to_string(),
+            ..Default::default()
+        },
+        ..search_conn(&SEARCH_CASES[0], "es8", 9200)
+    });
+    let info = f.pool.open(&es8, None).await.unwrap();
+    assert!(info.server_version.starts_with("Elasticsearch 8."));
+    f.pool.close(&es8);
 }

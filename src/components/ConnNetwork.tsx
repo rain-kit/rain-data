@@ -178,7 +178,7 @@ export function SslPanel({ kind, prefer = true, net, onChange, errors, saved, on
               onEnter={onEnter}
             />
           ) : (
-            (kind === "postgres" || kind === "redis") && (
+            (kind === "postgres" || kind === "redis" || kind === "elasticsearch" || kind === "opensearch") && (
               <Field label={t("ssl.keyFile")} error={errors["ssl.keyFile"]} hint={t("ssl.keyFileHint")}>
                 <FileInput pick="key" value={ssl.keyFile} invalid={!!errors["ssl.keyFile"]} onChange={(v) => set("keyFile", v)} onEnter={onEnter} />
               </Field>

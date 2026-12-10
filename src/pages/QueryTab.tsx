@@ -100,7 +100,7 @@ interface Props {
   onStatus?: (status: RunStatus | null) => void;
 }
 
-const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite" } as const;
+const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite", elasticsearch: "sqlite", opensearch: "sqlite" } as const;
 
 const unquote = (name: string) => name.trim().replace(/^[`"[]|[`"\]]$/g, "");
 

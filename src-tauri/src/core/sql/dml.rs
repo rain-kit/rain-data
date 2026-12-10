@@ -236,7 +236,11 @@ pub fn bin_literal(kind: DbKind, hex: &str) -> String {
 pub fn begin(kind: DbKind) -> &'static str {
     match kind {
         DbKind::Mysql => "START TRANSACTION",
-        DbKind::Postgres | DbKind::Sqlite | DbKind::Redis => "BEGIN",
+        DbKind::Postgres
+        | DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch => "BEGIN",
     }
 }
 

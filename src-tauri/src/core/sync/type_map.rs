@@ -260,7 +260,7 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
             "macaddr8" => Cat::Varchar(Some(23)),
             _ => Cat::Other,
         },
-        DbKind::Sqlite | DbKind::Redis => match b {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => match b {
             "" => Cat::Other,
             "bool" | "boolean" => Cat::Bool,
             "tinyint" => Cat::Int(1, false),
@@ -369,7 +369,7 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
             Cat::Interval => exact("interval".into()),
             Cat::Other => lossy("text".into()),
         },
-        DbKind::Sqlite | DbKind::Redis => match cat {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => match cat {
             Cat::Bool => exact("BOOLEAN".into()),
             Cat::Int(8, true) => lossy("INTEGER".into()),
             Cat::Int(..) | Cat::Year => exact("INTEGER".into()),

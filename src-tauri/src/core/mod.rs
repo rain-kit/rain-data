@@ -6,6 +6,7 @@ pub mod import;
 pub mod proxy;
 pub mod redis;
 pub mod schema;
+pub mod search;
 pub mod sql;
 pub mod ssh;
 pub mod sync;

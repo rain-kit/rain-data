@@ -12,7 +12,7 @@ import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQL
 import { bracketMatching, HighlightStyle, indentOnInput, LanguageSupport, StreamLanguage, syntaxHighlighting, type StringStream } from "@codemirror/language";
 import { forceLinting, linter, type Diagnostic } from "@codemirror/lint";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
-import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
+import { type ChangeSet, Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
 import {
   crosshairCursor,
   Decoration,
@@ -92,7 +92,7 @@ const SQLITE = SQLDialect.define({
     "strftime julianday unixepoch last_insert_rowid typeof ifnull iif instr printf unicode hex unhex zeroblob random randomblob substr json_extract json_object json_array json_valid",
 });
 
-const DIALECT: Record<DbKind, SQLDialect> = { mysql: MYSQL, postgres: POSTGRES, sqlite: SQLITE, redis: SQLITE };
+const DIALECT: Record<DbKind, SQLDialect> = { mysql: MYSQL, postgres: POSTGRES, sqlite: SQLITE, redis: SQLITE, elasticsearch: SQLITE, opensearch: SQLITE };
 
 /** Redis 命令行：每行第一个词是命令名，引号里是字符串，# 开头的行是注释。 */
 const redisLanguage = StreamLanguage.define<{ first: boolean }>({
@@ -189,6 +189,212 @@ const luaLanguage = StreamLanguage.define<LuaState>({
   },
   languageData: { commentTokens: { line: "--" } },
 });
+
+type SearchLangState = { path: boolean; triple: boolean };
+
+/** 搜索引擎控制台：`METHOD path` 请求行、# 或 // 开头的注释行，下面是 JSON 请求体（可以用 """ 包住多行字符串）。也用来显示 JSON 响应。 */
+const searchLanguage = StreamLanguage.define<SearchLangState>({
+  name: "search",
+  startState: () => ({ path: false, triple: false }),
+  token(stream, state) {
+    if (state.triple) {
+      if (stream.skipTo('"""')) {
+        stream.pos += 3;
+        state.triple = false;
+      } else stream.skipToEnd();
+      return "string";
+    }
+    if (stream.sol()) {
+      state.path = false;
+      if (stream.match(/^(GET|POST|PUT|DELETE|HEAD|PATCH)(?=\s|$)/i)) {
+        state.path = true;
+        return "keyword";
+      }
+      if (stream.match(/^\s*(#|\/\/)/)) {
+        stream.skipToEnd();
+        return "comment";
+      }
+    }
+    if (stream.eatSpace()) return null;
+    if (state.path) {
+      stream.skipToEnd();
+      return "string.special";
+    }
+    if (stream.match('"""')) {
+      state.triple = true;
+      return "string";
+    }
+    const ch = stream.peek();
+    if (ch === '"') {
+      stream.next();
+      for (let c = stream.next(); c != null; c = stream.next()) {
+        if (c === "\\") stream.next();
+        else if (c === '"') break;
+      }
+      return stream.match(/^\s*:/, false) ? "typeName" : "string";
+    }
+    if (stream.match(/^-?\d+(\.\d+)?([eE][+-]?\d+)?/)) return "number";
+    if (stream.match(/^(true|false)\b/)) return "bool";
+    if (stream.match(/^null\b/)) return "null";
+    stream.next();
+    const cur = stream.current();
+    return /[{}[\]]/.test(cur) ? "bracket" : /[,:]/.test(cur) ? "punctuation" : null;
+  },
+  languageData: { commentTokens: { line: "#" }, closeBrackets: { brackets: ["(", "[", "{", '"'] } },
+});
+
+const SEARCH_METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD"];
+const SEARCH_ENDPOINTS = [
+  "_search",
+  "_count",
+  "_doc",
+  "_bulk",
+  "_mapping",
+  "_settings",
+  "_aliases",
+  "_alias",
+  "_refresh",
+  "_flush",
+  "_forcemerge",
+  "_open",
+  "_close",
+  "_stats",
+  "_analyze",
+  "_update_by_query",
+  "_delete_by_query",
+  "_reindex",
+  "_msearch",
+  "_mget",
+  "_field_caps",
+  "_validate/query",
+  "_cat/indices?v",
+  "_cat/aliases?v",
+  "_cat/shards?v",
+  "_cat/nodes?v",
+  "_cat/health?v",
+  "_cat/allocation?v",
+  "_cat/thread_pool?v",
+  "_cluster/health",
+  "_cluster/state",
+  "_cluster/settings",
+  "_cluster/allocation/explain",
+  "_nodes",
+  "_nodes/stats",
+  "_tasks",
+  "_data_stream",
+  "_index_template",
+  "_component_template",
+  "_ingest/pipeline",
+  "_snapshot",
+  "_security/_authenticate",
+];
+const SEARCH_KEYS = [
+  "query",
+  "bool",
+  "must",
+  "must_not",
+  "filter",
+  "should",
+  "minimum_should_match",
+  "match",
+  "match_all",
+  "match_phrase",
+  "multi_match",
+  "query_string",
+  "simple_query_string",
+  "term",
+  "terms",
+  "range",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+  "exists",
+  "prefix",
+  "wildcard",
+  "regexp",
+  "fuzzy",
+  "ids",
+  "nested",
+  "path",
+  "field",
+  "fields",
+  "size",
+  "from",
+  "sort",
+  "order",
+  "_source",
+  "includes",
+  "excludes",
+  "aggs",
+  "aggregations",
+  "date_histogram",
+  "histogram",
+  "calendar_interval",
+  "fixed_interval",
+  "avg",
+  "sum",
+  "min",
+  "max",
+  "cardinality",
+  "value_count",
+  "top_hits",
+  "highlight",
+  "track_total_hits",
+  "search_after",
+  "pit",
+  "keep_alive",
+  "script",
+  "source",
+  "params",
+  "settings",
+  "mappings",
+  "properties",
+  "type",
+  "number_of_shards",
+  "number_of_replicas",
+  "analyzer",
+  "doc",
+  "doc_as_upsert",
+  "upsert",
+  "actions",
+  "add",
+  "remove",
+  "index",
+  "alias",
+];
+
+function searchCompletion(indices: () => string[] | undefined) {
+  return (ctx: CompletionContext) => {
+    const line = ctx.state.doc.lineAt(ctx.pos);
+    const before = line.text.slice(0, ctx.pos - line.from);
+    if (/^\s*[A-Za-z]*$/.test(before)) {
+      const w = ctx.matchBefore(/[A-Za-z]*$/);
+      if (!w || (w.from === w.to && !ctx.explicit)) return null;
+      return { from: w.from, options: SEARCH_METHODS.map((label) => ({ label, type: "keyword", apply: `${label} ` })), validFor: /^[A-Za-z]*$/ };
+    }
+    const req = /^\s*(GET|POST|PUT|DELETE|HEAD|PATCH)\s+(\S*)$/i.exec(before);
+    if (req) {
+      const path = req[2];
+      const seg = /[^/]*$/.exec(path)![0];
+      const from = ctx.pos - seg.length;
+      const top = !path.replace(/^\//, "").includes("/");
+      const options = [
+        ...SEARCH_ENDPOINTS.map((label) => ({ label, type: "function" })),
+        ...(top ? (indices() ?? []).map((label) => ({ label, type: "type" })) : []),
+      ];
+      return { from, options, validFor: /^[^/\s]*$/ };
+    }
+    const w = ctx.matchBefore(/"?[\w.]*$/);
+    if (!w || (w.from === w.to && !ctx.explicit)) return null;
+    const quoted = w.text.startsWith('"');
+    return {
+      from: quoted ? w.from + 1 : w.from,
+      options: SEARCH_KEYS.map((label) => ({ label, type: "property", apply: quoted ? label : `"${label}"` })),
+      validFor: /^[\w.]*$/,
+    };
+  };
+}
 
 const LUA_COMPLETIONS = [
   ...[...LUA_KEYWORDS, ...LUA_ATOMS].map((label) => ({ label, type: "keyword" })),
@@ -314,6 +520,7 @@ const theme = EditorView.theme({
   ".cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, #f59e0b 55%, transparent)" },
   ".cm-sql-error": { textDecoration: "underline wavy #ef4444", textUnderlineOffset: "3px", backgroundColor: "rgb(239 68 68 / 0.08)" },
   ".cm-sql-running": { backgroundColor: "color-mix(in srgb, var(--color-accent) 7%, transparent)" },
+  ".cm-sql-focus": { backgroundColor: "color-mix(in srgb, var(--color-accent) 12%, transparent)" },
   ".cm-lintRange": { backgroundImage: "none", paddingBottom: "0", textUnderlineOffset: "3px" },
   ".cm-lintRange-error": { textDecoration: "underline wavy #ef4444" },
   ".cm-lintRange-warning": { textDecoration: "underline wavy #f59e0b" },
@@ -369,16 +576,18 @@ const lintExt = (get: () => LintRun | undefined) =>
       )
     : [];
 
-const setMarks = StateEffect.define<{ error?: { from: number; to: number } | null; running?: { from: number; to: number } | null }>();
+type Span = { from: number; to: number } | null;
+const setMarks = StateEffect.define<{ error?: Span; running?: Span; focus?: Span }>();
 
-/** 出错位置的波浪线和正在执行的语句底色，编辑文本时清除。 */
-const marks = StateField.define<{ error: DecorationSet; running: DecorationSet }>({
-  create: () => ({ error: Decoration.none, running: Decoration.none }),
+/** 出错位置的波浪线（编辑文本时清除）、正在执行的语句底色和外部指定的高亮范围。 */
+const marks = StateField.define<{ error: DecorationSet; running: DecorationSet; focus: DecorationSet }>({
+  create: () => ({ error: Decoration.none, running: Decoration.none, focus: Decoration.none }),
   update(value, tr) {
-    let { error, running } = value;
+    let { error, running, focus } = value;
     if (tr.docChanged) {
       error = Decoration.none;
       running = running.map(tr.changes);
+      focus = focus.map(tr.changes);
     }
     for (const e of tr.effects) {
       if (!e.is(setMarks)) continue;
@@ -390,10 +599,15 @@ const marks = StateField.define<{ error: DecorationSet; running: DecorationSet }
       };
       if (e.value.error !== undefined) error = e.value.error ? range(e.value.error, "cm-sql-error") : Decoration.none;
       if (e.value.running !== undefined) running = e.value.running ? range(e.value.running, "cm-sql-running") : Decoration.none;
+      if (e.value.focus !== undefined) focus = e.value.focus ? range(e.value.focus, "cm-sql-focus") : Decoration.none;
     }
-    return { error, running };
+    return { error, running, focus };
   },
-  provide: (f) => [EditorView.decorations.from(f, (v) => v.running), EditorView.decorations.from(f, (v) => v.error)],
+  provide: (f) => [
+    EditorView.decorations.from(f, (v) => v.focus),
+    EditorView.decorations.from(f, (v) => v.running),
+    EditorView.decorations.from(f, (v) => v.error),
+  ],
 });
 
 /** 选中的文本转为大写或小写，没有选中时转换光标所在的单词。 */
@@ -432,12 +646,16 @@ export interface SqlEditorHandle {
   /** 标出出错位置（UTF-16 偏移），null 清除。 */
   markError: (at: { from: number; to: number } | null) => void;
   markRunning: (at: { from: number; to: number } | null) => void;
+  /** 高亮一段范围并滚动到那里，null 清除。 */
+  markFocus: (at: { from: number; to: number } | null) => void;
 }
 
 interface Props {
   kind: DbKind;
-  /** 编辑的内容：SQL（默认）、Redis 命令或 Lua 脚本。 */
-  language?: "sql" | "redis" | "lua";
+  /** 编辑的内容：SQL（默认）、Redis 命令、Lua 脚本或搜索引擎的 REST 请求。 */
+  language?: "sql" | "redis" | "lua" | "search";
+  /** 搜索引擎控制台补全用的索引名。 */
+  searchIndices?: string[];
   initial: string;
   /** 补全用的表名和它们的列；也可以是「库或模式 → 表 → 列」三层，配合 defaultSchema。 */
   tables: SQLNamespace;
@@ -450,6 +668,8 @@ interface Props {
   /** 只能查看和复制，创建后不能切换。 */
   readOnly?: boolean;
   onChange: (doc: string) => void;
+  /** 内容改变时的改动，用来跟着移动外部记下的位置。 */
+  onChanges?: (changes: ChangeSet) => void;
   onRun: () => void;
   onRunAll: () => void;
   onSave?: () => void;
@@ -488,6 +708,8 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
     if (p.language === "redis")
       return new LanguageSupport(redisLanguage, [redisLanguage.data.of({ autocomplete: redisCompletion(() => latest.current.redis) })]);
     if (p.language === "lua") return new LanguageSupport(luaLanguage, [luaLanguage.data.of({ autocomplete: luaCompletion })]);
+    if (p.language === "search")
+      return new LanguageSupport(searchLanguage, [searchLanguage.data.of({ autocomplete: searchCompletion(() => latest.current.searchIndices) })]);
     const dialect = DIALECT[p.kind];
     const keywords = keywordCompletionSource(dialect, true);
     return new LanguageSupport(dialect.language, [
@@ -561,7 +783,10 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
           lintC.current.of(lintExt(getLint)),
           phrases.current.of(phrasesExt()),
           EditorView.updateListener.of((u) => {
-            if (u.docChanged) latest.current.onChange(u.state.doc.toString());
+            if (u.docChanged) {
+              latest.current.onChanges?.(u.changes);
+              latest.current.onChange(u.state.doc.toString());
+            }
             if ((u.docChanged || u.selectionSet) && latest.current.onCursor) {
               const head = u.state.selection.main.head;
               const line = u.state.doc.lineAt(head);
@@ -616,6 +841,13 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
         });
       },
       markRunning: (at) => view.current?.dispatch({ effects: setMarks.of({ running: at }) }),
+      markFocus: (at) => {
+        const v = view.current;
+        if (!v) return;
+        const effects: StateEffect<unknown>[] = [setMarks.of({ focus: at })];
+        if (at) effects.push(EditorView.scrollIntoView(Math.min(at.from, v.state.doc.length), { y: "nearest" }));
+        v.dispatch({ effects });
+      },
     }),
     [],
   );
@@ -711,6 +943,7 @@ const viewerTheme = EditorView.theme({
 /** 只读的 SQL / DDL 视图：按数据库方言着色，支持选择复制、匹配高亮、Ctrl+F 查找和右键菜单，不带行号栏。 */
 export function SqlViewer({
   kind,
+  language = "sql",
   value,
   fontSize,
   compact,
@@ -718,6 +951,8 @@ export function SqlViewer({
   onOpenQuery,
 }: {
   kind: DbKind;
+  /** json：按 JSON 着色（搜索引擎的响应和文档）。 */
+  language?: "sql" | "json";
   value: string;
   fontSize?: number;
   compact?: boolean;
@@ -765,7 +1000,7 @@ export function SqlViewer({
           keymap.of(viewerKeys),
           EditorState.readOnly.of(true),
           viewerTheme,
-          lang.current.of(DIALECT[kind].language),
+          lang.current.of(language === "json" ? searchLanguage : DIALECT[kind].language),
           font.current.of(fontExt(size, family, compact)),
           phrases.current.of(phrasesExt()),
         ],
@@ -788,8 +1023,8 @@ export function SqlViewer({
   }, [value]);
 
   useEffect(() => {
-    view.current?.dispatch({ effects: lang.current.reconfigure(DIALECT[kind].language) });
-  }, [kind]);
+    view.current?.dispatch({ effects: lang.current.reconfigure(language === "json" ? searchLanguage : DIALECT[kind].language) });
+  }, [kind, language]);
 
   useEffect(() => {
     view.current?.dispatch({ effects: font.current.reconfigure(fontExt(size, family, compact)) });

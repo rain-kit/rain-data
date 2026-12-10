@@ -117,7 +117,7 @@ pub fn template(scope: Scope, kind: ObjectKind) -> Option<String> {
                 )
             }
         }
-        DbKind::Sqlite | DbKind::Redis => return None,
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => return None,
     })
 }
 

@@ -2,7 +2,7 @@
 
 # Rain Data
 
-基于 Tauri 的轻量数据库客户端，支持 MySQL（含 MariaDB）、PostgreSQL、SQLite 和 Redis。
+基于 Tauri 的轻量数据库客户端，支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch 和 OpenSearch。
 
 Languages: [English](../README.md) · 简体中文 · [繁體中文](./README_zh-TW.md)
 
@@ -33,7 +33,7 @@ Languages: [English](../README.md) · 简体中文 · [繁體中文](./README_zh
 
 ## 功能
 
-- **连接管理**：MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis，分组（可以新建空分组，拖动调整连接和分组的顺序）、颜色标记、备注、复制连接，保存前测试连接；SSH 隧道（含多级跳板）在“设置 → SSH”里统一保存，编辑连接时从列表选择，多个连接可以共用一个；私钥在同一页的“密钥”里导入，加密保存在程序里，SSH 配置直接选择；SSL、HTTP / SOCKS5 代理（每个连接可以不用代理、使用设置里的默认代理或单独填写）；生产环境和只读标记；导入导出连接，可以从其他客户端导入（Navicat 导出的 `.ncx` 文件、DBeaver 工作区的 `data-sources.json`、Another Redis Desktop Manager 导出的 `.ano` 文件）。
+- **连接管理**：MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch（7.0 及以上）、OpenSearch（1.0 及以上），分组（可以新建空分组，拖动调整连接和分组的顺序）、颜色标记、备注、复制连接，保存前测试连接；SSH 隧道（含多级跳板）在“设置 → SSH”里统一保存，编辑连接时从列表选择，多个连接可以共用一个；私钥在同一页的“密钥”里导入，加密保存在程序里，SSH 配置直接选择；SSL、HTTP / SOCKS5 代理（每个连接可以不用代理、使用设置里的默认代理或单独填写）；生产环境和只读标记；导入导出连接，可以从其他客户端导入（Navicat 导出的 `.ncx` 文件、DBeaver 工作区的 `data-sources.json`、Another Redis Desktop Manager 导出的 `.ano` 文件）。
 - **对象树**：连接 → 数据库 → 模式 → 对象，表、视图、函数、存储过程、触发器、事件、序列，以及每个数据库下列出已保存 SQL 的“查询”；MySQL、PostgreSQL 连接下可以新建数据库分组，用右键菜单或拖动把数据库放进分组，分组可以重命名、删除和拖动排序；查看 DDL，重命名、复制、清空、删除；单击表或数据库时中间的对象列表显示整个数据库的表及行数、大小等信息；右侧信息面板显示选中连接的状态、地址、SSH 隧道和代理等连接信息，选中数据库的字符集、大小和对象数量，或选中表的行数、大小、引擎和 DDL。底部栏显示当前连接的状态和延迟（每 5 秒刷新），以及当前标签最近执行的 SQL 和执行状态，最右侧的按钮可以显示或隐藏连接列表和信息面板。
 - **SQL 查询**
   - 语法高亮，关键字、数据库名（模式名）、表名、列名补全（含同一连接下其他数据库的表），格式化，查询历史；查询可以命名保存到所在数据库下（`Ctrl+S`，不保存为文件），在对象树的“查询”里打开、重命名和删除。
@@ -48,6 +48,7 @@ Languages: [English](../README.md) · 简体中文 · [繁體中文](./README_zh
 - **服务器监控**：进程列表、服务器变量和状态。
 - **用户和权限**（MySQL、PostgreSQL）：新建、修改和删除用户和角色，设置密码、认证插件、密码有效期、账户锁定和 MySQL 的资源限制（PostgreSQL 为角色属性），授予服务器、数据库、模式、表、列、序列和例程的权限，授予角色、设置默认角色和管理角色成员（PostgreSQL 16 起可以设置 INHERIT 和 SET 选项）；设置 PostgreSQL 以后新建对象的默认权限；删除 PostgreSQL 角色时可以先在每个数据库里转移它拥有的对象。保存和删除前预览要执行的语句，可以把用户导出成 SQL。
 - **Redis**：键按前缀浏览，按名称搜索键（默认模糊匹配，可以勾选精确搜索），查看和编辑各类型的值，命令行、Lua、发布订阅、大键分析和服务器监控；支持 ACL（可以新建、编辑和删除 ACL 用户）、Sentinel、Cluster 和 TLS。不参与数据传输、结构同步和数据同步。
+- **Elasticsearch / OpenSearch**：HTTP 或 HTTPS，可以加路径前缀；不认证、用户名密码、API Key（Elasticsearch）或 Bearer Token；SSH 隧道和代理。连接时识别版本和发行版，服务器没有的功能不显示。对象树列出索引（健康状态、文档数和大小）、别名、数据流和每个索引的字段映射。索引概览显示集群健康状态，索引可以按列表或卡片查看。文档标签用时间点快照翻页，文档再多也能翻到底（不支持的版本最多翻到结果窗口上限），可以按字段添加条件或手写 Query DSL，排序、选择取回的 `_source` 字段，表格或 JSON 查看，右侧显示详情；可以新增、编辑（期间被别人改过时保存会失败）和删除文档。控制台执行「方法 路径」加 JSON 请求体写成的请求，带补全，多个请求的结果并排显示（可以固定、最大化或上下堆叠），可以复制为 curl，大响应可以保存到文件。可以新建、删除、打开、关闭和刷新索引，添加和删除别名；服务器监控显示集群概览、节点、分片、任务（可以取消）和集群设置。只读连接拒绝写请求，删除索引要输入索引名确认。
 - **工具**：右上角的扳手按钮打开工具窗口，有 JSON 格式化、Base64 / Hex / URL / Unicode 编解码、JWT 解析、二维码生成和识别、文本对比、哈希计算（文本和文件）、UUID、随机密码、时间戳转换和进制转换，全部在本机计算。
 - **快捷键**：设置页可以查看和修改全部快捷键，`Ctrl+P` 快速打开表、视图和 SQL 文件。
 - **安全**：密码加密后保存在本机，与连接配置分开；也可以选择不保存密码。
@@ -70,7 +71,7 @@ npx tsc --noEmit
 cd src-tauri && cargo test
 ```
 
-集成测试会用 Docker 启动 MySQL、PostgreSQL 和 Redis（含 Redis 5、TLS、Cluster 和 Sentinel）；没有 Docker 时只测试 SQLite，设置 `RAIN_DATA_SKIP_DOCKER=1` 可以跳过。
+集成测试会用 Docker 启动 MySQL、PostgreSQL 和 Redis（含 Redis 5、TLS、Cluster 和 Sentinel），以及 Elasticsearch 8、7.17、7.10.2 OSS 和 OpenSearch 2、1；没有 Docker 时只测试 SQLite，设置 `RAIN_DATA_SKIP_DOCKER=1` 可以跳过。
 
 生成一个包含各种对象和类型的 SQLite 示例库，并添加到连接列表（`--rows` 是大表的行数，`--tables` 额外生成多少张空表）。本机已经有 Redis 时，加上 `--redis 主机:端口` 会写入示例键并添加连接：
 

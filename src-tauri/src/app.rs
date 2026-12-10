@@ -80,6 +80,7 @@ pub fn setup(
     let pool = DbPool::new(conns.clone());
     let history = Arc::new(History::new(data_dir.join("history.jsonl")));
     pool.kv().set_history(history.clone());
+    pool.search().set_history(history.clone());
     let updater = Updater::new(app.package_info().version.to_string());
     app.manage(AppState {
         profiles: Profiles::new(data_dir.join("profiles")),

@@ -8,6 +8,7 @@ pub mod keys;
 pub mod kv;
 pub mod object;
 pub mod routine;
+pub mod search;
 pub mod settings;
 pub mod ssh;
 pub mod sync;

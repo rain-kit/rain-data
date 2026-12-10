@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { dbApi, ErrorCode, errorCode, errorMessage } from "./api";
+import { searchStore } from "./search";
 import { useConns, useToast } from "./store";
 import type { Capabilities, ConnView, DbObject, OpenInfo } from "./types";
 
@@ -87,6 +88,7 @@ export function DbProvider({ children }: { children: ReactNode }) {
     setSchemas(keep);
     setObjects(keep);
     setComments(keep);
+    searchStore.forget(id);
   };
 
   const ask = (conn: ConnView, error?: string) =>

@@ -137,7 +137,7 @@ pub fn preamble(kind: DbKind, backslash_escapes: bool, schema: &str) -> String {
             }
             h
         }
-        DbKind::Sqlite | DbKind::Redis => "PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n".into(),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n".into(),
     }
 }
 
@@ -149,7 +149,7 @@ pub fn postamble(kind: DbKind) -> &'static str {
              SET FOREIGN_KEY_CHECKS = @OLD_FOREIGN_KEY_CHECKS;\n"
         }
         DbKind::Postgres => "",
-        DbKind::Sqlite | DbKind::Redis => "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n",
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n",
     }
 }
 
@@ -395,7 +395,7 @@ impl Dumper<'_, '_> {
         let kind = match spec.kind {
             DbKind::Mysql => "MySQL",
             DbKind::Postgres => "PostgreSQL",
-            DbKind::Sqlite | DbKind::Redis => "SQLite",
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "SQLite",
         };
         let mut h = format!(
             "-- Rain Data SQL Dump\n--\n-- Server: {kind} {version}\n-- Database: {}\n",
@@ -425,7 +425,7 @@ impl Dumper<'_, '_> {
                 "START TRANSACTION WITH CONSISTENT SNAPSHOT",
             ],
             DbKind::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"],
-            DbKind::Sqlite | DbKind::Redis => &["BEGIN"],
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &["BEGIN"],
         };
         for sql in stmts {
             self.s.execute(sql, &mut super::db::Collect::default()).await?;

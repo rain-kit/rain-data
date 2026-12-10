@@ -10,6 +10,8 @@ use tracing::{info, warn};
 
 use super::conn::{ConnService, open_session};
 use super::kv::KvPool;
+use super::search::SearchPool;
+use crate::core::db::DataModel;
 use crate::core::db::{
     Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbKind, DbObject, DbResult, Grid,
     LintInfo, ObjRef, Relation, Session, TableStat, Variable,
@@ -19,6 +21,7 @@ use crate::core::redis::server::SlowEntry;
 use crate::core::schema::{
     DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
 };
+use crate::core::search::SearchInfo;
 use crate::error::{self, ApiError, ApiResult};
 use crate::model::Connection;
 use crate::util::new_id;
@@ -81,6 +84,9 @@ pub struct OpenInfo {
     /// Redis 的服务器信息（部署方式、主版本号）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv: Option<ServerInfo>,
+    /// 搜索引擎的发行版、版本和可用的功能。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +107,8 @@ pub struct DbPool {
     closing: Mutex<Vec<Weak<Tab>>>,
     /// 键值数据库（Redis）的连接。
     kv: KvPool,
+    /// 搜索引擎（Elasticsearch、OpenSearch）的连接。
+    search: SearchPool,
 }
 
 /// 查询标签或表数据标签的会话。断开后下次使用时自动重连并回到原来的数据库。
@@ -224,6 +232,7 @@ impl DbPool {
             tabs: Mutex::new(HashMap::new()),
             closing: Mutex::new(Vec::new()),
             kv: KvPool::default(),
+            search: SearchPool::default(),
         });
         let weak = Arc::downgrade(&pool);
         tauri::async_runtime::spawn(async move {
@@ -241,9 +250,14 @@ impl DbPool {
         &self.kv
     }
 
+    pub fn search(&self) -> &SearchPool {
+        &self.search
+    }
+
     /// 到了保活时间的连接，在它空闲的会话上各 ping 一次；正在使用的会话跳过。
     fn keepalive(&self) {
         self.kv.keepalive();
+        self.search.keepalive();
         let now = Instant::now();
         let mut metas = Vec::new();
         let mut due = Vec::new();
@@ -308,10 +322,18 @@ impl DbPool {
     /// 打开连接：建立元数据会话，返回服务器版本和数据库列表。已经打开时重新读取。
     pub async fn open(&self, conn_id: &str, password: Option<String>) -> ApiResult<OpenInfo> {
         let (conn, opts) = self.conns.connect_options(conn_id, password)?;
-        if !conn.kind.is_sql() {
-            let info = self.kv.open(conn.clone(), opts).await?;
-            self.conns.remember_password(&conn);
-            return Ok(info);
+        match conn.kind.caps().model {
+            DataModel::KeyValue => {
+                let info = self.kv.open(conn.clone(), opts).await?;
+                self.conns.remember_password(&conn);
+                return Ok(info);
+            }
+            DataModel::Search => {
+                let info = self.search.open(conn.clone(), opts).await?;
+                self.conns.remember_password(&conn);
+                return Ok(info);
+            }
+            DataModel::Sql => {}
         }
         let mut s = open_session(&opts).await?;
         let info = async {
@@ -324,6 +346,7 @@ impl DbPool {
                 database,
                 caps: conn.kind.caps(),
                 kv: None,
+                search: None,
             })
         }
         .await;
@@ -359,12 +382,15 @@ impl DbPool {
     }
 
     pub fn is_open(&self, conn_id: &str) -> bool {
-        self.opened.lock().unwrap().contains_key(conn_id) || self.kv.is_open(conn_id)
+        self.opened.lock().unwrap().contains_key(conn_id)
+            || self.kv.is_open(conn_id)
+            || self.search.is_open(conn_id)
     }
 
     /// 关闭连接的全部会话，包括它的查询标签。
     pub fn close(&self, conn_id: &str) {
         self.kv.close(conn_id);
+        self.search.close(conn_id);
         let opened = self.opened.lock().unwrap().remove(conn_id);
         let tabs: Vec<Arc<Tab>> = {
             let mut map = self.tabs.lock().unwrap();
@@ -386,6 +412,7 @@ impl DbPool {
 
     pub fn close_all(&self) {
         self.kv.close_all();
+        self.search.close_all();
         let ids: Vec<String> = self.opened.lock().unwrap().keys().cloned().collect();
         for id in ids {
             self.close(&id);
@@ -497,6 +524,9 @@ impl DbPool {
         if self.kv.is_open(conn_id) {
             return self.kv.ping(conn_id).await.map(Some);
         }
+        if self.search.is_open(conn_id) {
+            return self.search.ping(conn_id).await.map(Some);
+        }
         let (metas, default_db) = {
             let map = self.opened.lock().unwrap();
             let o = map.get(conn_id).ok_or(error::SESSION_NOT_FOUND)?;
@@ -547,6 +577,9 @@ impl DbPool {
     pub async fn databases(&self, conn_id: &str) -> ApiResult<Vec<String>> {
         if self.kv.is_open(conn_id) {
             return self.kv.databases(conn_id).await;
+        }
+        if self.search.is_open(conn_id) {
+            return Ok(Vec::new());
         }
         let conn = {
             let map = self.opened.lock().unwrap();
@@ -908,7 +941,7 @@ impl DbPool {
 
     /// 连接的数据库类型和配置。
     pub fn conn(&self, conn_id: &str) -> ApiResult<Connection> {
-        if let Some(c) = self.kv.conn(conn_id) {
+        if let Some(c) = self.kv.conn(conn_id).or_else(|| self.search.conn(conn_id)) {
             return Ok(c);
         }
         let map = self.opened.lock().unwrap();

@@ -33,10 +33,19 @@ pub enum DbKind {
     Postgres,
     Sqlite,
     Redis,
+    Elasticsearch,
+    Opensearch,
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 4] = [DbKind::Mysql, DbKind::Postgres, DbKind::Sqlite, DbKind::Redis];
+    pub const ALL: [DbKind; 6] = [
+        DbKind::Mysql,
+        DbKind::Postgres,
+        DbKind::Sqlite,
+        DbKind::Redis,
+        DbKind::Elasticsearch,
+        DbKind::Opensearch,
+    ];
 
     /// 连接可选的字符集，不支持选择时为空。
     pub fn charsets(self) -> &'static [&'static str] {
@@ -55,6 +64,8 @@ pub enum DataModel {
     Sql,
     /// 键值数据库（Redis），实现 [`crate::core::redis::KvSession`]。
     KeyValue,
+    /// 搜索引擎（Elasticsearch、OpenSearch），通过 HTTP 访问，见 [`crate::core::search`]。
+    Search,
 }
 
 /// 驱动支持的能力，界面据此显示或隐藏功能。
@@ -121,6 +132,7 @@ impl DbKind {
             DbKind::Postgres => 5432,
             DbKind::Sqlite => 0,
             DbKind::Redis => 6379,
+            DbKind::Elasticsearch | DbKind::Opensearch => 9200,
         }
     }
 
@@ -243,6 +255,34 @@ impl DbKind {
                 users: false,
                 system_databases: &[],
             },
+            DbKind::Elasticsearch | DbKind::Opensearch => Capabilities {
+                model: DataModel::Search,
+                optional_user: true,
+                ssl_prefer: false,
+                schemas: false,
+                database_per_session: false,
+                databases: false,
+                cancel: true,
+                truncate: false,
+                maintenance: false,
+                comments: false,
+                charset: false,
+                table_options: false,
+                column_order: false,
+                on_update: false,
+                routines: false,
+                events: false,
+                view_options: false,
+                check_option: false,
+                processes: true,
+                server_status: true,
+                variable_scope: false,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: false,
+                users: false,
+                system_databases: &[],
+            },
         }
     }
 
@@ -254,7 +294,11 @@ impl DbKind {
     pub fn quote_ident(self, name: &str) -> String {
         match self {
             DbKind::Mysql => format!("`{}`", name.replace('`', "``")),
-            DbKind::Postgres | DbKind::Sqlite | DbKind::Redis => {
+            DbKind::Postgres
+            | DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch => {
                 format!("\"{}\"", name.replace('"', "\"\""))
             }
         }
@@ -266,7 +310,7 @@ impl DbKind {
             DbKind::Mysql => database,
             DbKind::Postgres => schema,
             DbKind::Sqlite if database == "main" => "",
-            DbKind::Sqlite | DbKind::Redis => database,
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => database,
         };
         if prefix.is_empty() {
             self.quote_ident(table)
@@ -971,6 +1015,11 @@ pub async fn connect(opts: &ConnectOptions) -> DbResult<Box<dyn Session>> {
         DbKind::Postgres => Box::new(postgres::PgSession::connect(opts).await?),
         DbKind::Sqlite => Box::new(sqlite::SqliteSession::open(opts).await?),
         DbKind::Redis => return Err(DbError::new("Redis does not support SQL sessions")),
+        DbKind::Elasticsearch | DbKind::Opensearch => {
+            return Err(DbError::new(
+                "Elasticsearch and OpenSearch do not support SQL sessions",
+            ));
+        }
     })
 }
 

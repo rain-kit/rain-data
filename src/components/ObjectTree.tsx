@@ -1,7 +1,16 @@
 import {
   Activity,
   ArrowRightLeft,
+  Braces,
+  CalendarClock,
   ChartColumnBig,
+  Hash,
+  Layers,
+  Link2,
+  Table2,
+  ToggleLeft,
+  Type,
+  Waves,
   ChevronRight,
   Copy,
   CopyPlus,
@@ -49,6 +58,18 @@ import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } fro
 import { buildKeyTree, globEscape, kvConfig, scanKey, searchPattern, searchText, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
 import { isRelation, OBJECT_KINDS, objId, objLabel, objRef } from "../lib/objects";
 import { savedQueries, useSavedQueries } from "../lib/savedQueries";
+import {
+  healthClass,
+  isDateType,
+  isNumericType,
+  searchRequestText,
+  searchStore,
+  useSearchStore,
+  type AliasInfo,
+  type DataStreamInfo,
+  type IndexInfo,
+  type SearchField,
+} from "../lib/search";
 import { useConns, useToast } from "../lib/store";
 import type { ConnView, DbObject, ObjectKind, SavedQueryInfo } from "../lib/types";
 import BackupDialog, { type BackupTask } from "./BackupDialog";
@@ -63,6 +84,7 @@ import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import SavedQueryDialog, { type SavedQueryTask } from "./SavedQueryDialog";
+import SearchDialog, { type SearchTask } from "./SearchDialogs";
 import { Button, Confirm, ContextMenu, cx, Dialog, Field, Highlight, IconButton, Input, Menu, Select, Tag, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
@@ -97,6 +119,12 @@ interface Props {
   onOpenKey: (conn: ConnView, db: number, key: Bytes, type: string) => void;
   /** 打开命令行标签，text 是预先填好的命令。 */
   onOpenConsole: (conn: ConnView, db: number, text?: string) => void;
+  /** 搜索引擎：打开索引列表。 */
+  onOpenSearchIndices: (conn: ConnView) => void;
+  /** 搜索引擎：浏览索引、别名或数据流里的文档。 */
+  onOpenSearchDocs: (conn: ConnView, index: string) => void;
+  /** 搜索引擎：打开控制台，text 是要追加的请求。 */
+  onOpenSearchConsole: (conn: ConnView, text?: string) => void;
   /** 选中的位置变化后调用，没有选中连接时为 null。 */
   onSelect: (target: TreeTarget | null) => void;
   /** 点击一行后调用，信息面板显示它；没有可以显示的信息时为 null。 */
@@ -130,7 +158,18 @@ type Row =
   /** 扫描进度：已加载的键数、加载更多、停止。 */
   | { type: "kvmore"; id: string; depth: number; conn: ConnView; database: string; scan: KvScan }
   /** 一个文件夹下的键太多，没有全部列出。 */
-  | { type: "kvlimit"; id: string; depth: number; conn: ConnView; database: string; count: number };
+  | { type: "kvlimit"; id: string; depth: number; conn: ConnView; database: string; count: number }
+  /** 搜索引擎连接下的分类，database 总是空的。 */
+  | { type: "scat"; id: string; depth: number; conn: ConnView; database: string; kind: SearchCat; count: number }
+  | { type: "sidx"; id: string; depth: number; conn: ConnView; database: string; index: IndexInfo }
+  | { type: "salias"; id: string; depth: number; conn: ConnView; database: string; alias: AliasInfo }
+  | { type: "sstream"; id: string; depth: number; conn: ConnView; database: string; stream: DataStreamInfo }
+  | { type: "sfield"; id: string; depth: number; conn: ConnView; database: string; index: string; field: SearchField }
+  | { type: "sconsole"; id: string; depth: number; conn: ConnView; database: string };
+
+type SearchCat = "index" | "alias" | "stream";
+/** 显示隐藏索引的连接。 */
+const SEARCH_HIDDEN_KEY = "tree.searchHidden";
 
 /** 一个文件夹下最多列出的键数，其余的用筛选查找。 */
 const KEYS_PER_FOLDER = 50_000;
@@ -153,9 +192,9 @@ function loadKvDb(): Record<string, string> {
   }
 }
 
-function loadKvList(): Set<string> {
+function loadKvList(key = KV_LIST_KEY): Set<string> {
   try {
-    const v = JSON.parse(localStorage.getItem(KV_LIST_KEY) ?? "[]") as unknown;
+    const v = JSON.parse(localStorage.getItem(key) ?? "[]") as unknown;
     return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
   } catch {
     return new Set();
@@ -228,6 +267,9 @@ export default function ObjectTree({
   onOpenLua,
   onOpenKey,
   onOpenConsole,
+  onOpenSearchIndices,
+  onOpenSearchDocs,
+  onOpenSearchConsole,
   onSelect,
   onFocus,
   size,
@@ -269,6 +311,18 @@ export default function ObjectTree({
       return next;
     });
   const isKv = (c: ConnView) => c.caps.model === "keyValue";
+  const isSearch = (c: ConnView) => c.caps.model === "search";
+  const search = useSearchStore();
+  const [searchTask, setSearchTask] = useState<SearchTask | null>(null);
+  const [searchHidden, setSearchHidden] = useState(() => loadKvList(SEARCH_HIDDEN_KEY));
+  const toggleSearchHidden = (connId: string) =>
+    setSearchHidden((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(connId)) next.add(connId);
+      localStorage.setItem(SEARCH_HIDDEN_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  const loadIndices = (connId: string, force = false) => searchStore.loadIndices(connId, force).catch(toast.error);
   const [kvDb, setKvDb] = useState(loadKvDb);
   /** 键值连接当前显示的数据库：上次选的，没有时用连接设置的默认数据库，再没有就是第一个。 */
   const kvDbOf = (c: ConnView, databases: string[]) => {
@@ -411,6 +465,8 @@ export default function ObjectTree({
 
   /** 展开节点时读取下一层。 */
   const loadChildren = (row: Row) => {
+    if (row.type === "conn" && isSearch(row.conn)) return void loadIndices(row.conn.id);
+    if (row.type === "sidx") return void searchStore.loadMapping(row.conn.id, row.index.name).catch(toast.error);
     if (row.type === "conn" && !row.conn.caps.databases) db.loadObjects(row.conn.id, "main", "");
     if (row.type === "db") {
       if (isKv(row.conn)) {
@@ -427,6 +483,10 @@ export default function ObjectTree({
     setOpen(`c${c.id}`, true);
     if (isKv(c)) {
       kv.loadCounts(c.id);
+      return;
+    }
+    if (isSearch(c)) {
+      loadIndices(c.id);
       return;
     }
     if (!c.caps.databases) db.loadObjects(c.id, "main", "");
@@ -450,12 +510,20 @@ export default function ObjectTree({
 
   // 打开的关系型数据库连接读取一次保存的查询。
   useEffect(() => {
-    for (const c of conns) if (!isKv(c) && db.states[c.id]?.status === "open") savedQueries.load(c.id);
+    for (const c of conns) if (c.caps.model === "sql" && db.states[c.id]?.status === "open") savedQueries.load(c.id);
   }, [conns, db.states]);
+
+  // 展开着的搜索引擎连接缓存被清掉后（例如刷新）重新读取索引列表。
+  useEffect(() => {
+    for (const c of conns) {
+      if (!isSearch(c) || db.states[c.id]?.status !== "open" || !expanded.has(`c${c.id}`)) continue;
+      if (!search.lists[c.id] && !search.loading[c.id] && !search.errors[c.id]) loadIndices(c.id);
+    }
+  }, [conns, db.states, expanded, search]);
 
   const toggle = (row: Row) => {
     if (row.type === "group") return setOpen(row.id, !expanded.has(row.id));
-    if (row.type === "cat" || row.type === "qcat") return toggleFolded(row.id);
+    if (row.type === "cat" || row.type === "qcat" || row.type === "scat") return toggleFolded(row.id);
     if (row.type === "conn" && db.states[row.conn.id]?.status !== "open") {
       openConn(row.conn);
       return;
@@ -501,6 +569,10 @@ export default function ObjectTree({
     /** 搜索时连接下有匹配的数据库、数据库分组或对象。 */
     const found = (c: ConnView) => {
       if (!qn) return false;
+      if (isSearch(c)) {
+        const list = search.lists[c.id];
+        return !!list && (list.indices.some(matchObj) || list.aliases.some(matchObj) || list.dataStreams.some(matchObj));
+      }
       if (hits.get(c.id)!.size) return true;
       const st = db.states[c.id];
       if (st?.status !== "open" || !st.info) return false;
@@ -564,6 +636,51 @@ export default function ObjectTree({
       out.push({ type: "kvmore", id: `m${sk}`, depth, conn: c, database, scan });
     };
 
+    const pushFields = (c: ConnView, index: string, depth: number) => {
+      const k = `${c.id}\u0000${index}`;
+      const mapping = search.mappings[k];
+      if (!mapping) {
+        if (search.loading[k]) out.push({ type: "loading", id: `l${k}`, depth });
+        return;
+      }
+      const walk = (list: SearchField[], depth: number) => {
+        for (const field of list) {
+          out.push({ type: "sfield", id: nodeId(`e${c.id}`, index, field.path), depth, conn: c, database: "", index, field });
+          if (field.children) walk(field.children, depth + 1);
+        }
+      };
+      walk(mapping.fields, depth);
+    };
+
+    /** 搜索引擎：索引、别名、数据流三个分类，最后是控制台。 */
+    const pushSearch = (c: ConnView, depth: number, all: boolean) => {
+      const list = search.lists[c.id];
+      if (!list) {
+        if (search.loading[c.id]) out.push({ type: "loading", id: `l${c.id}`, depth });
+        return;
+      }
+      const cat = (kind: SearchCat, count: number) => {
+        const id = nodeId(`k${c.id}`, kind);
+        out.push({ type: "scat", id, depth, conn: c, database: "", kind, count });
+        return !folded.has(id) || !!qn;
+      };
+      const showHidden = searchHidden.has(c.id);
+      const indices = list.indices.filter((i) => (showHidden || !i.hidden) && (all || matchObj(i))).sort(byName);
+      if ((all || indices.length) && cat("index", indices.length))
+        for (const index of indices) {
+          const iid = nodeId(`i${c.id}`, index.name);
+          out.push({ type: "sidx", id: iid, depth: depth + 1, conn: c, database: "", index });
+          if (expanded.has(iid) && !qn) pushFields(c, index.name, depth + 2);
+        }
+      const aliases = list.aliases.filter((a) => all || matchObj(a)).sort(byName);
+      if ((all || aliases.length) && cat("alias", aliases.length))
+        for (const alias of aliases) out.push({ type: "salias", id: nodeId(`a${c.id}`, alias.name), depth: depth + 1, conn: c, database: "", alias });
+      const streams = list.dataStreams.filter((s) => (showHidden || !s.hidden) && (all || matchObj(s))).sort(byName);
+      if (db.states[c.id]?.info?.search?.features.dataStreams && (all || streams.length) && cat("stream", streams.length))
+        for (const stream of streams) out.push({ type: "sstream", id: nodeId(`t${c.id}`, stream.name), depth: depth + 1, conn: c, database: "", stream });
+      if (!qn) out.push({ type: "sconsole", id: `x${c.id}`, depth, conn: c, database: "" });
+    };
+
     const pushConn = (c: ConnView, depth: number) => {
       const st = db.states[c.id];
       const id = `c${c.id}`;
@@ -572,6 +689,7 @@ export default function ObjectTree({
       // 搜索到连接下的数据库或对象时，连接折叠着也列出来。
       const inside = found(c);
       if (!expanded.has(id) && !inside) return;
+      if (isSearch(c)) return pushSearch(c, depth + 1, !qn || (matchConn(c) && !inside));
       if (!c.caps.databases) return pushObjects(c, "main", "", depth + 1, matchConn(c));
       const hit = hits.get(c.id)!;
       // 搜索时只列出名称匹配或里面有匹配项的数据库；连接名匹配而里面没有匹配项时全部列出。
@@ -642,7 +760,7 @@ export default function ObjectTree({
     }
     for (const c of groups.get("") ?? []) pushConn(c, 0);
     return out;
-  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, words, kvList, kvDb]);
+  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, words, kvList, kvDb, search, searchHidden]);
   /** 下面紧跟着子节点的行：搜索时没展开也会列出匹配的子节点，箭头按展开显示。 */
   const shownParents = useMemo(() => new Set(rows.filter((r, i) => (rows[i + 1]?.depth ?? -1) > r.depth).map((r) => r.id)), [rows]);
 
@@ -658,9 +776,10 @@ export default function ObjectTree({
     return { connId: row.conn.id, database, schema: "schema" in row ? row.schema : "" };
   };
   const selectedRow = rows.find((r) => r.id === selected) ?? null;
-  const queryKv = activeConn
-    ? isKv(activeConn)
-    : !!selectedRow && selectedRow.type !== "group" && selectedRow.type !== "loading" && selectedRow.type !== "empty" && isKv(selectedRow.conn);
+  const queryConn =
+    activeConn ?? (selectedRow && selectedRow.type !== "group" && selectedRow.type !== "loading" && selectedRow.type !== "empty" ? selectedRow.conn : null);
+  const queryKv = !!queryConn && (isKv(queryConn) || isSearch(queryConn));
+  const queryLabel = queryConn && isSearch(queryConn) ? "search.console.new" : queryKv ? "kv.console.new" : "query.new";
   const selTarget = target(selectedRow);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
@@ -672,6 +791,7 @@ export default function ObjectTree({
     if (row.type === "group" || row.type === "loading" || row.type === "empty") return null;
     const connId = row.conn.id;
     if (isKv(row.conn)) return row.type === "conn" || row.type === "db" ? { type: "conn", connId } : null;
+    if (isSearch(row.conn)) return row.type === "conn" ? { type: "conn", connId } : null;
     if (row.type === "dbgroup") return { type: "conn", connId };
     if (row.type === "obj") return { type: "object", connId, database: row.database, schema: row.schema, obj: objRef(row.obj) };
     if (row.type === "conn") return row.conn.caps.databases ? { type: "conn", connId } : { type: "database", connId, database: "main", schema: "" };
@@ -688,6 +808,11 @@ export default function ObjectTree({
   const browse = (row: Row) => {
     if (row.type === "group" || row.type === "loading" || row.type === "empty" || isKv(row.conn)) return;
     const c = row.conn;
+    if (isSearch(c)) {
+      if (row.type === "scat" && row.kind === "index") onOpenSearchIndices(c);
+      else if (row.type === "sconsole") onOpenSearchConsole(c);
+      return;
+    }
     if (row.type === "conn") {
       if (!c.caps.databases && db.states[c.id]?.status === "open") onOpenObjects(c, "main", "");
     } else if (row.type === "db") {
@@ -709,6 +834,11 @@ export default function ObjectTree({
   };
 
   const refresh = (row: Row) => {
+    if (row.type === "sidx" || row.type === "sfield") {
+      const index = row.type === "sidx" ? row.index.name : row.index;
+      return searchStore.loadMapping(row.conn.id, index, true).catch(toast.error);
+    }
+    if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isSearch(row.conn)) return loadIndices(row.conn.id, true);
     if (row.type === "dbgroup") return db.refresh(row.conn.id);
     if (row.type === "qcat" || row.type === "query") return savedQueries.load(row.conn.id, true);
     if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isKv(row.conn)) {
@@ -946,6 +1076,7 @@ export default function ObjectTree({
       : { label: t("query.new"), icon: <FileCode2 size={14} />, onClick: () => newQuery(row) };
     const reload: MenuItem = { label: t("common.refresh"), icon: <RefreshCw size={14} />, onClick: () => refresh(row) };
     if (isKv(c) && row.type !== "conn") return kvMenu(row, query, reload);
+    if (isSearch(c)) return searchMenu(row, reload);
     const objects = (database: string, schema: string): MenuItem => ({
       label: t("objects.open"),
       icon: <LayoutList size={14} />,
@@ -1095,6 +1226,86 @@ export default function ObjectTree({
     return [query, reload];
   };
 
+  const searchMenu = (row: Row & { conn: ConnView }, reload: MenuItem): MenuItem[] => {
+    const c = row.conn;
+    const ro = !!c.readOnly;
+    const open = db.states[c.id]?.status === "open";
+    const newConsole: MenuItem = { label: t("search.console.new"), icon: <SquareTerminal size={14} />, onClick: () => onNewQuery(c, "") };
+    const overview: MenuItem = { label: t("search.indices.open"), icon: <LayoutList size={14} />, onClick: () => onOpenSearchIndices(c) };
+    const showHidden: MenuItem = { label: t("search.tree.showHidden"), checked: searchHidden.has(c.id), divider: true, onClick: () => toggleSearchHidden(c.id) };
+    const named = (name: string): MenuItem[] => [
+      { label: t("search.docs.open"), icon: <Table2 size={14} />, onClick: () => onOpenSearchDocs(c, name) },
+      { label: t("search.tree.queryInConsole"), icon: <SquareTerminal size={14} />, onClick: () => onOpenSearchConsole(c, searchRequestText(name)) },
+      { label: t("search.tree.copyName"), icon: <Copy size={14} />, onClick: () => run(() => writeText(name)) },
+    ];
+    switch (row.type) {
+      case "conn":
+        return [
+          open
+            ? { label: t("conn.close"), icon: <Unplug size={14} />, onClick: () => db.close(c.id) }
+            : { label: t("conn.open"), icon: <Plug size={14} />, onClick: () => openConn(c) },
+          newConsole,
+          ...(open ? [overview, reload, { label: t("server.open"), icon: <Activity size={14} />, divider: true, onClick: () => onOpenServer(c) }] : []),
+          { label: t("conn.edit"), icon: <Pencil size={14} />, divider: true, onClick: () => setEditor({ open: true, conn: c }) },
+          { label: t("conn.duplicate"), icon: <CopyPlus size={14} />, onClick: () => run(() => connApi.duplicate(c.id), t("conn.duplicated")) },
+          { label: t("backup.exportOne"), icon: <Upload size={14} />, onClick: () => setBackup({ mode: "export", ids: [c.id] }) },
+          { label: t("conn.delete"), icon: <Trash2 size={14} />, danger: true, onClick: () => setDeleting(c) },
+          { ...newConn, divider: true },
+        ];
+      case "scat":
+        if (row.kind === "index")
+          return [
+            overview,
+            { label: t("search.index.create"), icon: <Plus size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "createIndex", conn: c }) },
+            showHidden,
+            { ...reload, divider: true },
+          ];
+        if (row.kind === "alias")
+          return [{ label: t("search.alias.add"), icon: <Plus size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "addAlias", conn: c }) }, reload];
+        return [showHidden, { ...reload, divider: true }];
+      case "sidx": {
+        const name = row.index.name;
+        const closed = row.index.status === "close";
+        return [
+          ...named(name),
+          { label: t("search.alias.add"), icon: <Plus size={14} />, divider: true, disabled: ro, onClick: () => setSearchTask({ type: "addAlias", conn: c, index: name }) },
+          closed
+            ? { label: t("search.index.openIndex"), icon: <Plug size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "indexOp", conn: c, index: name, op: "open" }) }
+            : { label: t("search.index.closeIndex"), icon: <Unplug size={14} />, disabled: ro, onClick: () => setSearchTask({ type: "indexOp", conn: c, index: name, op: "close" }) },
+          {
+            label: t("search.index.refreshIndex"),
+            icon: <RefreshCw size={14} />,
+            disabled: ro || closed,
+            onClick: () => setSearchTask({ type: "indexOp", conn: c, index: name, op: "refresh" }),
+          },
+          { label: t("search.index.delete"), icon: <Trash2 size={14} />, danger: true, disabled: ro, onClick: () => setSearchTask({ type: "deleteIndex", conn: c, index: name }) },
+          { ...reload, divider: true },
+        ];
+      }
+      case "salias":
+        return [
+          ...named(row.alias.name),
+          {
+            label: t("search.alias.delete"),
+            icon: <Trash2 size={14} />,
+            divider: true,
+            danger: true,
+            disabled: ro,
+            onClick: () => setSearchTask({ type: "deleteAlias", conn: c, alias: row.alias }),
+          },
+          { ...reload, divider: true },
+        ];
+      case "sstream":
+        return [...named(row.stream.name), { ...reload, divider: true }];
+      case "sfield":
+        return [{ label: t("search.tree.copyPath"), icon: <Copy size={14} />, onClick: () => run(() => writeText(row.field.path)) }, { ...reload, divider: true }];
+      case "sconsole":
+        return [newConsole];
+      default:
+        return [reload];
+    }
+  };
+
   const kvMenu = (row: Row & { conn: ConnView; database: string }, cli: MenuItem, reload: MenuItem): MenuItem[] => {
     const c = row.conn;
     const n = Number(row.database);
@@ -1201,6 +1412,31 @@ export default function ObjectTree({
         return <Folder size={14} className="shrink-0 text-amber-600/80 dark:text-amber-400/80" />;
       case "kvkey":
         return <KeyTypeIcon type={row.entry.type} />;
+      case "scat":
+        return row.kind === "index" ? (
+          <Layers size={14} className="shrink-0 text-muted" />
+        ) : row.kind === "alias" ? (
+          <Link2 size={14} className="shrink-0 text-muted" />
+        ) : (
+          <Waves size={14} className="shrink-0 text-muted" />
+        );
+      case "sidx":
+        return <Layers size={14} className={cx("shrink-0 text-teal-600 dark:text-teal-400", row.index.status === "close" && "opacity-50")} />;
+      case "salias":
+        return <Link2 size={14} className="shrink-0 text-indigo-600 dark:text-indigo-400" />;
+      case "sstream":
+        return <Waves size={14} className="shrink-0 text-sky-600 dark:text-sky-400" />;
+      case "sfield": {
+        const ty = row.field.type;
+        const cls = "shrink-0 text-muted";
+        if (ty === "object" || ty === "nested" || ty === "flattened") return <Braces size={13} className={cls} />;
+        if (isNumericType(ty)) return <Hash size={13} className={cls} />;
+        if (isDateType(ty)) return <CalendarClock size={13} className={cls} />;
+        if (ty === "boolean") return <ToggleLeft size={13} className={cls} />;
+        return <Type size={13} className={cls} />;
+      }
+      case "sconsole":
+        return <SquareTerminal size={14} className="shrink-0 text-muted" />;
       default:
         return null;
     }
@@ -1215,12 +1451,17 @@ export default function ObjectTree({
     !(row.type === "db" && isKv(row.conn)) &&
     row.type !== "kvsearch" &&
     row.type !== "kvmore" &&
-    row.type !== "kvlimit";
+    row.type !== "kvlimit" &&
+    row.type !== "salias" &&
+    row.type !== "sstream" &&
+    row.type !== "sfield" &&
+    row.type !== "sconsole" &&
+    !(row.type === "sidx" && row.index.status === "close");
   /** 键值数据库的工具栏行（选择数据库、搜索框、扫描状态）不留展开箭头的位置，和下面的文件夹左侧对齐。 */
   const isKvBar = (row: Row) => (row.type === "db" && isKv(row.conn)) || row.type === "kvsearch" || row.type === "kvmore";
   const isOpen = (row: Row) => {
     if (qn && shownParents.has(row.id)) return true;
-    if (row.type === "cat" || row.type === "qcat") return !folded.has(row.id) || !!qn;
+    if (row.type === "cat" || row.type === "qcat" || row.type === "scat") return !folded.has(row.id) || !!qn;
     if (row.type === "conn") return db.states[row.conn.id]?.status === "open" && expanded.has(row.id);
     if (row.type === "group" || row.type === "dbgroup") return expanded.has(row.id) || !!qn;
     return expanded.has(row.id);
@@ -1381,6 +1622,54 @@ export default function ObjectTree({
           </>
         );
       }
+      case "scat":
+        return (
+          <>
+            <span className="truncate">{t(`search.tree.${row.kind}`)}</span>
+            <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
+          </>
+        );
+      case "sidx": {
+        const ix = row.index;
+        const closed = ix.status === "close";
+        return (
+          <>
+            <span className={cx("size-1.5 shrink-0 rounded-full", healthClass(ix.health))} title={ix.health || undefined} />
+            <span className={cx("truncate", closed && "text-muted line-through")} title={closed ? t("search.index.closed") : undefined}>
+              {hl(ix.name)}
+            </span>
+            {ix.hidden && <Tag outline>{t("search.index.hidden")}</Tag>}
+            {ix.docs !== null && <span className="ml-auto text-[11px] text-muted tabular-nums">{ix.docs.toLocaleString()}</span>}
+          </>
+        );
+      }
+      case "salias":
+        return (
+          <>
+            <span className="truncate">{hl(row.alias.name)}</span>
+            <span className="ml-auto min-w-0 truncate text-[11px] text-muted" title={row.alias.indices.join(", ")}>
+              {row.alias.indices.length === 1 ? row.alias.indices[0] : row.alias.indices.length}
+            </span>
+          </>
+        );
+      case "sstream":
+        return (
+          <>
+            <span className="truncate">{hl(row.stream.name)}</span>
+            <span className="ml-auto text-[11px] text-muted tabular-nums">{row.stream.indices.length}</span>
+          </>
+        );
+      case "sfield":
+        return (
+          <>
+            <span className={cx("truncate", row.field.multi && "text-muted")} title={row.field.path}>
+              {row.field.name}
+            </span>
+            <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">{row.field.type}</span>
+          </>
+        );
+      case "sconsole":
+        return <span className="truncate">{t("search.tree.console")}</span>;
       case "loading":
         return (
           <span className="flex items-center gap-1.5 text-xs text-muted">
@@ -1427,7 +1716,7 @@ export default function ObjectTree({
           disabled={!activeConn && !target(selectedRow)}
           onClick={() => (activeConn ? onNewQueryActive() : newQuery(selectedRow))}
         >
-          {t(queryKv ? "kv.console.new" : "query.new")}
+          {t(queryLabel)}
         </Button>
         <Menu
           trigger={(open) => (
@@ -1477,6 +1766,9 @@ export default function ObjectTree({
                   else actions.open({ type: "ddl", target: { conn: row.conn, database: row.database, schema: row.schema }, obj: objRef(row.obj) });
                 } else if (row.type === "query") onOpenSaved(row.conn, row.query);
                 else if (row.type === "kvkey") onOpenKey(row.conn, Number(row.database), row.entry.key, row.entry.type);
+                else if (row.type === "sidx") onOpenSearchDocs(row.conn, row.index.name);
+                else if (row.type === "salias") onOpenSearchDocs(row.conn, row.alias.name);
+                else if (row.type === "sstream") onOpenSearchDocs(row.conn, row.stream.name);
                 else if (expandable(row)) toggle(row);
               }}
               onContextMenu={(e) => {
@@ -1598,6 +1890,7 @@ export default function ObjectTree({
         onClose={() => setKvTask(null)}
         onCreated={(key, type) => kvTask && kvTask.db !== null && onOpenKey(kvTask.conn, kvTask.db, key, type)}
       />
+      <SearchDialog task={searchTask} onClose={() => setSearchTask(null)} />
     </aside>
   );
 }

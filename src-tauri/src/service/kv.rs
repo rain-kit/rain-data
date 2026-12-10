@@ -372,6 +372,7 @@ impl KvPool {
             database: db.to_string(),
             caps: conn.kind.caps(),
             kv: Some(info.clone()),
+            search: None,
         };
         info!(conn = %conn.name, version = %info.version, "连接已打开");
         let old = self.opened.lock().unwrap().insert(

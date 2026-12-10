@@ -7,10 +7,10 @@ export interface I18nMsg {
 }
 
 export type ThemeMode = "system" | "light" | "dark";
-export type DbKind = "mysql" | "postgres" | "sqlite" | "redis";
+export type DbKind = "mysql" | "postgres" | "sqlite" | "redis" | "elasticsearch" | "opensearch";
 
-/** 数据模型：关系型数据库，或键值数据库（Redis）。 */
-export type DataModel = "sql" | "keyValue";
+/** 数据模型：关系型数据库、键值数据库（Redis）或搜索引擎（Elasticsearch、OpenSearch）。 */
+export type DataModel = "sql" | "keyValue" | "search";
 
 /** 本机安装的字体（src-tauri/src/service/fonts.rs）。 */
 export interface FontFamily {
@@ -206,7 +206,19 @@ export interface Connection {
   proxy?: ProxyConfig;
   /** Redis 的选项，都是默认值时不出现。 */
   kv?: KvConfig;
+  /** 搜索引擎的选项，都是默认值时不出现。 */
+  search?: SearchConfig;
   createdAt?: string;
+}
+
+/** 搜索引擎的认证方式；API Key 和 Bearer 令牌填在 password 里。 */
+export type SearchAuth = "none" | "basic" | "apiKey" | "bearer";
+
+/** 搜索引擎连接的选项。HTTP 还是 HTTPS 由 SSL 决定。 */
+export interface SearchConfig {
+  auth: SearchAuth;
+  /** 经反向代理访问时的路径前缀，如 /es。 */
+  path?: string;
 }
 
 /** 对象树里的一个数据库分组，一个数据库只属于一个分组。 */
@@ -352,6 +364,8 @@ export interface TestResult {
   serverVersion: string;
   /** Redis 的部署方式。 */
   mode?: KvMode;
+  /** 连上了但需要提醒的情况（搜索引擎的类型和连接类型不一致等）。 */
+  warnings?: I18nMsg[];
 }
 
 /** Redis 的部署方式。 */
@@ -371,6 +385,35 @@ export interface OpenInfo {
   caps: Capabilities;
   /** Redis 连接才有。 */
   kv?: KvServerInfo;
+  /** 搜索引擎连接才有。 */
+  search?: SearchInfo;
+}
+
+/** 搜索引擎的发行版、版本和可用的功能（src-tauri/src/core/search/version.rs）。 */
+export interface SearchInfo {
+  distribution: "elasticsearch" | "opensearch";
+  version: string;
+  major: number;
+  minor: number;
+  /** default 或 oss；OpenSearch 为空。 */
+  flavor: string;
+  clusterName: string;
+  clusterUuid: string;
+  features: SearchFeatures;
+}
+
+export interface SearchFeatures {
+  /** 有 PIT：可以一直往后翻页；没有时最多翻到 index.max_result_window。 */
+  pit: boolean;
+  shardDoc: boolean;
+  dataStreams: boolean;
+  flattened: boolean;
+  sql: boolean;
+  ppl: boolean;
+  esql: boolean;
+  apiKey: boolean;
+  cancelOnClose: boolean;
+  security: boolean;
 }
 
 export type ObjectKind = "table" | "view" | "materializedView" | "function" | "procedure" | "trigger" | "event" | "sequence";

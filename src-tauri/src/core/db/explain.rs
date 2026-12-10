@@ -35,7 +35,7 @@ fn prefix(kind: DbKind) -> &'static str {
     match kind {
         DbKind::Mysql => "EXPLAIN ",
         DbKind::Postgres => "EXPLAIN (FORMAT JSON) ",
-        DbKind::Sqlite | DbKind::Redis => "EXPLAIN QUERY PLAN ",
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "EXPLAIN QUERY PLAN ",
     }
 }
 
@@ -67,7 +67,7 @@ pub async fn explain(s: &mut dyn Session, kind: DbKind, sql: &str) -> DbResult<P
                 .unwrap_or("[]");
             plan.nodes = pg_nodes(text).ok_or_else(|| DbError::new(format!("无法解析执行计划：{text}")))?;
         }
-        DbKind::Sqlite | DbKind::Redis => plan.nodes = sqlite_nodes(&c.rows),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => plan.nodes = sqlite_nodes(&c.rows),
     }
     Ok(plan)
 }

@@ -142,7 +142,7 @@ impl Gen<'_> {
                     s.push_str(&format!(" DEFAULT {}", c.default.trim()));
                 }
             }
-            DbKind::Sqlite | DbKind::Redis => {
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 if inline_pk {
                     s.push_str(" PRIMARY KEY AUTOINCREMENT");
                 }
@@ -194,7 +194,7 @@ impl Gen<'_> {
 
     fn foreign_key(&self, fk: &ForeignKeyDef) -> String {
         let table = match (self.kind(), fk.ref_schema.trim()) {
-            (DbKind::Sqlite | DbKind::Redis, _) | (_, "") => {
+            (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) | (_, "") => {
                 if self.kind() == DbKind::Sqlite { self.q(&fk.ref_table) } else { self.scope.name(&fk.ref_table) }
             }
             (DbKind::Mysql, s) => self.kind().qualified(s, "", &fk.ref_table),
@@ -239,7 +239,7 @@ impl Gen<'_> {
     fn create_index(&self, table: &str, idx: &IndexDef) -> String {
         let unique = if idx.unique { "UNIQUE " } else { "" };
         let (name, on) = match self.kind() {
-            DbKind::Sqlite | DbKind::Redis => (self.scope.name(&idx.name), self.q(table)),
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => (self.scope.name(&idx.name), self.q(table)),
             _ => (self.q(&idx.name), self.scope.name(table)),
         };
         let using = if !idx.method.is_empty() && self.kind() == DbKind::Postgres {
@@ -410,7 +410,7 @@ impl Gen<'_> {
                 sql.push(' ');
                 sql.push_str(t.options.trim());
             }
-            DbKind::Sqlite | DbKind::Redis => {}
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
         }
         let mut out = vec![sql];
         for idx in self.standalone_indexes(t) {
@@ -458,7 +458,7 @@ pub fn alter_table_synced(scope: Scope, old: &TableDef, new: &TableDef, sqlite_t
     Ok(match scope.kind {
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
-        DbKind::Sqlite | DbKind::Redis => alter_sqlite(&g, old, &new, sqlite_triggers),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => alter_sqlite(&g, old, &new, sqlite_triggers),
     })
 }
 
@@ -596,7 +596,7 @@ pub fn index_tail(kind: DbKind, sql: &str) -> String {
     let tail = match kind {
         DbKind::Mysql => "",
         DbKind::Postgres => sql.split_once(" USING ").map_or("", |(_, t)| t),
-        DbKind::Sqlite | DbKind::Redis => {
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             let mut lx = Lexer::new(sql);
             let mut depth = 0i32;
             let mut found = "";
@@ -703,7 +703,7 @@ pub fn alter_table(scope: Scope, old: &TableDef, new: &TableDef, sqlite_triggers
     Ok(match scope.kind {
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
-        DbKind::Sqlite | DbKind::Redis => alter_sqlite(&g, old, &new, sqlite_triggers),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => alter_sqlite(&g, old, &new, sqlite_triggers),
     })
 }
 

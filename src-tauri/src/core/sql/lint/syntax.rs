@@ -53,7 +53,7 @@ fn statement_starts(kind: DbKind) -> &'static [&'static str] {
         DbKind::Mysql => MYSQL_STARTS,
         DbKind::Postgres => POSTGRES_STARTS,
         DbKind::Sqlite => SQLITE_STARTS,
-        DbKind::Redis => &[],
+        DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &[],
     }
 }
 
@@ -138,7 +138,7 @@ pub(super) fn check(text: &str, scan: &Scan, kind: DbKind) -> Result<(), Diag> {
         DbKind::Mysql => &MySqlDialect {},
         DbKind::Postgres => &PostgreSqlDialect {},
         DbKind::Sqlite => &SQLiteDialect {},
-        DbKind::Redis => return Ok(()),
+        DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => return Ok(()),
     };
     let msg = match Parser::parse_sql(dialect, text) {
         Ok(_) => return Ok(()),

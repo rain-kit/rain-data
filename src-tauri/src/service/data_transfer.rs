@@ -614,7 +614,7 @@ impl Engine<'_> {
         let mut stmts: Vec<&str> = match self.from {
             DbKind::Mysql => vec!["SET SESSION net_write_timeout = 3600", "SET time_zone = '+00:00'"],
             DbKind::Postgres => vec!["SET TIME ZONE 'UTC'", "SET extra_float_digits = 3"],
-            DbKind::Sqlite | DbKind::Redis => vec![],
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
         };
         if snapshot {
             stmts.extend_from_slice(match self.from {
@@ -623,7 +623,7 @@ impl Engine<'_> {
                     "START TRANSACTION WITH CONSISTENT SNAPSHOT",
                 ][..],
                 DbKind::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"][..],
-                DbKind::Sqlite | DbKind::Redis => &["BEGIN"][..],
+                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &["BEGIN"][..],
             });
         }
         for sql in stmts {
@@ -656,12 +656,12 @@ impl Engine<'_> {
                 "SET check_function_bodies = false",
                 "SET client_min_messages = warning",
             ],
-            DbKind::Sqlite | DbKind::Redis => vec![],
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
         };
         if self.opts.disable_fk_checks {
             match to {
                 DbKind::Mysql => stmts.push("SET FOREIGN_KEY_CHECKS = 0"),
-                DbKind::Sqlite | DbKind::Redis => stmts.push("PRAGMA foreign_keys = OFF"),
+                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => stmts.push("PRAGMA foreign_keys = OFF"),
                 DbKind::Postgres => {}
             }
         }

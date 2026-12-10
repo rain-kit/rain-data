@@ -13,17 +13,19 @@ use tokio_util::sync::CancellationToken;
 use super::proxy::ProxyService;
 use super::ssh::{SshBundle, SshService};
 use super::tunnel::{ConnDialer, TunnelService, TunnelSpec};
+use crate::core::db::DataModel;
 use crate::core::db::{self, ConnectOptions, Dialer, SentinelOptions, Session};
 use crate::core::proxy::ProxyConfig;
 use crate::core::redis::KvSession;
 use crate::core::redis::cluster::{Connector, format_addr};
+use crate::core::search::{self, Auth, SearchClient, SearchInfo};
 use crate::core::ssh::jump;
 use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
 use crate::i18n::pick;
 use crate::model::{
-    ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, SshProfile, TestResult,
-    parse_addr,
+    ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, SearchAuth,
+    SshProfile, TestResult, parse_addr,
 };
 use crate::secrets::{self, Secrets};
 use crate::store::{ConnStore, StoreError};
@@ -75,6 +77,68 @@ pub async fn open_session(opts: &ConnectOptions) -> ApiResult<Box<dyn Session>> 
     tokio::time::timeout(opts.connect_timeout, connect)
         .await
         .unwrap_or_else(|_| Err(connect_timeout(&opts)))
+}
+
+/// 搜索引擎的认证：password 里是密码、API Key 或令牌。
+pub fn search_auth(c: &Connection, password: &str) -> Auth {
+    match c.search.auth {
+        SearchAuth::None => Auth::None,
+        SearchAuth::Basic => Auth::Basic {
+            user: c.user.clone(),
+            password: password.to_string(),
+        },
+        SearchAuth::ApiKey => Auth::ApiKey(password.to_string()),
+        SearchAuth::Bearer => Auth::Bearer(password.to_string()),
+    }
+}
+
+/// 连接搜索引擎并识别版本。经隧道时先准备好转发端口，超过 connect_timeout 时放弃。
+pub async fn open_search(
+    opts: &ConnectOptions,
+    c: &Connection,
+) -> ApiResult<(SearchClient, SearchInfo)> {
+    let opts = dial(opts).await?;
+    let connect = async {
+        let client = SearchClient::new(&opts, &search_auth(c, &opts.password), &c.search.path)
+            .map_err(|e| connect_error(&opts, e))?;
+        let info = search::identify(&client).await.map_err(|e| match e {
+            search::IdentifyError::Db(e) => connect_error(&opts, e),
+            search::IdentifyError::Unsupported(search::RootError::NotSearch) => {
+                error::SEARCH_UNSUPPORTED.err()
+            }
+            search::IdentifyError::Unsupported(search::RootError::TooOld(version)) => {
+                error::SEARCH_UNSUPPORTED.msg(msg!(
+                    "err.search.tooOld",
+                    "不支持 Elasticsearch {version}，需要 7.0 或更高版本",
+                    version
+                ))
+            }
+        })?;
+        Ok((client, info))
+    };
+    tokio::time::timeout(opts.connect_timeout, connect)
+        .await
+        .unwrap_or_else(|_| Err(connect_timeout(&opts)))
+}
+
+/// 测试连接时的提醒：服务器和连接类型不一致、没有 PIT 不能深翻页。
+pub fn search_warnings(c: &Connection, info: &SearchInfo) -> Vec<crate::i18n::Msg> {
+    let mut out = Vec::new();
+    if info.distribution.kind() != c.kind {
+        let actual = info.distribution.label();
+        out.push(msg!(
+            "search.warn.kindMismatch",
+            "服务器是 {actual}，和连接类型不一致，建议修改连接类型",
+            actual
+        ));
+    }
+    if !info.features.pit {
+        out.push(msg!(
+            "search.warn.noPit",
+            "这个版本不支持 PIT，超过 1 万条的结果不能继续翻页"
+        ));
+    }
+    out
 }
 
 /// Redis 连接默认进入的数据库编号。
@@ -153,9 +217,9 @@ async fn open_cluster(opts: &ConnectOptions, seeds: &[(String, u16)], timeout: O
         Arc::new(move |host: String, port: u16| {
             let o = retarget(&base, &host, port);
             Box::pin(async move {
-                connect_kv(&o, 0, timeout)
-                    .await
-                    .map_err(|e| db::DbError::new(format!("{}: {}", format_addr(&(host, port)), e.msg.text())))
+                connect_kv(&o, 0, timeout).await.map_err(|e| {
+                    db::DbError::new(format!("{}: {}", format_addr(&(host, port)), e.msg.text()))
+                })
             })
         })
     };
@@ -723,15 +787,35 @@ impl ConnService {
         c.id.clear();
         let begin = Instant::now();
         let opts = self.options(&c)?;
-        if !c.kind.is_sql() {
-            let s = open_kv(&opts, kv_db(&c), c.kv.command_timeout()).await?;
-            let info = s.server_info().await.map_err(|e| error::DB_CONNECT_FAILED.cause(e))?;
-            let mode = if c.kv.sentinel.enabled() { "sentinel".into() } else { info.mode };
-            return Ok(TestResult {
-                elapsed_ms: begin.elapsed().as_millis() as u64,
-                server_version: info.version,
-                mode: Some(mode),
-            });
+        match c.kind.caps().model {
+            DataModel::KeyValue => {
+                let s = open_kv(&opts, kv_db(&c), c.kv.command_timeout()).await?;
+                let info = s
+                    .server_info()
+                    .await
+                    .map_err(|e| error::DB_CONNECT_FAILED.cause(e))?;
+                let mode = if c.kv.sentinel.enabled() {
+                    "sentinel".into()
+                } else {
+                    info.mode
+                };
+                return Ok(TestResult {
+                    elapsed_ms: begin.elapsed().as_millis() as u64,
+                    server_version: info.version,
+                    mode: Some(mode),
+                    warnings: Vec::new(),
+                });
+            }
+            DataModel::Search => {
+                let (_, info) = open_search(&opts, &c).await?;
+                return Ok(TestResult {
+                    elapsed_ms: begin.elapsed().as_millis() as u64,
+                    server_version: info.display(),
+                    mode: None,
+                    warnings: search_warnings(&c, &info),
+                });
+            }
+            DataModel::Sql => {}
         }
         let mut s = open_session(&opts).await?;
         let version = s.server_version().await;
@@ -740,6 +824,7 @@ impl ConnService {
             elapsed_ms: begin.elapsed().as_millis() as u64,
             server_version: version.map_err(|e| error::DB_CONNECT_FAILED.cause(e))?,
             mode: None,
+            warnings: Vec::new(),
         })
     }
 }

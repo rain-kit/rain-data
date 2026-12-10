@@ -1,0 +1,399 @@
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import type { ChangeSet } from "@codemirror/state";
+import { Columns2, Eraser, History as HistoryIcon, ListVideo, Play, Rows2, Square, Terminal, WandSparkles } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import ConnFlags from "../components/ConnFlags";
+import HistoryDialog from "../components/HistoryDialog";
+import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
+import SearchResults, { MAX_RESULTS, type ResultItem, type ResultLayout } from "../components/SearchResults";
+import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
+import { Button, Confirm, Dialog, Field, IconButton, Input } from "../components/ui";
+import { errorCode, errorMessage, fileApi } from "../lib/api";
+import { formatBytes } from "../lib/format";
+import { useI18n } from "../lib/i18n";
+import { hotkey, useKeymap } from "../lib/keys";
+import { curlOf, formatBody, notifySearchChanged, searchApi, SearchError, searchStore, useSearchStore, type ConsoleRequest } from "../lib/search";
+import { useSettings, useToast } from "../lib/store";
+import type { ConnView } from "../lib/types";
+
+const OUTPUT: SizeSpec = { key: "search.console.output", initial: 0.55, min: 0.15, max: 0.85 };
+const NO_TABLES: Record<string, string[]> = {};
+const EXAMPLE = "GET /_cluster/health\n\nGET /_cat/indices?v\n";
+const LAYOUT_KEY = "search.console.layout";
+
+let resultSeq = 0;
+
+/** 搜索引擎的控制台：一个标签里写多个 REST 请求，Ctrl+Enter 执行光标所在的请求。 */
+export default function SearchConsole({
+  conn,
+  initialText,
+  append,
+  active,
+  onBusy,
+  onDraft,
+}: {
+  conn: ConnView;
+  initialText?: string;
+  /** 追加到末尾的请求（从文档页、对象树打开），n 变化时追加。 */
+  append?: { text: string; n: number };
+  active: boolean;
+  onBusy: (busy: boolean) => void;
+  onDraft?: (text: string) => void;
+}) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const km = useKeymap();
+  const { settings } = useSettings();
+  const store = useSearchStore();
+  const editor = useRef<SqlEditorHandle>(null);
+  const doc = useRef(initialText ?? EXAMPLE);
+  const [running, setRunning] = useState(false);
+  const [results, setResults] = useState<ResultItem[]>([]);
+  const [layout, setLayoutState] = useState<ResultLayout>(() => (localStorage.getItem(LAYOUT_KEY) === "column" ? "column" : "row"));
+  const setLayout = (l: ResultLayout) => {
+    setLayoutState(l);
+    localStorage.setItem(LAYOUT_KEY, l);
+  };
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [confirm, setConfirm] = useState<{ list: ConsoleRequest[]; deletes: string[] } | null>(null);
+  const [typed, setTyped] = useState("");
+  const [height, setHeight, commitHeight] = useStoredSize(OUTPUT);
+  const stopRef = useRef(false);
+  const current = useRef<string | null>(null);
+  const indices = useMemo(() => store.lists[conn.id]?.indices.map((i) => i.name) ?? [], [store.lists[conn.id]]);
+
+  useEffect(() => onBusy(running), [running]);
+  useEffect(() => {
+    searchStore.loadIndices(conn.id).catch(() => {});
+  }, [conn.id]);
+  useEffect(() => {
+    if (active) requestAnimationFrame(() => editor.current?.focus());
+  }, [active]);
+
+  // 追加请求：放在末尾，空一行，选中并滚动到那里。
+  const appended = useRef(0);
+  useEffect(() => {
+    if (!append || append.n === appended.current) return;
+    appended.current = append.n;
+    const v = editor.current?.view();
+    if (!v) return;
+    const end = v.state.doc.length;
+    const cur = v.state.doc.toString();
+    const sep = !cur.trim() ? "" : cur.endsWith("\n\n") ? "" : cur.endsWith("\n") ? "\n" : "\n\n";
+    const insert = sep + append.text;
+    v.dispatch({ changes: { from: end, insert }, selection: { anchor: end + sep.length }, scrollIntoView: true });
+    v.focus();
+  }, [append?.n]);
+
+  const update = (key: number, patch: Partial<ResultItem>) => setResults((l) => l.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+
+  /** 每栏结果对应的请求在编辑器里的范围，随编辑移动。 */
+  const ranges = useRef(new Map<number, { from: number; to: number }>());
+  useEffect(() => {
+    const keys = new Set(results.map((r) => r.key));
+    for (const k of ranges.current.keys()) if (!keys.has(k)) ranges.current.delete(k);
+  }, [results]);
+  const mapRanges = (changes: ChangeSet) => {
+    for (const [k, r] of ranges.current) ranges.current.set(k, { from: changes.mapPos(r.from, -1), to: changes.mapPos(r.to, 1) });
+  };
+
+  /** 新的一栏：同一个请求有未固定的结果时替换它，否则加在最后；超过上限时关掉最早的未固定的一栏。 */
+  const place = (item: ResultItem, from: number) =>
+    setResults((l) => {
+      const same = l.findIndex((x) => !x.pinned && ranges.current.get(x.key)?.from === from);
+      let next = same >= 0 ? l.map((x, i) => (i === same ? item : x)) : [...l, item];
+      while (next.length > MAX_RESULTS) {
+        const i = next.findIndex((x) => !x.pinned && x.key !== item.key);
+        if (i < 0) break;
+        next = next.filter((_, j) => j !== i);
+      }
+      return next;
+    });
+
+  /** 光标所在的请求对应的一栏。 */
+  const [focused, setFocused] = useState<number | null>(null);
+  const followCursor = () => {
+    const head = editor.current?.view()?.state.selection.main.head;
+    let hit: number | null = null;
+    if (head !== undefined) for (const [k, r] of ranges.current) if (r.from <= head && head <= r.to && (hit === null || k > hit)) hit = k;
+    setFocused(hit);
+    // 在编辑器的更新回调里，不能同步再发起更新。
+    if (marked.current) {
+      marked.current = false;
+      queueMicrotask(() => editor.current?.markFocus(null));
+    }
+  };
+  const marked = useRef(false);
+  const focusResult = (key: number) => {
+    setFocused(key);
+    const r = ranges.current.get(key);
+    marked.current = !!r;
+    editor.current?.markFocus(r ?? null);
+  };
+
+  const exec = async (list: ConsoleRequest[]) => {
+    stopRef.current = false;
+    setRunning(true);
+    let changed = false;
+    try {
+      for (const r of list) {
+        if (stopRef.current) break;
+        const call = { id: crypto.randomUUID(), method: r.method, path: r.path, body: r.body ?? null, ndjson: r.ndjson };
+        const key = ++resultSeq;
+        place({ key, call, read: r.read, running: true }, r.from);
+        ranges.current.set(key, { from: r.from, to: r.to });
+        setFocused(key);
+        editor.current?.markRunning({ from: r.from, to: r.to });
+        current.current = call.id;
+        try {
+          const res = await searchApi.request(conn.id, call);
+          update(key, { running: false, ...res });
+          if (!r.read && res.status < 300) changed = true;
+        } catch (e) {
+          if (errorCode(e) === SearchError.cancelled) {
+            update(key, { running: false, error: t("search.console.cancelled") });
+            break;
+          }
+          update(key, { running: false, error: errorMessage(e) });
+          editor.current?.markError({ from: r.from, to: r.to });
+          break;
+        }
+      }
+    } finally {
+      current.current = null;
+      editor.current?.markRunning(null);
+      setRunning(false);
+      if (changed) notifySearchChanged(conn.id);
+    }
+  };
+
+  /** 要执行的请求：全部，或光标所在的（有选区时是和选区有交集的）。 */
+  const pick = async (all: boolean): Promise<ConsoleRequest[] | null> => {
+    const v = editor.current?.view();
+    if (!v) return null;
+    editor.current?.markError(null);
+    let list: ConsoleRequest[];
+    try {
+      list = await searchApi.split(doc.current);
+    } catch (e) {
+      toast.error(e);
+      return null;
+    }
+    if (!all) {
+      const sel = v.state.selection.main;
+      if (sel.empty) {
+        const head = sel.head;
+        const hit = list.find((r) => r.from <= head && head <= r.to) ?? [...list].reverse().find((r) => r.from <= head);
+        list = hit ? [hit] : [];
+      } else list = list.filter((r) => r.to > sel.from && r.from < sel.to);
+    }
+    return list;
+  };
+
+  const run = async (all: boolean) => {
+    if (running) return;
+    const list = await pick(all);
+    if (!list?.length) return;
+    const bad = list.find((r) => r.error);
+    if (bad) {
+      editor.current?.markError({ from: bad.from, to: bad.to });
+      return toast.error(`${t("err.searchBodyInvalid")}${bad.error ? `：${bad.error}` : ""}`);
+    }
+    const deletes = [...new Set(list.map((r) => r.deleteIndex).filter((x): x is string => !!x))];
+    const writes = !!conn.production && list.some((r) => !r.read);
+    if (deletes.length || writes) {
+      setTyped("");
+      return setConfirm({ list, deletes });
+    }
+    exec(list);
+  };
+
+  const stop = async () => {
+    stopRef.current = true;
+    const id = current.current;
+    if (id) await searchApi.cancel(conn.id, id).catch(toast.error);
+  };
+
+  /** 把请求体格式化成缩进两格的 JSON（NDJSON 每行一个）。 */
+  const format = async () => {
+    const v = editor.current?.view();
+    if (!v) return;
+    let list: ConsoleRequest[];
+    try {
+      list = await searchApi.split(doc.current);
+    } catch (e) {
+      return toast.error(e);
+    }
+    const changes = list
+      .filter((r) => r.body && !r.error)
+      .map((r) => {
+        const text = v.state.sliceDoc(r.from, r.to);
+        const nl = text.indexOf("\n");
+        return { from: r.from, to: r.to, insert: `${nl < 0 ? text : text.slice(0, nl)}\n${formatBody(r.body!, r.ndjson)}` };
+      });
+    if (changes.length) v.dispatch({ changes });
+  };
+
+  const copyCurl = async () => {
+    const list = await pick(false);
+    const r = list?.[0];
+    if (!r) return;
+    writeText(curlOf(conn, r.method, r.path, r.body, r.ndjson)).then(() => toast.success(t("common.copied")), toast.error);
+  };
+
+  const save = async (item: ResultItem) => {
+    try {
+      const name = item.call.path.replace(/^\/+/, "").replace(/[^\w.-]+/g, "_").slice(0, 60) || "response";
+      if (!item.truncated) {
+        const path = await fileApi.saveText(`${name}.json`, item.body ?? "");
+        if (path) toast.success(t("search.console.saved", { path }));
+        return;
+      }
+      const path = await fileApi.exportPick(name, "json");
+      if (!path) return;
+      const bytes = await searchApi.saveResponse(conn.id, { ...item.call, id: crypto.randomUUID() }, path);
+      toast.success(t("search.console.savedSize", { path, size: formatBytes(bytes) }));
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  /** 从历史里插入到末尾。 */
+  const insert = (text: string) => {
+    const v = editor.current?.view();
+    if (!v) return;
+    const end = v.state.doc.length;
+    const cur = v.state.doc.toString();
+    const sep = !cur.trim() ? "" : cur.endsWith("\n\n") ? "" : cur.endsWith("\n") ? "\n" : "\n\n";
+    v.dispatch({ changes: { from: end, insert: `${sep}${text.trim()}\n` }, selection: { anchor: end + sep.length }, scrollIntoView: true });
+    v.focus();
+  };
+
+  const deleteNames = confirm?.deletes.join(", ") ?? "";
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+        <Button size="sm" variant="primary" icon={<Play size={13} />} disabled={running} onClick={() => run(false)} title={hotkey(km, "run")}>
+          {t("query.run")}
+        </Button>
+        <Button size="sm" icon={<ListVideo size={14} />} disabled={running} onClick={() => run(true)} title={hotkey(km, "runAll")}>
+          {t("query.runAll")}
+        </Button>
+        <Button
+          size="sm"
+          variant={running ? "danger" : "secondary"}
+          icon={<Square size={11} className={running ? undefined : "text-red-500"} />}
+          disabled={!running}
+          onClick={stop}
+          title={hotkey(km, "stop")}
+        >
+          {t("query.stop")}
+        </Button>
+        <span className="mx-1 h-4 w-px bg-line" />
+        <IconButton label={t("query.format")} size="sm" onClick={format}>
+          <WandSparkles size={15} />
+        </IconButton>
+        <IconButton label={t("search.console.copyCurl")} size="sm" onClick={copyCurl}>
+          <Terminal size={15} />
+        </IconButton>
+        <IconButton label={t("search.console.clear")} size="sm" disabled={!results.some((r) => !r.pinned)} onClick={() => setResults((l) => l.filter((r) => r.pinned))}>
+          <Eraser size={15} />
+        </IconButton>
+        <IconButton
+          label={t(layout === "row" ? "search.console.layoutColumn" : "search.console.layoutRow")}
+          size="sm"
+          onClick={() => setLayout(layout === "row" ? "column" : "row")}
+        >
+          {layout === "row" ? <Rows2 size={15} /> : <Columns2 size={15} />}
+        </IconButton>
+        <IconButton label={t("history.title")} size="sm" onClick={() => setHistoryOpen(true)}>
+          <HistoryIcon size={15} />
+        </IconButton>
+        <div className="ml-auto truncate text-xs text-muted">{running ? t("query.running") : ""}</div>
+        <ConnFlags conn={conn} />
+      </div>
+
+      <div className="relative min-h-0 flex-1">
+        <SqlEditor
+          ref={editor}
+          kind={conn.kind}
+          language="search"
+          searchIndices={indices}
+          initial={doc.current}
+          tables={NO_TABLES}
+          fontSize={settings?.editor.fontSize ?? 13}
+          fontFamily={settings?.editor.fontFamily}
+          placeholder={t("search.console.placeholder", { run: hotkey(km, "run") || "Ctrl+Enter" })}
+          onChange={(v) => {
+            doc.current = v;
+            onDraft?.(v);
+          }}
+          onChanges={mapRanges}
+          onCursor={followCursor}
+          onRun={() => run(false)}
+          onRunAll={() => run(true)}
+          onFormat={format}
+          onStop={running ? stop : undefined}
+        />
+      </div>
+
+      <div className="relative flex shrink-0 flex-col border-t border-line" style={{ height: `${height * 100}%` }}>
+        <ResizeHandle spec={OUTPUT} side="top" size={height} onChange={setHeight} onCommit={commitHeight} />
+        <SearchResults
+          kind={conn.kind}
+          items={results}
+          layout={layout}
+          focused={focused}
+          onFocus={focusResult}
+          onPin={(key) => update(key, { pinned: !results.find((r) => r.key === key)?.pinned })}
+          onClose={(key) => setResults((l) => l.filter((r) => r.key !== key))}
+          onSave={save}
+        />
+      </div>
+
+      <HistoryDialog open={historyOpen} connId={conn.id} onClose={() => setHistoryOpen(false)} onPick={insert} dbLabel={() => ""} />
+      {confirm && !confirm.deletes.length && (
+        <Confirm
+          open
+          title={t("search.console.productionTitle")}
+          message={t("search.console.productionMessage", { name: conn.name })}
+          confirmText={t("query.run")}
+          danger
+          onConfirm={() => exec(confirm.list)}
+          onClose={() => setConfirm(null)}
+        />
+      )}
+      {confirm && confirm.deletes.length > 0 && (
+        <Dialog
+          open
+          onClose={() => setConfirm(null)}
+          title={t("search.index.delete")}
+          footer={
+            <>
+              <Button onClick={() => setConfirm(null)}>{t("common.cancel")}</Button>
+              <Button
+                variant="danger"
+                disabled={typed !== deleteNames}
+                onClick={() => {
+                  const list = confirm.list;
+                  setConfirm(null);
+                  exec(list);
+                }}
+              >
+                {t("query.run")}
+              </Button>
+            </>
+          }
+        >
+          <div className="flex flex-col gap-3 text-sm">
+            <p>{t("search.console.deleteMessage", { names: deleteNames })}</p>
+            <Field label={t("search.index.typeName")}>
+              <Input mono autoFocus value={typed} placeholder={deleteNames} onChange={(e) => setTyped(e.target.value)} />
+            </Field>
+          </div>
+        </Dialog>
+      )}
+    </div>
+  );
+}

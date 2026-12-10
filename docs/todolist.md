@@ -1,6 +1,6 @@
 # 待办：接入更多数据库
 
-已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入 SQL Server、Oracle、ClickHouse、Elasticsearch、OpenSearch 和 MongoDB。
+已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入 SQL Server、Oracle、ClickHouse 和 MongoDB，Elasticsearch / OpenSearch 还有下面没勾上的几项。
 
 优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。
 
@@ -87,20 +87,23 @@ HTTP 接口。约 3 周：全部 P0，加上表设计和导入导出的 P1。`UP
 
 ## Elasticsearch / OpenSearch
 
-同一套 HTTP 接口。Elasticsearch 8 及以上，OpenSearch 2 及以上。约 4 周：两边的全部 P0，加上文档编辑、索引管理和导入导出的 P1。分页用 `search_after`，不用深度 `from`。
+同一套 HTTP 接口。Elasticsearch 7.0 及以上，OpenSearch 1.0 及以上。约 6 周：两边的全部 P0，加上文档编辑、索引管理和导入导出的 P1。分页用 PIT 加 `search_after`，不用深度 `from`；没有 PIT 的版本（ES 7.10 以下和 OSS 发行版、OpenSearch 2.4 以下）只能翻到结果窗口上限，导出改用 `scroll`。
 
-- [ ] P0 HTTP / HTTPS，主机、端口（默认 9200）；用户名密码；SSH 隧道
-- [ ] P0 Elasticsearch 的 API Key
-- [ ] P0 对象树：索引、数据流 → 字段映射；显示文档数、存储大小
-- [ ] P0 文档视图：表格（展开顶层字段）、JSON；筛选、排序、`_source` 投影
-- [ ] P0 类型：`text`、`keyword`、`date`、数值、`boolean`、`object`、`nested`、`geo_point`
-- [ ] P0 查询编辑器执行 Query DSL；取消走任务接口
-- [ ] P1 按 `_id` 新增、更新、删除文档
-- [ ] P1 新建、删除索引，查看和修改映射；别名
-- [ ] P1 Elasticsearch 的 ES|QL
-- [ ] P1 OpenSearch 的 SQL、PPL
-- [ ] P1 集群健康、节点、分片、索引统计
+- [x] P0 HTTP / HTTPS，主机、端口（默认 9200）；用户名密码；SSH 隧道
+- [x] P0 Elasticsearch 的 API Key
+- [x] P0 按版本和发行版（ES 7.x 的默认发行版和 OSS 版、OpenSearch 1.x / 2.x）识别可用功能：PIT、数据流、SQL、PPL、ES|QL，不可用的隐藏或降级
+- [x] P0 查询编辑器一次执行多个请求时，结果并排显示，可以固定、关闭、切换成上下堆叠
+- [x] P0 对象树：索引、数据流 → 字段映射；显示文档数、存储大小
+- [x] P0 文档视图：表格（展开顶层字段）、JSON；筛选、排序、`_source` 投影
+- [x] P0 类型：`text`、`keyword`、`date`、数值、`boolean`、`object`、`nested`、`geo_point`
+- [x] P0 查询编辑器执行 Query DSL；取消走任务接口
+- [x] P1 按 `_id` 新增、更新、删除文档
+- [ ] P1 新建、删除索引，查看和修改映射；别名（已有新建、删除、打开、关闭、刷新索引和别名；还差映射和设置的修改、flush、合并、清缓存、清空索引）
+- [ ] P1 Elasticsearch 的 SQL（默认发行版）和 ES|QL（8.11 及以上）的控制台模式，结果用表格显示（现在可以在控制台里直接发 `_sql`、`_query` 请求）
+- [ ] P1 OpenSearch 的 SQL、PPL 的控制台模式（同上，现在可以直接发 `_plugins/_sql`、`_plugins/_ppl` 请求）
+- [x] P1 服务器监控标签里显示集群健康、节点、分片、任务和集群设置
 - [ ] P1 导入导出 JSON、NDJSON（`_bulk`），显示进度
+- [ ] P1 控制台补全字段名；`_search` 结果切换成表格、`_cat` 显示为表格、聚合结果显示为树
 - [ ] P2 索引模板；Elasticsearch 的 ILM，OpenSearch 的 ISM
 - [ ] P2 用户和角色
 
@@ -148,11 +151,12 @@ HTTP 接口。约 3 周：全部 P0，加上表设计和导入导出的 P1。`UP
 | SQL Server | Docker `mcr.microsoft.com/mssql/server`（2017、2019、2022） |
 | Oracle | Docker `gvenzl/oracle-free`（23ai） |
 | ClickHouse | Docker `clickhouse/clickhouse-server` |
-| Elasticsearch | Docker `elasticsearch`（8，开启安全认证） |
-| OpenSearch | Docker `opensearchproject/opensearch`（2，开启安全认证） |
+| Elasticsearch | Docker `elasticsearch`（8、7.17，开启安全认证）、`elasticsearch-oss`（7.10.2） |
+| OpenSearch | Docker `opensearchproject/opensearch`（1、2，开启安全认证） |
 | MongoDB | Docker `mongo`（单节点 + 三节点副本集） |
 
 - [ ] SQL Server：`GO` 拆分、多结果集和消息的顺序、`datetimeoffset` 和 `uniqueidentifier` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
 - [ ] Oracle：`/` 拆分、`DBMS_OUTPUT` 的顺序、`NUMBER` 精度和 `TIMESTAMP WITH TIME ZONE` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
-- [ ] Elasticsearch、OpenSearch：`keyword` 与 `text`、`date`、`nested`、`geo_point` 往返，`search_after` 分页；OpenSearch 再测 SQL、PPL
+- [x] Elasticsearch、OpenSearch：`keyword` 与 `text`、`date`、`nested`、`geo_point` 往返，`search_after` 分页；Elasticsearch 7.10.2 OSS 和 OpenSearch 1.x 再测没有 PIT 时的翻页上限；OpenSearch 再测 SQL、PPL
+- [ ] Elasticsearch、OpenSearch：导出（没有 PIT 时用 `scroll`）和 `_bulk` 导入的往返
 - [ ] MongoDB：`ObjectId`、`Long`、`Decimal128`、`Date`、`Binary`、嵌套文档和数组往返

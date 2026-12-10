@@ -134,7 +134,7 @@ pub fn checksum_sql(kind: DbKind, table: &str, columns: &[String], cond: &str) -
                 half(16)
             ))
         }
-        DbKind::Sqlite | DbKind::Redis => None,
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => None,
     }
 }
 

@@ -103,8 +103,40 @@ pub struct Connection {
     /// 键值数据库（Redis）的选项。
     #[serde(default, skip_serializing_if = "KvConfig::is_default")]
     pub kv: KvConfig,
+    /// 搜索引擎（Elasticsearch、OpenSearch）的选项。
+    #[serde(default, skip_serializing_if = "SearchConfig::is_default")]
+    pub search: SearchConfig,
     #[serde(default)]
     pub created_at: Option<DateTime<Local>>,
+}
+
+/// 搜索引擎的认证方式。API Key 和 Bearer 令牌存在 password 里，和数据库密码一样加密保存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchAuth {
+    None,
+    #[default]
+    Basic,
+    /// `Authorization: ApiKey xxx`，只有 Elasticsearch 有。
+    ApiKey,
+    Bearer,
+}
+
+/// 搜索引擎连接的选项。是否用 HTTPS 由 SSL 决定：关闭 SSL 时用 HTTP。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchConfig {
+    #[serde(default)]
+    pub auth: SearchAuth,
+    /// 经反向代理访问时的路径前缀，如 /es，为空表示根路径。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+}
+
+impl SearchConfig {
+    pub fn is_default(&self) -> bool {
+        *self == SearchConfig::default()
+    }
 }
 
 /// 对象树里的一个数据库分组。一个数据库只属于一个分组。
@@ -383,7 +415,15 @@ impl SshProfile {
 
     /// 登录的主机、用户、认证方式、密钥和跳板机都相同（不比较名称和密码），导入时据此复用已有的配置。
     pub fn same_target(&self, other: &SshProfile) -> bool {
-        let key = |h: &SshHost| (h.host.to_lowercase(), h.port(), h.user.clone(), h.auth, h.key_id.clone());
+        let key = |h: &SshHost| {
+            (
+                h.host.to_lowercase(),
+                h.port(),
+                h.user.clone(),
+                h.auth,
+                h.key_id.clone(),
+            )
+        };
         key(&self.server) == key(&other.server)
             && self.jumps.len() == other.jumps.len()
             && self.jumps.iter().zip(&other.jumps).all(|(a, b)| key(a) == key(b))
@@ -510,8 +550,32 @@ impl Connection {
         if !caps.time_zone {
             self.time_zone.clear();
         }
-        if !self.kind.is_sql() {
+        if caps.model != DataModel::Sql {
             self.init_sql.clear();
+        }
+        if caps.model == DataModel::Search {
+            let s = &mut self.search;
+            let path = s.path.trim().trim_matches('/');
+            s.path = if path.is_empty() {
+                String::new()
+            } else {
+                format!("/{path}")
+            };
+            match s.auth {
+                SearchAuth::None => {
+                    self.user.clear();
+                    self.password.clear();
+                }
+                SearchAuth::ApiKey | SearchAuth::Bearer => self.user.clear(),
+                SearchAuth::Basic => {}
+            }
+            if self.kind != DbKind::Elasticsearch && s.auth == SearchAuth::ApiKey {
+                s.auth = SearchAuth::Basic;
+            }
+            self.database.clear();
+            self.show_databases.clear();
+        } else {
+            self.search = SearchConfig::default();
         }
         if caps.model == DataModel::KeyValue {
             if self.kv.scan_count == 0 {
@@ -546,7 +610,7 @@ impl Connection {
         self.show_databases.iter_mut().for_each(trim);
         self.show_databases.retain(|d| !d.is_empty());
         self.show_databases.dedup();
-        if self.kind.is_sql() && caps.databases {
+        if caps.model == DataModel::Sql && caps.databases {
             normalize_db_groups(&mut self.db_groups);
         } else {
             self.db_groups.clear();
@@ -635,7 +699,7 @@ impl Connection {
             if self.user.is_empty() && !self.kind.caps().optional_user {
                 return Err(msg!("err.conn.userRequired", "用户名不能为空"));
             }
-            if !self.kind.is_sql() {
+            if self.kind.caps().model == DataModel::KeyValue {
                 let bad = std::iter::once(&self.database)
                     .filter(|d| !d.is_empty())
                     .chain(&self.show_databases)
@@ -718,6 +782,19 @@ impl Connection {
             return Err(msg!(
                 "err.conn.clusterAddrInvalid",
                 "节点地址应写成 主机:端口：{value}",
+                value
+            ));
+        }
+        if !self
+            .search
+            .path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/-_.~%".contains(c))
+        {
+            let value = &self.search.path;
+            return Err(msg!(
+                "err.conn.searchPathInvalid",
+                "路径前缀只能包含字母、数字和 /-_.~%：{value}",
                 value
             ));
         }
@@ -825,6 +902,9 @@ pub struct TestResult {
     /// Redis 的部署方式：standalone、cluster、sentinel。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// 连上了但需要提醒的情况，如搜索引擎的类型和连接类型不一致。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Msg>,
 }
 
 #[cfg(test)]
@@ -875,6 +955,44 @@ pub(crate) mod tests {
         assert!(s.host.is_empty());
         assert_eq!(s.name, "app");
         assert!(s.secrets_mut().is_empty());
+    }
+
+    #[test]
+    fn normalize_search() {
+        let mut c = Connection {
+            kind: DbKind::Opensearch,
+            host: "es.local".into(),
+            user: "u".into(),
+            password: "pw".into(),
+            database: "x".into(),
+            init_sql: "SELECT 1".into(),
+            search: SearchConfig {
+                auth: SearchAuth::ApiKey,
+                path: " es/v1/ ".into(),
+            },
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!(c.search.path, "/es/v1");
+        assert_eq!(c.search.auth, SearchAuth::Basic, "OpenSearch 没有 API Key");
+        assert!(c.database.is_empty() && c.init_sql.is_empty());
+        assert!(c.validate().is_ok());
+
+        c.kind = DbKind::Elasticsearch;
+        c.search.auth = SearchAuth::ApiKey;
+        c.normalize();
+        assert_eq!((c.search.auth, c.user.as_str()), (SearchAuth::ApiKey, ""));
+        c.search.auth = SearchAuth::None;
+        c.normalize();
+        assert!(c.password.is_empty());
+
+        c.search.path = "/a b".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.searchPathInvalid");
+
+        let mut m = mysql("m", "");
+        m.search.path = "/es".into();
+        m.normalize();
+        assert!(m.search.is_default());
     }
 
     #[test]

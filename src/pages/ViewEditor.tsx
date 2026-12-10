@@ -29,7 +29,7 @@ interface Props {
 }
 
 const PANEL: SizeSpec = { key: "view.panel", initial: 0.4, min: 0.15, max: 0.8 };
-const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite" } as const;
+const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite", elasticsearch: "sqlite", opensearch: "sqlite" } as const;
 
 const newView = (): ViewDef => ({ name: "", columns: "", definition: "SELECT\n  ", algorithm: "", definer: "", security: "", checkOption: "" });
 
