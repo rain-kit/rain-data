@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, Eraser, KeyRound } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { cellText } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -48,14 +48,18 @@ export default function RecordForm({ columns, info, rows, index, keyCols, rowMar
   }, [highlight, index]);
   useEffect(() => {
     if (focusCol === undefined) return;
-    const field = body.current?.querySelector<HTMLElement>(`[data-find-col="${focusCol}"]`);
-    field?.scrollIntoView({ block: "center" });
-    const input = field?.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
-    if (!input || input.disabled) return;
-    input.focus({ preventScroll: true });
-    input.setSelectionRange(0, 0);
-    input.scrollLeft = 0;
-    input.scrollTop = 0;
+    // 字段可能在打开后才从单行换成多行，等下一帧再找输入框。
+    const id = requestAnimationFrame(() => {
+      const field = body.current?.querySelector<HTMLElement>(`[data-find-col="${focusCol}"]`);
+      field?.scrollIntoView({ block: "center" });
+      const input = field?.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
+      if (!input || input.disabled) return;
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(0, 0);
+      input.scrollLeft = 0;
+      input.scrollTop = 0;
+    });
+    return () => cancelAnimationFrame(id);
   }, []);
 
   return (
@@ -117,6 +121,8 @@ export default function RecordForm({ columns, info, rows, index, keyCols, rowMar
 }
 
 const ITEM_H = 26;
+/** 多行文本框最多占窗口高度的比例。 */
+const AREA_MAX = 0.5;
 const OVERSCAN = 10;
 
 /** 表单左侧的记录列表：每行显示主键的值，点击或用方向键切换。一页的行可能很多，只渲染可见的部分。 */
@@ -264,7 +270,22 @@ function Field({
       commit();
     } else if (e.key === "Enter" && e.target instanceof HTMLInputElement) commit();
   };
-  const multiline = text.includes("\n") || text.length > 80;
+  // 单行放不下的值改用多行文本框；记下是哪个值量出来的，换了值重新量。
+  const inputRef = useRef<HTMLInputElement>(null);
+  const areaRef = useRef<HTMLTextAreaElement>(null);
+  const [wideText, setWideText] = useState<string | null>(null);
+  const multiline = text.includes("\n") || wideText === text;
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (el && el.scrollWidth > el.clientWidth + 1) setWideText(text);
+  }, [text]);
+  // 文本框按内容撑高，太长时最多占窗口高度的 AREA_MAX，再多才滚动。
+  useLayoutEffect(() => {
+    const el = areaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight + el.offsetHeight - el.clientHeight, window.innerHeight * AREA_MAX)}px`;
+  }, [draft, multiline]);
   const cls = cx(
     "w-full rounded-md border border-line bg-surface px-2 py-1 font-mono text-[13px] outline-none focus:border-accent disabled:opacity-70",
     mark && "bg-amber-400/15",
@@ -278,7 +299,8 @@ function Field({
         </div>
       ) : multiline ? (
         <textarea
-          rows={Math.min(8, Math.max(3, draft.split("\n").length))}
+          ref={areaRef}
+          rows={1}
           spellCheck={false}
           disabled={!editable}
           value={draft}
@@ -293,6 +315,7 @@ function Field({
         />
       ) : (
         <input
+          ref={inputRef}
           spellCheck={false}
           disabled={!editable}
           value={draft}
