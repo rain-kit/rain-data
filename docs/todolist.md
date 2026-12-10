@@ -106,6 +106,14 @@ HTTP 接口。约 3 周：全部 P0，加上表设计和导入导出的 P1。`UP
 - [x] P1 控制台补全字段名；`_search` 结果切换成表格、`_cat` 显示为表格、聚合结果显示为树
 - [ ] P2 索引模板；Elasticsearch 的 ILM，OpenSearch 的 ISM
 - [ ] P2 用户和角色
+- [ ] P2 快照：仓库和快照的查看、创建、删除和恢复
+- [ ] P2 修改集群设置（持久、临时），现在只读显示
+- [ ] P2 索引之间复制（`_reindex`，支持远程集群）
+- [ ] P2 与 SQL 数据库互传（表 ↔ 索引，类型映射）
+- [ ] P2 用 Elastic Cloud ID 连接
+- [ ] P2 Amazon OpenSearch Service 的 SigV4 签名
+- [ ] P2 导出 JSON、NDJSON 时保留文档字段原来的顺序（现在按字母排序）
+- [ ] P2 性能测试：百万文档导出、导入的耗时和内存峰值
 
 ## MongoDB
 
