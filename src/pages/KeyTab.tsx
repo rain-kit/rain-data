@@ -1,22 +1,7 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import {
-  ArrowRightLeft,
-  ChevronLeft,
-  ChevronRight,
-  Copy,
-  CopyPlus,
-  FileDown,
-  FileUp,
-  Loader2,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Scissors,
-  SquareTerminal,
-  Timer,
-  Trash2,
-} from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, Loader2, Pencil, Plus, RefreshCw, Scissors, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import ConnFlags from "../components/ConnFlags";
 import HexView from "../components/HexView";
 import KvDecode from "../components/KvDecode";
@@ -34,8 +19,8 @@ import {
 } from "../components/KeyMembers";
 import KeyTypeIcon from "../components/KeyTypeIcon";
 import KvDialog, { textareaClass, type KvTask } from "../components/KvDialogs";
-import { Button, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, Switch, Tag } from "../components/ui";
-import { ErrorCode, errorCode, fileApi } from "../lib/api";
+import { Button, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, Switch } from "../components/ui";
+import { ErrorCode, errorCode } from "../lib/api";
 import { useDb } from "../lib/db";
 import { formatBytes, formatTtl } from "../lib/format";
 import { useI18n } from "../lib/i18n";
@@ -52,7 +37,6 @@ import {
   base64Of,
   hexOf,
   isBinary,
-  isKeyType,
   keyCommand,
   keyPrefix,
   kvApi,
@@ -76,6 +60,7 @@ import {
   type ValueFormat,
 } from "../lib/kv";
 import { kvConfig } from "../lib/kvStore";
+import type { TabFact } from "../lib/runStatus";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
 
@@ -83,6 +68,7 @@ import type { ConnView } from "../lib/types";
 const PAGE = 200;
 /** list 每页的元素数。 */
 const LIST_PAGE = 100;
+const AUTO_REFRESH_MS = 5000;
 
 interface Props {
   conn: ConnView;
@@ -93,6 +79,8 @@ interface Props {
   /** 键的类型和打开时不同（被删除后重建）。 */
   onType: (type: string) => void;
   onOpenConsole: (text: string) => void;
+  /** 显示在底部栏的长度、编码和内存，没有时为 null。 */
+  onFacts: (facts: TabFact[] | null) => void;
 }
 
 interface ViewCtx {
@@ -111,14 +99,18 @@ interface ViewCtx {
   reloadInfo: () => void;
   /** 显示提交这些修改时会执行的命令。 */
   preview: (ops: KvOp[]) => void;
+  /** 自动刷新时加一，视图保留当前的搜索、分页和已加载的数量重新读取。 */
+  tick: number;
+  /** 顶部一行右侧放视图自己的显示格式选择的位置。 */
+  toolbar: HTMLElement | null;
   /** 这个键名前缀上次选择的显示格式。 */
   format: ValueFormat | undefined;
   setFormat: (f: ValueFormat) => void;
 }
 
 /** 键详情标签：类型、TTL、长度等信息，按类型查看和编辑值。 */
-export default function KeyTab({ conn, db: dbNo, name, keyType, onDirty, onType, onOpenConsole }: Props) {
-  const { t } = useI18n();
+export default function KeyTab({ conn, db: dbNo, name, keyType, onDirty, onType, onOpenConsole, onFacts }: Props) {
+  const { t, locale } = useI18n();
   const toast = useToast();
   const db = useDb();
   const [info, setInfo] = useState<KeyInfo | null>(null);
@@ -132,9 +124,24 @@ export default function KeyTab({ conn, db: dbNo, name, keyType, onDirty, onType,
   const [asking, setAsking] = useState(false);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const answer = useRef<((ok: boolean) => void) | null>(null);
+  const [auto, setAuto] = useState(false);
+  const [tick, setTick] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
+  const [toolbar, setToolbar] = useState<HTMLDivElement | null>(null);
   const ro = !!conn.readOnly;
 
   useEffect(() => onDirty(dirty), [dirty]);
+
+  // 长度、编码和内存显示在底部栏。
+  useEffect(() => {
+    if (!info || missing) return onFacts(null);
+    const list: TabFact[] = [];
+    if (info.len !== null)
+      list.push({ label: info.type === "string" ? t("kv.info.size") : t("kv.info.len"), value: info.type === "string" ? formatBytes(info.len) : String(info.len) });
+    if (info.encoding) list.push({ label: t("kv.info.encoding"), value: info.encoding });
+    if (info.memory !== null) list.push({ label: t("kv.info.memory"), value: formatBytes(info.memory) });
+    onFacts(list);
+  }, [info, missing, locale]);
 
   const fail = (e: unknown) => {
     const code = errorCode(e);
@@ -184,6 +191,35 @@ export default function KeyTab({ conn, db: dbNo, name, keyType, onDirty, onType,
 
   const confirmWrite = async () => !conn.production || askProduction();
 
+  // 有未提交的修改、打开了对话框、正在读取或标签不在前台时跳过这一次。
+  const idle = useRef(false);
+  idle.current = !dirty && !task && !discard && !asking && previewText === null && !loading;
+  const latestInfo = useRef(loadInfo);
+  latestInfo.current = loadInfo;
+  useEffect(() => {
+    if (!auto) return;
+    const timer = setInterval(() => {
+      if (!idle.current || document.hidden || !root.current?.offsetParent) return;
+      latestInfo.current();
+      setTick((n) => n + 1);
+    }, AUTO_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [auto]);
+
+  /** 修改过期时间，ms 为 null 时改为不过期；成功时返回 true。 */
+  const saveTtl = async (ms: number | null) => {
+    if (!(await confirmWrite())) return false;
+    try {
+      await kvApi.expire(conn.id, dbNo, name, ms);
+      toast.success(t("kv.ttl.saved"));
+      loadInfo();
+      return true;
+    } catch (e) {
+      fail(e);
+      return false;
+    }
+  };
+
   const commit = async (ops: KvOp[]) => {
     if (!ops.length) return true;
     if (!(await confirmWrite())) return false;
@@ -216,67 +252,39 @@ export default function KeyTab({ conn, db: dbNo, name, keyType, onDirty, onType,
     saveFormat(conn.id, prefix, f);
   };
 
-  const ctx: ViewCtx | null = info && { conn, db: dbNo, name, ro, info, commit, confirmWrite, setDirty: setDirtyState, fail, reloadInfo: loadInfo, preview, format, setFormat };
+  const ctx: ViewCtx | null = info && { conn, db: dbNo, name, ro, info, commit, confirmWrite, setDirty: setDirtyState, fail, reloadInfo: loadInfo, preview, tick, toolbar, format, setFormat };
   const type = info?.type ?? keyType;
   const members = !!info && ["hash", "list", "set", "zset", "stream"].includes(info.type);
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div ref={root} className="flex h-full min-h-0 flex-col">
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
-        <KeyTypeIcon type={type} size={16} />
+        <span className="shrink-0 rounded bg-subtle px-2 py-0.5 font-mono text-xs leading-4 font-medium text-muted">{type}</span>
         <span className="selectable min-w-0 truncate font-mono text-[13px] font-medium" title={bytesLabel(name)}>
           {bytesLabel(name)}
         </span>
-        <Tag>{isKeyType(type) ? t(`kv.type.${type}`) : type}</Tag>
-        {info && (
-          <div className="ml-2 flex min-w-0 items-center gap-3 text-xs text-muted">
-            <span className="shrink-0">
-              {t("kv.info.ttl")}: <span className="text-ink">{info.ttl < 0 ? t("kv.noExpire") : formatTtl(info.ttl)}</span>
-            </span>
-            {info.len !== null && (
-              <span className="shrink-0">
-                {info.type === "string" ? t("kv.info.size") : t("kv.info.len")}:{" "}
-                <span className="text-ink tabular-nums">{info.type === "string" ? formatBytes(info.len) : info.len}</span>
-              </span>
-            )}
-            {info.encoding && (
-              <span className="hidden shrink-0 lg:inline">
-                {t("kv.info.encoding")}: <span className="text-ink">{info.encoding}</span>
-              </span>
-            )}
-            {info.memory !== null && (
-              <span className="hidden shrink-0 lg:inline">
-                {t("kv.info.memory")}: <span className="text-ink">{formatBytes(info.memory)}</span>
-              </span>
-            )}
-          </div>
-        )}
+        <IconButton label={t("kv.rename.menu")} size="sm" className="-ml-1.5 shrink-0" disabled={ro || !info} onClick={() => setTask({ type: "rename", conn, db: dbNo, key: name })}>
+          <Pencil size={13} />
+        </IconButton>
+        {info && <TtlInput ttl={info.ttl} ro={ro} onSave={saveTtl} />}
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
-          {members && (
-            <div className="mr-2">
-              <CellFormatSwitch value={format ?? "text"} onChange={setFormat} />
-            </div>
-          )}
-          <IconButton label={t("common.refresh")} size="sm" disabled={loading} onClick={reload}>
-            <RefreshCw size={14} className={cx(loading && "animate-spin")} />
-          </IconButton>
-          <IconButton label={t("kv.ttl.menu")} size="sm" disabled={ro || !info} onClick={() => info && setTask({ type: "ttl", conn, db: dbNo, key: name, ttl: info.ttl })}>
-            <Timer size={15} />
-          </IconButton>
-          <IconButton label={t("kv.rename.menu")} size="sm" disabled={ro || !info} onClick={() => setTask({ type: "rename", conn, db: dbNo, key: name })}>
-            <Pencil size={14} />
-          </IconButton>
-          <IconButton label={t("kv.copy.menu")} size="sm" disabled={ro || !info} onClick={() => setTask({ type: "copy", conn, db: dbNo, key: name, keyType: type })}>
-            <CopyPlus size={14} />
-          </IconButton>
-          {(db.states[conn.id]?.info?.databases.length ?? 0) > 1 && (
-            <IconButton label={t("kv.move.menu")} size="sm" disabled={ro || !info} onClick={() => setTask({ type: "move", conn, db: dbNo, key: name, keyType: type })}>
-              <ArrowRightLeft size={14} />
+          <div ref={setToolbar} className="mr-2 flex items-center empty:hidden">
+            {members && <CellFormatSwitch value={format ?? "text"} onChange={setFormat} />}
+          </div>
+          <div className="group relative">
+            <IconButton label={t("common.refresh")} size="sm" className={cx(auto && "bg-green-500/10")} disabled={loading && !auto} onClick={reload}>
+              <RefreshCw size={14} className={cx("text-green-600 dark:text-green-500", loading && "animate-spin")} />
             </IconButton>
-          )}
-          <IconButton label={t("kv.openInConsole")} size="sm" onClick={() => onOpenConsole(keyCommand(type, name))}>
-            <SquareTerminal size={15} />
-          </IconButton>
+            <div className="invisible absolute top-full right-0 z-30 pt-1.5 opacity-0 transition-opacity group-focus-within:visible group-focus-within:opacity-100 group-hover:visible group-hover:opacity-100">
+              <label className="flex items-center gap-3 rounded-lg border border-line bg-surface px-3 py-2 text-xs whitespace-nowrap shadow-lg" title={t("kv.autoRefreshHint")}>
+                <span className="flex items-center gap-1.5 text-ink">
+                  <RefreshCw size={12} className="text-muted" />
+                  {t("kv.autoRefresh")}
+                </span>
+                <Switch checked={auto} onChange={setAuto} label={t("kv.autoRefresh")} />
+              </label>
+            </div>
+          </div>
           <IconButton label={t("common.delete")} size="sm" tone="danger" disabled={ro || !info} onClick={() => setTask({ type: "delete", conn, db: dbNo, keys: [name] })}>
             <Trash2 size={14} />
           </IconButton>
@@ -372,6 +380,68 @@ export default function KeyTab({ conn, db: dbNo, name, keyType, onDirty, onType,
   );
 }
 
+/** 过期时间输入框：剩余秒数，-1 表示不过期，旁边显示换算后的时长。点 ✓（或回车）才修改，点 ×（或 Esc）还原。 */
+function TtlInput({ ttl, ro, onSave }: { ttl: number; ro: boolean; onSave: (ms: number | null) => Promise<boolean> }) {
+  const { t } = useI18n();
+  const current = ttl < 0 ? "-1" : String(Math.ceil(ttl / 1000));
+  const [text, setText] = useState(current);
+  const [saving, setSaving] = useState(false);
+  // 输入框里改过的值不被刷新覆盖。
+  const prev = useRef(current);
+  useEffect(() => {
+    setText((s) => (s.trim() === prev.current ? current : s));
+    prev.current = current;
+  }, [current]);
+  const v = text.trim();
+  const secs = /^(-1|[1-9]\d*)$/.test(v) ? Number(v) : null;
+  const dirty = v !== current;
+  const save = async () => {
+    if (secs === null || !dirty || saving) return;
+    setSaving(true);
+    if (!(await onSave(secs < 0 ? null : secs * 1000))) setText(current);
+    setSaving(false);
+  };
+  const btn = "flex w-7 items-center justify-center transition-colors disabled:pointer-events-none disabled:opacity-30";
+  return (
+    <div className="ml-2 flex shrink-0 items-center gap-2 text-xs">
+      <div
+        title={t("kv.ttl.inputHint")}
+        className={cx(
+          "flex h-7 items-stretch overflow-hidden rounded-md border bg-surface transition-colors focus-within:ring-3",
+          secs === null ? "border-red-500 focus-within:ring-red-500/15" : "border-line focus-within:border-accent focus-within:ring-accent/15",
+        )}
+      >
+        <span className="flex items-center border-r border-line bg-subtle px-2 text-muted">{t("kv.info.ttl")}</span>
+        <input
+          className="w-20 bg-transparent px-2 font-mono text-ink outline-none disabled:opacity-60"
+          spellCheck={false}
+          autoComplete="off"
+          value={text}
+          disabled={ro || saving}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") save();
+            else if (e.key === "Escape") setText(current);
+          }}
+        />
+        {!ro && (
+          <>
+            <button type="button" className={cx(btn, "text-muted hover:text-ink")} title={t("kv.ttl.revert")} disabled={!dirty || saving} onClick={() => setText(current)}>
+              <X size={13} />
+            </button>
+            <button type="button" className={cx(btn, "text-accent hover:bg-accent/10")} title={t("kv.ttl.apply")} disabled={!dirty || secs === null || saving} onClick={save}>
+              {saving ? <Loader2 size={13} className="animate-spin" /> : <Check size={14} />}
+            </button>
+          </>
+        )}
+      </div>
+      <span className={cx("whitespace-nowrap", secs === null ? "text-red-600 dark:text-red-400" : "text-muted")}>
+        {secs === null ? t("kv.ttl.invalid") : secs < 0 ? t("kv.noExpire") : formatTtl(secs * 1000)}
+      </span>
+    </div>
+  );
+}
+
 // ---------- 暂存 ----------
 
 /** 按 ID 暂存的修改；提交或撤销后清空。 */
@@ -442,36 +512,69 @@ function useScan<T>(fetch: (cursor: string, pattern: string) => Promise<Members<
       fail(e);
     }
   };
-  return { ...state, load };
+  /** 按当前的模式从头重新读取，至少读到已加载的数量；读完前保留原来的列表。 */
+  const refresh = async () => {
+    const g = ++gen.current;
+    const pat = ref.current.pattern;
+    const want = Math.max(PAGE, ref.current.items.length);
+    const seen = new Set<string>();
+    const items: T[] = [];
+    let cursor = "0";
+    try {
+      for (let i = 0; i < 20 * Math.ceil(want / PAGE); i++) {
+        const r = await fetch(cursor, pat);
+        if (g !== gen.current) return;
+        for (const x of r.items) {
+          const id = idOf(x);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          items.push(x);
+        }
+        cursor = r.cursor ?? "0";
+        if (cursor === "0" || items.length >= want) break;
+      }
+      ids.current = seen;
+      setState({ items, cursor, done: cursor === "0", loading: false, pattern: pat });
+    } catch (e) {
+      if (g === gen.current) fail(e);
+    }
+  };
+  return { ...state, load, refresh };
+}
+
+/** 自动刷新时（ctx.tick 变化）调用 f。 */
+function useTick(ctx: ViewCtx, f: () => void) {
+  useEffect(() => {
+    if (ctx.tick) f();
+  }, [ctx.tick]);
 }
 
 // ---------- string ----------
 
 function StringView({ ctx }: { ctx: ViewCtx }) {
   const { t } = useI18n();
-  const toast = useToast();
   const [value, setValue] = useState<KvBlob | null>(null);
   const [mode, setModeState] = useState<ValueFormat | "decode">(ctx.format ?? "text");
   const [draft, setDraft] = useState<Bytes>("");
   /** Base64 输入框的内容；格式不对时 draft 保持上一次正确的值。 */
   const [b64, setB64] = useState("");
-  const [loadingFile, setLoadingFile] = useState(false);
   const { busy, run } = useCommit(ctx);
 
-  const load = async () => {
+  const load = async (first: boolean) => {
     try {
       const v = await kvApi.string(ctx.conn.id, ctx.db, ctx.name);
       setValue(v);
       setDraft(blobBytes(v));
       setB64(base64Of(bytesOf(blobBytes(v))));
-      if (!ctx.format && blobBinary(v)) setModeState("hex");
+      if (first && !ctx.format && blobBinary(v)) setModeState("hex");
     } catch (e) {
       ctx.fail(e);
     }
   };
   useEffect(() => {
-    load();
+    load(true);
   }, []);
+  useTick(ctx, () => load(false));
 
   const setMode = (m: ValueFormat | "decode") => {
     if (m === "base64") setB64(base64Of(bytesOf(draft)));
@@ -500,59 +603,33 @@ function StringView({ ctx }: { ctx: ViewCtx }) {
     setB64(base64Of(bytesOf(original)));
   };
 
-  const save = () => run([{ op: "set", value: draft }], load);
-
-  const saveFile = async () => {
-    try {
-      const p = await kvApi.saveValue(ctx.conn.id, ctx.db, ctx.name, { kind: "value" }, bytesLabel(ctx.name).replace(/[\\/:*?"<>|]/g, "_") || "value");
-      if (p) toast.success(t("kv.string.savedTo", { path: p }));
-    } catch (e) {
-      ctx.fail(e);
-    }
-  };
-
-  const loadFile = async () => {
-    try {
-      const f = await fileApi.pickBinary();
-      if (!f) return;
-      if (!(await ctx.confirmWrite())) return;
-      setLoadingFile(true);
-      await kvApi.loadString(ctx.conn.id, ctx.db, ctx.name, f.path);
-      toast.success(t("kv.string.loaded", { size: formatBytes(f.len) }));
-      load();
-    } catch (e) {
-      ctx.fail(e);
-    } finally {
-      setLoadingFile(false);
-    }
-  };
+  const save = () => run([{ op: "set", value: draft }], () => load(false));
 
   if (!value) return null;
   const shown = changed ? draft : original;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {ctx.toolbar &&
+        createPortal(
+          <Select<ValueFormat | "decode">
+            size="sm"
+            className="w-24 shrink-0"
+            value={mode}
+            options={[
+              { value: "text", label: t("kv.string.text") },
+              { value: "json", label: "JSON" },
+              { value: "hex", label: t("kv.string.hex") },
+              { value: "base64", label: "Base64" },
+              { value: "decode", label: t("kv.decode.title") },
+            ]}
+            onChange={setMode}
+          />,
+          ctx.toolbar,
+        )}
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3">
-        <Segmented
-          className="h-7"
-          value={mode}
-          options={[
-            { value: "text", label: t("kv.string.text") },
-            { value: "json", label: "JSON" },
-            { value: "hex", label: t("kv.string.hex") },
-            { value: "base64", label: "Base64" },
-            { value: "decode", label: t("kv.decode.title") },
-          ]}
-          onChange={setMode}
-        />
         {blobTruncated(value) && <span className="truncate text-xs text-amber-700 dark:text-amber-400">{t("kv.string.partial", { size: formatBytes(blobLen(value)) })}</span>}
         {b64Bad && <span className="truncate text-xs text-red-600 dark:text-red-400">{t("kv.string.badBase64")}</span>}
         <div className="ml-auto flex items-center gap-2">
-          <Button size="sm" icon={<FileDown size={13} />} onClick={saveFile}>
-            {t("kv.string.saveFile")}
-          </Button>
-          <Button size="sm" icon={<FileUp size={13} />} disabled={ctx.ro || loadingFile} onClick={loadFile}>
-            {t("kv.string.loadFile")}
-          </Button>
           <Button size="sm" disabled={!canSave || busy} onClick={() => ctx.preview([{ op: "set", value: draft }])}>
             {t("kv.stage.preview")}
           </Button>
@@ -617,6 +694,7 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
   useEffect(() => {
     scan.load(true);
   }, []);
+  useTick(ctx, scan.refresh);
 
   const loaded = new Set(scan.items.map((x) => bytesId(x.field)));
   const editValue = (field: Bytes, current: KvBlob | Bytes, staged: boolean, isNew: boolean) =>
@@ -729,6 +807,7 @@ function ListView({ ctx }: { ctx: ViewCtx }) {
   useEffect(() => {
     load(0);
   }, []);
+  useTick(ctx, () => load(start));
 
   const editAt = (index: number, cur: KvBlob, staged: Bytes | null | undefined) =>
     setEdit({
@@ -830,6 +909,7 @@ function SetView({ ctx }: { ctx: ViewCtx }) {
   useEffect(() => {
     scan.load(true);
   }, []);
+  useTick(ctx, scan.refresh);
 
   const editMember = (old: Bytes | null) =>
     setEdit({
@@ -951,6 +1031,7 @@ function ZsetView({ ctx }: { ctx: ViewCtx }) {
   useEffect(() => {
     loadRange("rank", 0);
   }, []);
+  useTick(ctx, () => (mode === "member" ? scan.refresh() : loadRange(mode, offset)));
 
   const switchMode = (m: ZsetMode) => {
     setMode(m);
@@ -1153,6 +1234,7 @@ function StreamEntries({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode })
   useEffect(() => {
     load(true);
   }, []);
+  useTick(ctx, () => load(true));
 
   const rows: MemberRow[] = [
     ...adds.map((a) => ({
@@ -1387,6 +1469,7 @@ function StreamGroups({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode }) 
   useEffect(() => {
     load();
   }, []);
+  useTick(ctx, load);
 
   const select = (name: string) => {
     setGroup(name);

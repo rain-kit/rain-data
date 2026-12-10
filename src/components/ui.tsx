@@ -229,7 +229,8 @@ export function Select<T extends string>({
   value: T;
   options: SelectOption<T>[];
   onChange: (v: T) => void;
-  size?: "sm" | "md";
+  /** xs 和对象树的行一样高。 */
+  size?: "xs" | "sm" | "md";
   invalid?: boolean;
   disabled?: boolean;
   className?: string;
@@ -329,14 +330,16 @@ export function Select<T extends string>({
         className={cx(
           fieldBase,
           // 高度只写一处：和 h-8.5 写在一起时，样式表里更靠后的那条会赢，小尺寸就缩不下去。
-          size === "sm"
-            ? "h-7.5 rounded-md px-2 text-xs focus:border-accent focus:ring-2 focus:ring-accent/15"
-            : "h-8.5 rounded-lg px-2.5 text-sm focus:border-accent focus:ring-3 focus:ring-accent/15",
+          size === "xs"
+            ? "h-6 rounded-md px-2 text-xs focus:border-accent focus:ring-2 focus:ring-accent/15"
+            : size === "sm"
+              ? "h-7.5 rounded-md px-2 text-xs focus:border-accent focus:ring-2 focus:ring-accent/15"
+              : "h-8.5 rounded-lg px-2.5 text-sm focus:border-accent focus:ring-3 focus:ring-accent/15",
           "flex items-center gap-2 pr-7 text-left",
           invalid
             ? "border-red-500 focus:border-red-500 focus:ring-red-500/15"
             : open
-              ? size === "sm"
+              ? size !== "md"
                 ? "border-accent ring-2 ring-accent/15"
                 : "border-accent ring-3 ring-accent/15"
               : "border-line",
@@ -349,10 +352,10 @@ export function Select<T extends string>({
         {current?.sub && <span className="shrink-0 truncate max-w-36 font-mono text-xs text-muted">{current.sub}</span>}
       </button>
       <ChevronDown
-        size={size === "sm" ? 14 : 15}
+        size={size === "md" ? 15 : 14}
         className={cx(
           "pointer-events-none absolute top-1/2 -translate-y-1/2 text-muted transition-transform",
-          size === "sm" ? "right-2" : "right-2.5",
+          size === "md" ? "right-2.5" : "right-2",
           open && "rotate-180",
         )}
       />

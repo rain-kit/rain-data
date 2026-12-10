@@ -256,10 +256,6 @@ export const kvApi = {
   },
   /** 清空数据库，db 为 null 时清空全部数据库。 */
   flush: (id: string, db: number | null) => invoke<void>("kv_flush", { id, db }),
-  /** 保存到文件，返回路径，取消时返回 null。 */
-  saveValue: (id: string, db: number, key: Bytes, member: MemberRef, name: string) =>
-    invoke<string | null>("kv_value_save", { id, db, key, member, name }),
-  loadString: (id: string, db: number, key: Bytes, path: string) => invoke<void>("kv_string_load", { id, db, key, path }),
   split: (text: string) => invoke<CmdRange[]>("kv_split", { text }),
   tabOpen: (connId: string, db: number | null) => invoke<{ id: string; db: number }>("kv_tab_open", { connId, db }),
   tabUse: (id: string, db: number) => invoke<void>("kv_tab_use", { id, db }),

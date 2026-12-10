@@ -90,16 +90,16 @@ export function formatLatency(us: number): string {
   return formatDuration(Math.round(us / 1000));
 }
 
-/** 剩余的过期时间：90061000 → 1d 1h 1m 1s，省略前面为 0 的单位；不到 1 秒显示毫秒。 */
+/** 剩余的过期时间：90061000 → 1d 1h 1m 1s，60000 → 1m，省略为 0 的单位；不到 1 秒显示毫秒。 */
 export function formatTtl(ms: number): string {
   if (ms < 1000) return `${ms} ms`;
   let s = Math.floor(ms / 1000);
   const parts: string[] = [];
   for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60]] as const) {
-    if (s >= size || parts.length) parts.push(`${Math.floor(s / size)}${unit}`);
+    if (s >= size) parts.push(`${Math.floor(s / size)}${unit}`);
     s %= size;
   }
-  parts.push(`${s}s`);
+  if (s || !parts.length) parts.push(`${s}s`);
   return parts.join(" ");
 }
 

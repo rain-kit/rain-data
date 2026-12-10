@@ -27,3 +27,21 @@ const subscribe = (fn: () => void) => {
 export function useRunStatus(tabKey: string | null): RunStatus | null {
   return useSyncExternalStore(subscribe, () => (tabKey ? (statuses.get(tabKey) ?? null) : null));
 }
+
+/** 标签的附加信息（如 Redis 键的长度、编码、内存），显示在底部栏。 */
+export interface TabFact {
+  label: string;
+  value: string;
+}
+
+const facts = new Map<string, TabFact[]>();
+
+export function setTabFacts(tabKey: string, list: TabFact[] | null) {
+  if (list?.length) facts.set(tabKey, list);
+  else if (!facts.delete(tabKey)) return;
+  listeners.forEach((f) => f());
+}
+
+export function useTabFacts(tabKey: string | null): TabFact[] | null {
+  return useSyncExternalStore(subscribe, () => (tabKey ? (facts.get(tabKey) ?? null) : null));
+}

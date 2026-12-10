@@ -1,10 +1,8 @@
 //! Redis：键的浏览和编辑、命令行标签。键和值用 `Bytes` 传，不是 UTF-8 时为 `{ hex }`。
 
+use tauri::State;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
-use tauri_plugin_dialog::DialogExt;
 
-use super::file::pick_save;
 use crate::app::AppState;
 use crate::core::redis::{
     Blob, Bytes, FieldValue, KeyInfo, KvOp, Members, NewValue, PendingEntry, ScanPage, ScoredMember, StreamConsumer,
@@ -13,14 +11,11 @@ use crate::core::redis::{
     docs::CommandDoc,
     server::{AclEdit, Metrics},
 };
-use crate::core::sql::dml::MAX_FILE_BYTES;
-use crate::error::{self, ApiResult};
-use crate::i18n::pick;
+use crate::error::ApiResult;
 use crate::service::kv::{
     AclUsers, AnalyzeProgress, AnalyzeReq, AnalyzeResult, BatchProgress, BatchReq, BatchResult, CmdRange, ExecResult, KvDb, KvPool, MemberRef, ScanReq, WatchEvent, ZsetQuery,
     split_commands,
 };
-use crate::util::write_file_atomic;
 
 type S<'a> = State<'a, AppState>;
 
@@ -238,43 +233,6 @@ pub async fn kv_analyze(
 #[tauri::command]
 pub async fn kv_flush(s: S<'_>, id: String, db: Option<u32>) -> ApiResult<()> {
     s.pool.kv().flush(&id, db).await
-}
-
-/// 把值的完整内容保存到文件，返回保存的路径，取消时返回 None。
-#[tauri::command]
-pub async fn kv_value_save(
-    app: AppHandle,
-    s: S<'_>,
-    id: String,
-    db: u32,
-    key: Bytes,
-    member: MemberRef,
-    name: String,
-) -> ApiResult<Option<String>> {
-    let bytes = s.pool.kv().member_value(&id, db, &key, &member).await?;
-    let dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["保存到文件", "儲存到檔案", "Save to file"]));
-    let Some(path) = pick_save(dlg, &name).await else {
-        return Ok(None);
-    };
-    write_file_atomic(&path, bytes.as_slice()).map_err(|e| error::FILE_IO.cause(e))?;
-    Ok(Some(path.display().to_string()))
-}
-
-/// 用文件内容替换字符串的值（保留过期时间）。
-#[tauri::command]
-pub async fn kv_string_load(s: S<'_>, id: String, db: u32, key: Bytes, path: String) -> ApiResult<()> {
-    let len = std::fs::metadata(&path).map_err(|e| error::FILE_IO.cause(e))?.len();
-    if len > MAX_FILE_BYTES {
-        return Err(error::EDIT_FILE_TOO_LARGE.err());
-    }
-    let value = std::fs::read(&path).map_err(|e| error::FILE_IO.cause(e))?;
-    s.pool
-        .kv()
-        .apply(&id, db, &key, &[KvOp::Set { value: Bytes(value) }])
-        .await
 }
 
 /// 拆分命令行，返回每条命令的 UTF-16 范围、是否危险、是否写入。

@@ -8,7 +8,7 @@ import type { Column } from "../lib/types";
 import KvDecode from "./KvDecode";
 import { textareaClass } from "./KvDialogs";
 import ResultGrid, { type CellMark, type RowMark } from "./ResultGrid";
-import { Button, ContextMenu, cx, Dialog, Field, IconButton, Input, Segmented, type MenuItem } from "./ui";
+import { Button, ContextMenu, cx, Dialog, Field, IconButton, Input, Segmented, Select, type MenuItem } from "./ui";
 
 /** 暂存修改的状态：新增、修改、删除。 */
 export type RowState = "new" | "edit" | "del" | undefined;
@@ -52,8 +52,9 @@ function cellOf(c: MemberCell, fmt: ValueFormat): string {
 export function CellFormatSwitch({ value, onChange }: { value: ValueFormat; onChange: (v: ValueFormat) => void }) {
   const { t } = useI18n();
   return (
-    <Segmented
-      className="h-7"
+    <Select<ValueFormat>
+      size="sm"
+      className="w-24 shrink-0"
       value={value === "json" ? "text" : value}
       options={[
         { value: "text", label: t("kv.string.text") },

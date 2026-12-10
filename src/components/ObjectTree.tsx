@@ -62,7 +62,7 @@ import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import SavedQueryDialog, { type SavedQueryTask } from "./SavedQueryDialog";
-import { Button, Confirm, ContextMenu, cx, Dialog, Field, Highlight, IconButton, Input, Menu, type MenuItem } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, Highlight, IconButton, Input, Menu, Select, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
 export interface TreeTarget {
@@ -139,6 +139,18 @@ const VIRTUAL_ROWS = 300;
 const OVERSCAN = 20;
 /** 键按列表显示（不分组）的连接。 */
 const KV_LIST_KEY = "tree.kvList";
+/** 键值连接在下拉框里选中的数据库，按连接 ID 记住。 */
+const KV_DB_KEY = "tree.kvDb";
+
+function loadKvDb(): Record<string, string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(KV_DB_KEY) ?? "{}") as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+    return Object.fromEntries(Object.entries(v).filter((e): e is [string, string] => typeof e[1] === "string"));
+  } catch {
+    return {};
+  }
+}
 
 function loadKvList(): Set<string> {
   try {
@@ -256,6 +268,18 @@ export default function ObjectTree({
       return next;
     });
   const isKv = (c: ConnView) => c.caps.model === "keyValue";
+  const [kvDb, setKvDb] = useState(loadKvDb);
+  /** 键值连接当前显示的数据库：上次选的，没有时用连接设置的默认数据库，再没有就是第一个。 */
+  const kvDbOf = (c: ConnView, databases: string[]) => {
+    for (const d of [kvDb[c.id], c.database]) if (d && databases.includes(d)) return d;
+    return databases[0] ?? "0";
+  };
+  const pickKvDb = (c: ConnView, database: string) =>
+    setKvDb((cur) => {
+      const next = { ...cur, [c.id]: database };
+      localStorage.setItem(KV_DB_KEY, JSON.stringify(next));
+      return next;
+    });
   const actions = useObjectActions();
   const [q, setQ] = useState("");
   const [expanded, setExpanded] = useState(loadExpanded);
@@ -399,16 +423,28 @@ export default function ObjectTree({
     const info = await db.open(c.id);
     if (!info) return;
     setOpen(`c${c.id}`, true);
-    if (isKv(c)) kv.loadCounts(c.id);
-    else if (!c.caps.databases) db.loadObjects(c.id, "main", "");
+    if (isKv(c)) {
+      kv.loadCounts(c.id);
+      return;
+    }
+    if (!c.caps.databases) db.loadObjects(c.id, "main", "");
     // 设置了默认数据库时直接展开它。
     if (c.caps.databases && c.database && info.databases.includes(c.database)) {
       setOpen(nodeId(`d${c.id}`, c.database), true);
-      if (isKv(c)) kv.load(c.id, Number(c.database), "first");
-      else if (c.caps.schemas) db.loadSchemas(c.id, c.database);
+      if (c.caps.schemas) db.loadSchemas(c.id, c.database);
       else db.loadObjects(c.id, c.database, "");
     }
   };
+
+  // 展开的键值连接读取下拉框里选中的数据库的键。
+  useEffect(() => {
+    for (const c of conns) {
+      const st = db.states[c.id];
+      if (!isKv(c) || st?.status !== "open" || !st.info || !expanded.has(`c${c.id}`)) continue;
+      const n = Number(kvDbOf(c, st.info.databases));
+      if (!kv.scanOf(c.id, n)) kv.load(c.id, n, "first");
+    }
+  }, [conns, db.states, expanded, kvDb, kv.scans]);
 
   // 打开的关系型数据库连接读取一次保存的查询。
   useEffect(() => {
@@ -450,7 +486,13 @@ export default function ObjectTree({
       const mine = c.id + "\u0000";
       for (const [k, list] of Object.entries(db.objects)) if (k.startsWith(mine) && list.some(matchObj)) out.add(k.split("\u0000")[1]);
       for (const q of saved[c.id] ?? []) if (matchObj(q)) out.add(q.database);
-      for (const [k, s] of Object.entries(kv.scans)) if (k.startsWith(mine) && s.keys.some((e) => match(bytesLabel(e.key)))) out.add(k.split("\u0000")[1]);
+      // 键值连接只看下拉框里选中的数据库。
+      const dbs = db.states[c.id]?.info?.databases;
+      const shown = isKv(c) && dbs ? kvDbOf(c, dbs) : null;
+      for (const [k, s] of Object.entries(kv.scans)) {
+        const d = k.split("\u0000")[1];
+        if (k.startsWith(mine) && (shown === null || d === shown) && s.keys.some((e) => match(bytesLabel(e.key)))) out.add(d);
+      }
       return out;
     };
     const hits = new Map(conns.map((c) => [c.id, hitDbs(c)]));
@@ -532,6 +574,12 @@ export default function ObjectTree({
       const hit = hits.get(c.id)!;
       // 搜索时只列出名称匹配或里面有匹配项的数据库；连接名匹配而里面没有匹配项时全部列出。
       const showAll = !qn || (matchConn(c) && !inside);
+      // 键值连接只有一行选择数据库的下拉框，下面是选中的数据库里的键。
+      if (isKv(c)) {
+        const database = kvDbOf(c, st.info.databases);
+        out.push({ type: "db", id: nodeId(`d${c.id}`, database), depth: depth + 1, conn: c, database, group: "" });
+        return pushKeys(c, database, depth + 1, showAll);
+      }
       const pushDb = (database: string, group: string, depth: number, inherited: boolean) => {
         const all = inherited || matchDb(c, database);
         if (!all && !hit.has(database)) return;
@@ -591,14 +639,19 @@ export default function ObjectTree({
     }
     for (const c of groups.get("") ?? []) pushConn(c, 0);
     return out;
-  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, words, kvList]);
+  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, words, kvList, kvDb]);
   /** 下面紧跟着子节点的行：搜索时没展开也会列出匹配的子节点，箭头按展开显示。 */
   const shownParents = useMemo(() => new Set(rows.filter((r, i) => (rows[i + 1]?.depth ?? -1) > r.depth).map((r) => r.id)), [rows]);
 
   const target = (row: Row | null): TreeTarget | null => {
     if (!row || row.type === "group" || row.type === "loading" || row.type === "empty") return null;
+    const info = db.states[row.conn.id]?.info;
     const database =
-      row.type === "conn" || row.type === "dbgroup" ? (db.states[row.conn.id]?.info?.database ?? row.conn.database ?? "") : row.database;
+      row.type === "conn" && isKv(row.conn) && info
+        ? kvDbOf(row.conn, info.databases)
+        : row.type === "conn" || row.type === "dbgroup"
+          ? (info?.database ?? row.conn.database ?? "")
+          : row.database;
     return { connId: row.conn.id, database, schema: "schema" in row ? row.schema : "" };
   };
   const selectedRow = rows.find((r) => r.id === selected) ?? null;
@@ -1127,7 +1180,7 @@ export default function ObjectTree({
       case "conn":
         return <KindIcon kind={row.conn.kind} />;
       case "db":
-        return <Database size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />;
+        return isKv(row.conn) ? null : <Database size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />;
       case "schema":
         return <FolderTree size={14} className="shrink-0 text-muted" />;
       case "cat":
@@ -1153,6 +1206,7 @@ export default function ObjectTree({
     row.type !== "loading" &&
     row.type !== "empty" &&
     row.type !== "kvkey" &&
+    !(row.type === "db" && isKv(row.conn)) &&
     row.type !== "kvsearch" &&
     row.type !== "kvmore" &&
     row.type !== "kvlimit";
@@ -1221,12 +1275,32 @@ export default function ObjectTree({
       }
       case "db": {
         if (!isKv(row.conn)) return <span className="truncate">{hl(row.database)}</span>;
-        const count = kv.counts[row.conn.id]?.[Number(row.database)];
+        const c = row.conn;
+        const counts = kv.counts[c.id] ?? {};
+        const stop = (e: React.SyntheticEvent) => e.stopPropagation();
         return (
-          <>
-            <span className="truncate">{t("kv.dbName", { n: row.database })}</span>
-            {count !== undefined && <span className="ml-auto text-[11px] text-muted tabular-nums">{count}</span>}
-          </>
+          <span className="flex min-w-0 flex-1 items-center gap-1.5" onPointerDown={stop} onMouseDown={stop} onDoubleClick={stop}>
+            <Select
+              size="xs"
+              className="min-w-0 flex-1"
+              value={row.database}
+              options={(db.states[c.id]?.info?.databases ?? []).map((d) => ({
+                value: d,
+                label: t("kv.dbName", { n: d }),
+                sub: counts[Number(d)] !== undefined ? String(counts[Number(d)]) : undefined,
+              }))}
+              onChange={(d) => pickKvDb(c, d)}
+            />
+            <button
+              type="button"
+              className="flex h-6 min-w-0 flex-1 items-center justify-center gap-1 rounded-md border border-line bg-surface px-2 text-xs text-ink transition-colors hover:bg-subtle disabled:pointer-events-none disabled:opacity-40"
+              disabled={!!c.readOnly}
+              onClick={() => setKvTask({ type: "newKey", conn: c, db: Number(row.database) })}
+            >
+              <Plus size={13} className="shrink-0" />
+              <span className="truncate">{t("kv.newKey.button")}</span>
+            </button>
+          </span>
         );
       }
       case "dbgroup":
@@ -1528,7 +1602,7 @@ function ScanStatus({ row }: { row: Extract<Row, { type: "kvmore" }> }) {
   );
   const filter = [
     scan.exact ? t("kv.search.exactFilter", { key: searchText(scan) }) : scan.pattern,
-    scan.type && t(`kv.type.${scan.type}` as "kv.type.string"),
+    scan.type,
   ]
     .filter(Boolean)
     .join(" · ");

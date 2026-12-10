@@ -122,7 +122,7 @@ function FilterDialog({ task, onClose }: { task: Extract<KvTask, { type: "filter
         <Field label={t("kv.filter.type")}>
           <Select
             value={type}
-            options={[{ value: "", label: t("kv.filter.allTypes") }, ...KEY_TYPES.map((k) => ({ value: k, label: t(`kv.type.${k}`) }))]}
+            options={[{ value: "", label: t("kv.filter.allTypes") }, ...KEY_TYPES.map((k) => ({ value: k, label: k }))]}
             onChange={setType}
           />
         </Field>
@@ -209,7 +209,7 @@ function NewKeyDialog({
             <Input autoFocus mono value={key} invalid={!!error} onChange={(e) => setKey(e.target.value)} />
           </Field>
           <Field label={t("kv.keyType")}>
-            <Select value={type} options={KEY_TYPES.map((k) => ({ value: k, label: t(`kv.type.${k}`) }))} onChange={setType} />
+            <Select value={type} options={KEY_TYPES.map((k) => ({ value: k, label: k }))} onChange={setType} />
           </Field>
         </div>
         {type === "stream" && (
@@ -590,7 +590,7 @@ function BatchDialog({ task, onClose }: { task: Extract<KvTask, { type: "batch" 
               <Select
                 value={type}
                 disabled={busy || phase === "done"}
-                options={[{ value: "", label: t("kv.filter.allTypes") }, ...KEY_TYPES.map((k) => ({ value: k, label: t(`kv.type.${k}`) }))]}
+                options={[{ value: "", label: t("kv.filter.allTypes") }, ...KEY_TYPES.map((k) => ({ value: k, label: k }))]}
                 onChange={setType}
               />
             </Field>

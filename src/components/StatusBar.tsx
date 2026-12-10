@@ -5,7 +5,7 @@ import { dbApi, errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
 import { DEFAULT_PORT, formatClock, formatLatency, hostPort } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { useRunStatus } from "../lib/runStatus";
+import { useRunStatus, useTabFacts } from "../lib/runStatus";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
 import { SqlText } from "./SqlEditor";
@@ -108,6 +108,7 @@ export default function StatusBar({
   const open = state?.status === "open";
   const lat = useLatency(conn?.id ?? null, active && open);
   const run = useRunStatus(tabKey);
+  const facts = useTabFacts(tabKey);
 
   const broken = open && lat.fails >= PING_FAILS;
   const status = !conn ? null : broken ? "broken" : (state?.status ?? "closed");
@@ -164,6 +165,15 @@ export default function StatusBar({
       </div>
 
       <div className="flex min-w-0 items-center gap-8 px-3" style={{ flex: infoOpen ? "1 1 0%" : `${1 - STATS_RIGHT} 1 0%` }}>
+        {facts && (
+          <span className="flex min-w-0 items-center gap-4 truncate">
+            {facts.map((f) => (
+              <span key={f.label} className="shrink-0">
+                {f.label}: <span className="text-ink/80 tabular-nums">{f.value}</span>
+              </span>
+            ))}
+          </span>
+        )}
         {run && (
           <>
             {sqlLine && (

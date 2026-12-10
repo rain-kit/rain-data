@@ -145,8 +145,6 @@ pub fn run() {
             commands::kv::kv_stream_trim,
             commands::kv::kv_move,
             commands::kv::kv_flush,
-            commands::kv::kv_value_save,
-            commands::kv::kv_string_load,
             commands::kv::kv_split,
             commands::kv::kv_tab_open,
             commands::kv::kv_tab_use,

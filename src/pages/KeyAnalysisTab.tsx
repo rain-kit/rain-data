@@ -8,7 +8,7 @@ import { transferApi } from "../lib/api";
 import { useDb } from "../lib/db";
 import { formatBytes, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { isKeyType, kvApi, type AnalyzeProgress, type AnalyzeResult, type Bytes, type KeySize } from "../lib/kv";
+import { kvApi, type AnalyzeProgress, type AnalyzeResult, type Bytes, type KeySize } from "../lib/kv";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
 
@@ -66,13 +66,12 @@ export default function KeyAnalysisTab({ conn, database, onOpenKey }: {
   const stop = () => task.current && transferApi.cancel(task.current);
 
   const data = result?.data;
-  const typeName = (ty: string) => (isKeyType(ty) ? t(`kv.type.${ty}`) : ty);
   const list = (rank === "memory" ? data?.biggest : data?.longest) ?? [];
   const keyRows = useMemo<MemberRow[]>(
     () =>
       list.map((k: KeySize, i) => ({
         id: String(i),
-        cells: [String(i + 1), { plain: k.key }, typeName(k.type), k.memory === null ? "" : formatBytes(k.memory), k.len === null ? "" : formatNumber(k.len)],
+        cells: [String(i + 1), { plain: k.key }, k.type, k.memory === null ? "" : formatBytes(k.memory), k.len === null ? "" : formatNumber(k.len)],
       })),
     [list, t],
   );
@@ -167,7 +166,7 @@ export default function KeyAnalysisTab({ conn, database, onOpenKey }: {
                       <td className="py-1 pr-3">
                         <span className="flex items-center gap-1.5">
                           <KeyTypeIcon type={s.type} size={13} />
-                          {typeName(s.type)}
+                          {s.type}
                         </span>
                       </td>
                       <td className="py-1 pr-3 text-right tabular-nums">{formatNumber(s.keys)}</td>

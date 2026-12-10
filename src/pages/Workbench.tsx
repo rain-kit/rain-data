@@ -20,7 +20,7 @@ import { bytesEq, bytesLabel, type Bytes } from "../lib/kv";
 import { useKv } from "../lib/kvStore";
 import { isRelation, objId, objLabel } from "../lib/objects";
 import { addRecentFile, removeRecentFile, type RecentFile } from "../lib/recent";
-import { setRunStatus } from "../lib/runStatus";
+import { setRunStatus, setTabFacts } from "../lib/runStatus";
 import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { ConnView, ObjectOp, ObjRef, SavedQueryInfo } from "../lib/types";
@@ -249,6 +249,7 @@ export default function Workbench({
       delete drafts.current[k];
       mounted.current.delete(k);
       setRunStatus(k, null);
+      setTabFacts(k, null);
     }
     const cur = tabsRef.current;
     const left = cur.filter((x) => !gone.has(x.key));
@@ -760,6 +761,7 @@ export default function Workbench({
                     onDirty={setTabDirty(x.key)}
                     onType={(keyType) => setTabs((l) => l.map((y) => (y.key === x.key && y.type === "kvkey" ? { ...y, keyType } : y)))}
                     onOpenConsole={(text) => newConsole(c, x.database, text)}
+                    onFacts={(f) => setTabFacts(x.key, f)}
                   />
                 ) : x.type === "server" ? (
                   <ServerTab conn={c} active={visible && x.key === active} />
