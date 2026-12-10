@@ -639,6 +639,11 @@ export default function Workbench({
           if (!sql && cur?.type === "table" && cur.connId === c.id && cur.database === d) newQueryAt(c, cur);
           else newQuery(c, d, sql);
         }}
+        activeConn={activeTab ? (byId.get(activeTab.connId) ?? null) : null}
+        onNewQueryActive={() => {
+          const c = activeTab && byId.get(activeTab.connId);
+          if (c && activeTab) newQueryAt(c, activeTab);
+        }}
         onOpenSaved={openSaved}
         onOpenObjects={openObjects}
         onOpenServer={openServer}

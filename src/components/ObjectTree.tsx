@@ -75,6 +75,10 @@ interface Props {
   onOpenTable: (conn: ConnView, database: string, schema: string, table: string) => void;
   /** sql：编辑器里预填的语句。 */
   onNewQuery: (conn: ConnView, database: string, sql?: string) => void;
+  /** 当前标签所在的连接，没有标签时为 null。工具栏的新建查询优先在当前标签上新建，没有标签时按树里选中的位置。 */
+  activeConn: ConnView | null;
+  /** 在当前标签所在的连接和数据库上新建查询。 */
+  onNewQueryActive: () => void;
   /** 打开保存的查询。 */
   onOpenSaved: (conn: ConnView, query: SavedQueryInfo) => void;
   /** name：在对象列表里选中这张表或视图。 */
@@ -198,6 +202,8 @@ function loadExpanded(): Set<string> {
 export default function ObjectTree({
   onOpenTable,
   onNewQuery,
+  activeConn,
+  onNewQueryActive,
   onOpenSaved,
   onOpenObjects,
   onOpenServer,
@@ -595,8 +601,9 @@ export default function ObjectTree({
     return { connId: row.conn.id, database, schema: "schema" in row ? row.schema : "" };
   };
   const selectedRow = rows.find((r) => r.id === selected) ?? null;
-  const queryKv =
-    !!selectedRow && selectedRow.type !== "group" && selectedRow.type !== "loading" && selectedRow.type !== "empty" && isKv(selectedRow.conn);
+  const queryKv = activeConn
+    ? isKv(activeConn)
+    : !!selectedRow && selectedRow.type !== "group" && selectedRow.type !== "loading" && selectedRow.type !== "empty" && isKv(selectedRow.conn);
   const selTarget = target(selectedRow);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
@@ -1321,8 +1328,8 @@ export default function ObjectTree({
           variant="ghost"
           className="px-2 text-muted hover:text-ink"
           icon={queryKv ? <SquareTerminal size={15} /> : <FileCode2 size={15} />}
-          disabled={!target(selectedRow)}
-          onClick={() => newQuery(selectedRow)}
+          disabled={!activeConn && !target(selectedRow)}
+          onClick={() => (activeConn ? onNewQueryActive() : newQuery(selectedRow))}
         >
           {t(queryKv ? "kv.console.new" : "query.new")}
         </Button>
