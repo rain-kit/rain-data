@@ -18,6 +18,17 @@ export function base64Decode(text: string): string {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
+export const hexEncode = (text: string) => toHex(new TextEncoder().encode(text));
+
+/** 忽略大小写、空白、`:` `-` `,` 分隔和 `0x`、`\x` 前缀，内容必须是合法的 UTF-8。 */
+export function hexDecode(text: string): string {
+  const s = text.replace(/0x|\\x/gi, "").replace(/[\s:,-]/g, "");
+  if (s.length % 2 !== 0 || /[^0-9a-f]/i.test(s)) throw new Error("hex");
+  const bytes = new Uint8Array(s.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
 export function unicodeEscape(text: string): string {
   let out = "";
   for (let i = 0; i < text.length; i++) {

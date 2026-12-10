@@ -7,6 +7,7 @@ import {
   Diff,
   Fingerprint,
   Hash,
+  Hexagon,
   KeyRound,
   Link,
   QrCode,
@@ -15,7 +16,7 @@ import {
 } from "lucide-react";
 import { useState, type ComponentType } from "react";
 import { useI18n } from "../lib/i18n";
-import { Base64Tool, JsonTool, UnicodeTool, UrlTool } from "../pages/tools/codecs";
+import { Base64Tool, HexTool, JsonTool, UnicodeTool, UrlTool } from "../pages/tools/codecs";
 import DiffTool from "../pages/tools/DiffTool";
 import { PasswordTool, UuidTool } from "../pages/tools/generators";
 import HashTool from "../pages/tools/HashTool";
@@ -31,6 +32,7 @@ const categories: Category[] = ["common", "codec", "text", "crypto", "convert"];
 const tools = [
   { id: "json", category: "codec", icon: Braces, component: JsonTool },
   { id: "base64", category: "codec", icon: Binary, component: Base64Tool },
+  { id: "hex", category: "codec", icon: Hexagon, component: HexTool },
   { id: "url", category: "codec", icon: Link, component: UrlTool },
   { id: "unicode", category: "codec", icon: Type, component: UnicodeTool },
   { id: "jwt", category: "codec", icon: KeyRound, component: JwtTool },
