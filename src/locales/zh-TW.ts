@@ -2,6 +2,7 @@ import type { Messages } from "./zh-CN";
 
 const zhTW: Messages = {
   "common.cancel": "取消",
+  "common.system": "系統",
   "common.confirm": "確定",
   "common.close": "關閉",
   "common.done": "完成",
@@ -1102,6 +1103,9 @@ const zhTW: Messages = {
   "users.object.procedure": "預存程序",
   "users.database": "資料庫",
   "users.databaseHint": "可以用 % 和 _ 比對多個資料庫",
+  "users.ungrantedOnly": "僅未授權",
+  "users.granted": "已授權",
+  "users.ungrantedOnlyHint": "只列出還沒有資料庫層級授權的資料庫，% 這類萬用字元授權不算",
   "users.schema": "結構描述",
   "users.column": "欄位",
   "users.routineHint": "寫成 名稱(參數型別)，用來區分同名的常式",

@@ -41,7 +41,7 @@ import {
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { connApi, connFileApi } from "../lib/api";
-import { cacheKey, useDb } from "../lib/db";
+import { cacheKey, systemLast, useDb } from "../lib/db";
 import { colorClass, connAddress, selectSql } from "../lib/format";
 import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups, sortGroups } from "../lib/groups";
 import { useI18n } from "../lib/i18n";
@@ -62,7 +62,7 @@ import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import SavedQueryDialog, { type SavedQueryTask } from "./SavedQueryDialog";
-import { Button, Confirm, ContextMenu, cx, Dialog, Field, Highlight, IconButton, Input, Menu, Select, type MenuItem } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, Highlight, IconButton, Input, Menu, Select, Tag, type MenuItem } from "./ui";
 
 /** 对象树里选中的位置，新建查询、数据传输和同步时用它决定连接和数据库。 */
 export interface TreeTarget {
@@ -604,20 +604,21 @@ export default function ObjectTree({
         }
         pushQueries(c, database, depth + 1, all);
       };
-      // 数据库分组在前，组里的数据库按服务器返回的顺序；未分组的排在后面。
+      // 数据库分组在前，组里的数据库按服务器返回的顺序；未分组的排在后面。系统库都排在最后。
+      const databases = systemLast(c.caps, st.info.databases);
       const groups = dbGroups(c);
       const groupOf = new Map<string, string>();
       for (const g of groups) for (const d of g.databases ?? []) groupOf.set(d, g.name);
       for (const g of groups) {
         const groupAll = showAll || match(g.name);
-        const list = st.info.databases.filter((d) => groupOf.get(d) === g.name && (groupAll || matchDb(c, d) || hit.has(d)));
+        const list = databases.filter((d) => groupOf.get(d) === g.name && (groupAll || matchDb(c, d) || hit.has(d)));
         if (!list.length && qn && !match(g.name)) continue;
         const gid = dbGroupId(c.id, g.name);
         out.push({ type: "dbgroup", id: gid, depth: depth + 1, conn: c, name: g.name, count: list.length });
         if (!expanded.has(gid) && !qn) continue;
         for (const d of list) pushDb(d, g.name, depth + 2, groupAll);
       }
-      for (const d of st.info.databases) if (!groupOf.has(d)) pushDb(d, "", depth + 1, showAll);
+      for (const d of databases) if (!groupOf.has(d)) pushDb(d, "", depth + 1, showAll);
     };
 
     // 搜索时连接名匹配，或者连接下有匹配的数据库、对象，都显示出来。
@@ -1274,7 +1275,17 @@ export default function ObjectTree({
         );
       }
       case "db": {
-        if (!isKv(row.conn)) return <span className="truncate">{hl(row.database)}</span>;
+        if (!isKv(row.conn))
+          return (
+            <>
+              <span className="truncate">{hl(row.database)}</span>
+              {row.conn.caps.systemDatabases.includes(row.database) && (
+                <Tag outline className="ml-auto">
+                  {t("common.system")}
+                </Tag>
+              )}
+            </>
+          );
         const c = row.conn;
         const counts = kv.counts[c.id] ?? {};
         const stop = (e: React.SyntheticEvent) => e.stopPropagation();

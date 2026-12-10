@@ -1,5 +1,6 @@
 const zhCN = {
   "common.cancel": "取消",
+  "common.system": "系统",
   "common.confirm": "确定",
   "common.close": "关闭",
   "common.done": "完成",
@@ -1101,6 +1102,9 @@ const zhCN = {
   "users.object.procedure": "存储过程",
   "users.database": "数据库",
   "users.databaseHint": "可以用 % 和 _ 匹配多个数据库",
+  "users.ungrantedOnly": "仅未授权",
+  "users.granted": "已授权",
+  "users.ungrantedOnlyHint": "只列出还没有数据库一级授权的数据库，% 这类通配授权不算",
   "users.schema": "模式",
   "users.column": "列",
   "users.routineHint": "写成 名称(参数类型)，用来区分同名的例程",

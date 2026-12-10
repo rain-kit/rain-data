@@ -435,6 +435,7 @@ export function ComboInput({
   options,
   placeholder,
   emptyLabel,
+  badge,
   onChange,
   className,
 }: {
@@ -443,6 +444,8 @@ export function ComboInput({
   placeholder?: string;
   /** 下拉顶部用于清空的选项文案（如“不分组”）。 */
   emptyLabel?: string;
+  /** 下拉项右侧的标记。 */
+  badge?: (option: string) => ReactNode;
   onChange: (v: string) => void;
   className?: string;
 }) {
@@ -519,6 +522,7 @@ export function ComboInput({
                   )}
                 >
                   <span className="min-w-0 flex-1 truncate">{g}</span>
+                  {badge?.(g)}
                   <span className="flex w-4 shrink-0 justify-center text-accent">{selected && <Check size={14} />}</span>
                 </button>
               );
@@ -669,8 +673,13 @@ export function Highlight({ text, words }: { text: string; words: string[] }) {
 }
 
 /** 名称旁边的灰色小标签。 */
-export function Tag({ children }: { children: ReactNode }) {
-  return <span className="flex shrink-0 items-center gap-0.5 rounded bg-subtle px-1.5 text-[10px] leading-4 font-medium text-muted">{children}</span>;
+/** outline 用边框代替底色，放在悬停时有底色的行里。 */
+export function Tag({ children, outline, className }: { children: ReactNode; outline?: boolean; className?: string }) {
+  return (
+    <span className={cx("flex shrink-0 items-center gap-0.5 rounded px-1.5 text-[10px] leading-4 font-medium text-muted", outline ? "border border-line" : "bg-subtle", className)}>
+      {children}
+    </span>
+  );
 }
 
 export function Empty({

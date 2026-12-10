@@ -154,6 +154,8 @@ export interface Capabilities {
   timeZone: boolean;
   /** 能管理用户、角色和权限。 */
   users: boolean;
+  /** 系统自带的数据库，列表里排在最后并标为系统。 */
+  systemDatabases: string[];
 }
 
 /** 一种数据库的能力和连接可选的字符集（不支持选择时为空）。 */

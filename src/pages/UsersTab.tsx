@@ -5,7 +5,7 @@ import ConnFlags from "../components/ConnFlags";
 import { SqlViewer } from "../components/SqlEditor";
 import { Button, ComboInput, Confirm, cx, Dialog, Empty, Field, IconButton, Input, PasswordInput, Segmented, Select, SwitchRow, Tag } from "../components/ui";
 import { dbApi, errorMessage, fileApi, userApi } from "../lib/api";
-import { cacheKey, useDb } from "../lib/db";
+import { cacheKey, systemLast, useDb } from "../lib/db";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
@@ -766,7 +766,12 @@ function AddGrant({
   const [name, setName] = useState("");
   const [column, setColumn] = useState("");
   const [columns, setColumns] = useState<string[]>([]);
+  const [ungranted, setUngranted] = useState(true);
   const fixedDb = info.perDatabase && level !== "database";
+  const pickUngranted = level === "database" && !fixedDb;
+  // 按授权里写的库名比较，% 这类通配不算授权了某个库。
+  const granted = new Set(grants.filter((x) => x.level === "database").map((x) => (info.perDatabase ? x.database : x.database.replace(/\\([%_])/g, "$1"))));
+  const dbOptions = systemLast(conn.caps, databases.filter((d) => !(pickUngranted && ungranted && granted.has(d))));
   const objDb = (fixedDb ? database : dbName).trim();
   const needSchema = conn.caps.schemas && level !== "database";
   const filter = objectFilter[level];
@@ -838,8 +843,29 @@ function AddGrant({
             <Input value={database} disabled />
           </Field>
         ) : (
-          <Field label={t("users.database")} hint={!info.perDatabase && level === "database" ? t("users.databaseHint") : undefined}>
-            <ComboInput value={dbName} options={databases} onChange={setDbName} />
+          <Field
+            label={t("users.database")}
+            extra={
+              pickUngranted && (
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted" title={t("users.ungrantedOnlyHint")}>
+                  <input type="checkbox" className="accent-[var(--color-accent)]" checked={ungranted} onChange={(e) => setUngranted(e.target.checked)} />
+                  {t("users.ungrantedOnly")}
+                </label>
+              )
+            }
+            hint={!info.perDatabase && level === "database" ? t("users.databaseHint") : undefined}
+          >
+            <ComboInput
+              value={dbName}
+              options={dbOptions}
+              badge={(d) => (
+                <>
+                  {conn.caps.systemDatabases.includes(d) && <Tag outline>{t("common.system")}</Tag>}
+                  {pickUngranted && granted.has(d) && <Tag outline>{t("users.granted")}</Tag>}
+                </>
+              )}
+              onChange={setDbName}
+            />
           </Field>
         )}
         {needSchema && (

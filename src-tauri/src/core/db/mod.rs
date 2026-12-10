@@ -110,6 +110,8 @@ pub struct Capabilities {
     pub time_zone: bool,
     /// 能管理用户、角色和权限。
     pub users: bool,
+    /// 系统自带的数据库，列表里排在最后并标为系统。
+    pub system_databases: &'static [&'static str],
 }
 
 impl DbKind {
@@ -155,6 +157,7 @@ impl DbKind {
                 slowlog: false,
                 time_zone: true,
                 users: true,
+                system_databases: &["information_schema", "mysql", "performance_schema", "sys"],
             },
             DbKind::Postgres => Capabilities {
                 model: DataModel::Sql,
@@ -182,6 +185,7 @@ impl DbKind {
                 slowlog: false,
                 time_zone: true,
                 users: true,
+                system_databases: &["postgres"],
             },
             DbKind::Sqlite => Capabilities {
                 model: DataModel::Sql,
@@ -209,6 +213,7 @@ impl DbKind {
                 slowlog: false,
                 time_zone: false,
                 users: false,
+                system_databases: &[],
             },
             DbKind::Redis => Capabilities {
                 model: DataModel::KeyValue,
@@ -236,6 +241,7 @@ impl DbKind {
                 slowlog: true,
                 time_zone: false,
                 users: false,
+                system_databases: &[],
             },
         }
     }

@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { dbApi, ErrorCode, errorCode, errorMessage } from "./api";
 import { useConns, useToast } from "./store";
-import type { ConnView, DbObject, OpenInfo } from "./types";
+import type { Capabilities, ConnView, DbObject, OpenInfo } from "./types";
 
 /** 打开着的连接。 */
 export interface ConnState {
@@ -47,6 +47,10 @@ export const useDb = () => useContext(DbContext);
 
 /** 缓存的键：连接、数据库、模式。 */
 export const cacheKey = (...parts: string[]) => parts.join("\u0000");
+
+/** 系统库排到最后，其余保持原来的顺序。 */
+export const systemLast = (caps: Capabilities, databases: string[]) =>
+  [...databases].sort((a, b) => +caps.systemDatabases.includes(a) - +caps.systemDatabases.includes(b));
 
 export function DbProvider({ children }: { children: ReactNode }) {
   const toast = useToast();

@@ -2,6 +2,7 @@ import type { Messages } from "./zh-CN";
 
 const en: Messages = {
   "common.cancel": "Cancel",
+  "common.system": "System",
   "common.confirm": "OK",
   "common.close": "Close",
   "common.done": "Done",
@@ -1120,6 +1121,9 @@ const en: Messages = {
   "users.object.procedure": "Procedure",
   "users.database": "Database",
   "users.databaseHint": "Use % and _ to match several databases",
+  "users.ungrantedOnly": "Ungranted only",
+  "users.granted": "Granted",
+  "users.ungrantedOnlyHint": "List only databases without a database-level grant; wildcard grants such as % don't count",
   "users.schema": "Schema",
   "users.column": "Column",
   "users.routineHint": "Write it as name(argument types) to tell overloaded routines apart",
