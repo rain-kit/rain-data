@@ -34,7 +34,8 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
 - 后端新增的错误和提示用 `error.rs` 的错误码或 `msg!` 宏定义国际化 key，并在三个语言文件里补上翻译。
 - 数据库返回的错误原文作为 `cause` 附在后面，不翻译。
 - 日期、文件大小、耗时等格式化放在 `src/lib/format.ts`。
-- 新增一种界面语言时，同一批改动里在 `docs/` 下新建这种语言的 README（如 `README_ja.md`），内容和英文版保持一致；所有 README 开头的 `Languages:` 一行都加上它的链接，上面“文档”一节和这里列出的语言也一起改。
+- macOS 的选择文件窗口等系统界面只用应用包声明过的语言显示，声明在 `src-tauri/Info.plist` 的 `CFBundleLocalizations`（开发模式和打包都会合并这个文件），没列出的语言会退回英文。
+- 新增一种界面语言时，同一批改动里在 `src-tauri/Info.plist` 的 `CFBundleLocalizations` 加上它的语言代码（如 `ja`）；在 `docs/` 下新建这种语言的 README（如 `README_ja.md`），内容和英文版保持一致；所有 README 开头的 `Languages:` 一行都加上它的链接，上面“文档”一节和这里列出的语言也一起改。
 
 ## 位置和偏移
 
