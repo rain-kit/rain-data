@@ -1361,6 +1361,8 @@ const en: Messages = {
   "table.readOnly": "Read-only: {reason}",
   "table.gridView": "Grid view",
   "table.formView": "Form view",
+  "table.longCellHint": "Easier to read in form view",
+  "table.longCellOpen": "Switch",
   "table.prevRecord": "Previous record",
   "table.nextRecord": "Next record",
   "table.record": "Record {n} of {total}",

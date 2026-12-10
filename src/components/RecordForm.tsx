@@ -2,6 +2,7 @@ import { ChevronLeft, ChevronRight, Eraser, KeyRound } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { cellText } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import { isHotkey, useKeymap } from "../lib/keys";
 import { useSettings } from "../lib/store";
 import type { Cell, Column, ColumnInfo, EditValue } from "../lib/types";
 import type { CellMark, RowMark } from "./ResultGrid";
@@ -26,10 +27,12 @@ interface Props {
   actions?: (c: number) => ReactNode;
   /** 当前页查找命中的列，给这一列的输入框加上标记。 */
   highlight?: number;
+  /** 打开时定位的列：滚动到这一列，可以编辑时把光标放到输入框开头。 */
+  focusCol?: number;
 }
 
 /** 记录表单：一次看一行，每列一个输入框。 */
-export default function RecordForm({ columns, info, rows, index, keyCols, rowMark: markOf, edited, cellMark, onEdit, onMove, actions, highlight }: Props) {
+export default function RecordForm({ columns, info, rows, index, keyCols, rowMark: markOf, edited, cellMark, onEdit, onMove, actions, highlight, focusCol }: Props) {
   const { t } = useI18n();
   const { settings } = useSettings();
   const nullText = settings?.data.nullText ?? "(NULL)";
@@ -43,6 +46,17 @@ export default function RecordForm({ columns, info, rows, index, keyCols, rowMar
     if (highlight === undefined) return;
     body.current?.querySelector(`[data-find-col="${highlight}"]`)?.scrollIntoView({ block: "nearest" });
   }, [highlight, index]);
+  useEffect(() => {
+    if (focusCol === undefined) return;
+    const field = body.current?.querySelector<HTMLElement>(`[data-find-col="${focusCol}"]`);
+    field?.scrollIntoView({ block: "center" });
+    const input = field?.querySelector<HTMLInputElement | HTMLTextAreaElement>("input, textarea");
+    if (!input || input.disabled) return;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(0, 0);
+    input.scrollLeft = 0;
+    input.scrollTop = 0;
+  }, []);
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -227,6 +241,7 @@ function Field({
   onCommit: (v: EditValue) => void;
   actions?: ReactNode;
 }) {
+  const km = useKeymap();
   const binary = value !== null && typeof value === "object";
   const text = typeof value === "string" ? value : "";
   const [draft, setDraft] = useState(text);
@@ -240,6 +255,14 @@ function Field({
   const commit = () => {
     if (dirty) onCommit({ t: "text", v: draft });
     setDirty(false);
+  };
+  const onKey = (e: React.KeyboardEvent) => {
+    // 有没写入的内容时，保存快捷键和失去焦点一样只写入这个字段，不提交；再按一次才提交。
+    if (dirty && isHotkey(e, km, "save")) {
+      e.preventDefault();
+      e.stopPropagation();
+      commit();
+    } else if (e.key === "Enter" && e.target instanceof HTMLInputElement) commit();
   };
   const multiline = text.includes("\n") || text.length > 80;
   const cls = cx(
@@ -265,6 +288,7 @@ function Field({
             setDirty(true);
           }}
           onBlur={commit}
+          onKeyDown={onKey}
           className={cx(cls, "resize-y")}
         />
       ) : (
@@ -278,7 +302,7 @@ function Field({
             setDirty(true);
           }}
           onBlur={commit}
-          onKeyDown={(e) => e.key === "Enter" && commit()}
+          onKeyDown={onKey}
           className={cx(cls, "h-7.5")}
         />
       )}

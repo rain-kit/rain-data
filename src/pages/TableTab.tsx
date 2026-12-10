@@ -90,7 +90,6 @@ const toCell = (v: EditValue): Cell => (v.t === "text" ? v.v : v.t === "file" ? 
 /** 十六进制查看时最多读取的字节数。 */
 const HEX_VIEW_BYTES = 64 * 1024;
 const FILTER_OPEN_KEY = "table.filterOpen";
-
 const sameSorts = (a: Sort[], b: Sort[]) => a.length === b.length && a.every((s, i) => s.column === b[i].column && s.desc === b[i].desc);
 
 function countActiveConds(nodes: FilterNode[]): number {
@@ -139,6 +138,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [pending, setPending] = useState<(() => void) | null>(null);
   const [confirmCommit, setConfirmCommit] = useState(false);
   const [form, setForm] = useState<number | null>(null);
+  /** 切换到记录表单时表格里选中的列，表单打开后定位到这一列。 */
+  const [formCol, setFormCol] = useState<number | undefined>();
+  /** 选中的单元格内容在表格里显示不全，提示切换到记录表单；关掉后这个标签里不再提示。 */
+  const [longCell, setLongCell] = useState(false);
+  const [longHintClosed, setLongHintClosed] = useState(false);
   /** 右键表格空白处时的菜单位置。 */
   const [refreshAt, setRefreshAt] = useState<{ x: number; y: number } | null>(null);
   /** 在当前页已加载的数据里查找，不访问数据库。 */
@@ -850,6 +854,13 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     }
   };
 
+  const openForm = () => {
+    const cell = grid.current?.selected();
+    setFormCol(cell?.c);
+    setForm(Math.min(cell?.r ?? 0, rows.length - 1));
+  };
+  const longHint = longCell && form === null && !!data && !longHintClosed;
+
   const exportButton = (
     <Button size="sm" variant="ghost" className="shrink-0" icon={<Download size={13} />} title={t("export.tableHint")} onClick={() => setExporting(true)}>
       {t("export.title")}
@@ -930,17 +941,39 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         <ConnFlags conn={conn} />
         {!panelOpen && tableActions}
         <span className="mx-0.5 h-3.5 w-px bg-line" />
-        <IconButton label={t("table.gridView")} size="sm" onClick={() => setForm(null)}>
-          <Rows3 size={14} className={form === null ? "text-accent" : undefined} />
-        </IconButton>
-        <IconButton
-          label={t("table.formView")}
+        <Button
           size="sm"
-          disabled={!rows.length}
-          onClick={() => setForm(Math.min(grid.current?.selected()?.r ?? 0, rows.length - 1))}
+          variant="ghost"
+          className={cx("shrink-0", form === null && "bg-accent/10 text-accent hover:bg-accent/16")}
+          icon={<Rows3 size={14} />}
+          onClick={() => setForm(null)}
         >
-          <SquareStack size={14} className={form !== null ? "text-accent" : undefined} />
-        </IconButton>
+          {t("table.gridView")}
+        </Button>
+        <span className="relative">
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cx("shrink-0", form !== null && "bg-accent/10 text-accent hover:bg-accent/16")}
+            icon={<SquareStack size={14} />}
+            disabled={!rows.length}
+            onClick={() => form === null && openForm()}
+          >
+            {t("table.formView")}
+          </Button>
+          {longHint && (
+            <div className="absolute top-full right-0 z-30 mt-1.5 flex items-center gap-2 rounded-lg border border-line bg-surface py-1.5 pr-1.5 pl-3 text-xs whitespace-nowrap shadow-lg">
+              <span className="absolute -top-1 right-2.5 size-2 rotate-45 border-t border-l border-line bg-surface" />
+              <span className="text-ink">{t("table.longCellHint")}</span>
+              <Button size="sm" variant="primary" onClick={openForm}>
+                {t("table.longCellOpen")}
+              </Button>
+              <IconButton label={t("common.close")} size="sm" className="size-5" onClick={() => setLongHintClosed(true)}>
+                <X size={12} />
+              </IconButton>
+            </div>
+          )}
+        </span>
       </div>
 
       {panelOpen && (
@@ -984,6 +1017,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
             onEdit={editable ? (c, v) => onEdit(form, c, v) : undefined}
             onMove={setForm}
             highlight={findCurrent?.r === form ? findCurrent.c : undefined}
+            focusCol={formCol}
             actions={(c) =>
               colFks[c]?.length ? (
                 <>
@@ -1020,6 +1054,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           refreshing={refreshing}
           findHits={findNeedle ? hits : undefined}
           findCurrent={findNeedle ? findCurrent : null}
+          onLongCell={setLongCell}
         />
         ) : (
           <div className="flex flex-1 items-center justify-center text-xs text-muted">

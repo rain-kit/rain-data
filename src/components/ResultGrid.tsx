@@ -52,6 +52,10 @@ const OVERSCAN = 8;
 /** 表格里一个值最多显示的字符数，完整内容双击查看。 */
 const DISPLAY_CHARS = 300;
 const MIN_WIDTH = 56;
+/** 内容需要的宽度达到列宽的这么多倍时算显示不全。 */
+const LONG_RATIO = 1.5;
+/** 单元格左右内边距和右边框。 */
+const CELL_PAD = 17;
 const MAX_AUTO_WIDTH = 360;
 
 type Pos = { r: number; c: number };
@@ -279,6 +283,8 @@ interface Props {
   findHits?: { r: number; c: number }[];
   /** 正在查看的那一个命中。 */
   findCurrent?: { r: number; c: number } | null;
+  /** 选中的单元格内容要比列宽多 LONG_RATIO 倍才显示得下时为 true，选中别的单元格时为 false。 */
+  onLongCell?: (long: boolean) => void;
 }
 
 /** 文本的显示宽度，以等宽字符为单位：中日韩文字和全角符号约占 1.7 个。 */
@@ -383,7 +389,7 @@ function ColumnsDialog({
 
 /** 结果表格：虚拟滚动、拖动列宽、隐藏和冻结列、单元格选择和复制；传入 edit 时可以就地编辑。 */
 export default forwardRef<GridHandle, Props>(function ResultGrid(
-  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing, findHits, findCurrent },
+  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing, findHits, findCurrent, onLongCell },
   ref,
 ) {
   const { t } = useI18n();
@@ -472,6 +478,24 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const rnWidth = Math.max(40, String(rowOffset + rows.length).length * charWidth + 20);
   const colWidths = columns.map((_, i) => widths[i] ?? 120);
   const shownWidths = order.map((i) => colWidths[i]);
+
+  const measureCtx = useRef<CanvasRenderingContext2D | null>(null);
+  const oneCol = sel && !multi ? order[sel.c] : undefined;
+  const selValue = oneCol === undefined ? undefined : rows[sel!.r]?.[oneCol];
+  const selWidth = oneCol === undefined ? 0 : colWidths[oneCol];
+  useEffect(() => {
+    if (!onLongCell) return;
+    if (typeof selValue !== "string" || !selValue) {
+      onLongCell(false);
+      return;
+    }
+    measureCtx.current ??= document.createElement("canvas").getContext("2d");
+    const ctx = measureCtx.current;
+    if (!ctx) return;
+    ctx.font = `${fontSize}px ${fontFamily}`;
+    const shown = selValue.slice(0, DISPLAY_CHARS).replace(/\r?\n/g, "↵");
+    onLongCell(ctx.measureText(shown).width + CELL_PAD >= selWidth * LONG_RATIO);
+  }, [selValue, selWidth, fontSize, fontFamily]);
   const total = rnWidth + shownWidths.reduce((a, b) => a + b, 0);
   /** 每个显示位置的左边距，冻结的列也用它作为 sticky 的 left。 */
   const lefts = useMemo(() => {
@@ -969,7 +993,11 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           onChange={(e) => setEditing({ ...editing, text: e.target.value, dirty: true })}
           onKeyDown={(e) => {
             e.stopPropagation();
-            if (choice && (isHotkey(e, km, "pickFk") || e.key === "F4")) {
+            // 保存快捷键和失去焦点一样只结束编辑，不提交。
+            if (isHotkey(e, km, "save")) {
+              e.preventDefault();
+              endEdit(true);
+            } else if (choice && (isHotkey(e, km, "pickFk") || e.key === "F4")) {
               e.preventDefault();
               setEditing({ ...editing, open: !editing.open });
             } else if (pickable && isHotkey(e, km, "pickFk")) {
