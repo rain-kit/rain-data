@@ -857,9 +857,10 @@ impl Session for MysqlSession {
         self.check(r)
     }
 
+    /// 不能用预处理语句：它在准备时的数据库里执行，USE 之后再用缓存的语句仍返回原来的库。
     async fn current_database(&mut self) -> DbResult<String> {
         Ok(self
-            .rows("SELECT DATABASE()", vec![])
+            .text_rows("SELECT DATABASE()")
             .await?
             .into_iter()
             .next()

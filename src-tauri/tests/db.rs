@@ -4359,6 +4359,12 @@ async fn servers_body() {
     let tab = f.pool.tab_open(&my, "shop").await.unwrap();
     let ev = f.run(&tab.id, "USE mysql", 100).await;
     assert_eq!(ev.last().unwrap()["database"], "mysql");
+    // 再切换时回报的也是新的库，不是第一次读取时所在的库。
+    f.pool.tab_use(&tab.id, "shop").await.unwrap();
+    let ev = f.run(&tab.id, "SELECT 1", 100).await;
+    assert_eq!(ev.last().unwrap()["database"], "shop");
+    let ev = f.run(&tab.id, "USE mysql", 100).await;
+    assert_eq!(ev.last().unwrap()["database"], "mysql");
     let ev = f
         .run(
             &tab.id,
