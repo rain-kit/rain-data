@@ -18,7 +18,7 @@ import {
   type KeyType,
   type NewValue,
 } from "../lib/kv";
-import { useKv } from "../lib/kvStore";
+import { searchPattern, searchText, useKv } from "../lib/kvStore";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
 import { Button, Confirm, cx, Dialog, Field, Input, Select, Switch } from "./ui";
@@ -102,18 +102,23 @@ function FilterDialog({ task, onClose }: { task: Extract<KvTask, { type: "filter
   const { t } = useI18n();
   const kv = useKv();
   const cur = kv.scanOf(task.conn.id, task.db);
-  const [pattern, setPattern] = useState(cur?.pattern ?? "");
+  const [text, setText] = useState(cur ? searchText(cur) : "");
+  const [exact, setExact] = useState(cur?.exact ?? false);
   const [type, setType] = useState(cur?.type ?? "");
   const apply = () => {
-    kv.setFilter(task.conn.id, task.db, pattern.trim(), type);
+    kv.setFilter(task.conn.id, task.db, searchPattern(exact ? text : text.trim(), exact), type, exact);
     onClose();
   };
   return (
     <Dialog open onClose={onClose} title={t("kv.filter.title")} width="max-w-sm" footer={<Footer busy={false} onClose={onClose} onOk={apply} />}>
       <div className="flex flex-col gap-3 pb-1">
-        <Field label={t("kv.filter.pattern")} hint={t("kv.filter.patternHint")}>
-          <Input autoFocus mono value={pattern} placeholder="user:*" onChange={(e) => setPattern(e.target.value)} onKeyDown={(e) => e.key === "Enter" && apply()} />
+        <Field label={t("kv.filter.pattern")} hint={t(exact ? "kv.search.exactHint" : "kv.filter.patternHint")}>
+          <Input autoFocus mono value={text} placeholder="user" onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && apply()} />
         </Field>
+        <label className="flex cursor-pointer items-center justify-between gap-3 text-[13px]">
+          {t("kv.search.exactLabel")}
+          <Switch checked={exact} onChange={setExact} label={t("kv.search.exactLabel")} />
+        </label>
         <Field label={t("kv.filter.type")}>
           <Select
             value={type}

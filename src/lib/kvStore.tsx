@@ -22,10 +22,12 @@ export interface KvScan {
   pattern: string;
   /** 只列出这种类型，为空时全部。 */
   type: string;
+  /** 精确搜索：pattern 是转义后的完整键名，直接查这一个键，不扫描。 */
+  exact: boolean;
   version: number;
 }
 
-const emptyScan = (pattern = "", type = ""): KvScan => ({
+const emptyScan = (pattern = "", type = "", exact = false): KvScan => ({
   keys: [],
   cursor: "0",
   started: false,
@@ -33,8 +35,34 @@ const emptyScan = (pattern = "", type = ""): KvScan => ({
   running: false,
   pattern,
   type,
+  exact: exact && pattern !== "",
   version: 0,
 });
+
+/** 把键名里的通配符转义成普通字符。 */
+export const globEscape = (s: string) => s.replace(/[*?[\]\\]/g, "\\$&");
+const globUnescape = (s: string) => s.replace(/\\(.)/gs, "$1");
+
+/** 搜索框里的文字换成扫描条件：默认匹配名称里含有这段文字的键（可以再用 * ? 通配），exact 时只匹配完整的键名。 */
+export const searchPattern = (text: string, exact: boolean) => (!text ? "" : exact ? globEscape(text) : `*${text}*`);
+
+/** 筛选条件在搜索框里显示的文字，searchPattern 的反向。 */
+export function searchText(s: Pick<KvScan, "pattern" | "exact">): string {
+  if (s.exact) return globUnescape(s.pattern);
+  return s.pattern.length >= 2 && s.pattern.startsWith("*") && s.pattern.endsWith("*") ? s.pattern.slice(1, -1) : s.pattern;
+}
+
+/** 精确搜索：直接查这个键，不存在或类型不符时为 null。 */
+async function lookup(connId: string, db: number, pattern: string, type: string): Promise<KeyEntry | null> {
+  const key = globUnescape(pattern);
+  try {
+    const info = await kvApi.keyInfo(connId, db, key);
+    return !type || info.type === type ? { key, type: info.type } : null;
+  } catch (e) {
+    if (errorCode(e) === ErrorCode.kvKeyNotFound) return null;
+    throw e;
+  }
+}
 
 interface KvCtx {
   scans: Record<string, KvScan>;
@@ -44,7 +72,8 @@ interface KvCtx {
   /** first 从头扫描；more 再扫描一批；all 扫描到结束，可以用 stop 停止。 */
   load: (connId: string, db: number, mode: "first" | "more" | "all") => Promise<void>;
   stop: (connId: string, db: number) => void;
-  setFilter: (connId: string, db: number, pattern: string, type: string) => void;
+  /** exact 时 pattern 是转义后的完整键名（见 searchPattern）。 */
+  setFilter: (connId: string, db: number, pattern: string, type: string, exact?: boolean) => void;
   loadCounts: (connId: string) => Promise<void>;
   /** 界面上删掉、加上、改名一个键，不重新扫描。 */
   removeKeys: (connId: string, db: number, keys: Bytes[]) => void;
@@ -98,12 +127,23 @@ export function KvProvider({ children }: { children: ReactNode }) {
     let s = scansRef.current[k];
     if (s?.running && mode !== "first") return;
     if (!s || mode === "first") {
-      s = emptyScan(s?.pattern, s?.type);
+      s = emptyScan(s?.pattern, s?.type, s?.exact);
       seen.current[k] = new Set();
     } else if (s.done) return;
     const g = (gen.current[k] = (gen.current[k] ?? 0) + 1);
     put(k, { ...s, running: true });
     try {
+      if (s.exact) {
+        const entry = await lookup(connId, dbNo, s.pattern, s.type);
+        if (gen.current[k] !== g) return;
+        const latest = scansRef.current[k];
+        if (entry) {
+          (seen.current[k] ??= new Set()).add(bytesId(entry.key));
+          latest.keys.push(entry);
+        }
+        put(k, { ...latest, started: true, done: true, version: latest.version + 1 });
+        return;
+      }
       const count = kvConfig(connsRef.current.find((c) => c.id === connId)).scanCount;
       for (;;) {
         const cur = scansRef.current[k];
@@ -142,10 +182,10 @@ export function KvProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setFilter = useCallback(
-    (connId: string, dbNo: number, pattern: string, type: string) => {
+    (connId: string, dbNo: number, pattern: string, type: string, exact = false) => {
       const k = scanKey(connId, dbNo);
       gen.current[k] = (gen.current[k] ?? 0) + 1;
-      put(k, emptyScan(pattern, type));
+      put(k, emptyScan(pattern, type, exact));
       load(connId, dbNo, "first");
     },
     [load],
@@ -234,7 +274,7 @@ export function KvProvider({ children }: { children: ReactNode }) {
   return <KvContext.Provider value={value}>{children}</KvContext.Provider>;
 }
 
-/** 按分隔符分组的键：文件夹和键，count 是文件夹下的键数（只统计已扫描的部分）。 */
+/** 按分隔符分组的键：文件夹和键，count 是文件夹下的键数（只统计已扫描的部分）。键的 name 是完整的键名。 */
 export interface KeyNode {
   folders: Map<string, KeyNode>;
   keys: { entry: KeyEntry; name: string }[];
@@ -244,7 +284,8 @@ export interface KeyNode {
 export function buildKeyTree(keys: KeyEntry[], label: (k: Bytes) => string, sep: string): KeyNode {
   const root: KeyNode = { folders: new Map(), keys: [], count: 0 };
   for (const entry of keys) {
-    const parts = sep ? label(entry.key).split(sep) : [label(entry.key)];
+    const name = label(entry.key);
+    const parts = sep ? name.split(sep) : [name];
     let node = root;
     node.count++;
     for (let i = 0; i < parts.length - 1; i++) {
@@ -256,7 +297,7 @@ export function buildKeyTree(keys: KeyEntry[], label: (k: Bytes) => string, sep:
       next.count++;
       node = next;
     }
-    node.keys.push({ entry, name: parts[parts.length - 1] });
+    node.keys.push({ entry, name });
   }
   const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
   const sort = (node: KeyNode) => {

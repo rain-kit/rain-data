@@ -46,7 +46,7 @@ import { colorClass, connAddress, selectSql } from "../lib/format";
 import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups, sortGroups } from "../lib/groups";
 import { useI18n } from "../lib/i18n";
 import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } from "../lib/kv";
-import { buildKeyTree, kvConfig, scanKey, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
+import { buildKeyTree, globEscape, kvConfig, scanKey, searchPattern, searchText, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
 import { isRelation, OBJECT_KINDS, objId, objLabel, objRef } from "../lib/objects";
 import { savedQueries, useSavedQueries } from "../lib/savedQueries";
 import { useConns, useToast } from "../lib/store";
@@ -124,6 +124,8 @@ type Row =
   /** 键值数据库：按分隔符分组的文件夹，prefix 含末尾的分隔符。 */
   | { type: "kvfolder"; id: string; depth: number; conn: ConnView; database: string; prefix: string; name: string; count: number }
   | { type: "kvkey"; id: string; depth: number; conn: ConnView; database: string; entry: KeyEntry; name: string }
+  /** 数据库下第一行的键搜索框。 */
+  | { type: "kvsearch"; id: string; depth: number; conn: ConnView; database: string; scan: KvScan }
   /** 扫描进度：已加载的键数、加载更多、停止。 */
   | { type: "kvmore"; id: string; depth: number; conn: ConnView; database: string; scan: KvScan }
   /** 一个文件夹下的键太多，没有全部列出。 */
@@ -492,17 +494,16 @@ export default function ObjectTree({
       const sk = scanKey(c.id, Number(database));
       const scan = kv.scans[sk];
       if (!scan) return;
+      out.push({ type: "kvsearch", id: `r${sk}`, depth, conn: c, database, scan });
       const pushList = (keys: { entry: KeyEntry; name: string }[], depth: number, limitId: string) => {
         for (const k of keys.slice(0, KEYS_PER_FOLDER))
           out.push({ type: "kvkey", id: nodeId(`y${c.id}`, database, bytesId(k.entry.key)), depth, conn: c, database, entry: k.entry, name: k.name });
         if (keys.length > KEYS_PER_FOLDER) out.push({ type: "kvlimit", id: limitId, depth, conn: c, database, count: keys.length - KEYS_PER_FOLDER });
       };
-      if (!all) {
-        // 搜索时列出名称匹配的键，不分组。
-        const hits = scan.keys.map((entry) => ({ entry, name: bytesLabel(entry.key) })).filter((k) => match(k.name));
-        pushList(hits.sort(byName), depth, `z${sk}`);
-      } else if (kvList.has(c.id)) {
-        pushList(keyList(sk, scan), depth, `z${sk}`);
+      // 搜索时只列出名称匹配的键，照样按分隔符分组，文件夹都展开。
+      const hits = all ? null : scan.keys.filter((e) => match(bytesLabel(e.key)));
+      if (kvList.has(c.id)) {
+        pushList(hits ? hits.map((entry) => ({ entry, name: bytesLabel(entry.key) })).sort(byName) : keyList(sk, scan), depth, `z${sk}`);
       } else {
         const sep = kvConfig(c).separator;
         const walk = (node: KeyNode, prefix: string, depth: number) => {
@@ -510,11 +511,11 @@ export default function ObjectTree({
             const p = prefix + name + sep;
             const fid = nodeId(`f${c.id}`, database, p);
             out.push({ type: "kvfolder", id: fid, depth, conn: c, database, prefix: p, name, count: child.count });
-            if (expanded.has(fid)) walk(child, p, depth + 1);
+            if (hits || expanded.has(fid)) walk(child, p, depth + 1);
           }
           pushList(node.keys, depth, nodeId(`z${c.id}`, database, prefix));
         };
-        walk(keyTree(sk, scan, sep), "", depth);
+        walk(hits ? buildKeyTree(hits, bytesLabel, sep) : keyTree(sk, scan, sep), "", depth);
       }
       out.push({ type: "kvmore", id: `m${sk}`, depth, conn: c, database, scan });
     };
@@ -1073,7 +1074,7 @@ export default function ObjectTree({
         reload,
       ];
     if (row.type === "kvfolder") {
-      const prefix = row.prefix.replace(/[*?[\]\\]/g, "\\$&") + "*";
+      const prefix = globEscape(row.prefix) + "*";
       return [
         cli,
         { label: t("kv.copyPrefix"), icon: <Copy size={14} />, onClick: () => run(() => writeText(row.prefix)) },
@@ -1152,6 +1153,7 @@ export default function ObjectTree({
     row.type !== "loading" &&
     row.type !== "empty" &&
     row.type !== "kvkey" &&
+    row.type !== "kvsearch" &&
     row.type !== "kvmore" &&
     row.type !== "kvlimit";
   const isOpen = (row: Row) => {
@@ -1237,10 +1239,12 @@ export default function ObjectTree({
       case "kvfolder":
         return (
           <>
-            <span className="truncate">{row.name || t("kv.emptySegment")}</span>
+            <span className="truncate">{row.name ? hl(row.name) : t("kv.emptySegment")}</span>
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.count}</span>
           </>
         );
+      case "kvsearch":
+        return <KeySearch row={row} />;
       case "kvkey":
         return (
           <span className="truncate" title={bytesLabel(row.entry.key)}>
@@ -1522,7 +1526,12 @@ function ScanStatus({ row }: { row: Extract<Row, { type: "kvmore" }> }) {
       {label}
     </button>
   );
-  const filter = [scan.pattern, scan.type && t(`kv.type.${scan.type}` as "kv.type.string")].filter(Boolean).join(" · ");
+  const filter = [
+    scan.exact ? t("kv.search.exactFilter", { key: searchText(scan) }) : scan.pattern,
+    scan.type && t(`kv.type.${scan.type}` as "kv.type.string"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <span className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted">
       {scan.running && <Loader2 size={12} className="shrink-0 animate-spin" />}
@@ -1551,6 +1560,82 @@ function ScanStatus({ row }: { row: Extract<Row, { type: "kvmore" }> }) {
               </>
             )}
       </span>
+    </span>
+  );
+}
+
+/** 键搜索框：按回车在服务器上查找名称里含有输入文字的键；勾选“精确”时只查找名称完全相同的那一个键。 */
+function KeySearch({ row }: { row: Extract<Row, { type: "kvsearch" }> }) {
+  const { t } = useI18n();
+  const kv = useKv();
+  const { scan } = row;
+  const n = Number(row.database);
+  const [text, setText] = useState(() => searchText(scan));
+  const [exact, setExact] = useState(scan.exact);
+  // 右键菜单或筛选对话框改了条件时跟着变。
+  useEffect(() => {
+    setText(searchText(scan));
+    setExact(scan.exact);
+  }, [scan.pattern, scan.exact]);
+  const apply = (value: string, isExact: boolean) => {
+    const v = isExact ? value : value.trim();
+    kv.setFilter(row.conn.id, n, searchPattern(v, isExact), scan.type, isExact);
+  };
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  return (
+    <span
+      className="flex min-w-0 flex-1 items-center gap-2 select-text"
+      onPointerDown={stop}
+      onMouseDown={stop}
+      onDoubleClick={stop}
+      onContextMenu={stop}
+    >
+      <span className="relative min-w-0 flex-1">
+        <input
+          spellCheck={false}
+          autoComplete="off"
+          value={text}
+          placeholder={t(exact ? "kv.search.exactPlaceholder" : "kv.search.placeholder")}
+          className="h-6 w-full rounded-md border border-line bg-surface pr-6 pl-2 font-mono text-xs text-ink outline-none transition-colors placeholder:font-sans placeholder:text-muted/60 focus:border-accent"
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") apply(text, exact);
+            else if (e.key === "Escape" && text) {
+              setText("");
+              apply("", exact);
+            }
+          }}
+        />
+        <span className="absolute inset-y-0 right-1 flex items-center">
+          {text || scan.pattern ? (
+            <button
+              type="button"
+              className="flex size-4 items-center justify-center rounded text-muted hover:text-ink"
+              title={t("kv.search.clear")}
+              onClick={() => {
+                setText("");
+                apply("", exact);
+              }}
+            >
+              <X size={12} />
+            </button>
+          ) : (
+            <Search size={12} className="text-muted" />
+          )}
+        </span>
+      </span>
+      <label className="flex shrink-0 cursor-pointer items-center gap-1 text-xs text-muted" title={t("kv.search.exactHint")}>
+        <input
+          type="checkbox"
+          className="size-3.5 accent-accent"
+          checked={exact}
+          onChange={(e) => {
+            setExact(e.target.checked);
+            if (text) apply(text, e.target.checked);
+          }}
+        />
+        {t("kv.search.exact")}
+      </label>
     </span>
   );
 }

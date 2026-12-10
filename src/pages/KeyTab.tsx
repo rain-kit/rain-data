@@ -25,10 +25,11 @@ import {
   CellFormatSwitch,
   EditDialog,
   LoadMore,
-  MemberTable,
+  MemberList,
   SearchBox,
   StageBar,
   type EditReq,
+  type MemberCell,
   type MemberRow,
 } from "../components/KeyMembers";
 import KeyTypeIcon from "../components/KeyTypeIcon";
@@ -58,6 +59,7 @@ import {
   parseBase64,
   saveFormat,
   savedFormat,
+  showBytes,
   toBytes,
   type Bytes,
   type Expect,
@@ -639,6 +641,7 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
         cells: [{ plain: s.field }, { bytes: s.value ?? "" }],
         onEdit: () => editValue(s.field, s.value ?? "", true, true),
         onUndo: () => stage.drop(id),
+        copy: async (fmt: ValueFormat) => showBytes(s.value ?? "", fmt),
       })),
     ...scan.items.map((x) => {
       const id = bytesId(x.field);
@@ -650,6 +653,11 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
         onEdit: () => (s?.value != null ? editValue(x.field, s.value, true, false) : editValue(x.field, x.value, false, false)),
         onDelete: () => stage.put(id, { field: x.field, value: null, isNew: false }),
         onUndo: () => stage.drop(id),
+        copy: async (fmt: ValueFormat) => {
+          if (s?.value != null) return showBytes(s.value, fmt);
+          const full = blobTruncated(x.value) ? await kvApi.memberValue(ctx.conn.id, ctx.db, ctx.name, { kind: "field", field: x.field }) : blobBytes(x.value);
+          return showBytes(full, fmt);
+        },
       };
     }),
   ];
@@ -681,9 +689,9 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
       >
         <SearchBox value={scan.pattern} placeholder={t("kv.hash.search")} onApply={(p) => scan.load(true, p)} />
       </StageBar>
-      <MemberTable
+      <MemberList
         ro={ctx.ro}
-        columns={[{ label: t("kv.field") }, { label: t("kv.value") }]}
+        columns={[{ label: t("kv.field"), weight: 2 }, { label: t("kv.value"), weight: 3 }]}
         rows={rows}
         footer={<LoadMore loading={scan.loading} done={scan.done} count={scan.items.length} onMore={() => scan.load(false)} />}
       />
@@ -751,6 +759,10 @@ function ListView({ ctx }: { ctx: ViewCtx }) {
         onEdit: () => editAt(index, v, s?.value),
         onDelete: () => stage.put(String(index), { index, value: null, expect: expectOf(v) }),
         onUndo: () => stage.drop(String(index)),
+        copy: async (fmt: ValueFormat) => {
+          if (s?.value != null) return showBytes(s.value, fmt);
+          return showBytes(blobTruncated(v) ? await kvApi.memberValue(ctx.conn.id, ctx.db, ctx.name, { kind: "index", index }) : blobBytes(v), fmt);
+        },
       };
     }),
   ];
@@ -798,7 +810,7 @@ function ListView({ ctx }: { ctx: ViewCtx }) {
           <ChevronRight size={15} />
         </IconButton>
       </StageBar>
-      <MemberTable ro={ctx.ro} columns={[{ label: t("kv.list.index"), numeric: true }, { label: t("kv.value") }]} rows={rows} />
+      <MemberList ro={ctx.ro} index={false} columns={[{ label: t("kv.list.index"), width: "5.5rem", numeric: true }, { label: t("kv.value") }]} rows={rows} />
       <EditDialog req={edit} onClose={() => setEdit(null)} />
     </>
   );
@@ -882,7 +894,7 @@ function SetView({ ctx }: { ctx: ViewCtx }) {
       >
         <SearchBox value={scan.pattern} placeholder={t("kv.set.search")} onApply={(p) => scan.load(true, p)} />
       </StageBar>
-      <MemberTable
+      <MemberList
         ro={ctx.ro}
         columns={[{ label: t("kv.member") }]}
         rows={rows}
@@ -962,13 +974,16 @@ function ZsetView({ ctx }: { ctx: ViewCtx }) {
       },
     });
 
+  // 按成员搜索时没有排名，只显示序号。
+  const ranked = mode !== "member";
+  const rank = (r: string): MemberCell[] => (ranked ? [r] : []);
   const rows: MemberRow[] = [
     ...[...upserts.map]
       .filter(([, s]) => s.isNew)
       .map(([id, s]) => ({
         id: `n${id}`,
         state: "new" as const,
-        cells: ["", { bytes: s.member }, s.score],
+        cells: [...rank(""), { bytes: s.member }, s.score],
         onEdit: () => editMember({ member: s.member, score: s.score }, true),
         onUndo: () => upserts.drop(id),
       })),
@@ -978,7 +993,7 @@ function ZsetView({ ctx }: { ctx: ViewCtx }) {
       return {
         id,
         state: removes.map.has(id) ? ("del" as const) : s ? ("edit" as const) : undefined,
-        cells: [mode === "member" ? "" : String(offset + i), { bytes: x.member }, s?.score ?? x.score],
+        cells: [...rank(String(offset + i)), { bytes: x.member }, s?.score ?? x.score],
         onEdit: () => editMember({ member: x.member, score: s?.score ?? x.score }, false),
         onDelete: () => removes.put(id, x.member),
         onUndo: () => {
@@ -1065,9 +1080,16 @@ function ZsetView({ ctx }: { ctx: ViewCtx }) {
           </>
         )}
       </StageBar>
-      <MemberTable
+      <MemberList
+        key={ranked ? "rank" : "member"}
         ro={ctx.ro}
-        columns={[{ label: t("kv.zset.rank"), numeric: true }, { label: t("kv.member") }, { label: t("kv.score"), numeric: true }]}
+        index={!ranked}
+        copyCol={ranked ? 1 : 0}
+        columns={[
+          ...(ranked ? [{ label: t("kv.zset.rank"), width: "5.5rem", numeric: true }] : []),
+          { label: t("kv.member"), weight: 3 },
+          { label: t("kv.score"), weight: 1, numeric: true },
+        ]}
         rows={rows}
         footer={mode === "member" ? <LoadMore loading={scan.loading} done={scan.done} count={scan.items.length} onMore={() => scan.load(false)} /> : undefined}
       />
@@ -1190,9 +1212,9 @@ function StreamEntries({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode })
           {t("kv.stream.trim")}
         </Button>
       </StageBar>
-      <MemberTable
+      <MemberList
         ro={ctx.ro}
-        columns={[{ label: "ID" }, { label: t("kv.stream.fields") }]}
+        columns={[{ label: "ID", width: "13rem" }, { label: t("kv.stream.fields") }]}
         rows={rows}
         footer={<LoadMore loading={loading} done={done} count={entries.length} onMore={() => load(false)} />}
       />
@@ -1382,22 +1404,23 @@ function StreamGroups({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode }) 
         </div>
       </div>
       <div className="flex max-h-[40%] min-h-0 shrink-0 flex-col border-b border-line">
-        <MemberTable
+        <MemberList
           ro
+          actions={false}
           empty={groups ? t("kv.stream.noGroups") : ""}
           columns={[
-            { label: t("kv.stream.group") },
+            { label: t("kv.stream.group"), weight: 2 },
             { label: t("kv.stream.consumers"), numeric: true },
             { label: t("kv.stream.pending"), numeric: true },
-            { label: t("kv.stream.lastDelivered") },
+            { label: t("kv.stream.lastDelivered"), weight: 2 },
             { label: t("kv.stream.lag"), numeric: true },
           ]}
           rows={(groups ?? []).map((g) => ({
             id: g.name,
-            state: g.name === group ? ("edit" as const) : undefined,
             cells: [g.name, String(g.consumers), String(g.pending), g.lastDeliveredId, g.lag == null ? "—" : String(g.lag)],
           }))}
-          onActivate={(r) => select(r.id)}
+          selected={group}
+          onSelect={(r) => r.id !== group && select(r.id)}
         />
       </div>
       {group && (
@@ -1415,15 +1438,17 @@ function StreamGroups({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode }) 
             />
           </div>
           {detail === "consumers" ? (
-            <MemberTable
+            <MemberList
               ro
+              actions={false}
               empty={t("kv.stream.noConsumers")}
               columns={[{ label: t("kv.stream.consumer") }, { label: t("kv.stream.pending"), numeric: true }, { label: t("kv.stream.idle") }]}
               rows={consumers.map((c) => ({ id: c.name, cells: [c.name, String(c.pending), formatTtl(c.idleMs)] }))}
             />
           ) : (
-            <MemberTable
+            <MemberList
               ro
+              actions={false}
               empty={t("kv.stream.noPending")}
               columns={[{ label: "ID" }, { label: t("kv.stream.consumer") }, { label: t("kv.stream.idle") }, { label: t("kv.stream.deliveries"), numeric: true }]}
               rows={pending.map((p) => ({ id: p.id, cells: [p.id, p.consumer, formatTtl(p.idleMs), String(p.deliveries)] }))}
