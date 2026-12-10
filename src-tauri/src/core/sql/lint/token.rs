@@ -290,9 +290,12 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                 }
                 while j < b.len() {
                     let d = b[j];
-                    if is_ident(d) || d == b'.' {
-                        j += 1;
-                    } else if matches!(d, b'+' | b'-') && matches!(b[j - 1], b'e' | b'E') && b[i..j].iter().all(|x| x.is_ascii_digit() || matches!(x, b'.' | b'e' | b'E')) {
+                    if is_ident(d)
+                        || d == b'.'
+                        || (matches!(d, b'+' | b'-')
+                            && matches!(b[j - 1], b'e' | b'E')
+                            && b[i..j].iter().all(|x| x.is_ascii_digit() || matches!(x, b'.' | b'e' | b'E')))
+                    {
                         j += 1;
                     } else {
                         break;

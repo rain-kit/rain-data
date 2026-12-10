@@ -403,7 +403,7 @@ mod tests {
         let new = s.import(other).unwrap();
         assert_ne!(new, id);
         assert_eq!(s.list().unwrap().len(), 2);
-        assert_eq!(s.export(Some(&[new.clone()])).unwrap()[0].server.password, "changed");
+        assert_eq!(s.export(Some(std::slice::from_ref(&new))).unwrap()[0].server.password, "changed");
         assert_eq!(s.export(None).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }

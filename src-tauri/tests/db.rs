@@ -4015,7 +4015,7 @@ fn conn_file(f: &Fixture) {
         vec![],
     );
     let id = f.save(c);
-    let conns = f.conns.export(&[id.clone()]).unwrap();
+    let conns = f.conns.export(std::slice::from_ref(&id)).unwrap();
     let ssh = f.conns.export_ssh(&conns, false).unwrap();
     let data = connfile::export(conns, ssh, None, "pw").unwrap();
     let parsed = connfile::import(&data, "pw").unwrap();

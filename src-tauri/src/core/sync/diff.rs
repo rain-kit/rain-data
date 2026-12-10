@@ -664,7 +664,7 @@ impl Ctx<'_> {
         d.source_ddl = self.table_ddl(s);
         let base = self.filtered_create_def(s);
         let items = self.collect_create_items(&base);
-        let on = |id: &str| pick.map_or(true, |p| p.contains(id));
+        let on = |id: &str| pick.is_none_or(|p| p.contains(id));
 
         let mut def = base.clone();
         def.columns
@@ -926,7 +926,7 @@ impl Ctx<'_> {
         let full_mapc = |n: &String| full_map.get(n).cloned().unwrap_or_else(|| n.clone());
 
         let analysis = self.analyze_alter(old, &merged, &full_mapc);
-        let on = |id: &str| pick.map_or(true, |p| p.contains(id));
+        let on = |id: &str| pick.is_none_or(|p| p.contains(id));
 
         let (new, notes) = if pick.is_none() {
             let notes = analysis
