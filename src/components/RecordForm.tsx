@@ -271,6 +271,7 @@ function Field({
     } else if (e.key === "Enter" && e.target instanceof HTMLInputElement) commit();
   };
   // 单行放不下的值改用多行文本框；记下是哪个值量出来的，换了值重新量。
+  // 没有空格的长串（URL、Base64 等）按字符换行，否则只能在 - 处断开，前一行会空出一大截。
   const inputRef = useRef<HTMLInputElement>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
   const [wideText, setWideText] = useState<string | null>(null);
@@ -311,7 +312,7 @@ function Field({
           }}
           onBlur={commit}
           onKeyDown={onKey}
-          className={cx(cls, "resize-y")}
+          className={cx(cls, "resize-y", !/[^\S\r\n]/.test(draft) && "break-all")}
         />
       ) : (
         <input
