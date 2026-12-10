@@ -8,6 +8,7 @@ import { useI18n } from "../lib/i18n";
 import { useRunStatus } from "../lib/runStatus";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
+import { SqlText } from "./SqlEditor";
 import { cx, IconButton } from "./ui";
 
 /** 测量延迟的间隔。 */
@@ -173,7 +174,7 @@ export default function StatusBar({
                   title={`${run.sql}\n\n${t("status.copySql")}`}
                   onClick={() => copySql(run.sql)}
                 >
-                  {sqlLine}
+                  {conn && conn.caps.model !== "keyValue" ? <SqlText kind={conn.kind} sql={sqlLine} /> : sqlLine}
                 </button>
                 <IconButton label={t("status.copySql")} size="sm" className="shrink-0" onClick={() => copySql(run.sql)}>
                   <Copy size={12} />

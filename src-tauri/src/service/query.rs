@@ -188,6 +188,13 @@ pub struct PageResult {
     pub elapsed_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CountResult {
+    pub count: u64,
+    /// 实际执行的语句，界面上显示。
+    pub sql: String,
+}
+
 fn where_clause(filter: &str) -> String {
     let f = filter.trim();
     if f.is_empty() {
@@ -544,7 +551,7 @@ impl QueryService {
         })
     }
 
-    pub async fn count(&self, tab: &Tab, req: &PageReq) -> ApiResult<u64> {
+    pub async fn count(&self, tab: &Tab, req: &PageReq) -> ApiResult<CountResult> {
         if self.is_running(&tab.id) {
             return Err(error::SESSION_BUSY.err());
         }
@@ -552,8 +559,10 @@ impl QueryService {
         let mut st = tab.state.lock().await;
         let s = st.session(tab).await?;
         let v = crate::core::db::query_scalar(&mut **s, &sql).await?;
-        v.parse()
-            .map_err(|_| error::DB_EXEC_FAILED.cause(format!("COUNT = {v}")))
+        let count = v
+            .parse()
+            .map_err(|_| error::DB_EXEC_FAILED.cause(format!("COUNT = {v}")))?;
+        Ok(CountResult { count, sql })
     }
 }
 

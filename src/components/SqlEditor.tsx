@@ -29,9 +29,9 @@ import {
   type DecorationSet,
   type KeyBinding,
 } from "@codemirror/view";
-import { tags } from "@lezer/highlight";
+import { highlightCode, tagHighlighter, tags, type Tag } from "@lezer/highlight";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
 import { editorFont } from "../lib/fonts";
 import { MOD } from "../lib/format";
 import { t, useI18n } from "../lib/i18n";
@@ -240,7 +240,7 @@ function luaCompletion(ctx: CompletionContext) {
   return { from: w ? w.from : ctx.pos, options: LUA_COMPLETIONS, validFor: /^[\w.]*$/ };
 }
 
-const highlight = HighlightStyle.define([
+const SQL_STYLES: { tag: Tag | Tag[]; color: string; fontWeight?: string; fontStyle?: string }[] = [
   { tag: [tags.keyword, tags.operatorKeyword, tags.modifier, tags.null], color: "var(--sql-keyword)", fontWeight: "500" },
   { tag: tags.typeName, color: "var(--sql-type)" },
   { tag: tags.standard(tags.name), color: "var(--sql-func)" },
@@ -249,7 +249,37 @@ const highlight = HighlightStyle.define([
   { tag: [tags.lineComment, tags.blockComment], color: "var(--sql-comment)", fontStyle: "italic" },
   { tag: [tags.special(tags.string), tags.special(tags.name), tags.quote], color: "var(--sql-ident)" },
   { tag: [tags.operator, tags.punctuation, tags.bracket], color: "var(--sql-punct)" },
-]);
+];
+const highlight = HighlightStyle.define(SQL_STYLES);
+/** 不在编辑器里时用：class 是 SQL_STYLES 的下标。 */
+const indexHighlighter = tagHighlighter(SQL_STYLES.map((s, i) => ({ tag: s.tag, class: String(i) })));
+
+/** 只读的一段 SQL，配色和编辑器相同，不创建编辑器，适合状态栏、对话框里的短语句。 */
+export function SqlText({ kind, sql, className }: { kind: DbKind; sql: string; className?: string }) {
+  const parts = useMemo(() => {
+    const out: ReactNode[] = [];
+    highlightCode(
+      sql,
+      DIALECT[kind].language.parser.parse(sql),
+      indexHighlighter,
+      (text, cls) => {
+        const s = cls ? SQL_STYLES[Number(cls.split(" ").pop())] : undefined;
+        out.push(
+          s ? (
+            <span key={out.length} style={{ color: s.color, fontWeight: s.fontWeight, fontStyle: s.fontStyle }}>
+              {text}
+            </span>
+          ) : (
+            text
+          ),
+        );
+      },
+      () => out.push("\n"),
+    );
+    return out;
+  }, [kind, sql]);
+  return <span className={className}>{parts}</span>;
+}
 
 const theme = EditorView.theme({
   "&": { height: "100%", backgroundColor: "var(--color-surface)", color: "var(--color-ink)" },

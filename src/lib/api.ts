@@ -322,7 +322,8 @@ export const tabApi = {
   preview: (id: string, sql: string, limit: number) => invoke<PageResult>("query_preview", { id, sql, limit }),
   /** 一条语句的执行计划，base 是 sql 在编辑器里的起始偏移。 */
   explain: (id: string, sql: string, base: number) => invoke<Plan>("query_explain", { id, sql, base }),
-  count: (id: string, req: PageReq) => invoke<number>("data_count", { id, req }),
+  /** 按筛选条件统计行数，sql 是执行的 SELECT COUNT(*) 语句。 */
+  count: (id: string, req: PageReq) => invoke<{ count: number; sql: string }>("data_count", { id, req }),
   /** 预览暂存修改对应的语句，执行顺序为删除、修改、新增。 */
   editSql: (id: string, req: EditReq) => invoke<string[]>("data_sql", { id, req }),
   /** 在一个事务里提交，修改和删除没有正好影响一行时整体回滚。 */

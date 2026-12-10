@@ -777,7 +777,7 @@ async fn big_table_perf(
         report(kind, &format!("分页 {step}"), &m);
     }
     let m = measure(queries.count(&tab, &page_req(e, "wl_big", 0, &[]))).await;
-    assert_eq!(*m.value.as_ref().unwrap(), n, "{kind:?}");
+    assert_eq!(m.value.as_ref().unwrap().count, n, "{kind:?}");
     report(kind, "统计行数", &m);
 
     // Excel 一个工作表最多 1048576 行（含列名）。
@@ -1001,7 +1001,8 @@ async fn sql_file_perf(
         queries
             .count(&tab, &page_req(e, "sqlfile_big", 0, &[]))
             .await
-            .unwrap(),
+            .unwrap()
+            .count,
         rows,
         "{kind:?}"
     );

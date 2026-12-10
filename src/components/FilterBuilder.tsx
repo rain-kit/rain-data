@@ -120,7 +120,6 @@ interface Props {
   onRawFilterChange: (value: string) => void;
   sorts: SortRule[];
   onSortsChange: (sorts: SortRule[]) => void;
-  previewWhere: string;
   previewOrder: string;
   unapplied: boolean;
   canClear: boolean;
@@ -146,7 +145,6 @@ export default function FilterBuilder({
   onRawFilterChange,
   sorts,
   onSortsChange,
-  previewWhere,
   previewOrder,
   unapplied,
   canClear,
@@ -242,12 +240,14 @@ export default function FilterBuilder({
 
   // ---------- 右键菜单 ----------
 
+  /** 每个右键菜单最后都有“清空全部”。 */
   const openMenu = (e: React.MouseEvent, items: MenuItem[]) => {
     // 菜单通过 portal 渲染，右键菜单本身时事件也会冒泡到这里。
     if (!e.currentTarget.contains(e.target as Node)) return;
     e.preventDefault();
     e.stopPropagation();
-    setMenu({ at: { x: e.clientX, y: e.clientY }, items });
+    const clear: MenuItem = { label: t("filter.clearEverything"), icon: <RotateCcw size={14} />, danger: true, disabled: !canClear, onClick: onClear };
+    setMenu({ at: { x: e.clientX, y: e.clientY }, items: items.length ? [...items, { ...clear, divider: true }] : [clear] });
   };
   const condMenu = (n: FilterNode & { type: "cond" }): MenuItem[] => [
     { label: t("filter.add"), icon: <Plus size={14} />, onClick: () => insertAfter(n.id, createCond(n.column)) },
@@ -537,7 +537,7 @@ export default function FilterBuilder({
         }
       }}
     >
-      <div className="max-h-[42vh] overflow-y-auto">
+      <div className="max-h-[42vh] overflow-y-auto" onContextMenu={(e) => !(e.target as HTMLElement).closest("input, textarea") && openMenu(e, [])}>
         {/* 筛选区 */}
         <div className="px-3 pt-2 pb-2" onContextMenu={!sqlMode ? (e) => openMenu(e, rootMenu) : undefined}>
           <div className="mb-1.5 flex items-center justify-between gap-3">
@@ -751,11 +751,6 @@ export default function FilterBuilder({
             {t("common.refresh")}
           </Button>
         )}
-        {canClear && (
-          <Button size="sm" variant="ghost" icon={<RotateCcw size={13} />} onClick={onClear}>
-            {t("filter.clearAll")}
-          </Button>
-        )}
         {unapplied && (
           <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400">
             <span className="size-1.5 rounded-full bg-current" />
@@ -763,14 +758,6 @@ export default function FilterBuilder({
           </span>
         )}
         <span className="flex-1" />
-        {previewWhere && (
-          <code
-            className="min-w-0 truncate rounded-md border border-line/70 bg-subtle/50 px-2 py-0.5 font-mono text-[11px] text-muted selectable"
-            title={`WHERE ${previewWhere}`}
-          >
-            <span className="font-semibold text-accent">WHERE</span> {previewWhere}
-          </code>
-        )}
         {actions}
       </div>
 

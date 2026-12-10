@@ -32,6 +32,7 @@ import ExportDialog from "../components/ExportDialog";
 import FilterBuilder from "../components/FilterBuilder";
 import FkPicker, { type FkTarget } from "../components/FkPicker";
 import RecordForm from "../components/RecordForm";
+import { SqlText } from "../components/SqlEditor";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
 import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Menu, type MenuItem } from "../components/ui";
 import { dbApi, ErrorCode, errorCode, errorMessage, fileApi, tabApi } from "../lib/api";
@@ -123,7 +124,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const [exporting, setExporting] = useState(false);
   const [countOpen, setCountOpen] = useState(false);
   const [counting, setCounting] = useState(false);
-  const [countResult, setCountResult] = useState<{ n: number; ms: number; filter: string; unapplied: boolean } | null>(null);
+  const [countResult, setCountResult] = useState<{ n: number; ms: number; sql: string; unapplied: boolean } | null>(null);
   const [countError, setCountError] = useState<string | null>(null);
   const [data, setData] = useState<PageResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -838,9 +839,9 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     setCountError(null);
     const started = performance.now();
     try {
-      const total = await session.call((id) => tabApi.count(id, req(0, filter)));
+      const r = await session.call((id) => tabApi.count(id, req(0, filter)));
       if (n !== countSeq.current) return;
-      setCountResult({ n: total, ms: Math.round(performance.now() - started), filter, unapplied: pending });
+      setCountResult({ n: r.count, ms: Math.round(performance.now() - started), sql: r.sql, unapplied: pending });
     } catch (e) {
       if (n !== countSeq.current || isCancelled(e)) return;
       setCountError(errorMessage(e));
@@ -857,6 +858,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
 
   const tableActions = (
     <span className="inline-flex shrink-0 items-center gap-0.5">
+      {exportButton}
       <Menu
         align="end"
         items={[
@@ -874,7 +876,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           </Button>
         )}
       />
-      {exportButton}
     </span>
   );
 
@@ -954,7 +955,6 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           onRawFilterChange={onRawChange}
           sorts={sorts}
           onSortsChange={setSorts}
-          previewWhere={draftFilter}
           previewOrder={previewOrder}
           unapplied={unapplied}
           canClear={canClear}
@@ -1165,13 +1165,14 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
                 </IconButton>
               </div>
               <div className="mt-1 text-xs text-muted">{t("table.countTime", { time: formatDuration(countResult.ms) })}</div>
-              {countResult.filter ? (
-                <code className="mt-3 block max-h-24 overflow-auto rounded-md border border-line/70 bg-subtle/50 px-2 py-1 font-mono text-[11px] break-all whitespace-pre-wrap text-muted selectable">
-                  <span className="font-semibold text-accent">WHERE</span> {countResult.filter}
+              <div className="mt-3 flex items-start gap-1">
+                <code className="block max-h-32 min-w-0 flex-1 overflow-auto rounded-md border border-line/70 bg-subtle/50 px-2 py-1 font-mono text-[11px] break-all whitespace-pre-wrap selectable">
+                  <SqlText kind={conn.kind} sql={countResult.sql} />
                 </code>
-              ) : (
-                <div className="mt-3 text-xs text-muted">{t("table.countAll")}</div>
-              )}
+                <IconButton label={t("table.copyCountSql")} size="sm" className="shrink-0" onClick={() => copy(countResult.sql)}>
+                  <Copy size={14} />
+                </IconButton>
+              </div>
               {countResult.unapplied && <div className="mt-2 text-xs text-amber-600 dark:text-amber-400">{t("table.countUnapplied")}</div>}
             </div>
           )

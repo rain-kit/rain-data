@@ -353,9 +353,11 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     let page = f.queries.page(&tab, &req).await.unwrap();
     assert_eq!(page.rows.len(), 1);
     assert!(!page.has_more);
-    assert_eq!(f.queries.count(&tab, &req).await.unwrap(), 3);
+    assert_eq!(f.queries.count(&tab, &req).await.unwrap().count, 3);
     req.filter = "price > 2".into();
-    assert_eq!(f.queries.count(&tab, &req).await.unwrap(), 1);
+    let c = f.queries.count(&tab, &req).await.unwrap();
+    assert_eq!(c.count, 1);
+    assert!(c.sql.starts_with("SELECT COUNT(*) FROM ") && c.sql.ends_with(" WHERE price > 2"), "{}", c.sql);
 
     edit_table(f, id, &tab, database, schema).await;
 

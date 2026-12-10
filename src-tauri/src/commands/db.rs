@@ -13,7 +13,7 @@ use crate::error::{self, ApiResult};
 use crate::service::edit::{self, ApplyResult, EditReq, RowsReq};
 use crate::service::lint::LintReq;
 use crate::service::pool::{OpenInfo, TableMeta};
-use crate::service::query::{PageReq, PageResult, QueryEvent};
+use crate::service::query::{CountResult, PageReq, PageResult, QueryEvent};
 
 type S<'a> = State<'a, AppState>;
 
@@ -225,8 +225,9 @@ pub async fn query_explain(s: S<'_>, id: String, sql: String, base: usize) -> Ap
     s.queries.explain(&tab, &sql, base).await
 }
 
+/// 按筛选条件统计行数，同时返回执行的语句。
 #[tauri::command]
-pub async fn data_count(s: S<'_>, id: String, req: PageReq) -> ApiResult<u64> {
+pub async fn data_count(s: S<'_>, id: String, req: PageReq) -> ApiResult<CountResult> {
     let tab = s.pool.tab(&id)?;
     s.queries.count(&tab, &req).await
 }
