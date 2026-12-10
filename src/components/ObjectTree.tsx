@@ -1211,6 +1211,8 @@ export default function ObjectTree({
     row.type !== "kvsearch" &&
     row.type !== "kvmore" &&
     row.type !== "kvlimit";
+  /** 键值数据库的工具栏行（选择数据库、搜索框、扫描状态）不留展开箭头的位置，和下面的文件夹左侧对齐。 */
+  const isKvBar = (row: Row) => (row.type === "db" && isKv(row.conn)) || row.type === "kvsearch" || row.type === "kvmore";
   const isOpen = (row: Row) => {
     if (qn && shownParents.has(row.id)) return true;
     if (row.type === "cat" || row.type === "qcat") return !folded.has(row.id) || !!qn;
@@ -1494,7 +1496,7 @@ export default function ObjectTree({
                   <ChevronRight size={13} className={cx("transition-transform", isOpen(row) && "rotate-90")} />
                 </button>
               ) : (
-                <span className="w-4 shrink-0" />
+                !isKvBar(row) && <span className="w-4 shrink-0" />
               )}
               {icon(row)}
               {label(row)}
