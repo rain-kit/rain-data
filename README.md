@@ -4,6 +4,8 @@
 
 A lightweight database client built with Tauri, supporting MySQL (including MariaDB), PostgreSQL, SQLite, Redis, Elasticsearch and OpenSearch.
 
+基于 Tauri 的轻量数据库客户端，支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Redis、Elasticsearch 和 OpenSearch。
+
 Languages: English · [简体中文](./docs/README_zh-CN.md) · [繁體中文](./docs/README_zh-TW.md)
 
 [![Release](https://img.shields.io/github/v/release/rain-kit/rain-data?style=flat-square)](https://github.com/rain-kit/rain-data/releases)
