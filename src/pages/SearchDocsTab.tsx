@@ -6,7 +6,6 @@ import {
   Copy,
   Download,
   Filter,
-  ListChecks,
   Loader2,
   Minus,
   PanelRight,
@@ -22,13 +21,14 @@ import {
 } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
+import ColumnPicker from "../components/ColumnPicker";
 import DocGrid from "../components/DocGrid";
 import FilterBuilder from "../components/FilterBuilder";
 import RecordForm from "../components/RecordForm";
 import type { CellMark, GridEdit, GridHandle } from "../components/ResultGrid";
 import SearchDialog, { type SearchTask } from "../components/SearchDialogs";
 import { SqlViewer } from "../components/SqlEditor";
-import { Button, Confirm, cx, IconButton, Input, Menu, TextArea, type MenuItem } from "../components/ui";
+import { Button, Confirm, cx, IconButton, TextArea, type MenuItem } from "../components/ui";
 import { errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
 import { activeSorts, newSort, type FilterNode, type FilterOp, type SortRule } from "../lib/filter";
@@ -89,43 +89,6 @@ type Cursor = { after?: unknown[] | null; from?: number };
 /** 生效的条件：手写的 query 或筛选条件。 */
 type Applied = { query?: unknown; filter?: DocFilter };
 type LoadOpts = { applied?: Applied; sort?: SortKey[]; source?: string[]; size?: number };
-
-/** 选择取回 _source 的哪些顶层字段，点“应用”后重新读取。 */
-function SourcePicker({ fields, value, onApply }: { fields: string[]; value: string[]; onApply: (v: string[]) => void }) {
-  const { t } = useI18n();
-  const [picked, setPicked] = useState(() => new Set(value));
-  const [q, setQ] = useState("");
-  const shown = fields.filter((f) => f.toLowerCase().includes(q.trim().toLowerCase()));
-  const toggle = (f: string, on: boolean) =>
-    setPicked((s) => {
-      const n = new Set(s);
-      if (on) n.add(f);
-      else n.delete(f);
-      return n;
-    });
-  return (
-    <div className="flex flex-col gap-1.5 p-1.5 text-xs">
-      <Input value={q} placeholder={t("search.filter.fieldSearch")} onChange={(e) => setQ(e.target.value)} />
-      <div className="max-h-64 overflow-y-auto">
-        {shown.map((f) => (
-          <label key={f} className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 hover:bg-subtle">
-            <input type="checkbox" className="size-3.5 accent-accent" checked={picked.has(f)} onChange={(e) => toggle(f, e.target.checked)} />
-            <span className="truncate font-mono">{f}</span>
-          </label>
-        ))}
-      </div>
-      <div className="flex items-center gap-1.5 border-t border-line pt-1.5">
-        <span className="flex-1 text-muted">{t("search.docs.sourceHint")}</span>
-        <Button size="sm" onClick={() => setPicked(new Set())}>
-          {t("search.docs.sourceAll")}
-        </Button>
-        <Button size="sm" variant="primary" onClick={() => onApply(fields.filter((f) => picked.has(f)))}>
-          {t("search.filter.apply")}
-        </Button>
-      </div>
-    </div>
-  );
-}
 
 /** 浏览一个索引（或别名、数据流）里的文档。 */
 export default function SearchDocsTab({
@@ -357,7 +320,11 @@ export default function SearchDocsTab({
   const from = cur.from ?? 0;
   const pageNo = cursors.length;
   const hits = useMemo(() => page?.hits ?? [], [page]);
-  const base = useMemo(() => docGrid(hits, docColumns(hits, mapping), mapping), [hits, mapping]);
+  const base = useMemo(() => {
+    const picked = new Set(source);
+    const fields = docColumns(hits, mapping).filter((f) => !picked.size || picked.has(f));
+    return docGrid(hits, fields, mapping);
+  }, [hits, mapping, source]);
   const gridColumns = base.columns;
   const gridRows = useMemo(
     () =>
@@ -613,36 +580,14 @@ export default function SearchDocsTab({
             <X size={14} />
           </IconButton>
         )}
-        <Menu
-          panelClassName="w-64"
-          trigger={(open) => (
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<ListChecks size={14} />}
-              className={cx(source.length > 0 && "bg-accent/10 text-accent hover:bg-accent/16")}
-              disabled={!mapping?.fields.length}
-              onClick={open}
-            >
-              {t("search.docs.columns")}
-              {source.length > 0 && (
-                <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-white tabular-nums">
-                  {source.length}
-                </span>
-              )}
-            </Button>
-          )}
-          footer={
-            <SourcePicker
-              fields={(mapping?.fields ?? []).filter((f) => !f.multi).map((f) => f.path)}
-              value={source}
-              onApply={(v) =>
-                guard(() => {
-                  setSource(v);
-                  first({ source: v });
-                })
-              }
-            />
+        <ColumnPicker
+          columns={(mapping?.fields ?? []).filter((f) => !f.multi).map((f) => f.path)}
+          value={source}
+          onApply={(v) =>
+            guard(() => {
+              setSource(v);
+              first({ source: v });
+            })
           }
         />
         <span className="flex-1" />

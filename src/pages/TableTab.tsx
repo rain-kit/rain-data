@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import ColumnPicker from "../components/ColumnPicker";
 import ConnFlags from "../components/ConnFlags";
 import ExportDialog from "../components/ExportDialog";
 import FilterBuilder from "../components/FilterBuilder";
@@ -416,13 +417,18 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     [base, edits, added],
   );
   const inForm = form !== null;
+  const colSig = useMemo(() => columns.map((c) => c.name).join("\u0001"), [columns]);
+  const hiddenCols = useMemo(() => new Set(gridLayout?.sig === colSig ? gridLayout.hidden : []), [gridLayout, colSig]);
   /** 表格里只查正在显示的列；记录表单会列出全部列。 */
-  const searchCols = useMemo(() => {
-    if (inForm) return columns.map((_, i) => i);
-    const sig = columns.map((c) => c.name).join("\u0001");
-    const hidden = new Set(gridLayout?.sig === sig ? gridLayout.hidden : []);
-    return columns.map((_, i) => i).filter((i) => !hidden.has(i));
-  }, [inForm, columns, gridLayout]);
+  const searchCols = useMemo(
+    () => columns.map((_, i) => i).filter((i) => inForm || !hiddenCols.has(i)),
+    [inForm, columns, hiddenCols],
+  );
+  const pickColumns = (names: string[]) => {
+    const keep = new Set(names);
+    const hidden = keep.size ? columns.flatMap((c, i) => (keep.has(c.name) ? [] : [i])) : [];
+    setGridLayout({ sig: colSig, hidden, frozenTo: gridLayout?.sig === colSig ? gridLayout.frozenTo : null });
+  };
   const findNeedle = findQuery.trim();
   const hits = useMemo(() => {
     if (!findNeedle) return [] as { r: number; c: number }[];
@@ -928,6 +934,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
             <X size={14} />
           </IconButton>
         )}
+        <ColumnPicker
+          columns={columns.map((c) => c.name)}
+          value={hiddenCols.size ? columns.filter((_, i) => !hiddenCols.has(i)).map((c) => c.name) : []}
+          onApply={pickColumns}
+        />
         <span className="flex-1" />
         <ConnFlags conn={conn} />
         {!panelOpen && tableActions}

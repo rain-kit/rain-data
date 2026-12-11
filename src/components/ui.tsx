@@ -996,8 +996,8 @@ export function Menu({
 }: {
   trigger: (open: () => void, isOpen: boolean) => ReactNode;
   items?: MenuItem[];
-  /** 菜单底部的额外内容，点击时不关闭菜单，用来放开关。 */
-  footer?: ReactNode;
+  /** 菜单底部的额外内容，点击时不关闭菜单，用来放开关；传函数时可以拿到关闭菜单的方法。 */
+  footer?: ReactNode | ((close: () => void) => ReactNode);
   /** 加在浮层上的样式，例如固定宽度。 */
   panelClassName?: string;
   /** 浮层与按钮的左边（start）还是右边（end）对齐。 */
@@ -1029,7 +1029,7 @@ export function Menu({
         createPortal(
           <div ref={menu} style={pos} className={cx("fixed", menuCls, panelClassName)}>
             <MenuItems items={items} onPick={() => setOpen(false)} />
-            {footer}
+            {typeof footer === "function" ? footer(() => setOpen(false)) : footer}
           </div>,
           document.body,
         )}
