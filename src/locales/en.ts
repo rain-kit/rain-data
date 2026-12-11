@@ -2361,6 +2361,7 @@ const en: Messages = {
   "err.conn.searchPathInvalid": "The path prefix can only contain letters, digits and /-_.~%: {value}",
   "err.conn.searchHostInvalid": "Enter only a host name or IP, without http:// or a path. To enter a full address, switch to URL",
   "search.warn.kindMismatch": "The server is {actual}, which does not match the connection type. Consider changing the connection type",
+  "search.warn.idSort": "This version has to sort by _id when paging so that no documents are repeated or skipped. The server reports this sort as deprecated; results are not affected. This notice does not appear on Elasticsearch 7.12, OpenSearch 3.3 or later",
   "search.warn.noPit": "This version does not support PIT; results beyond 10,000 cannot be paged",
 
   "search.create": "Create",

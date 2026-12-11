@@ -150,6 +150,8 @@ export interface DocsPage {
   /** 等价的请求体，在控制台中打开时用。 */
   request: Record<string, unknown>;
   warnings?: string[];
+  /** 这个版本翻页时加了 _id 排序，服务器提示已弃用；原文不在 warnings 里。 */
+  idSort?: boolean;
 }
 
 export interface ConsoleRequest {

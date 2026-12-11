@@ -265,6 +265,8 @@ interface Props {
   sqlTable?: SqlTable;
   /** 列头上列名后面显示的图标。 */
   columnIcon?: (c: number) => ReactNode;
+  /** 列有需要注意的问题时返回说明：列头显示为黄色，鼠标移上去显示说明。 */
+  columnWarning?: (c: number) => string | undefined;
   /** 右键菜单里追加的项，表格只读时也显示。 */
   cellMenu?: (r: number, c: number) => MenuItem[];
   /** 双击或按 Enter 时调用（例如选择这一行），代替查看完整内容；表格可编辑时不用。 */
@@ -389,7 +391,7 @@ function ColumnsDialog({
 
 /** 结果表格：虚拟滚动、拖动列宽、隐藏和冻结列、单元格选择和复制；传入 edit 时可以就地编辑。 */
 export default forwardRef<GridHandle, Props>(function ResultGrid(
-  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing, findHits, findCurrent, onLongCell },
+  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, columnWarning, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing, findHits, findCurrent, onLongCell },
   ref,
 ) {
   const { t } = useI18n();
@@ -1228,11 +1230,13 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
             const sortIdx = sortList.findIndex((s) => s.column === col.name);
             const sorted = sortIdx >= 0 ? sortList[sortIdx] : null;
             const picked = colSelected(c);
+            const warning = columnWarning?.(i);
+            const label = col.typeName ? `${col.name} · ${col.typeName}` : col.name;
             return freeze(
               c,
               <div
                 key={c}
-                title={col.typeName ? `${col.name} · ${col.typeName}` : col.name}
+                title={warning ? `${label}\n${warning}` : label}
                 onMouseDown={(e) => {
                   if (e.button !== 0 || !rows.length) return;
                   e.preventDefault();
@@ -1250,6 +1254,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
                 className={cx(
                   "relative flex shrink-0 items-center gap-1 border-r border-line px-2 font-medium select-none hover:bg-line/50",
                   col.numeric && "justify-end",
+                  warning && "text-amber-600 dark:text-amber-400",
                   picked && "font-semibold text-accent",
                 )}
                 style={{ width: colWidths[i] }}

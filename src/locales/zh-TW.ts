@@ -2314,6 +2314,7 @@ const zhTW: Messages = {
   "err.conn.searchPathInvalid": "路徑前綴只能包含字母、數字和 /-_.~%：{value}",
   "err.conn.searchHostInvalid": "主機只填寫主機名稱或 IP，不帶 http:// 和路徑；要填寫完整位址請切換到 URL",
   "search.warn.kindMismatch": "伺服器是 {actual}，和連線類型不一致，建議修改連線類型",
+  "search.warn.idSort": "這個版本翻頁時要按 _id 排序來確保不重複、不遺漏，伺服器提示這種排序已棄用，不影響查詢結果。Elasticsearch 7.12、OpenSearch 3.3 及以上不會出現這個提示",
   "search.warn.noPit": "這個版本不支援 PIT，超過 1 萬筆的結果不能繼續翻頁",
 
   "search.create": "建立",

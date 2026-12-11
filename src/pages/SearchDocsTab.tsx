@@ -435,6 +435,7 @@ export default function SearchDocsTab({
               cellMenu={cellMenu}
               onRefresh={reload}
               refreshing={loading}
+              idWarning={page?.idSort ? t("search.warn.idSort") : undefined}
             />
           ) : (
             <SqlViewer kind={conn.kind} language="json" value={JSON.stringify(hits, null, 2)} className="flex-1" />

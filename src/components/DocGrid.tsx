@@ -29,8 +29,10 @@ const DocGrid = forwardRef<
     cellMenu: (r: number) => MenuItem[];
     onRefresh: () => void;
     refreshing: boolean;
+    /** _id 列需要注意的问题，列头显示为黄色，鼠标移上去显示。 */
+    idWarning?: string;
   }
->(function DocGrid({ connId, index, hits, mapping, rowOffset, sort, onSort, onActivate, cellMenu, onRefresh, refreshing }, ref) {
+>(function DocGrid({ connId, index, hits, mapping, rowOffset, sort, onSort, onActivate, cellMenu, onRefresh, refreshing, idWarning }, ref) {
   const key = layoutKey(connId, index);
   const [layout, setLayout] = useState(() => loadLayout(key));
   const { columns, rows } = useMemo(() => docGrid(hits, docColumns(hits, mapping), mapping), [hits, mapping]);
@@ -44,6 +46,7 @@ const DocGrid = forwardRef<
       onSort={onSort}
       onActivate={onActivate}
       cellMenu={(r) => cellMenu(r)}
+      columnWarning={(i) => (columns[i]?.name === "_id" ? idWarning : undefined)}
       layout={layout}
       onLayoutChange={(l) => {
         setLayout(l);

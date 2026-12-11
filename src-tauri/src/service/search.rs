@@ -126,7 +126,14 @@ pub struct DocsPage {
     pub request: Value,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// 没有 `_shard_doc` 时 PIT 分页自己加了 `_id` 排序，服务器提示对 `_id` 加载 fielddata 已弃用。
+    /// 这条提示不放进 warnings，由前端显示说明。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub id_sort: bool,
 }
+
+/// 服务器对 `_id` 排序的弃用提示。
+const ID_FIELDDATA_WARNING: &str = "fielddata on the _id field";
 
 /// 控制台的一个请求。
 #[derive(Debug, Clone, Deserialize)]
@@ -508,6 +515,7 @@ impl SearchPool {
                 window: Some(window),
                 request,
                 warnings: r.warnings,
+                id_sort: false,
             });
         }
         let mut retried = false;
@@ -581,6 +589,11 @@ impl SearchPool {
                 .then(|| hits.last().and_then(|h| h["sort"].as_array().cloned()))
                 .flatten();
             let (total, exact) = query::total(&v);
+            let added_id = !info.features.shard_doc && !req.sort.iter().any(|k| k.field == "_id");
+            let (id_warnings, warnings): (Vec<_>, Vec<_>) = r
+                .warnings
+                .into_iter()
+                .partition(|w| added_id && w.contains(ID_FIELDDATA_WARNING));
             return Ok(DocsPage {
                 hits,
                 total,
@@ -590,7 +603,8 @@ impl SearchPool {
                 next,
                 window: None,
                 request,
-                warnings: r.warnings,
+                warnings,
+                id_sort: !id_warnings.is_empty(),
             });
         }
     }

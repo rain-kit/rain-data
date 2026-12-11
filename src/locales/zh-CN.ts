@@ -2313,6 +2313,7 @@ const zhCN = {
   "err.conn.searchPathInvalid": "路径前缀只能包含字母、数字和 /-_.~%：{value}",
   "err.conn.searchHostInvalid": "主机只填写主机名或 IP，不带 http:// 和路径；要填写完整地址请切换到 URL",
   "search.warn.kindMismatch": "服务器是 {actual}，和连接类型不一致，建议修改连接类型",
+  "search.warn.idSort": "这个版本翻页时要按 _id 排序来保证不重复、不遗漏，服务器提示这种排序已弃用，不影响查询结果。Elasticsearch 7.12、OpenSearch 3.3 及以上不会出现这个提示",
   "search.warn.noPit": "这个版本不支持 PIT，超过 1 万条的结果不能继续翻页",
 
   "search.create": "创建",
