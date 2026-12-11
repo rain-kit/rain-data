@@ -152,7 +152,10 @@ export default function SearchDocsTab({
   const seq = useRef(0);
   const ro = !!conn.readOnly;
 
-  const status = (state: RunStatus["state"], error?: string) => onStatus({ sql: `GET /${index}/_search`, state, error });
+  /** 最近一次的等价请求，读取时先显示它，读完后换成新的。 */
+  const lastRequest = useRef<unknown>(undefined);
+  const requestText = (body: unknown) => `GET /${enc(index)}/_search${body === undefined ? "" : `\n${JSON.stringify(body, null, 2)}`}`;
+  const status = (state: RunStatus["state"], error?: string) => onStatus({ sql: requestText(lastRequest.current), state, error });
 
   /** 读取一页。fresh 为 true 时条件变了，重新打开 PIT。 */
   const load = async (cursor: Cursor, fresh: boolean, opts?: LoadOpts) => {
@@ -175,6 +178,7 @@ export default function SearchDocsTab({
         fresh,
       });
       if (my !== seq.current) return false;
+      lastRequest.current = p.request;
       setPage(p);
       setDetail((d) => (d ? (p.hits.find((h) => h._id === d._id && h._index === d._index) ?? null) : null));
       for (const w of p.warnings ?? []) toast.info(w);
@@ -182,6 +186,7 @@ export default function SearchDocsTab({
       return true;
     } catch (e) {
       if (my !== seq.current) return false;
+      lastRequest.current = undefined;
       status("error", errorMessage(e));
       toast.error(e);
       return false;
@@ -345,7 +350,7 @@ export default function SearchDocsTab({
         /* 用上一次执行的请求 */
       }
     }
-    return `GET /${enc(index)}/_search\n${JSON.stringify(body ?? { query: { match_all: {} } }, null, 2)}\n`;
+    return `${requestText(body ?? { query: { match_all: {} } })}\n`;
   };
 
   const reload = () => load(cur, false);

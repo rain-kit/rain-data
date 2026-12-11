@@ -184,7 +184,11 @@ export default function StatusBar({
                   title={`${run.sql}\n\n${t("status.copySql")}`}
                   onClick={() => copySql(run.sql)}
                 >
-                  {conn && conn.caps.model !== "keyValue" ? <SqlText kind={conn.kind} sql={sqlLine} /> : sqlLine}
+                  {conn && conn.caps.model !== "keyValue" ? (
+                    <SqlText kind={conn.kind} sql={sqlLine} language={conn.caps.model === "search" ? "json" : "sql"} />
+                  ) : (
+                    sqlLine
+                  )}
                 </button>
                 <IconButton label={t("status.copySql")} size="sm" className="shrink-0" onClick={() => copySql(run.sql)}>
                   <Copy size={12} />

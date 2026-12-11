@@ -217,7 +217,8 @@ const searchLanguage = StreamLanguage.define<SearchLangState>({
     }
     if (stream.eatSpace()) return null;
     if (state.path) {
-      stream.skipToEnd();
+      stream.match(/^\S+/);
+      state.path = false;
       return "string.special";
     }
     if (stream.match('"""')) {
@@ -486,12 +487,12 @@ const highlight = HighlightStyle.define(SQL_STYLES);
 const indexHighlighter = tagHighlighter(SQL_STYLES.map((s, i) => ({ tag: s.tag, class: String(i) })));
 
 /** 只读的一段 SQL，配色和编辑器相同，不创建编辑器，适合状态栏、对话框里的短语句。 */
-export function SqlText({ kind, sql, className }: { kind: DbKind; sql: string; className?: string }) {
+export function SqlText({ kind, sql, language, className }: { kind: DbKind; sql: string; language?: "sql" | "json"; className?: string }) {
   const parts = useMemo(() => {
     const out: ReactNode[] = [];
     highlightCode(
       sql,
-      DIALECT[kind].language.parser.parse(sql),
+      (language === "json" ? searchLanguage : DIALECT[kind].language).parser.parse(sql),
       indexHighlighter,
       (text, cls) => {
         const s = cls ? SQL_STYLES[Number(cls.split(" ").pop())] : undefined;
@@ -508,7 +509,7 @@ export function SqlText({ kind, sql, className }: { kind: DbKind; sql: string; c
       () => out.push("\n"),
     );
     return out;
-  }, [kind, sql]);
+  }, [kind, sql, language]);
   return <span className={className}>{parts}</span>;
 }
 
