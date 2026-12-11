@@ -1,6 +1,7 @@
 import { forwardRef, useState } from "react";
 import type { SortKey } from "../lib/search";
 import type { Cell, Column } from "../lib/types";
+import type { FindHit } from "./FindBar";
 import type { MenuItem } from "./ui";
 import ResultGrid, { type GridEdit, type GridHandle, type GridLayout } from "./ResultGrid";
 
@@ -15,12 +16,21 @@ function loadLayout(key: string): GridLayout | null {
   }
 }
 
-/** 文档表格：列和行由 docGrid 算出（_id、有分数时的 _score，加上 _source 的顶层字段）；隐藏和冻结的列按「连接 + 索引」记住。 */
+/** 文档表格隐藏和冻结的列，按「连接 + 索引」记住。 */
+export function useDocLayout(connId: string, index: string) {
+  const key = layoutKey(connId, index);
+  const [layout, setLayout] = useState(() => loadLayout(key));
+  const save = (l: GridLayout) => {
+    setLayout(l);
+    localStorage.setItem(key, JSON.stringify(l));
+  };
+  return [layout, save] as const;
+}
+
+/** 文档表格：列和行由 docGrid 算出（_id、有分数时的 _score，加上 _source 的顶层字段）。 */
 const DocGrid = forwardRef<
   GridHandle,
   {
-    connId: string;
-    index: string;
     columns: Column[];
     rows: Cell[][];
     rowOffset: number;
@@ -37,10 +47,15 @@ const DocGrid = forwardRef<
     idWarning?: string;
     /** 选中的单元格内容比列宽长很多时为 true。 */
     onLongCell?: (long: boolean) => void;
+    layout: GridLayout | null;
+    onLayoutChange: (l: GridLayout) => void;
+    findHits?: FindHit[];
+    findCurrent?: FindHit | null;
   }
->(function DocGrid({ connId, index, columns, rows, rowOffset, sort, onSort, onActivate, cellMenu, onRefresh, refreshing, edit, idWarning, onLongCell }, ref) {
-  const key = layoutKey(connId, index);
-  const [layout, setLayout] = useState(() => loadLayout(key));
+>(function DocGrid(
+  { columns, rows, rowOffset, sort, onSort, onActivate, cellMenu, onRefresh, refreshing, edit, idWarning, onLongCell, layout, onLayoutChange, findHits, findCurrent },
+  ref,
+) {
   return (
     <ResultGrid
       ref={ref}
@@ -54,13 +69,12 @@ const DocGrid = forwardRef<
       edit={edit}
       columnWarning={(i) => (columns[i]?.name === "_id" ? idWarning : undefined)}
       layout={layout}
-      onLayoutChange={(l) => {
-        setLayout(l);
-        localStorage.setItem(key, JSON.stringify(l));
-      }}
+      onLayoutChange={onLayoutChange}
       onRefresh={onRefresh}
       refreshing={refreshing}
       onLongCell={onLongCell}
+      findHits={findHits}
+      findCurrent={findCurrent}
     />
   );
 });

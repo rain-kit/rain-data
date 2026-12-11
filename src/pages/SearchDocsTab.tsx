@@ -22,8 +22,9 @@ import {
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
 import ColumnPicker from "../components/ColumnPicker";
-import DocGrid from "../components/DocGrid";
+import DocGrid, { useDocLayout } from "../components/DocGrid";
 import FilterBuilder from "../components/FilterBuilder";
+import { useGridFind } from "../components/FindBar";
 import RecordForm from "../components/RecordForm";
 import type { CellMark, GridEdit, GridHandle } from "../components/ResultGrid";
 import SearchDialog, { type SearchTask } from "../components/SearchDialogs";
@@ -131,6 +132,8 @@ export default function SearchDocsTab({
   const { settings } = useSettings();
   const size = Math.min(settings?.data.pageSize ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
   const [page, setPage] = useState<DocsPage | null>(null);
+  /** 每读取一页加一，提交后只改动 page 里的文档时不变。 */
+  const [loads, setLoads] = useState(0);
   const [cursors, setCursors] = useState<Cursor[]>([{}]);
   const [loading, setLoading] = useState(false);
   const [counting, setCounting] = useState(false);
@@ -186,6 +189,7 @@ export default function SearchDocsTab({
       if (my !== seq.current) return false;
       lastRequest.current = p.request;
       setPage(p);
+      setLoads((n) => n + 1);
       setEdits(new Map());
       setDetail((d) => (d ? (p.hits.find((h) => h._id === d._id && h._index === d._index) ?? null) : null));
       for (const w of p.warnings ?? []) toast.info(w);
@@ -428,6 +432,24 @@ export default function SearchDocsTab({
         menu: (r, c) => (cellMark(r, c) ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
       }
     : undefined;
+  const [layout, setLayout] = useDocLayout(conn.id, index);
+  const colSig = gridColumns.map((c) => c.name).join("\u0001");
+  /** 表格里只查正在显示的列；表单视图列出全部字段。 */
+  const findCols = useMemo(() => {
+    const hidden = new Set(view !== "form" && layout?.sig === colSig ? layout.hidden : []);
+    return gridColumns.map((_, i) => i).filter((i) => !hidden.has(i));
+  }, [gridColumns, colSig, layout, view]);
+  const find = useGridFind({
+    rows: gridRows,
+    cols: findCols,
+    grid,
+    form: view === "form" ? formAt : null,
+    setForm: setFormIndex,
+    reload: loads,
+    disabled: view === "json",
+    replace: editable ? { replaceable: (h) => !metaColumn(h.c), onEdit } : undefined,
+  });
+
   const nextCursor: Cursor | null = !page || hits.length < size ? null : page.pit ? (page.next ? { after: page.next } : null) : { from: from + size };
   const blocked = !!nextCursor && !page?.pit && page?.window !== undefined && from + size >= page.window;
 
@@ -540,7 +562,7 @@ export default function SearchDocsTab({
   const totalText = page ? (page.exact ? formatNumber(page.total) : `${formatNumber(page.total)}+`) : "";
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col" onKeyDown={find.onKey}>
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
         <span className="max-w-72 truncate font-mono text-[13px] font-medium" title={index}>
           {index}
@@ -705,12 +727,11 @@ export default function SearchDocsTab({
               readOnly={metaColumn}
               onMove={setFormIndex}
               focusCol={formCol}
+              highlight={find.formHighlight}
             />
           ) : view !== "json" ? (
             <DocGrid
               ref={grid}
-              connId={conn.id}
-              index={index}
               columns={gridColumns}
               rows={gridRows}
               rowOffset={page?.pit ? (pageNo - 1) * size : from}
@@ -723,6 +744,9 @@ export default function SearchDocsTab({
               refreshing={loading || saving}
               idWarning={page?.idSort ? t("search.warn.idSort") : undefined}
               onLongCell={setLongCell}
+              layout={layout}
+              onLayoutChange={setLayout}
+              {...find.grid}
             />
           ) : (
             <SqlViewer kind={conn.kind} language="json" value={JSON.stringify(hits, null, 2)} className="flex-1" />
@@ -758,6 +782,7 @@ export default function SearchDocsTab({
           </aside>
         )}
       </div>
+      {find.bar}
       <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line pr-3 pl-1.5 text-xs text-muted">
         {!ro && (
           <>
@@ -776,8 +801,9 @@ export default function SearchDocsTab({
           </span>
         )}
         <span className="flex-1" />
+        {find.button}
         {page && (
-          <span className="flex shrink-0 items-center gap-1 tabular-nums">
+          <span className="ml-2 flex shrink-0 items-center gap-1 tabular-nums">
             {t("search.docs.total", { total: totalText })}
             {!page.exact && (
               <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={counting} onClick={exactCount}>

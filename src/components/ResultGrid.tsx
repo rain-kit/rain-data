@@ -250,6 +250,8 @@ export interface GridHandle {
   selectedRows: (c: number) => number[];
   /** 选区覆盖的行，从小到大；没有选区时为空。 */
   rangeRows: () => number[];
+  /** 从上一次滚动到的位置纵向滚动 dy 像素；表格下方弹出或收起面板时用来保持底部的行可见。 */
+  scrollBy: (dy: number) => void;
 }
 
 interface Props {
@@ -747,6 +749,10 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       return rangeRows();
     },
     rangeRows,
+    scrollBy: (dy) => {
+      // 表格变高时浏览器已经把 scrollTop 收回到新的最大值，按滚动事件记下的位置计算才不会多滚。
+      if (box.current) box.current.scrollTop = Math.max(0, scroll.top + dy);
+    },
   }));
 
   const onKey = (e: React.KeyboardEvent) => {
