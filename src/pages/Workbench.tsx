@@ -2,6 +2,7 @@ import { Activity, ChartColumnBig, FileCode2, Layers, LayoutList, PencilRuler, R
 import { useEffect, useRef, useState } from "react";
 import KeyTypeIcon from "../components/KeyTypeIcon";
 import InfoPanel, { INFO_WIDTH, type InfoTarget } from "../components/InfoPanel";
+import { searchStore } from "../lib/search";
 import { NEW_ROUTINE_TITLE, ObjectActionsProvider, isRoutine, type ObjTarget, type RoutineKind } from "../components/ObjectActions";
 import ObjectIcon from "../components/ObjectIcon";
 import ObjectTree, { TREE_WIDTH, type TreeTarget } from "../components/ObjectTree";
@@ -570,6 +571,12 @@ export default function Workbench({
       return;
     }
     if (!x) return;
+    if (x.type === "searchdocs") {
+      const list = searchStore.get().lists[x.connId];
+      const kind = list?.aliases.some((a) => a.name === x.index) ? "alias" : list?.dataStreams.some((s) => s.name === x.index) ? "stream" : "index";
+      setInfo({ type: "search", connId: x.connId, kind, name: x.index });
+      return;
+    }
     const at = { connId: x.connId, database: x.database, schema: "schema" in x ? x.schema : "" };
     const object = (obj: ObjRef): InfoTarget => ({ type: "object", ...at, obj });
     if (x.type === "objects") setInfo({ type: "database", ...at });

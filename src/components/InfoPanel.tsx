@@ -13,6 +13,7 @@ import KindIcon from "./KindIcon";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
+import { useSearchInfo, type SearchInfoTarget } from "./SearchInfo";
 import { SqlViewer } from "./SqlEditor";
 import { cx, Empty, IconButton, Segmented } from "./ui";
 
@@ -20,7 +21,8 @@ import { cx, Empty, IconButton, Segmented } from "./ui";
 export type InfoTarget =
   | { type: "conn"; connId: string }
   | { type: "database"; connId: string; database: string; schema: string }
-  | { type: "object"; connId: string; database: string; schema: string; obj: ObjRef };
+  | { type: "object"; connId: string; database: string; schema: string; obj: ObjRef }
+  | SearchInfoTarget;
 
 export const INFO_WIDTH: SizeSpec = { key: "info.width", initial: 0.2, min: 0.12, max: 0.45 };
 const TAB_KEY = "info.tab";
@@ -65,7 +67,7 @@ export default function InfoPanel({
   const conn = target ? conns.find((c) => c.id === target.connId) : undefined;
   const open = !!target && db.states[target.connId]?.status === "open";
   /** 数据库和对象要从数据库读取；连接信息直接取自配置和连接状态。 */
-  const usable = !!target && target.type !== "conn" && !!conn && conn.caps.model === "sql" && open;
+  const usable = !!target && target.type !== "conn" && target.type !== "search" && !!conn && conn.caps.model === "sql" && open;
   const key = usable ? JSON.stringify(target) : "";
   const cur = data?.key === key ? data : null;
   const curDdl = ddl?.key === key ? ddl : null;
@@ -78,7 +80,7 @@ export default function InfoPanel({
     () =>
       actions.onChanged((tg) => {
         const x = targetRef.current;
-        if (x && tg.conn.id === x.connId && (!tg.database || x.type === "conn" || tg.database === x.database)) reload();
+        if (x && x.type !== "search" && tg.conn.id === x.connId && (!tg.database || x.type === "conn" || tg.database === x.database)) reload();
       }),
     [],
   );
@@ -254,8 +256,11 @@ export default function InfoPanel({
     </div>
   );
 
+  const search = useSearchInfo(target?.type === "search" ? target : null, { spinner, errorText, list, titleBlock });
+
   const body = (): ReactNode => {
     if (!target || !conn) return <Empty compact icon={<Info size={22} />} title={t("info.empty")} />;
+    if (search) return search.body ?? <Empty compact icon={<Info size={22} />} title={t("info.empty")} />;
     if (target.type === "conn")
       return (
         <>
@@ -380,7 +385,9 @@ export default function InfoPanel({
     <aside className="relative flex min-w-0 shrink-0 flex-col border-l border-line bg-surface/60" style={{ width: `${width * 100}%` }}>
       <ResizeHandle spec={INFO_WIDTH} side="left" size={width} onChange={setWidth} onCommit={commitWidth} />
       <div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-line pr-1.5 pl-2">
-        {isObject ? (
+        {search ? (
+          search.tabs
+        ) : isObject ? (
           <Segmented
             className="h-7"
             value={tab}
@@ -402,6 +409,11 @@ export default function InfoPanel({
         {usable && (
           <IconButton label={t("common.refresh")} size="sm" disabled={refreshing} onClick={reload}>
             <RefreshCw size={14} className={refreshing ? "animate-spin" : undefined} />
+          </IconButton>
+        )}
+        {search?.open && (
+          <IconButton label={t("common.refresh")} size="sm" disabled={search.refreshing} onClick={search.refresh}>
+            <RefreshCw size={14} className={search.refreshing ? "animate-spin" : undefined} />
           </IconButton>
         )}
         <IconButton label={t("info.hide")} size="sm" onClick={onClose}>

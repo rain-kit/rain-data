@@ -1,15 +1,10 @@
 import {
   Activity,
   ArrowRightLeft,
-  Braces,
-  CalendarClock,
   ChartColumnBig,
-  Hash,
   Layers,
   Link2,
   Table2,
-  ToggleLeft,
-  Type,
   Waves,
   ChevronRight,
   Copy,
@@ -61,15 +56,12 @@ import { isRelation, OBJECT_KINDS, objId, objLabel, objRef } from "../lib/object
 import { savedQueries, useSavedQueries } from "../lib/savedQueries";
 import {
   healthClass,
-  isDateType,
-  isNumericType,
   searchRequestText,
   searchStore,
   useSearchStore,
   type AliasInfo,
   type DataStreamInfo,
   type IndexInfo,
-  type SearchField,
 } from "../lib/search";
 import { useConns, useToast } from "../lib/store";
 import type { ConnView, DbObject, ObjectKind, SavedQueryInfo } from "../lib/types";
@@ -165,7 +157,6 @@ type Row =
   | { type: "sidx"; id: string; depth: number; conn: ConnView; database: string; index: IndexInfo }
   | { type: "salias"; id: string; depth: number; conn: ConnView; database: string; alias: AliasInfo }
   | { type: "sstream"; id: string; depth: number; conn: ConnView; database: string; stream: DataStreamInfo }
-  | { type: "sfield"; id: string; depth: number; conn: ConnView; database: string; index: string; field: SearchField }
   | { type: "sconsole"; id: string; depth: number; conn: ConnView; database: string };
 
 type SearchCat = "index" | "alias" | "stream";
@@ -467,7 +458,6 @@ export default function ObjectTree({
   /** 展开节点时读取下一层。 */
   const loadChildren = (row: Row) => {
     if (row.type === "conn" && isSearch(row.conn)) return void loadIndices(row.conn.id);
-    if (row.type === "sidx") return void searchStore.loadMapping(row.conn.id, row.index.name).catch(toast.error);
     if (row.type === "conn" && !row.conn.caps.databases) db.loadObjects(row.conn.id, "main", "");
     if (row.type === "db") {
       if (isKv(row.conn)) {
@@ -637,22 +627,6 @@ export default function ObjectTree({
       out.push({ type: "kvmore", id: `m${sk}`, depth, conn: c, database, scan });
     };
 
-    const pushFields = (c: ConnView, index: string, depth: number) => {
-      const k = `${c.id}\u0000${index}`;
-      const mapping = search.mappings[k];
-      if (!mapping) {
-        if (search.loading[k]) out.push({ type: "loading", id: `l${k}`, depth });
-        return;
-      }
-      const walk = (list: SearchField[], depth: number) => {
-        for (const field of list) {
-          out.push({ type: "sfield", id: nodeId(`e${c.id}`, index, field.path), depth, conn: c, database: "", index, field });
-          if (field.children) walk(field.children, depth + 1);
-        }
-      };
-      walk(mapping.fields, depth);
-    };
-
     /** 搜索引擎：索引、别名、数据流三个分类，最后是控制台。 */
     const pushSearch = (c: ConnView, depth: number, all: boolean) => {
       const list = search.lists[c.id];
@@ -668,11 +642,7 @@ export default function ObjectTree({
       const showHidden = searchHidden.has(c.id);
       const indices = list.indices.filter((i) => (showHidden || !i.hidden) && (all || matchObj(i))).sort(byName);
       if ((all || indices.length) && cat("index", indices.length))
-        for (const index of indices) {
-          const iid = nodeId(`i${c.id}`, index.name);
-          out.push({ type: "sidx", id: iid, depth: depth + 1, conn: c, database: "", index });
-          if (expanded.has(iid) && !qn) pushFields(c, index.name, depth + 2);
-        }
+        for (const index of indices) out.push({ type: "sidx", id: nodeId(`i${c.id}`, index.name), depth: depth + 1, conn: c, database: "", index });
       const aliases = list.aliases.filter((a) => all || matchObj(a)).sort(byName);
       if ((all || aliases.length) && cat("alias", aliases.length))
         for (const alias of aliases) out.push({ type: "salias", id: nodeId(`a${c.id}`, alias.name), depth: depth + 1, conn: c, database: "", alias });
@@ -792,7 +762,12 @@ export default function ObjectTree({
     if (row.type === "group" || row.type === "loading" || row.type === "empty") return null;
     const connId = row.conn.id;
     if (isKv(row.conn)) return row.type === "conn" || row.type === "db" ? { type: "conn", connId } : null;
-    if (isSearch(row.conn)) return row.type === "conn" ? { type: "conn", connId } : null;
+    if (isSearch(row.conn)) {
+      if (row.type === "sidx") return { type: "search", connId, kind: "index", name: row.index.name };
+      if (row.type === "salias") return { type: "search", connId, kind: "alias", name: row.alias.name };
+      if (row.type === "sstream") return { type: "search", connId, kind: "stream", name: row.stream.name };
+      return row.type === "conn" ? { type: "conn", connId } : null;
+    }
     if (row.type === "dbgroup") return { type: "conn", connId };
     if (row.type === "obj") return { type: "object", connId, database: row.database, schema: row.schema, obj: objRef(row.obj) };
     if (row.type === "conn") return row.conn.caps.databases ? { type: "conn", connId } : { type: "database", connId, database: "main", schema: "" };
@@ -835,10 +810,6 @@ export default function ObjectTree({
   };
 
   const refresh = (row: Row) => {
-    if (row.type === "sidx" || row.type === "sfield") {
-      const index = row.type === "sidx" ? row.index.name : row.index;
-      return searchStore.loadMapping(row.conn.id, index, true).catch(toast.error);
-    }
     if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isSearch(row.conn)) return loadIndices(row.conn.id, true);
     if (row.type === "dbgroup") return db.refresh(row.conn.id);
     if (row.type === "qcat" || row.type === "query") return savedQueries.load(row.conn.id, true);
@@ -1283,8 +1254,6 @@ export default function ObjectTree({
         ];
       case "sstream":
         return [...named(row.stream.name), { ...reload, divider: true }];
-      case "sfield":
-        return [{ label: t("search.tree.copyPath"), icon: <Copy size={14} />, onClick: () => run(() => writeText(row.field.path)) }, { ...reload, divider: true }];
       case "sconsole":
         return [newConsole];
       default:
@@ -1412,15 +1381,6 @@ export default function ObjectTree({
         return <Link2 size={14} className="shrink-0 text-indigo-600 dark:text-indigo-400" />;
       case "sstream":
         return <Waves size={14} className="shrink-0 text-sky-600 dark:text-sky-400" />;
-      case "sfield": {
-        const ty = row.field.type;
-        const cls = "shrink-0 text-muted";
-        if (ty === "object" || ty === "nested" || ty === "flattened") return <Braces size={13} className={cls} />;
-        if (isNumericType(ty)) return <Hash size={13} className={cls} />;
-        if (isDateType(ty)) return <CalendarClock size={13} className={cls} />;
-        if (ty === "boolean") return <ToggleLeft size={13} className={cls} />;
-        return <Type size={13} className={cls} />;
-      }
       case "sconsole":
         return <SquareTerminal size={14} className="shrink-0 text-muted" />;
       default:
@@ -1438,11 +1398,10 @@ export default function ObjectTree({
     row.type !== "kvsearch" &&
     row.type !== "kvmore" &&
     row.type !== "kvlimit" &&
+    row.type !== "sidx" &&
     row.type !== "salias" &&
     row.type !== "sstream" &&
-    row.type !== "sfield" &&
-    row.type !== "sconsole" &&
-    !(row.type === "sidx" && row.index.status === "close");
+    row.type !== "sconsole";
   /** 键值数据库的工具栏行（选择数据库、搜索框、扫描状态）不留展开箭头的位置，和下面的文件夹左侧对齐。 */
   const isKvBar = (row: Row) => (row.type === "db" && isKv(row.conn)) || row.type === "kvsearch" || row.type === "kvmore";
   const isOpen = (row: Row) => {
@@ -1643,15 +1602,6 @@ export default function ObjectTree({
           <>
             <span className="truncate">{hl(row.stream.name)}</span>
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.stream.indices.length}</span>
-          </>
-        );
-      case "sfield":
-        return (
-          <>
-            <span className={cx("truncate", row.field.multi && "text-muted")} title={row.field.path}>
-              {row.field.name}
-            </span>
-            <span className="ml-auto shrink-0 font-mono text-[11px] text-muted">{row.field.type}</span>
           </>
         );
       case "sconsole":
