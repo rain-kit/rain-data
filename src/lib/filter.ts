@@ -37,7 +37,10 @@ export const FILTER_OPS = [
   "notEmpty",
 ] as const;
 
-export type FilterOp = (typeof FILTER_OPS)[number];
+/** 只有搜索引擎（Elasticsearch、OpenSearch）用的运算符，SQL 的表不会出现。 */
+export const SEARCH_ONLY_OPS = ["match", "matchPhrase", "queryString", "wildcard", "regexp"] as const;
+
+export type FilterOp = (typeof FILTER_OPS)[number] | (typeof SEARCH_ONLY_OPS)[number];
 
 /** 不需要填写值的运算符。 */
 export const NO_VALUE_OPS: FilterOp[] = ["isNull", "notNull", "isEmpty", "notEmpty"];
@@ -173,6 +176,12 @@ export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, 
       return `(${col} IS NULL OR ${text} = '')`;
     case "notEmpty":
       return `(${col} IS NOT NULL AND ${text} <> '')`;
+    case "match":
+    case "matchPhrase":
+    case "queryString":
+    case "wildcard":
+    case "regexp":
+      return "";
   }
 }
 
@@ -185,6 +194,16 @@ export function dateKind(typeName: string): DateKind | null {
   if (/^date\b/.test(t)) return "date";
   if (/^time(tz)?\b/.test(t)) return "time";
   return null;
+}
+
+/** 已启用并且填完整的条件数。 */
+export function countActiveConds(nodes: FilterNode[]): number {
+  let c = 0;
+  for (const n of nodes) {
+    if (!n.enabled) continue;
+    c += n.type === "cond" ? (isComplete(n) ? 1 : 0) : countActiveConds(n.children);
+  }
+  return c;
 }
 
 /** 选了列，并且填好了运算符需要的值。 */
@@ -210,6 +229,8 @@ export function opsFor(typeName: string, numeric: boolean, choice: ColumnChoice 
   return FILTER_OPS.filter((op) => op !== "dateRange");
 }
 
+export const sameSorts = (a: Sort[], b: Sort[]) => a.length === b.length && a.every((s, i) => s.column === b[i].column && s.desc === b[i].desc);
+
 export type Join = "and" | "or";
 
 /** 筛选条件树的一项：一个条件或一对括号；join 是和前一项之间的连接词，每层的第一项不用。 */
@@ -219,22 +240,22 @@ export type FilterNode =
 
 let seq = 0;
 export const nextRuleId = () => ++seq;
-export const newCond = (column = "", join: Join = "and"): FilterNode => ({
+export const newCond = (column = "", join: Join = "and", op: FilterOp = "eq"): FilterNode => ({
   id: ++seq,
   type: "cond",
   enabled: true,
   join,
   column,
-  op: "eq",
+  op,
   value: "",
   value2: "",
 });
-export const newGroup = (column = "", join: Join = "and"): FilterNode => ({
+export const newGroup = (column = "", join: Join = "and", op: FilterOp = "eq"): FilterNode => ({
   id: ++seq,
   type: "group",
   enabled: true,
   join,
-  children: [newCond(column)],
+  children: [newCond(column, "and", op)],
 });
 
 /** 拼成 WHERE 后面的部分；停用的项、没填完的条件和空括号跳过，AND、OR 按 SQL 的优先级计算。 */

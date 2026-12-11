@@ -10,6 +10,7 @@ import {
   nextRuleId,
   NO_VALUE_OPS,
   opsFor,
+  SEARCH_ONLY_OPS,
   TWO_VALUE_OPS,
   type Condition,
   type DateKind,
@@ -41,6 +42,8 @@ const OP_SQL = {
   notNull: "IS NOT NULL",
 } satisfies Partial<Record<FilterOp, string>>;
 const isSqlOp = (op: FilterOp): op is keyof typeof OP_SQL => op in OP_SQL;
+/** 有翻译的 SQL 运算符；搜索引擎才有的运算符由调用方给出名称。 */
+type NamedOp = Exclude<FilterOp, keyof typeof OP_SQL | (typeof SEARCH_ONLY_OPS)[number]>;
 
 /** 日期时间列上可以用选择器填值的运算符。 */
 const DATE_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween"];
@@ -131,9 +134,21 @@ interface Props {
   refreshing?: boolean;
   /** 底部操作栏最右边的按钮（例如导出）。 */
   actions?: ReactNode;
+  /** 列能用的运算符，第一个是默认的；不传时按 SQL 的列类型。 */
+  opsOf?: (column: string) => FilterOp[];
+  /** 运算符的名称；不传或返回 undefined 时用 SQL 的写法。 */
+  opLabel?: (op: FilterOp) => string | undefined;
+  /** 文本模式的名称和编辑器；不传时是 WHERE 后面的 SQL。 */
+  textMode?: { label: string; editor: ReactNode };
+  /** 第一个条件前面的字样。 */
+  lead?: string;
+  /** 可以排序的列；不传时和筛选的列相同。 */
+  sortColumns?: Column[];
+  /** 排序预览前面的字样。 */
+  orderLabel?: string;
 }
 
-/** 表数据筛选与排序面板：支持可视化 / SQL 切换、条件与括号组勾选、多列排序及实时 SQL 预览。 */
+/** 筛选与排序面板（表数据和搜索引擎的文档共用）：支持可视化 / 文本切换、条件与括号组勾选、多列排序及排序预览。 */
 export default function FilterBuilder({
   columns,
   choices,
@@ -153,6 +168,12 @@ export default function FilterBuilder({
   onRefresh,
   refreshing,
   actions,
+  opsOf: customOps,
+  opLabel,
+  textMode,
+  lead = "WHERE",
+  sortColumns = columns,
+  orderLabel = "ORDER BY",
 }: Props) {
   const { t } = useI18n();
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
@@ -162,13 +183,22 @@ export default function FilterBuilder({
   const first = columns[0]?.name ?? "";
   const colOptions = columns.map((c) => ({ value: c.name, label: c.name }));
   const colSearch = columns.length > 8 ? t("grid.columnsSearch") : undefined;
+  const sortOptions = sortColumns.map((c) => ({ value: c.name, label: c.name }));
+  const sortSearch = sortColumns.length > 8 ? t("grid.columnsSearch") : undefined;
   const colOf = (column: string) => columns.find((c) => c.name === column);
   const typeOf = (column: string) => colOf(column)?.typeName ?? "";
   const opsOf = (column: string) => {
+    if (customOps) return customOps(column);
     const col = colOf(column);
     return col ? opsFor(col.typeName, col.numeric, choices?.get(column)) : opsFor("", false, undefined);
   };
-  const opOptions = (column: string) => opsOf(column).map((op) => ({ value: op, label: isSqlOp(op) ? OP_SQL[op] : t(`filter.op.${op}`) }));
+  const labelOf = (op: FilterOp) => opLabel?.(op) ?? (isSqlOp(op) ? OP_SQL[op] : t(`filter.op.${op as NamedOp}`));
+  const opOptions = (column: string) => opsOf(column).map((op) => ({ value: op, label: labelOf(op) }));
+  /** 新条件默认用“等于”，这一列没有时用它的第一个运算符。 */
+  const defaultOp = (column: string): FilterOp => {
+    const ops = opsOf(column);
+    return ops.includes("eq") || !ops.length ? "eq" : ops[0];
+  };
 
   // ---------- 筛选准则编辑 ----------
 
@@ -190,12 +220,12 @@ export default function FilterBuilder({
   const remove = (id: number) => edit((list) => list.filter((n) => n.id !== id));
 
   const createCond = (column = first) => {
-    const c = newCond(column);
+    const c = newCond(column, "and", defaultOp(column));
     focusId.current = c.id;
     return c;
   };
   const createGroup = (column = first) => {
-    const g = newGroup(column);
+    const g = newGroup(column, "and", defaultOp(column));
     if (g.type === "group" && g.children[0]) focusId.current = g.children[0].id;
     return g;
   };
@@ -222,11 +252,11 @@ export default function FilterBuilder({
   /** 新增排序时优先挑一个还没在排序列表里的列。 */
   const nextSortCol = () => {
     const used = new Set(sorts.map((s) => s.column));
-    return columns.find((c) => !used.has(c.name))?.name ?? first;
+    return sortColumns.find((c) => !used.has(c.name))?.name ?? sortColumns[0]?.name ?? "";
   };
-  const appendSort = () => columns.length && onSortsChange([...sorts, newSort(nextSortCol())]);
+  const appendSort = () => sortColumns.length && onSortsChange([...sorts, newSort(nextSortCol())]);
   const insertSortAfter = (id: number) =>
-    columns.length && onSortsChange(sorts.flatMap((s) => (s.id === id ? [s, newSort(nextSortCol())] : [s])));
+    sortColumns.length && onSortsChange(sorts.flatMap((s) => (s.id === id ? [s, newSort(nextSortCol())] : [s])));
   const updateSort = (id: number, patch: Partial<SortRule>) =>
     onSortsChange(sorts.map((s) => (s.id === id ? { ...s, ...patch } : s)));
   const removeSort = (id: number) => onSortsChange(sorts.filter((s) => s.id !== id));
@@ -278,7 +308,7 @@ export default function FilterBuilder({
     const width = depth > 0 ? "w-11" : "w-12";
     if (i === 0) {
       return depth === 0 ? (
-        <span className={cx(width, "flex shrink-0 justify-center font-mono text-[11px] font-semibold text-muted/75")}>WHERE</span>
+        <span className={cx(width, "flex shrink-0 justify-center font-mono text-[11px] font-semibold text-muted/75")}>{lead}</span>
       ) : (
         <span className={cx(width, "shrink-0")} />
       );
@@ -576,14 +606,16 @@ export default function FilterBuilder({
                         active ? "border-[4.5px] border-accent bg-white" : "border border-muted/60 bg-surface group-hover:border-ink/60",
                       )}
                     />
-                    {t(m === "builder" ? "filter.modeBuilder" : "filter.modeText")}
+                    {m === "builder" ? t("filter.modeBuilder") : (textMode?.label ?? t("filter.modeText"))}
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {sqlMode ? (
+          {sqlMode && textMode ? (
+            textMode.editor
+          ) : sqlMode ? (
             <div className="relative flex items-center">
               <span className="pointer-events-none absolute left-2.5 z-10 font-mono text-[11px] font-semibold text-accent">WHERE</span>
               <div className="min-w-0 flex-1">
@@ -631,12 +663,12 @@ export default function FilterBuilder({
           <div className="flex items-center gap-2 border-t border-line/80 px-3 py-1.75">
             <ArrowUpDown size={13} className="text-accent" />
             <span className="text-xs font-semibold text-ink">{t("filter.sortTitle")}</span>
-            <AddBadgeButton label={t("filter.sortAdd")} disabled={!columns.length} onClick={appendSort}>
+            <AddBadgeButton label={t("filter.sortAdd")} disabled={!sortColumns.length} onClick={appendSort}>
               <Plus size={13} strokeWidth={2.2} />
             </AddBadgeButton>
             <button
               type="button"
-              disabled={!columns.length}
+              disabled={!sortColumns.length}
               onClick={appendSort}
               className="text-xs text-muted transition-colors hover:text-ink disabled:pointer-events-none"
             >
@@ -648,15 +680,15 @@ export default function FilterBuilder({
             <div className="mb-1.5 flex min-w-0 items-center gap-2">
               <ArrowUpDown size={13} className="shrink-0 text-accent" />
               <span className="shrink-0 text-xs font-semibold text-ink">{t("filter.sortTitle")}</span>
-              <AddBadgeButton label={t("filter.sortAdd")} disabled={!columns.length} onClick={appendSort}>
+              <AddBadgeButton label={t("filter.sortAdd")} disabled={!sortColumns.length} onClick={appendSort}>
                 <Plus size={13} strokeWidth={2.2} />
               </AddBadgeButton>
               {previewOrder && (
                 <code
                   className="min-w-0 truncate rounded-md border border-line/70 bg-subtle/50 px-2 py-0.5 font-mono text-[11px] text-muted selectable"
-                  title={`ORDER BY ${previewOrder}`}
+                  title={`${orderLabel} ${previewOrder}`}
                 >
-                  <span className="font-semibold text-accent">ORDER BY</span> {previewOrder}
+                  <span className="font-semibold text-accent">{orderLabel}</span> {previewOrder}
                 </code>
               )}
             </div>
@@ -675,8 +707,8 @@ export default function FilterBuilder({
                     size="sm"
                     className="w-52 shrink-0"
                     value={s.column}
-                    options={colOptions}
-                    searchPlaceholder={colSearch}
+                    options={sortOptions}
+                    searchPlaceholder={sortSearch}
                     emptyText={t("grid.columnsNone")}
                     onChange={(column) => updateSort(s.id, { column })}
                   />
@@ -721,7 +753,7 @@ export default function FilterBuilder({
                         </IconButton>
                       </>
                     )}
-                    <IconButton label={t("filter.sortAdd")} size="sm" className="size-6.5" disabled={!columns.length} onClick={() => insertSortAfter(s.id)}>
+                    <IconButton label={t("filter.sortAdd")} size="sm" className="size-6.5" disabled={!sortColumns.length} onClick={() => insertSortAfter(s.id)}>
                       <Plus size={13.5} />
                     </IconButton>
                     <IconButton label={t("filter.sortRemove")} size="sm" tone="danger" className="size-6.5" onClick={() => removeSort(s.id)}>

@@ -18,7 +18,7 @@ use rain_data::core::schema::{
 };
 use rain_data::core::import::{Format as ImportFormat, SourceOptions};
 use rain_data::core::search::bulk::Action as BulkAction;
-use rain_data::core::search::query::{Filter, Op as QueryOp, Rule, SortKey};
+use rain_data::core::search::query::{Filter, Node as QueryNode, Op as QueryOp, Rule, SortKey};
 use rain_data::core::sql::ddl::Maintain;
 use rain_data::core::sql::dml;
 use rain_data::core::sql::lint::LintMode;
@@ -5852,13 +5852,18 @@ fn rule(field: &str, ty: &str, op: QueryOp, value: &str, nested: Option<&str>) -
         value: value.into(),
         value2: String::new(),
         nested: nested.map(str::to_string),
-        disabled: false,
     }
 }
 
 fn filter(rules: Vec<Rule>) -> Filter {
     Filter {
-        rules,
+        nodes: rules
+            .into_iter()
+            .map(|rule| QueryNode::Rule {
+                join: Default::default(),
+                rule,
+            })
+            .collect(),
         ..Default::default()
     }
 }

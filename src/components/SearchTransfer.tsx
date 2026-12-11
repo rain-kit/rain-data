@@ -39,7 +39,7 @@ export interface DocExportTask {
 export function ExportDocs({ task, onClose }: { task: DocExportTask; onClose: () => void }) {
   const { t } = useI18n();
   const toast = useToast();
-  const hasCondition = task.query !== undefined || !!task.filter?.rules.length || !!task.filter?.text?.trim();
+  const hasCondition = task.query !== undefined || !!task.filter?.nodes.length || !!task.filter?.text?.trim();
   const [format, setFormat] = useState<DocFormat>("ndjson");
   const [scope, setScope] = useState<"filtered" | "all">(hasCondition ? "filtered" : "all");
   const [onlyShown, setOnlyShown] = useState(false);

@@ -1,36 +1,59 @@
-import { ChevronLeft, ChevronRight, Copy, FileDown, FileUp, ListChecks, Loader2, PanelRight, Pencil, Plus, RefreshCw, Sigma, Trash2, TriangleAlert, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, FileDown, FileUp, Filter, ListChecks, Loader2, PanelRight, Pencil, Plus, RefreshCw, Sigma, SquareTerminal, Trash2, TriangleAlert, X } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
 import DocGrid from "../components/DocGrid";
+import FilterBuilder from "../components/FilterBuilder";
 import type { GridHandle } from "../components/ResultGrid";
 import SearchDialog, { type SearchTask } from "../components/SearchDialogs";
-import SearchFilter, { type FilterMode } from "../components/SearchFilter";
 import { SqlViewer } from "../components/SqlEditor";
-import { Button, IconButton, Input, Menu, Segmented, Select, type MenuItem } from "../components/ui";
+import { Button, cx, IconButton, Input, Menu, Segmented, Select, TextArea, type MenuItem } from "../components/ui";
 import { errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
+import { activeSorts, newSort, type FilterNode, type FilterOp, type SortRule } from "../lib/filter";
 import { formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+import type { MessageKey } from "../locales/zh-CN";
 import type { RunStatus } from "../lib/runStatus";
 import {
+  docFilter,
   enc,
   filterFields,
   findField,
+  isEmptyFilter,
+  isNumericType,
   onSearchChanged,
   searchApi,
+  searchOpsFor,
   searchStore,
   useSearchStore,
   type DocFilter,
+  type DocFilterNode,
   type DocsPage,
   type SearchHit,
   type SortKey,
 } from "../lib/search";
 import { useToast } from "../lib/store";
-import type { ConnView } from "../lib/types";
+import type { Column, ConnView } from "../lib/types";
 
 const PAGE_SIZES = [20, 50, 100, 200, 500, 1000];
 const SIZE_KEY = "search.docs.size";
-const EMPTY_FILTER: DocFilter = { logic: "and", rules: [] };
+const FILTER_OPEN_KEY = "search.docs.filterOpen";
+const EMPTY_FILTER_KEY = JSON.stringify({ nodes: [] } satisfies DocFilter);
+
+/** 搜索引擎才有的运算符和“有值”“没有值”的名称；其余和表数据筛选一样用 =、IN、BETWEEN 等写法。 */
+const OP_LABEL: Partial<Record<FilterOp, MessageKey>> = {
+  match: "search.op.match",
+  matchPhrase: "search.op.matchPhrase",
+  queryString: "search.op.queryString",
+  startsWith: "search.op.startsWith",
+  wildcard: "search.op.wildcard",
+  regexp: "search.op.regexp",
+  notNull: "search.op.notNull",
+  isNull: "search.op.isNull",
+};
+
+const countRules = (nodes: DocFilterNode[]): number => nodes.reduce((n, x) => n + (x.kind === "rule" ? 1 : countRules(x.children)), 0);
+const sortKeyText = (s: SortKey[]) => JSON.stringify(s.map((k) => [k.field, k.desc]));
 
 /** 一页的位置：PIT 翻页用上一页最后一条的 sort，否则用 from。 */
 type Cursor = { after?: unknown[] | null; from?: number };
@@ -99,11 +122,18 @@ export default function SearchDocsTab({
   const browse = useMemo(() => crypto.randomUUID(), []);
   const grid = useRef<GridHandle>(null);
 
-  const [filter, setFilter] = useState<DocFilter>(EMPTY_FILTER);
-  const [mode, setMode] = useState<FilterMode>("filter");
+  const [panelOpen, setPanelOpen] = useState(() => localStorage.getItem(FILTER_OPEN_KEY) !== "0");
+  const [nodes, setNodes] = useState<FilterNode[]>([]);
+  const [sorts, setSorts] = useState<SortRule[]>([]);
+  /** 快速搜索（query_string），和条件或 DSL 同时生效。 */
+  const [text, setText] = useState("");
+  const [dslMode, setDslMode] = useState(false);
   const [dsl, setDsl] = useState("");
+  /** 改过 DSL；没改过时 DSL 只是当前条件的展示，应用时仍按条件。 */
+  const [dslDirty, setDslDirty] = useState(false);
   const [dslError, setDslError] = useState("");
   const [applied, setApplied] = useState<Applied>({});
+  const [appliedKey, setAppliedKey] = useState(EMPTY_FILTER_KEY);
   const [sort, setSort] = useState<SortKey[]>([]);
   /** 只取这些顶层字段的 _source，为空时取完整的。 */
   const [source, setSource] = useState<string[]>([]);
@@ -186,22 +216,82 @@ export default function SearchDocsTab({
     [],
   );
 
-  const apply = () => {
+  const columns = useMemo<Column[]>(() => fields.map((f) => ({ name: f.path, typeName: f.type, numeric: isNumericType(f.type) })), [fields]);
+  const sortColumns = useMemo<Column[]>(
+    () => [
+      ...fields.filter((f) => f.sortField && !f.multi).map((f) => ({ name: f.path, typeName: f.type, numeric: isNumericType(f.type) })),
+      { name: "_score", typeName: "float", numeric: true },
+    ],
+    [fields],
+  );
+  const typeOf = (path: string) => fields.find((f) => f.path === path)?.type ?? "";
+  const sortFieldOf = (column: string) => (column === "_score" ? column : findField(mapping?.fields ?? [], column)?.sortField);
+
+  const draftFilter = useMemo(() => docFilter(nodes, fields, text), [nodes, fields, text]);
+  const draftSort = useMemo(
+    () =>
+      activeSorts(sorts).flatMap((s): SortKey[] => {
+        const field = sortFieldOf(s.column);
+        return field ? [{ field, desc: s.desc, column: s.column }] : [];
+      }),
+    [sorts, mapping],
+  );
+  const useDsl = dslMode && dslDirty;
+  const draftKey = useDsl ? JSON.stringify({ dsl: dsl.trim(), text: text.trim() }) : JSON.stringify(draftFilter);
+  const unapplied = draftKey !== appliedKey || sortKeyText(draftSort) !== sortKeyText(sort);
+  const appliedRules = applied.query !== undefined ? 1 : applied.filter ? countRules(applied.filter.nodes) + (applied.filter.text ? 1 : 0) : 0;
+  const hasApplied = appliedRules > 0 || sort.length > 0;
+  const activeCount = appliedRules + sort.length;
+  const canClear = hasApplied || nodes.length > 0 || sorts.length > 0 || !!text.trim() || !!dsl.trim();
+
+  const togglePanel = () =>
+    setPanelOpen((v) => {
+      localStorage.setItem(FILTER_OPEN_KEY, v ? "0" : "1");
+      return !v;
+    });
+
+  const applyAll = () => {
     let next: Applied;
-    if (mode === "dsl") {
-      if (!dsl.trim()) next = {};
-      else {
+    if (useDsl) {
+      let query: unknown;
+      if (dsl.trim()) {
         try {
-          next = { query: JSON.parse(dsl) };
+          query = JSON.parse(dsl);
         } catch {
           setDslError(t("err.searchBodyInvalid"));
           return;
         }
       }
-    } else next = { filter };
+      const q = text.trim();
+      if (q) query = { bool: { must: [{ query_string: { query: q, lenient: true } }, ...(query === undefined ? [] : [query])] } };
+      next = query === undefined ? {} : { query };
+    } else next = isEmptyFilter(draftFilter) ? {} : { filter: draftFilter };
     setDslError("");
     setApplied(next);
-    first({ applied: next });
+    setAppliedKey(draftKey);
+    setSort(draftSort);
+    first({ applied: next, sort: draftSort });
+  };
+
+  const clearAll = () => {
+    setNodes([]);
+    setSorts([]);
+    setText("");
+    setDsl("");
+    setDslDirty(false);
+    setDslError("");
+    setApplied({});
+    setAppliedKey(EMPTY_FILTER_KEY);
+    setSort([]);
+    first({ applied: {}, sort: [] });
+  };
+
+  const onDslModeChange = (on: boolean) => {
+    if (on && !dslDirty) {
+      const q = page?.request?.query;
+      setDsl(q && typeof q === "object" ? JSON.stringify(q, null, 2) : "");
+    }
+    setDslMode(on);
   };
 
   const cur = cursors[cursors.length - 1];
@@ -224,10 +314,11 @@ export default function SearchDocsTab({
   const onSort = (column: string, desc: boolean | null) => {
     let next: SortKey[] = [];
     if (desc !== null) {
-      const field = column === "_score" ? column : findField(mapping?.fields ?? [], column)?.sortField;
+      const field = sortFieldOf(column);
       if (!field) return toast.info(t("search.docs.cannotSort", { name: column }));
       next = [{ field, desc, column }];
     }
+    setSorts(desc === null ? [] : [newSort(column, desc)]);
     setSort(next);
     first({ sort: next });
   };
@@ -247,7 +338,7 @@ export default function SearchDocsTab({
 
   const consoleText = () => {
     let body: unknown = page?.request;
-    if (mode === "dsl" && dsl.trim()) {
+    if (useDsl && dsl.trim()) {
       try {
         body = { ...(page?.request ?? {}), query: JSON.parse(dsl) };
       } catch {
@@ -300,6 +391,38 @@ export default function SearchDocsTab({
         <IconButton label={t("common.copy")} size="sm" className="-ml-1.5" onClick={() => writeText(index).then(() => toast.success(t("common.copied")), toast.error)}>
           <Copy size={13} />
         </IconButton>
+        <span className="mx-0.5 h-3.5 w-px bg-line" />
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<Filter size={13.5} />}
+          onClick={togglePanel}
+          className={cx((panelOpen || hasApplied) && "bg-accent/10 text-accent hover:bg-accent/16")}
+        >
+          {t("filter.panelToggle")}
+          {hasApplied && (
+            <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-white tabular-nums">
+              {activeCount}
+            </span>
+          )}
+        </Button>
+        {!panelOpen && hasApplied && (
+          <IconButton label={t("table.clearFilter")} size="sm" onClick={clearAll}>
+            <X size={14} />
+          </IconButton>
+        )}
+        <Input
+          className="h-7 w-64 min-w-32 shrink text-[13px]"
+          value={text}
+          placeholder={t("search.filter.quickPlaceholder")}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              applyAll();
+            }
+          }}
+        />
         <span className="flex-1" />
         <IconButton label={t("common.refresh")} size="sm" onClick={reload} disabled={loading}>
           {loading ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
@@ -378,24 +501,59 @@ export default function SearchDocsTab({
           <PanelRight size={15} />
         </IconButton>
       </div>
-      <SearchFilter
-        fields={fields}
-        filter={filter}
-        onChange={setFilter}
-        mode={mode}
-        onMode={(m) => {
-          if (m === "dsl" && !dsl.trim() && page?.request && typeof page.request.query === "object") setDsl(JSON.stringify(page.request.query, null, 2));
-          setMode(m);
-        }}
-        dsl={dsl}
-        onDsl={(v) => {
-          setDsl(v);
-          setDslError("");
-        }}
-        dslError={dslError}
-        onApply={apply}
-        onOpenConsole={() => onOpenConsole(consoleText())}
-      />
+      {panelOpen && (
+        <FilterBuilder
+          columns={columns}
+          opsOf={(c) => searchOpsFor(typeOf(c))}
+          opLabel={(op) => (OP_LABEL[op] ? t(OP_LABEL[op]) : undefined)}
+          lead=""
+          sortColumns={sortColumns}
+          orderLabel="sort"
+          sqlMode={dslMode}
+          onSqlModeChange={onDslModeChange}
+          textMode={{
+            label: "Query DSL",
+            editor: (
+              <div className="flex flex-col gap-1">
+                <TextArea
+                  className="h-32 resize-y font-mono text-xs"
+                  value={dsl}
+                  invalid={!!dslError}
+                  spellCheck={false}
+                  placeholder='{ "match_all": {} }'
+                  onChange={(e) => {
+                    setDsl(e.target.value);
+                    setDslDirty(true);
+                    setDslError("");
+                  }}
+                />
+                <span className={cx("text-xs", dslError ? "text-red-600 dark:text-red-400" : "text-muted")}>{dslError || t("search.filter.dslHint")}</span>
+              </div>
+            ),
+          }}
+          nodes={nodes}
+          onNodesChange={(n) => {
+            setNodes(n);
+            setDslDirty(false);
+          }}
+          rawFilter=""
+          onRawFilterChange={() => {}}
+          sorts={sorts}
+          onSortsChange={setSorts}
+          previewOrder={draftSort.map((s) => `${s.field}:${s.desc ? "desc" : "asc"}`).join(", ")}
+          unapplied={unapplied}
+          canClear={canClear}
+          onApply={applyAll}
+          onClear={clearAll}
+          onRefresh={reload}
+          refreshing={loading}
+          actions={
+            <Button size="sm" variant="ghost" icon={<SquareTerminal size={14} />} onClick={() => onOpenConsole(consoleText())}>
+              {t("search.filter.openInConsole")}
+            </Button>
+          }
+        />
+      )}
       {info && !info.features.pit && (
         <div className="flex shrink-0 items-center gap-2 border-b border-line bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300">
           <TriangleAlert size={13} className="shrink-0" />

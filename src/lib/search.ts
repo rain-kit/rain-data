@@ -2,6 +2,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
 import type { ApiErrorBody, Cell, Column, Connection, SearchFeatures, SearchInfo, SourceOptions } from "./types";
+import { isComplete, type FilterNode, type FilterOp, type Join } from "./filter";
 import { DEFAULT_PORT, hostPort } from "./format";
 
 export interface IndexInfo {
@@ -68,24 +69,6 @@ export interface SearchMapping {
   sourceDisabled?: boolean;
 }
 
-export type FilterOp =
-  | "eq"
-  | "neq"
-  | "in"
-  | "match"
-  | "matchPhrase"
-  | "queryString"
-  | "prefix"
-  | "wildcard"
-  | "regexp"
-  | "gt"
-  | "gte"
-  | "lt"
-  | "lte"
-  | "between"
-  | "exists"
-  | "missing";
-
 export interface FilterRule {
   field: string;
   type: string;
@@ -93,12 +76,14 @@ export interface FilterRule {
   value: string;
   value2?: string;
   nested?: string;
-  disabled?: boolean;
 }
 
+/** 条件树的一项，见 src-tauri/src/core/search/query.rs 的 Node；停用和没填完的不发给后端。 */
+export type DocFilterNode = ({ kind: "rule"; join: Join } & FilterRule) | { kind: "group"; join: Join; children: DocFilterNode[] };
+
 export interface DocFilter {
-  logic: "and" | "or";
-  rules: FilterRule[];
+  /** AND 比 OR 优先，和 SQL 的 WHERE 一样。 */
+  nodes: DocFilterNode[];
   /** 快速搜索（query_string）。 */
   text?: string;
 }
@@ -294,15 +279,34 @@ export const isNumericType = (t: string) => NUMERIC.has(t);
 export const isDateType = (t: string) => t === "date" || t === "date_nanos";
 
 /** 字段类型可用的比较方式，第一个是默认的。 */
-export function opsFor(type: string): FilterOp[] {
-  if (TEXT.has(type)) return ["match", "matchPhrase", "queryString", "exists", "missing"];
-  if (KEYWORD.has(type)) return ["eq", "neq", "in", "prefix", "wildcard", "regexp", "exists", "missing"];
-  if (NUMERIC.has(type) || isDateType(type)) return ["eq", "neq", "gt", "gte", "lt", "lte", "between", "in", "exists", "missing"];
-  if (type === "boolean") return ["eq", "neq", "exists", "missing"];
-  return ["eq", "neq", "exists", "missing", "queryString"];
+export function searchOpsFor(type: string): FilterOp[] {
+  if (TEXT.has(type)) return ["match", "matchPhrase", "queryString", "notNull", "isNull"];
+  if (KEYWORD.has(type)) return ["eq", "ne", "in", "startsWith", "wildcard", "regexp", "notNull", "isNull"];
+  if (NUMERIC.has(type) || isDateType(type)) return ["eq", "ne", "gt", "ge", "lt", "le", "between", "in", "notNull", "isNull"];
+  if (type === "boolean") return ["eq", "ne", "notNull", "isNull"];
+  return ["eq", "ne", "notNull", "isNull", "queryString"];
 }
 
-export const opHasValue = (op: FilterOp) => op !== "exists" && op !== "missing";
+/** 把筛选面板的条件树转成请求里的条件：停用的项、没填完的条件、找不到的字段和空括号去掉。 */
+export function docFilter(nodes: FilterNode[], fields: SearchField[], text: string): DocFilter {
+  const byPath = new Map(fields.map((f) => [f.path, f]));
+  const walk = (list: FilterNode[]): DocFilterNode[] =>
+    list.flatMap((n): DocFilterNode[] => {
+      if (!n.enabled) return [];
+      if (n.type === "group") {
+        const children = walk(n.children);
+        return children.length ? [{ kind: "group", join: n.join, children }] : [];
+      }
+      const f = byPath.get(n.column);
+      if (!f || !isComplete(n)) return [];
+      return [{ kind: "rule", join: n.join, field: f.path, type: f.type, op: n.op, value: n.value, value2: n.value2, nested: f.nested }];
+    });
+  const out: DocFilter = { nodes: walk(nodes) };
+  if (text.trim()) out.text = text.trim();
+  return out;
+}
+
+export const isEmptyFilter = (f: DocFilter) => !f.nodes.length && !f.text;
 
 /** 可以作为筛选条件的字段（叶子字段和多字段），按路径排序。 */
 export function filterFields(fields: SearchField[]): SearchField[] {

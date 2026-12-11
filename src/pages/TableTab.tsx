@@ -41,13 +41,14 @@ import {
   activeSorts,
   columnChoices,
   conditionSql,
+  countActiveConds,
   dateKind,
   editChoice,
   filterSql,
-  isComplete,
   newCond,
   newSort,
   orderSql,
+  sameSorts,
   type Condition,
   type FilterColumn,
   type FilterNode,
@@ -90,16 +91,6 @@ const toCell = (v: EditValue): Cell => (v.t === "text" ? v.v : v.t === "file" ? 
 /** 十六进制查看时最多读取的字节数。 */
 const HEX_VIEW_BYTES = 64 * 1024;
 const FILTER_OPEN_KEY = "table.filterOpen";
-const sameSorts = (a: Sort[], b: Sort[]) => a.length === b.length && a.every((s, i) => s.column === b[i].column && s.desc === b[i].desc);
-
-function countActiveConds(nodes: FilterNode[]): number {
-  let c = 0;
-  for (const n of nodes) {
-    if (!n.enabled) continue;
-    c += n.type === "cond" ? (isComplete(n) ? 1 : 0) : countActiveConds(n.children);
-  }
-  return c;
-}
 
 /** 表数据标签：分页浏览、排序、过滤，有主键或唯一键时可以编辑，修改先暂存，提交时在一个事务里执行。 */
 export default function TableTab({ conn, database, schema, table, filterRequest, onBusy, onDirty, onOpenTable, onStatus, onClose }: Props) {

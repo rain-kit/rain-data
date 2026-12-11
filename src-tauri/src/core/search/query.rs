@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// 条件之间的关系。
+/// 和前一项之间的连接词。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Logic {
@@ -12,13 +12,13 @@ pub enum Logic {
     Or,
 }
 
-/// 条件的比较方式。界面按字段类型给出可选的一部分。
+/// 条件的比较方式，名称和表数据筛选的运算符一致。界面按字段类型给出可选的一部分。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Op {
     /// term：keyword、数字、日期、布尔、ip。
     Eq,
-    Neq,
+    Ne,
     /// terms：多个值，用逗号或换行分隔。
     In,
     /// 全文：match。
@@ -26,17 +26,20 @@ pub enum Op {
     MatchPhrase,
     /// query_string，支持 AND、OR、通配符等语法。
     QueryString,
-    Prefix,
+    /// prefix。
+    StartsWith,
     Wildcard,
     Regexp,
     Gt,
-    Gte,
+    Ge,
     Lt,
-    Lte,
+    Le,
     /// 闭区间，value 和 value2 任一为空时不限制那一端。
     Between,
-    Exists,
-    Missing,
+    /// exists。
+    NotNull,
+    /// 没有 exists。
+    IsNull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,18 +57,48 @@ pub struct Rule {
     /// 字段所在的 nested 路径，查询时包在 nested 里。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested: Option<String>,
-    /// 停用的条件不参与查询。
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disabled: bool,
+}
+
+/// 条件树的一项：一个条件或一对括号。停用的项和没填完的条件由前端去掉。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Node {
+    Rule {
+        /// 和前一项之间的连接词，每层的第一项不用。
+        #[serde(default)]
+        join: Logic,
+        #[serde(flatten)]
+        rule: Rule,
+    },
+    Group {
+        #[serde(default)]
+        join: Logic,
+        #[serde(default)]
+        children: Vec<Node>,
+    },
+}
+
+impl Node {
+    fn join(&self) -> Logic {
+        match self {
+            Node::Rule { join, .. } | Node::Group { join, .. } => *join,
+        }
+    }
+
+    fn scored(&self) -> bool {
+        match self {
+            Node::Rule { rule, .. } => scoring(rule.op),
+            Node::Group { children, .. } => children.iter().any(Node::scored),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Filter {
+    /// AND 比 OR 优先，和 SQL 的 WHERE 一样。
     #[serde(default)]
-    pub logic: Logic,
-    #[serde(default)]
-    pub rules: Vec<Rule>,
+    pub nodes: Vec<Node>,
     /// 快速搜索：query_string，所有字段。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
@@ -120,18 +153,18 @@ fn clause(r: &Rule) -> (Value, bool) {
     let v = || typed(&r.ty, &r.value);
     let range = |op: &str| json!({ "range": { f: { op: v() } } });
     let q = match r.op {
-        Op::Eq | Op::Neq => json!({ "term": { f: { "value": v() } } }),
+        Op::Eq | Op::Ne => json!({ "term": { f: { "value": v() } } }),
         Op::In => json!({ "terms": { f: values(&r.ty, &r.value) } }),
         Op::Match => json!({ "match": { f: { "query": r.value } } }),
         Op::MatchPhrase => json!({ "match_phrase": { f: { "query": r.value } } }),
         Op::QueryString => json!({ "query_string": { "query": r.value, "default_field": f } }),
-        Op::Prefix => json!({ "prefix": { f: { "value": r.value } } }),
+        Op::StartsWith => json!({ "prefix": { f: { "value": r.value } } }),
         Op::Wildcard => json!({ "wildcard": { f: { "value": r.value } } }),
         Op::Regexp => json!({ "regexp": { f: { "value": r.value } } }),
         Op::Gt => range("gt"),
-        Op::Gte => range("gte"),
+        Op::Ge => range("gte"),
         Op::Lt => range("lt"),
-        Op::Lte => range("lte"),
+        Op::Le => range("lte"),
         Op::Between => {
             let mut b = serde_json::Map::new();
             if !r.value.trim().is_empty() {
@@ -142,13 +175,13 @@ fn clause(r: &Rule) -> (Value, bool) {
             }
             json!({ "range": { f: b } })
         }
-        Op::Exists | Op::Missing => json!({ "exists": { "field": f } }),
+        Op::NotNull | Op::IsNull => json!({ "exists": { "field": f } }),
     };
     let q = match &r.nested {
         Some(path) => json!({ "nested": { "path": path, "query": q } }),
         None => q,
     };
-    (q, matches!(r.op, Op::Neq | Op::Missing))
+    (q, matches!(r.op, Op::Ne | Op::IsNull))
 }
 
 /// 会影响相关度得分的条件（全文查询），放在 must 里；其余放 filter，不计分、可以缓存。
@@ -156,49 +189,96 @@ fn scoring(op: Op) -> bool {
     matches!(op, Op::Match | Op::MatchPhrase | Op::QueryString)
 }
 
-impl Filter {
-    pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.rules.iter().all(|r| r.disabled)
-    }
+/// 用 AND 连起来的几项。
+#[derive(Default)]
+struct AndList {
+    must: Vec<Value>,
+    filter: Vec<Value>,
+    must_not: Vec<Value>,
+}
 
-    /// 有全文条件时按相关度排序才有意义。
-    pub fn scored(&self) -> bool {
-        !self.text.trim().is_empty() || self.rules.iter().any(|r| !r.disabled && scoring(r.op))
-    }
-
-    /// 转成 Query DSL 的 query 部分；没有条件时为 match_all。
-    pub fn to_query(&self) -> Value {
-        if self.is_empty() {
-            return json!({ "match_all": {} });
-        }
-        let mut must = Vec::new();
-        let mut filter = Vec::new();
-        let mut must_not = Vec::new();
-        let mut should = Vec::new();
-        if !self.text.trim().is_empty() {
-            must.push(json!({ "query_string": { "query": self.text.trim(), "lenient": true } }));
-        }
-        for r in self.rules.iter().filter(|r| !r.disabled) {
-            let (q, negate) = clause(r);
-            match self.logic {
-                Logic::And if negate => must_not.push(q),
-                Logic::And if scoring(r.op) => must.push(q),
-                Logic::And => filter.push(q),
-                Logic::Or if negate => should.push(json!({ "bool": { "must_not": [q] } })),
-                Logic::Or => should.push(q),
-            }
-        }
+impl AndList {
+    fn into_bool(self) -> Value {
         let mut b = serde_json::Map::new();
-        for (k, list) in [("must", must), ("filter", filter), ("must_not", must_not)] {
+        for (k, list) in [("must", self.must), ("filter", self.filter), ("must_not", self.must_not)] {
             if !list.is_empty() {
                 b.insert(k.into(), Value::Array(list));
             }
         }
-        if !should.is_empty() {
-            b.insert("should".into(), Value::Array(should));
-            b.insert("minimum_should_match".into(), json!(1));
-        }
         json!({ "bool": b })
+    }
+
+    /// 只有一项不取反的条件时直接用它，放在 should 里不用再包一层。
+    fn into_query(mut self) -> Value {
+        if self.must_not.is_empty() && self.must.len() + self.filter.len() == 1 {
+            return self.must.pop().or_else(|| self.filter.pop()).unwrap();
+        }
+        self.into_bool()
+    }
+}
+
+/// 一层条件按 OR 分开，每段是用 AND 连起来的几项；空括号跳过，每层第一项的连接词不用。
+fn or_parts(nodes: &[Node]) -> Vec<AndList> {
+    let mut parts: Vec<AndList> = Vec::new();
+    for n in nodes {
+        let (q, negate) = match n {
+            Node::Rule { rule, .. } => clause(rule),
+            Node::Group { children, .. } => match combine(or_parts(children)) {
+                Some(q) => (q, false),
+                None => continue,
+            },
+        };
+        if parts.is_empty() || n.join() == Logic::Or {
+            parts.push(AndList::default());
+        }
+        let p = parts.last_mut().unwrap();
+        if negate {
+            p.must_not.push(q);
+        } else if n.scored() {
+            p.must.push(q);
+        } else {
+            p.filter.push(q);
+        }
+    }
+    parts
+}
+
+fn should(parts: Vec<AndList>) -> Value {
+    Value::Array(parts.into_iter().map(AndList::into_query).collect())
+}
+
+fn combine(mut parts: Vec<AndList>) -> Option<Value> {
+    match parts.len() {
+        0 => None,
+        1 => Some(parts.pop().unwrap().into_bool()),
+        _ => Some(json!({ "bool": { "should": should(parts), "minimum_should_match": 1 } })),
+    }
+}
+
+impl Filter {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && or_parts(&self.nodes).is_empty()
+    }
+
+    /// 有全文条件时按相关度排序才有意义。
+    pub fn scored(&self) -> bool {
+        !self.text.trim().is_empty() || self.nodes.iter().any(Node::scored)
+    }
+
+    /// 转成 Query DSL 的 query 部分；没有条件时为 match_all。快速搜索和条件之间是 AND。
+    pub fn to_query(&self) -> Value {
+        let mut parts = or_parts(&self.nodes);
+        let text = self.text.trim();
+        if text.is_empty() {
+            return combine(parts).unwrap_or_else(|| json!({ "match_all": {} }));
+        }
+        let qs = json!({ "query_string": { "query": text, "lenient": true } });
+        if parts.len() <= 1 {
+            let mut p = parts.pop().unwrap_or_default();
+            p.must.insert(0, qs);
+            return p.into_bool();
+        }
+        json!({ "bool": { "must": [qs], "should": should(parts), "minimum_should_match": 1 } })
     }
 }
 
@@ -313,25 +393,33 @@ mod tests {
             value: value.into(),
             value2: String::new(),
             nested: None,
-            disabled: false,
+        }
+    }
+
+    fn and(rule: Rule) -> Node {
+        Node::Rule {
+            join: Logic::And,
+            rule,
+        }
+    }
+
+    fn or(rule: Rule) -> Node {
+        Node::Rule {
+            join: Logic::Or,
+            rule,
         }
     }
 
     #[test]
     fn and_filters() {
         let f = Filter {
-            logic: Logic::And,
-            rules: vec![
-                rule("status", "keyword", Op::Eq, "active"),
-                rule("age", "integer", Op::Gte, "18"),
-                rule("title", "text", Op::Match, "quick fox"),
-                rule("deleted", "boolean", Op::Neq, "true"),
-                rule("email", "keyword", Op::Missing, ""),
-                rule("tags", "keyword", Op::In, "a, b\nc"),
-                Rule {
-                    disabled: true,
-                    ..rule("x", "keyword", Op::Eq, "1")
-                },
+            nodes: vec![
+                and(rule("status", "keyword", Op::Eq, "active")),
+                and(rule("age", "integer", Op::Ge, "18")),
+                and(rule("title", "text", Op::Match, "quick fox")),
+                and(rule("deleted", "boolean", Op::Ne, "true")),
+                and(rule("email", "keyword", Op::IsNull, "")),
+                and(rule("tags", "keyword", Op::In, "a, b\nc")),
             ],
             text: String::new(),
         };
@@ -356,17 +444,17 @@ mod tests {
     #[test]
     fn or_and_nested() {
         let f = Filter {
-            logic: Logic::Or,
-            rules: vec![
-                Rule {
+            nodes: vec![
+                // 第一项的连接词不用。
+                or(Rule {
                     nested: Some("tags".into()),
-                    ..rule("tags.label", "keyword", Op::Prefix, "re")
-                },
-                rule("price", "double", Op::Neq, "9.5"),
-                Rule {
+                    ..rule("tags.label", "keyword", Op::StartsWith, "re")
+                }),
+                or(rule("price", "double", Op::Ne, "9.5")),
+                or(Rule {
                     value2: "2024-12-31".into(),
                     ..rule("created", "date", Op::Between, "2024-01-01")
-                },
+                }),
             ],
             text: "error".into(),
         };
@@ -381,6 +469,82 @@ mod tests {
                 ],
                 "minimum_should_match": 1
             }})
+        );
+    }
+
+    #[test]
+    fn precedence_and_groups() {
+        // a AND b OR (c OR d) AND NOT e：AND 先算。
+        let f = Filter {
+            nodes: vec![
+                and(rule("a", "keyword", Op::Eq, "1")),
+                and(rule("b", "text", Op::Match, "x")),
+                Node::Group {
+                    join: Logic::Or,
+                    children: vec![
+                        and(rule("c", "keyword", Op::Eq, "3")),
+                        or(rule("d", "keyword", Op::Eq, "4")),
+                    ],
+                },
+                and(rule("e", "keyword", Op::Ne, "5")),
+                Node::Group {
+                    join: Logic::And,
+                    children: vec![],
+                },
+            ],
+            text: String::new(),
+        };
+        assert!(f.scored());
+        let c = json!({"bool": {"should": [
+            {"term": {"c": {"value": "3"}}},
+            {"term": {"d": {"value": "4"}}}
+        ], "minimum_should_match": 1}});
+        assert_eq!(
+            f.to_query(),
+            json!({"bool": {"should": [
+                {"bool": {
+                    "must": [{"match": {"b": {"query": "x"}}}],
+                    "filter": [{"term": {"a": {"value": "1"}}}]
+                }},
+                {"bool": {
+                    "filter": [c],
+                    "must_not": [{"term": {"e": {"value": "5"}}}]
+                }}
+            ], "minimum_should_match": 1}})
+        );
+
+        let empty = Filter {
+            nodes: vec![Node::Group {
+                join: Logic::And,
+                children: vec![],
+            }],
+            text: String::new(),
+        };
+        assert!(empty.is_empty());
+        assert_eq!(empty.to_query(), json!({"match_all": {}}));
+
+        let only_text = Filter {
+            text: " hello ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            only_text.to_query(),
+            json!({"bool": {"must": [{"query_string": {"query": "hello", "lenient": true}}]}})
+        );
+
+        let parsed: Filter = serde_json::from_value(json!({"nodes": [
+            {"kind": "rule", "join": "and", "field": "n", "type": "long", "op": "ge", "value": "3"},
+            {"kind": "group", "join": "or", "children": [
+                {"kind": "rule", "field": "s", "type": "keyword", "op": "isNull"}
+            ]}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            parsed.to_query(),
+            json!({"bool": {"should": [
+                {"range": {"n": {"gte": 3}}},
+                {"bool": {"must_not": [{"exists": {"field": "s"}}]}}
+            ], "minimum_should_match": 1}})
         );
     }
 
