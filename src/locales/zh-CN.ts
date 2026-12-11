@@ -2459,6 +2459,8 @@ const zhCN = {
   "search.doc.idHint": "留空时自动生成",
   "search.doc.sourceInvalid": "文档内容应是 JSON 对象",
   "search.doc.saved": "文档已保存",
+  "search.doc.updated": "已更新 {n} 篇文档",
+  "search.doc.fieldInvalid": "文档 {id} 的字段 {field} 不是有效的 JSON",
   "search.doc.created": "文档已创建",
   "search.doc.delete": "删除文档",
   "search.doc.deleteOne": "删除文档 {id}？",

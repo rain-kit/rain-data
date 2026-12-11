@@ -1,5 +1,6 @@
 import {
   Braces,
+  Check,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -16,6 +17,7 @@ import {
   SquareStack,
   Trash2,
   TriangleAlert,
+  Undo2,
   X,
 } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -23,10 +25,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import DocGrid from "../components/DocGrid";
 import FilterBuilder from "../components/FilterBuilder";
 import RecordForm from "../components/RecordForm";
-import type { GridHandle } from "../components/ResultGrid";
+import type { CellMark, GridEdit, GridHandle } from "../components/ResultGrid";
 import SearchDialog, { type SearchTask } from "../components/SearchDialogs";
 import { SqlViewer } from "../components/SqlEditor";
-import { Button, cx, IconButton, Input, Menu, TextArea, type MenuItem } from "../components/ui";
+import { Button, Confirm, cx, IconButton, Input, Menu, TextArea, type MenuItem } from "../components/ui";
 import { errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
 import { activeSorts, newSort, type FilterNode, type FilterOp, type SortRule } from "../lib/filter";
@@ -40,10 +42,12 @@ import {
   docFilter,
   docGrid,
   enc,
+  fieldValue,
   filterFields,
   findField,
   isEmptyFilter,
   isNumericType,
+  META_COLUMNS,
   onSearchChanged,
   searchApi,
   searchOpsFor,
@@ -56,7 +60,7 @@ import {
   type SortKey,
 } from "../lib/search";
 import { useSettings, useToast } from "../lib/store";
-import type { Column, ConnView } from "../lib/types";
+import type { Cell, Column, ConnView, EditValue } from "../lib/types";
 
 const DEFAULT_PAGE_SIZE = 500;
 /** 后端一次最多取的文档数，见 service/search.rs 的 docs。 */
@@ -77,6 +81,7 @@ const OP_LABEL: Partial<Record<FilterOp, MessageKey>> = {
 };
 
 const countRules = (nodes: DocFilterNode[]): number => nodes.reduce((n, x) => n + (x.kind === "rule" ? 1 : countRules(x.children)), 0);
+const cellOfEdit = (v: EditValue): Cell => (v.t === "text" ? v.v : null);
 const sortKeyText = (s: SortKey[]) => JSON.stringify(s.map((k) => [k.field, k.desc]));
 
 /** 一页的位置：PIT 翻页用上一页最后一条的 sort，否则用 from。 */
@@ -127,11 +132,14 @@ export default function SearchDocsTab({
   conn,
   index,
   onBusy,
+  onDirty,
   onStatus,
 }: {
   conn: ConnView;
   index: string;
   onBusy: (busy: boolean) => void;
+  /** 有未提交的修改时为 true，标签标题带星号，关闭前确认。 */
+  onDirty: (dirty: boolean) => void;
   onStatus: (s: RunStatus | null) => void;
 }) {
   const { t } = useI18n();
@@ -170,8 +178,22 @@ export default function SearchDocsTab({
   const [longHintClosed, setLongHintClosed] = useState(false);
   const [detail, setDetail] = useState<SearchHit | null>(null);
   const [task, setTask] = useState<SearchTask | null>(null);
+  /** 暂存的修改：行号 → 字段名 → 新值，提交时每篇文档发一个 _update。 */
+  const [edits, setEdits] = useState<Map<number, Map<string, EditValue>>>(new Map());
+  const [saving, setSaving] = useState(false);
+  const [pending, setPending] = useState<(() => void) | null>(null);
+  const [confirmCommit, setConfirmCommit] = useState(false);
   const seq = useRef(0);
   const ro = !!conn.readOnly;
+  const editable = !ro && !mapping?.sourceDisabled;
+  const dirtyCount = edits.size;
+  const dirty = dirtyCount > 0;
+  useEffect(() => onDirty(dirty), [dirty]);
+  /** 有未提交的修改时先确认放弃。 */
+  const guard = (fn: () => void) => {
+    if (dirty) setPending(() => fn);
+    else fn();
+  };
 
   /** 最近一次的等价请求，读取时先显示它，读完后换成新的。 */
   const lastRequest = useRef<unknown>(undefined);
@@ -201,6 +223,7 @@ export default function SearchDocsTab({
       if (my !== seq.current) return false;
       lastRequest.current = p.request;
       setPage(p);
+      setEdits(new Map());
       setDetail((d) => (d ? (p.hits.find((h) => h._id === d._id && h._index === d._index) ?? null) : null));
       for (const w of p.warnings ?? []) toast.info(w);
       status("done");
@@ -238,7 +261,7 @@ export default function SearchDocsTab({
   useEffect(() => {
     if (loadedSize.current === size) return;
     loadedSize.current = size;
-    first({ size });
+    guard(() => void first({ size }));
   }, [size]);
 
   // 映射或索引被修改后重新读取映射。
@@ -287,7 +310,8 @@ export default function SearchDocsTab({
       return !v;
     });
 
-  const applyAll = () => {
+  const applyAll = () => guard(applyNow);
+  const applyNow = () => {
     let next: Applied;
     if (useDsl) {
       let query: unknown;
@@ -308,7 +332,8 @@ export default function SearchDocsTab({
     first({ applied: next, sort: draftSort });
   };
 
-  const clearAll = () => {
+  const clearAll = () => guard(clearNow);
+  const clearNow = () => {
     setNodes([]);
     setSorts([]);
     setDsl("");
@@ -332,20 +357,124 @@ export default function SearchDocsTab({
   const from = cur.from ?? 0;
   const pageNo = cursors.length;
   const hits = useMemo(() => page?.hits ?? [], [page]);
-  const formGrid = useMemo(() => (view === "form" && hits.length ? docGrid(hits, docColumns(hits, mapping), mapping) : null), [view, hits, mapping]);
+  const base = useMemo(() => docGrid(hits, docColumns(hits, mapping), mapping), [hits, mapping]);
+  const gridColumns = base.columns;
+  const gridRows = useMemo(
+    () =>
+      base.rows.map((row, r) => {
+        const e = edits.get(r);
+        return e ? row.map((v, c) => (e.has(gridColumns[c].name) ? cellOfEdit(e.get(gridColumns[c].name)!) : v)) : row;
+      }),
+    [base, edits],
+  );
   const formAt = Math.min(formIndex, Math.max(0, hits.length - 1));
+
+  const metaColumn = (c: number) => (META_COLUMNS as readonly string[]).includes(gridColumns[c]?.name ?? "");
+  const cellMark = (r: number, c: number): CellMark => (edits.get(r)?.has(gridColumns[c]?.name ?? "") ? "edited" : undefined);
+  const onEdit = (r: number, c: number, v: EditValue) => {
+    const name = gridColumns[c]?.name;
+    if (!name || metaColumn(c) || !hits[r]) return;
+    const orig = base.rows[r][c];
+    const same = (v.t === "null" && orig === null) || (v.t === "text" && orig === v.v);
+    setEdits((m) => {
+      const next = new Map(m);
+      const row = new Map(next.get(r));
+      if (same) row.delete(name);
+      else row.set(name, v);
+      if (row.size) next.set(r, row);
+      else next.delete(r);
+      return next;
+    });
+  };
+  const revertCell = (r: number, c: number) => onEdit(r, c, base.rows[r][c] === null ? { t: "null" } : { t: "text", v: base.rows[r][c] as string });
+
+  const requestCommit = () => {
+    if (!dirty || saving) return;
+    if (conn.production) setConfirmCommit(true);
+    else void commit();
+  };
+  /** 每篇改过的文档发一个 _update，只带改过的字段；带上读取时的 seq_no，期间被别人改过时失败。 */
+  const commit = async () => {
+    const typeOfField = (name: string) => mapping?.fields.find((f) => f.name === name && !f.multi)?.type ?? "";
+    const docs: { r: number; hit: SearchHit; doc: Record<string, unknown> }[] = [];
+    for (const [r, row] of [...edits].sort((a, b) => a[0] - b[0])) {
+      const hit = hits[r];
+      if (!hit) continue;
+      const doc: Record<string, unknown> = {};
+      for (const [name, v] of row) {
+        const x = fieldValue(v, typeOfField(name), hit._source?.[name]);
+        if (!x) {
+          toast.error(t("search.doc.fieldInvalid", { id: hit._id, field: name }));
+          return;
+        }
+        doc[name] = x.value;
+      }
+      docs.push({ r, hit, doc });
+    }
+    setSaving(true);
+    onBusy(true);
+    let done = 0;
+    try {
+      for (const { r, hit, doc } of docs) {
+        const q = Object.entries({ routing: hit._routing, if_seq_no: hit._seq_no, if_primary_term: hit._primary_term, refresh: "wait_for" })
+          .filter(([, v]) => v !== undefined && v !== null && v !== "")
+          .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`)
+          .join("&");
+        const res = await searchApi.exec<{ _seq_no?: number; _primary_term?: number; _version?: number }>(
+          conn.id,
+          "POST",
+          `/${enc(hit._index)}/_update/${encodeURIComponent(hit._id)}?${q}`,
+          { doc },
+        );
+        const patched: SearchHit = {
+          ...hit,
+          _source: { ...(hit._source ?? {}), ...doc },
+          _seq_no: res?._seq_no ?? hit._seq_no,
+          _primary_term: res?._primary_term ?? hit._primary_term,
+          _version: res?._version ?? hit._version,
+        };
+        setPage((p) => (p ? { ...p, hits: p.hits.map((h, i) => (i === r ? patched : h)) } : p));
+        setDetail((d) => (d && d._id === hit._id && d._index === hit._index ? patched : d));
+        setEdits((m) => {
+          const next = new Map(m);
+          next.delete(r);
+          return next;
+        });
+        done++;
+      }
+      toast.success(t("search.doc.updated", { n: done }));
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setSaving(false);
+      onBusy(false);
+    }
+  };
+
+  const gridEdit: GridEdit | undefined = editable
+    ? {
+        rowMark: () => undefined,
+        cellMark,
+        onEdit,
+        onDeleteRows: (rs) => remove(rs.map((r) => hits[r]).filter(Boolean)),
+        readOnly: metaColumn,
+        menu: (r, c) => (cellMark(r, c) ? [{ label: t("table.revertCell"), icon: <Undo2 size={14} />, divider: true, onClick: () => revertCell(r, c) }] : []),
+      }
+    : undefined;
   const nextCursor: Cursor | null = !page || hits.length < size ? null : page.pit ? (page.next ? { after: page.next } : null) : { from: from + size };
   const blocked = !!nextCursor && !page?.pit && page?.window !== undefined && from + size >= page.window;
 
-  const next = async () => {
-    if (!nextCursor || blocked) return;
-    if (await load(nextCursor, false)) setCursors((c) => [...c, nextCursor]);
-  };
-  const prev = async () => {
-    if (cursors.length < 2) return;
-    const list = cursors.slice(0, -1);
-    if (await load(list[list.length - 1], false)) setCursors(list);
-  };
+  const next = () =>
+    guard(async () => {
+      if (!nextCursor || blocked) return;
+      if (await load(nextCursor, false)) setCursors((c) => [...c, nextCursor]);
+    });
+  const prev = () =>
+    guard(async () => {
+      if (cursors.length < 2) return;
+      const list = cursors.slice(0, -1);
+      if (await load(list[list.length - 1], false)) setCursors(list);
+    });
 
   const onSort = (column: string, desc: boolean | null) => {
     let next: SortKey[] = [];
@@ -354,9 +483,11 @@ export default function SearchDocsTab({
       if (!field) return toast.info(t("search.docs.cannotSort", { name: column }));
       next = [{ field, desc, column }];
     }
-    setSorts(desc === null ? [] : [newSort(column, desc)]);
-    setSort(next);
-    first({ sort: next });
+    guard(() => {
+      setSorts(desc === null ? [] : [newSort(column, desc)]);
+      setSort(next);
+      first({ sort: next });
+    });
   };
 
   const exactCount = async () => {
@@ -395,7 +526,7 @@ export default function SearchDocsTab({
     </Button>
   );
 
-  const reload = () => load(cur, false);
+  const reload = () => guard(() => void load(cur, false));
   const selectedHits = () => {
     if (view === "form") return hits[formAt] ? [hits[formAt]] : [];
     const rows = grid.current?.rangeRows() ?? [];
@@ -411,7 +542,8 @@ export default function SearchDocsTab({
     setView("form");
   };
   const longHint = longCell && view === "grid" && hits.length > 0 && !longHintClosed;
-  const edit = async (hit?: SearchHit) => {
+  const edit = (hit?: SearchHit) => guard(() => void openEdit(hit));
+  const openEdit = async (hit?: SearchHit) => {
     // 只取了部分字段时先读出完整的文档，避免保存时丢掉其他字段。
     if (hit && source.length) {
       try {
@@ -422,9 +554,9 @@ export default function SearchDocsTab({
         return toast.error(e);
       }
     }
-    setTask({ type: "editDoc", conn, index, hit, onSaved: () => reload() });
+    setTask({ type: "editDoc", conn, index, hit, onSaved: () => void load(cur, false) });
   };
-  const remove = (list: SearchHit[]) => list.length && setTask({ type: "deleteDocs", conn, hits: list, onDone: () => reload() });
+  const remove = (list: SearchHit[]) => list.length && guard(() => setTask({ type: "deleteDocs", conn, hits: list, onDone: () => void load(cur, false) }));
 
   const cellMenu = (r: number): MenuItem[] => {
     const hit = hits[r];
@@ -450,6 +582,18 @@ export default function SearchDocsTab({
           <Copy size={13} />
         </IconButton>
         <span className="mx-0.5 h-3.5 w-px bg-line" />
+        {editable && (
+          <>
+            <Button size="sm" variant="ghost" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} disabled={!dirty || saving} onClick={requestCommit}>
+              {t("table.commit")}
+            </Button>
+            <Button size="sm" variant="ghost" icon={<Undo2 size={14} />} disabled={!dirty || saving} onClick={() => setEdits(new Map())}>
+              {t("table.revert")}
+            </Button>
+            {dirty && <span className="text-xs text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>}
+            <span className="mx-0.5 h-3.5 w-px bg-line" />
+          </>
+        )}
         <Button
           size="sm"
           variant="ghost"
@@ -492,10 +636,12 @@ export default function SearchDocsTab({
             <SourcePicker
               fields={(mapping?.fields ?? []).filter((f) => !f.multi).map((f) => f.path)}
               value={source}
-              onApply={(v) => {
-                setSource(v);
-                first({ source: v });
-              }}
+              onApply={(v) =>
+                guard(() => {
+                  setSource(v);
+                  first({ source: v });
+                })
+              }
             />
           }
         />
@@ -600,16 +746,18 @@ export default function SearchDocsTab({
       )}
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          {view === "form" && formGrid ? (
+          {view === "form" && hits.length > 0 ? (
             <RecordForm
-              columns={formGrid.columns}
+              columns={gridColumns}
               info={[]}
-              rows={formGrid.rows}
+              rows={gridRows}
               index={formAt}
               keyCols={[0]}
               rowMark={() => undefined}
-              edited={() => false}
-              cellMark={() => undefined}
+              edited={(r) => edits.has(r)}
+              cellMark={(c) => cellMark(formAt, c)}
+              onEdit={editable ? (c, v) => onEdit(formAt, c, v) : undefined}
+              readOnly={metaColumn}
               onMove={setFormIndex}
               focusCol={formCol}
             />
@@ -618,15 +766,16 @@ export default function SearchDocsTab({
               ref={grid}
               connId={conn.id}
               index={index}
-              hits={hits}
-              mapping={mapping}
+              columns={gridColumns}
+              rows={gridRows}
               rowOffset={page?.pit ? (pageNo - 1) * size : from}
               sort={sort}
               onSort={onSort}
               onActivate={(r) => setDetail(hits[r] ?? null)}
               cellMenu={cellMenu}
+              edit={gridEdit}
               onRefresh={reload}
-              refreshing={loading}
+              refreshing={loading || saving}
               idWarning={page?.idSort ? t("search.warn.idSort") : undefined}
               onLongCell={setLongCell}
             />
@@ -712,6 +861,27 @@ export default function SearchDocsTab({
         </span>
       </div>
       <SearchDialog task={task} onClose={() => setTask(null)} />
+      <Confirm
+        open={!!pending}
+        title={t("table.discardTitle")}
+        message={t("table.discardMessage", { n: dirtyCount })}
+        confirmText={t("table.discard")}
+        danger
+        onConfirm={() => {
+          setEdits(new Map());
+          pending?.();
+        }}
+        onClose={() => setPending(null)}
+      />
+      <Confirm
+        open={confirmCommit}
+        title={t("conn.productionConfirmTitle")}
+        message={t("conn.productionConfirmCommit", { name: conn.name, n: dirtyCount })}
+        confirmText={t("table.commit")}
+        danger
+        onConfirm={() => void commit()}
+        onClose={() => setConfirmCommit(false)}
+      />
     </div>
   );
 }

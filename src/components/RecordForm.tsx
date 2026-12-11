@@ -29,10 +29,12 @@ interface Props {
   highlight?: number;
   /** 打开时定位的列：滚动到这一列，可以编辑时把光标放到输入框开头。 */
   focusCol?: number;
+  /** 这一列不能编辑。 */
+  readOnly?: (c: number) => boolean;
 }
 
 /** 记录表单：一次看一行，每列一个输入框。 */
-export default function RecordForm({ columns, info, rows, index, keyCols, rowMark: markOf, edited, cellMark, onEdit, onMove, actions, highlight, focusCol }: Props) {
+export default function RecordForm({ columns, info, rows, index, keyCols, rowMark: markOf, edited, cellMark, onEdit, onMove, actions, highlight, focusCol, readOnly }: Props) {
   const { t } = useI18n();
   const { settings } = useSettings();
   const nullText = settings?.data.nullText ?? "(NULL)";
@@ -105,7 +107,7 @@ export default function RecordForm({ columns, info, rows, index, keyCols, rowMar
                     found={highlight === c}
                     nullText={nullText}
                     defaultText={t("grid.default")}
-                    editable={editable}
+                    editable={editable && !readOnly?.(c)}
                     setNullLabel={t("grid.setNull")}
                     onCommit={(v) => onEdit?.(c, v)}
                     actions={actions?.(c)}

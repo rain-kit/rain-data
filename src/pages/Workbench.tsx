@@ -857,6 +857,7 @@ export default function Workbench({
                     conn={c}
                     index={x.index}
                     onBusy={setTabBusy(x.key)}
+                    onDirty={setTabDirty(x.key)}
                     onStatus={(s) => setRunStatus(x.key, s)}
                   />
                 ) : x.type === "searchconsole" ? (

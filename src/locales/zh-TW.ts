@@ -2460,6 +2460,8 @@ const zhTW: Messages = {
   "search.doc.idHint": "留空時自動產生",
   "search.doc.sourceInvalid": "文件內容應是 JSON 物件",
   "search.doc.saved": "文件已儲存",
+  "search.doc.updated": "已更新 {n} 份文件",
+  "search.doc.fieldInvalid": "文件 {id} 的欄位 {field} 不是有效的 JSON",
   "search.doc.created": "文件已建立",
   "search.doc.delete": "刪除文件",
   "search.doc.deleteOne": "刪除文件 {id}？",

@@ -1,7 +1,7 @@
 /** 搜索引擎（Elasticsearch、OpenSearch）：接口和共用的处理，见 src-tauri/src/commands/search.rs。 */
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
-import type { ApiErrorBody, Cell, Column, Connection, SearchFeatures, SearchInfo, SourceOptions } from "./types";
+import type { ApiErrorBody, Cell, Column, Connection, EditValue, SearchFeatures, SearchInfo, SourceOptions } from "./types";
 import { isComplete, type FilterNode, type FilterOp, type Join } from "./filter";
 import { DEFAULT_PORT, hostPort } from "./format";
 
@@ -345,6 +345,39 @@ export function cellOf(v: unknown): Cell {
   if (typeof v === "string") return v;
   if (typeof v === "number" || typeof v === "boolean") return String(v);
   return JSON.stringify(v);
+}
+
+/**
+ * 单元格里改过的值转成写回 _source 的值：对象、数组按 JSON 解析，数字、布尔字段按映射类型（没有映射时按原来的值）转换，
+ * 超出安全范围的整数保留字符串，由服务器转换。JSON 写错时返回 undefined。
+ */
+export function fieldValue(v: EditValue, type: string, orig: unknown): { value: unknown } | undefined {
+  if (v.t === "null") return { value: null };
+  if (v.t !== "text") return undefined;
+  const s = v.v;
+  if (type === "object" || type === "nested" || (orig !== null && typeof orig === "object")) {
+    try {
+      return { value: JSON.parse(s) };
+    } catch {
+      return undefined;
+    }
+  }
+  const t = s.trim();
+  if (isDateType(type)) {
+    const spaced = /^\d{4}-\d{2}-\d{2} \d/;
+    if (spaced.test(t) && !(typeof orig === "string" && spaced.test(orig))) return { value: t.replace(" ", "T") };
+    if (typeof orig === "number" && /^-?\d+$/.test(t) && Number.isSafeInteger(Number(t))) return { value: Number(t) };
+    return { value: s };
+  }
+  if (NUMERIC.has(type) || (!type && typeof orig === "number")) {
+    const n = Number(t);
+    return { value: t !== "" && Number.isFinite(n) && (Number.isSafeInteger(n) || !/^-?\d+$/.test(t)) ? n : s };
+  }
+  if (type === "boolean" || (!type && typeof orig === "boolean")) {
+    const b = t.toLowerCase();
+    return { value: b === "true" ? true : b === "false" ? false : s };
+  }
+  return { value: s };
 }
 
 /** 表格的列：元数据列加上 _source 的顶层字段；映射里有的按映射顺序，其余按出现顺序排在后面。 */
