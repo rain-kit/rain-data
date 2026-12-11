@@ -124,27 +124,11 @@ pub enum SearchAuth {
     Aws,
 }
 
-/// IAM 凭证从哪里来。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum AwsSource {
-    /// user 里是 Access Key ID，password 里是 Secret Access Key。
-    #[default]
-    Keys,
-    /// 每次打开连接时读取 AWS 共享配置文件（~/.aws/credentials、~/.aws/config）里的配置。
-    Profile,
-}
-
-/// IAM 认证的选项。
+/// IAM 认证的选项。user 里是 Access Key ID，password 里是 Secret Access Key。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AwsConfig {
-    #[serde(default)]
-    pub source: AwsSource,
-    /// 为空时用环境变量 AWS_PROFILE，再没有时用 default。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub profile: String,
-    /// 为空时从终端节点地址识别，再识别不出时用配置文件里的区域。
+    /// 为空时从终端节点地址识别。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub region: String,
     /// 填写临时凭证的会话令牌。
@@ -616,19 +600,9 @@ impl Connection {
                 SearchAuth::Basic => {}
                 SearchAuth::Aws => {
                     let a = &mut s.aws;
-                    trim(&mut a.profile);
                     trim(&mut a.region);
                     a.region.make_ascii_lowercase();
                     a.session_token = a.session_token.trim().to_string();
-                    match a.source {
-                        AwsSource::Keys => a.profile.clear(),
-                        AwsSource::Profile => {
-                            self.user.clear();
-                            self.password.clear();
-                            self.save_password = true;
-                            a.temporary = false;
-                        }
-                    }
                     if !a.temporary {
                         a.session_token.clear();
                     }
@@ -876,7 +850,7 @@ impl Connection {
         }
         if self.search.auth == SearchAuth::Aws {
             let a = &self.search.aws;
-            if a.source == AwsSource::Keys && self.user.is_empty() {
+            if self.user.is_empty() {
                 return Err(msg!("err.conn.awsKeyRequired", "请填写 Access Key ID"));
             }
             if !a
@@ -891,8 +865,7 @@ impl Connection {
                     value
                 ));
             }
-            if a.source == AwsSource::Keys
-                && a.region.is_empty()
+            if a.region.is_empty()
                 && crate::core::search::aws::region_from_host(&self.host).is_none()
             {
                 return Err(msg!(
@@ -1116,11 +1089,9 @@ pub(crate) mod tests {
             search: SearchConfig {
                 auth: SearchAuth::Aws,
                 aws: AwsConfig {
-                    profile: "dev".into(),
                     region: " EU-West-1 ".into(),
                     temporary: true,
                     session_token: " tok ".into(),
-                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -1129,7 +1100,6 @@ pub(crate) mod tests {
         c.normalize();
         assert_eq!(c.user, "AKID");
         assert_eq!(c.search.aws.region, "eu-west-1");
-        assert!(c.search.aws.profile.is_empty(), "填写密钥时不用配置文件");
         assert_eq!(c.search.aws.session_token, "tok");
         assert!(c.secrets_mut().iter().any(|(k, _)| k == "aws.sessionToken"));
         assert!(c.validate().is_ok());
@@ -1144,14 +1114,10 @@ pub(crate) mod tests {
         c.user.clear();
         assert_eq!(c.validate().unwrap_err().i18n, "err.conn.awsKeyRequired");
 
-        c.search.aws.source = AwsSource::Profile;
-        c.search.aws.profile = "dev".into();
-        c.save_password = false;
+        c.search.aws.temporary = false;
         c.normalize();
-        assert!(c.user.is_empty() && c.password.is_empty() && c.save_password);
-        assert!(!c.search.aws.temporary && c.search.aws.session_token.is_empty());
+        assert!(c.search.aws.session_token.is_empty());
         assert!(!c.secrets_mut().iter().any(|(k, _)| k == "aws.sessionToken"));
-        assert!(c.validate().is_ok());
 
         c.search.auth = SearchAuth::Basic;
         c.normalize();

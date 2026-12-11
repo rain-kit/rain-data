@@ -25,8 +25,8 @@ use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
 use crate::i18n::pick;
 use crate::model::{
-    AwsSource, ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq,
-    SearchAuth, SshProfile, TestResult, parse_addr,
+    ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, SearchAuth,
+    SshProfile, TestResult, parse_addr,
 };
 use crate::secrets::{self, Secrets};
 use crate::store::{ConnStore, StoreError};
@@ -81,7 +81,7 @@ pub async fn open_session(opts: &ConnectOptions) -> ApiResult<Box<dyn Session>> 
 }
 
 /// 搜索引擎的认证：password 里是密码、API Key、令牌或 Secret Access Key。
-/// IAM 认证读取配置文件时，配置不存在或没有访问密钥返回错误。
+/// IAM 认证没有填写区域、也不能从地址识别时返回错误。
 pub fn search_auth(c: &Connection, password: &str) -> ApiResult<Auth> {
     Ok(match c.search.auth {
         SearchAuth::None => Auth::None,
@@ -97,38 +97,9 @@ pub fn search_auth(c: &Connection, password: &str) -> ApiResult<Auth> {
 
 fn aws_signer(c: &Connection, password: &str) -> ApiResult<AwsSigner> {
     let a = &c.search.aws;
-    let (creds, profile_region) = match a.source {
-        AwsSource::Keys => (
-            AwsCredentials {
-                access_key: c.user.clone(),
-                secret_key: password.to_string(),
-                session_token: a.session_token.clone(),
-            },
-            String::new(),
-        ),
-        AwsSource::Profile => {
-            let p = aws::load_profile(&a.profile).map_err(|e| {
-                error::CONN_INVALID.msg(match e {
-                    aws::ProfileError::NotFound(name) => msg!(
-                        "err.conn.awsProfileNotFound",
-                        "AWS 配置文件里没有配置 {name}",
-                        name
-                    ),
-                    aws::ProfileError::NoKeys(name) => msg!(
-                        "err.conn.awsProfileNoKeys",
-                        "AWS 配置 {name} 里没有 aws_access_key_id 和 aws_secret_access_key（不支持 SSO、AssumeRole 和 credential_process）",
-                        name
-                    ),
-                })
-            })?;
-            (p.creds, p.region)
-        }
-    };
-    let region = [a.region.clone()]
-        .into_iter()
-        .chain(aws::region_from_host(&c.host))
-        .chain([profile_region])
-        .find(|r| !r.is_empty())
+    let region = Some(a.region.clone())
+        .filter(|r| !r.is_empty())
+        .or_else(|| aws::region_from_host(&c.host))
         .ok_or_else(|| {
             error::CONN_INVALID.msg(msg!(
                 "err.conn.awsRegionRequired",
@@ -136,7 +107,11 @@ fn aws_signer(c: &Connection, password: &str) -> ApiResult<AwsSigner> {
             ))
         })?;
     Ok(AwsSigner {
-        creds,
+        creds: AwsCredentials {
+            access_key: c.user.clone(),
+            secret_key: password.to_string(),
+            session_token: a.session_token.clone(),
+        },
         region,
         service: aws::SERVICE.to_string(),
     })

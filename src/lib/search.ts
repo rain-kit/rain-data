@@ -240,8 +240,6 @@ function channel<T>(fn: (p: T) => void) {
 }
 
 export const searchApi = {
-  /** AWS 共享配置文件（~/.aws/credentials、~/.aws/config）里的配置名。 */
-  awsProfiles: () => invoke<string[]>("search_aws_profiles"),
   info: (id: string) => invoke<SearchInfo>("search_info", { id }),
   indices: (id: string) => invoke<IndexList>("search_indices", { id }),
   mapping: (id: string, index: string, refresh = false) => invoke<SearchMapping>("search_mapping", { id, index, refresh }),
@@ -450,9 +448,8 @@ export function curlOf(c: Connection, method: string, path: string, body?: strin
   if (c.search?.auth === "aws") {
     const aws = c.search.aws;
     parts.push(`--aws-sigv4 ${shellQuote(`aws:amz:${aws?.region || awsRegionOf(c.host ?? "") || "<region>"}:es`)}`);
-    const user = aws?.source === "keys" && c.user ? c.user : "<access-key-id>";
-    parts.push(`-u ${shellQuote(`${user}:<secret-access-key>`)}`);
-    if (aws?.source === "keys" && aws.temporary) parts.push(`-H ${shellQuote("x-amz-security-token: <session-token>")}`);
+    parts.push(`-u ${shellQuote(`${c.user || "<access-key-id>"}:<secret-access-key>`)}`);
+    if (aws?.temporary) parts.push(`-H ${shellQuote("x-amz-security-token: <session-token>")}`);
   }
   if (body) {
     parts.push(`-H ${shellQuote(`Content-Type: application/${ndjson ? "x-ndjson" : "json"}`)}`);
