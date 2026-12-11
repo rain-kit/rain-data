@@ -131,6 +131,10 @@ pub struct SearchConfig {
     /// 经反向代理访问时的路径前缀，如 /es，为空表示根路径。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    /// 编辑窗口里按主机和端口分开填写；默认按完整地址（如 http://host:9200/es）填写。
+    /// 只影响界面，连接都用主机、端口、SSL 和路径前缀。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_port: bool,
 }
 
 impl SearchConfig {
@@ -785,6 +789,14 @@ impl Connection {
                 value
             ));
         }
+        if self.kind.caps().model == DataModel::Search
+            && self.host.contains(|c: char| c == '/' || c.is_whitespace())
+        {
+            return Err(msg!(
+                "err.conn.searchHostInvalid",
+                "主机只填写主机名或 IP，不带 http:// 和路径；要填写完整地址请切换到 URL"
+            ));
+        }
         if !self
             .search
             .path
@@ -969,6 +981,7 @@ pub(crate) mod tests {
             search: SearchConfig {
                 auth: SearchAuth::ApiKey,
                 path: " es/v1/ ".into(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -988,6 +1001,9 @@ pub(crate) mod tests {
 
         c.search.path = "/a b".into();
         assert_eq!(c.validate().unwrap_err().i18n, "err.conn.searchPathInvalid");
+        c.search.path.clear();
+        c.host = "http://es.local".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.searchHostInvalid");
 
         let mut m = mysql("m", "");
         m.search.path = "/es".into();

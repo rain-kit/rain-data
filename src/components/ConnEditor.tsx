@@ -76,6 +76,9 @@ interface Form {
   /** 搜索引擎的认证方式和路径前缀。 */
   searchAuth: SearchAuth;
   searchPath: string;
+  /** 搜索引擎按完整地址填写；保存时拆成协议、主机、端口和路径前缀。 */
+  searchUrlMode: boolean;
+  searchUrl: string;
   net: NetForm;
 }
 
@@ -85,6 +88,65 @@ const SEARCH_DEFAULTS: Partial<Record<DbKind, { auth: SearchAuth; ssl: SslMode }
   elasticsearch: { auth: "none", ssl: "disable" },
   opensearch: { auth: "basic", ssl: "require" },
 };
+
+const SEARCH_PATH_RE = /^[A-Za-z0-9/\-_.~%]*$/;
+const isHttps = (mode: SslMode) => mode !== "disable" && mode !== "prefer";
+
+/** 切换 HTTP 或 HTTPS；已经是 HTTPS 时保留原来的证书校验方式。 */
+function withHttps(net: NetForm, on: boolean): NetForm {
+  if (on === isHttps(net.ssl.mode)) return net;
+  return { ...net, ssl: { ...net.ssl, mode: on ? "require" : "disable" } };
+}
+
+interface SearchUrl {
+  https: boolean;
+  host: string;
+  port: number;
+  path: string;
+}
+
+/** 拆开搜索引擎的完整地址。没写协议时按 https 决定，没写端口时 HTTP 用 80、HTTPS 用 443；不能带用户名、查询参数和锚点。 */
+function parseSearchUrl(s: string, https: boolean): SearchUrl | null {
+  const text = s.trim();
+  if (!text) return null;
+  let u: URL;
+  try {
+    u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `${https ? "https" : "http"}://${text}`);
+  } catch {
+    return null;
+  }
+  if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname || u.username || u.password || u.search || u.hash) return null;
+  const tls = u.protocol === "https:";
+  return {
+    https: tls,
+    host: u.hostname.replace(/^\[(.*)\]$/, "$1"),
+    port: u.port ? Number(u.port) : tls ? 443 : 80,
+    path: u.pathname.replace(/\/+$/, ""),
+  };
+}
+
+/** 由主机、端口、协议和路径前缀拼出完整地址，端口是协议的默认端口时省略。 */
+function searchUrlOf(f: Form): string {
+  const host = f.host.trim();
+  if (!host) return "";
+  const https = isHttps(f.net.ssl.mode);
+  const port = f.port.trim() || String(DEFAULT_PORT[f.kind]);
+  const path = f.searchPath.trim().replace(/^\/+|\/+$/g, "");
+  return `${https ? "https" : "http"}://${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}${
+    port === (https ? "443" : "80") ? "" : `:${port}`
+  }${path ? `/${path}` : ""}`;
+}
+
+const parseFormUrl = (f: Form) => parseSearchUrl(f.searchUrl, isHttps(f.net.ssl.mode));
+
+/** 把拆出来的地址填回主机、端口、路径前缀和 SSL。 */
+const applySearchUrl = (f: Form, u: SearchUrl): Form => ({
+  ...f,
+  host: u.host,
+  port: String(u.port),
+  searchPath: u.path,
+  net: withHttps(f.net, u.https),
+});
 
 type Deploy = "direct" | "sentinel" | "cluster";
 const deployOf = (f: Form): Deploy => (f.sentinel ? "sentinel" : f.cluster ? "cluster" : "direct");
@@ -129,7 +191,7 @@ function portText(kind: DbKind, port?: number): string {
 function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
   const k = c?.kind ?? kind;
   const kvConf = { ...DEFAULT_KV_CONFIG, ...c?.kv };
-  return {
+  const form: Form = {
     kind: k,
     name: c?.name ?? "",
     group: c?.group ?? group ?? "",
@@ -163,8 +225,11 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     clusterNodes: (kvConf.cluster?.nodes ?? []).join("\n"),
     searchAuth: c ? (c.search?.auth ?? "basic") : (SEARCH_DEFAULTS[k]?.auth ?? "basic"),
     searchPath: c?.search?.path ?? "",
+    searchUrlMode: !c?.search?.hostPort,
+    searchUrl: "",
     net: withSearchSsl(netFromConn(c), c ? null : k),
   };
+  return isSearchKind(k) && form.searchUrlMode ? { ...form, searchUrl: searchUrlOf(form) } : form;
 }
 
 /** 新建搜索引擎连接时按类型设好 HTTP 或 HTTPS。 */
@@ -181,7 +246,9 @@ const lines = (s: string) =>
 const sentinelNodes = (f: Form) => lines(f.sentinelNodes);
 const clusterNodes = (f: Form) => lines(f.clusterNodes);
 
-function toReq(f: Form, id: string): SaveConnReq {
+function toReq(form: Form, id: string): SaveConnReq {
+  const url = isSearchKind(form.kind) && form.searchUrlMode ? parseFormUrl(form) : null;
+  const f = url ? applySearchUrl(form, url) : form;
   return {
     id,
     name: f.name.trim(),
@@ -217,7 +284,7 @@ function toReq(f: Form, id: string): SaveConnReq {
         : undefined,
       cluster: f.cluster && !f.sentinel ? { enabled: true, nodes: clusterNodes(f) } : undefined,
     },
-    search: isSearchKind(f.kind) ? { auth: f.searchAuth, path: f.searchPath.trim() } : undefined,
+    search: isSearchKind(f.kind) ? { auth: f.searchAuth, path: f.searchPath.trim(), hostPort: !f.searchUrlMode || undefined } : undefined,
     ...netToReq(f.net),
   };
 }
@@ -268,26 +335,34 @@ export default function ConnEditor({
   const kv = info?.caps.model === "keyValue";
   const search = isSearchKind(f.kind);
   const sql = !kv && !search;
-  const https = f.net.ssl.mode !== "disable" && f.net.ssl.mode !== "prefer";
+  const https = isHttps(f.net.ssl.mode);
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => {
     setF((cur) => ({ ...cur, [k]: v }));
     setErrors((cur) => (cur[k] ? { ...cur, [k]: undefined } : cur));
   };
 
+  /** 按完整地址填写时，在 SSL 页换了 HTTP 或 HTTPS 也改掉地址里的协议。 */
   const setNet = (net: NetForm, key?: string) => {
-    setF((cur) => ({ ...cur, net }));
+    setF((cur) => {
+      const on = isHttps(net.ssl.mode);
+      if (!isSearchKind(cur.kind) || !cur.searchUrlMode || on === isHttps(cur.net.ssl.mode) || !cur.searchUrl.trim()) return { ...cur, net };
+      const rest = cur.searchUrl.trim().replace(/^https?:\/\//i, "");
+      return { ...cur, net, searchUrl: `${on ? "https" : "http"}://${rest}` };
+    });
     if (key) setErrors((cur) => (cur[key] ? { ...cur, [key]: undefined } : cur));
   };
 
   const setKind = (k: DbKind) => {
     if (k === "sqlite" && (tab === "ssh" || tab === "ssl")) setTab("general");
-    setF((cur) => {
+    setF((prev) => {
+      const parsed = isSearchKind(prev.kind) && prev.searchUrlMode ? parseFormUrl(prev) : null;
+      const cur = parsed ? applySearchUrl(prev, parsed) : prev;
       const d = SEARCH_DEFAULTS[k];
       const was = SEARCH_DEFAULTS[cur.kind];
-      // 认证方式和协议还是上一种的默认值时跟着换。
-      const keepNet = was ? cur.net.ssl.mode !== was.ssl : !d;
-      return {
+      // 认证方式和协议还是上一种的默认值时跟着换；在两种搜索引擎之间按完整地址填写时协议由地址决定。
+      const keepNet = (!!was && !!d && cur.searchUrlMode) || (was ? cur.net.ssl.mode !== was.ssl : !d);
+      const next: Form = {
         ...cur,
         kind: k,
         // 用户名、端口还是上一种数据库的默认值时跟着换。
@@ -297,12 +372,30 @@ export default function ConnEditor({
         searchAuth: d && (!was || cur.searchAuth === was.auth) ? d.auth : cur.searchAuth === "apiKey" && k !== "elasticsearch" ? "basic" : cur.searchAuth,
         net: keepNet ? cur.net : d ? withSearchSsl(cur.net, k) : { ...cur.net, ssl: { ...cur.net.ssl, mode: "prefer" } },
       };
+      // 地址填不对时保留原文；从别的数据库换过来时按主机和端口拼出地址。
+      return d && next.searchUrlMode && (parsed || !was) ? { ...next, searchUrl: searchUrlOf(next) } : next;
     });
   };
 
-  const setHttps = (on: boolean) => {
-    const mode: SslMode = on ? "require" : "disable";
-    setNet({ ...f.net, ssl: { ...f.net.ssl, mode } });
+  const setHttps = (on: boolean) => setNet(withHttps(f.net, on));
+
+  /** 在主机和端口、完整地址之间切换，已经填写的内容转成另一种写法。 */
+  const setSearchUrlMode = (on: boolean) => {
+    setF((cur) => {
+      if (on) return { ...cur, searchUrlMode: true, searchUrl: searchUrlOf(cur) };
+      const u = parseFormUrl(cur);
+      return { ...(u ? applySearchUrl(cur, u) : cur), searchUrlMode: false };
+    });
+    setErrors((cur) => ({ ...cur, host: undefined, port: undefined, searchPath: undefined, searchUrl: undefined }));
+  };
+
+  /** 地址里的协议同步到 SSL，SSL 页按 HTTP 或 HTTPS 显示。 */
+  const setSearchUrl = (v: string) => {
+    setF((cur) => {
+      const u = parseSearchUrl(v, isHttps(cur.net.ssl.mode));
+      return { ...cur, searchUrl: v, net: u ? withHttps(cur.net, u.https) : cur.net };
+    });
+    setErrors((cur) => (cur.searchUrl ? { ...cur, searchUrl: undefined } : cur));
   };
 
   /** 切换连接方式；端口还是原来方式的默认值时跟着换。 */
@@ -323,10 +416,18 @@ export default function ConnEditor({
     if (file) {
       if (!f.file.trim()) e.file = t("err.conn.fileRequired");
     } else {
-      if (!f.host.trim()) e.host = t("err.conn.hostRequired");
-      if (f.port.trim() && !isInt(f.port, 1, 65535)) e.port = t("editor.portInvalid");
+      if (search && f.searchUrlMode) {
+        const u = parseFormUrl(f);
+        if (!f.searchUrl.trim()) e.searchUrl = t("search.editor.urlRequired");
+        else if (!u) e.searchUrl = t("search.editor.urlInvalid");
+        else if (!SEARCH_PATH_RE.test(u.path)) e.searchUrl = t("err.conn.searchPathInvalid", { value: u.path });
+      } else {
+        if (!f.host.trim()) e.host = t("err.conn.hostRequired");
+        else if (search && /[/\s]/.test(f.host.trim())) e.host = t("err.conn.searchHostInvalid");
+        if (f.port.trim() && !isInt(f.port, 1, 65535)) e.port = t("editor.portInvalid");
+        if (search && !SEARCH_PATH_RE.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
+      }
       if (!f.user.trim() && !info?.caps.optionalUser) e.user = t("err.conn.userRequired");
-      if (search && !/^[A-Za-z0-9/\-_.~%]*$/.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
       if (kv) {
         const bad = (v: string) => v && !/^\d+$/.test(v);
         if (!f.cluster && bad(f.database.trim())) e.database = t("err.conn.dbNumberInvalid", { value: f.database.trim() });
@@ -578,31 +679,57 @@ export default function ConnEditor({
                       />
                     </Field>
                   )}
-                  <div className="flex items-start gap-3">
-                    <Field
-                      label={t(f.sentinel ? "editor.sentinelHost" : f.cluster ? "editor.clusterHost" : "editor.host")}
-                      error={errors.host}
-                      className="min-w-0 flex-1"
-                    >
+                  {search && (
+                    <Field label={t("search.editor.address")}>
+                      <Segmented
+                        className="self-start"
+                        value={f.searchUrlMode ? "url" : "host"}
+                        options={[
+                          { value: "url", label: "URL" },
+                          { value: "host", label: t("search.editor.hostPort") },
+                        ]}
+                        onChange={(v) => setSearchUrlMode(v === "url")}
+                      />
+                    </Field>
+                  )}
+                  {search && f.searchUrlMode ? (
+                    <Field label="URL" error={errors.searchUrl} hint={t("search.editor.urlHint")}>
                       <Input
                         mono
-                        value={f.host}
-                        invalid={!!errors.host}
-                        onChange={(e) => set("host", e.target.value)}
+                        placeholder="http://localhost:9200"
+                        value={f.searchUrl}
+                        invalid={!!errors.searchUrl}
+                        onChange={(e) => setSearchUrl(e.target.value)}
                         onKeyDown={onEnter}
                       />
                     </Field>
-                    <Field label={t("editor.port")} error={errors.port} className="w-28">
-                      <Input
-                        mono
-                        placeholder={String(f.sentinel ? SENTINEL_PORT : DEFAULT_PORT[f.kind])}
-                        value={f.port}
-                        invalid={!!errors.port}
-                        onChange={(e) => set("port", e.target.value)}
-                        onKeyDown={onEnter}
-                      />
-                    </Field>
-                  </div>
+                  ) : (
+                    <div className="flex items-start gap-3">
+                      <Field
+                        label={t(f.sentinel ? "editor.sentinelHost" : f.cluster ? "editor.clusterHost" : "editor.host")}
+                        error={errors.host}
+                        className="min-w-0 flex-1"
+                      >
+                        <Input
+                          mono
+                          value={f.host}
+                          invalid={!!errors.host}
+                          onChange={(e) => set("host", e.target.value)}
+                          onKeyDown={onEnter}
+                        />
+                      </Field>
+                      <Field label={t("editor.port")} error={errors.port} className="w-28">
+                        <Input
+                          mono
+                          placeholder={String(f.sentinel ? SENTINEL_PORT : DEFAULT_PORT[f.kind])}
+                          value={f.port}
+                          invalid={!!errors.port}
+                          onChange={(e) => set("port", e.target.value)}
+                          onKeyDown={onEnter}
+                        />
+                      </Field>
+                    </div>
+                  )}
                   {f.sentinel && (
                     <>
                       <Field label={t("editor.sentinelNodes")} error={errors.sentinelNodes} hint={t("editor.sentinelNodesHint")}>
@@ -637,29 +764,31 @@ export default function ConnEditor({
                   )}
                   {search && (
                     <>
-                      <div className="flex items-start gap-3">
-                        <Field label={t("search.editor.protocol")} hint={t(https ? "search.editor.httpsHint" : "search.editor.httpHint")}>
-                          <Segmented
-                            className="self-start"
-                            value={https ? "https" : "http"}
-                            options={[
-                              { value: "http", label: "HTTP" },
-                              { value: "https", label: "HTTPS" },
-                            ]}
-                            onChange={(v) => setHttps(v === "https")}
-                          />
-                        </Field>
-                        <Field label={t("search.editor.path")} error={errors.searchPath} hint={t("search.editor.pathHint")} className="min-w-0 flex-1">
-                          <Input
-                            mono
-                            placeholder="/"
-                            value={f.searchPath}
-                            invalid={!!errors.searchPath}
-                            onChange={(e) => set("searchPath", e.target.value)}
-                            onKeyDown={onEnter}
-                          />
-                        </Field>
-                      </div>
+                      {!f.searchUrlMode && (
+                        <div className="flex items-start gap-3">
+                          <Field label={t("search.editor.protocol")} hint={t(https ? "search.editor.httpsHint" : "search.editor.httpHint")}>
+                            <Segmented
+                              className="self-start"
+                              value={https ? "https" : "http"}
+                              options={[
+                                { value: "http", label: "HTTP" },
+                                { value: "https", label: "HTTPS" },
+                              ]}
+                              onChange={(v) => setHttps(v === "https")}
+                            />
+                          </Field>
+                          <Field label={t("search.editor.path")} error={errors.searchPath} hint={t("search.editor.pathHint")} className="min-w-0 flex-1">
+                            <Input
+                              mono
+                              placeholder="/"
+                              value={f.searchPath}
+                              invalid={!!errors.searchPath}
+                              onChange={(e) => set("searchPath", e.target.value)}
+                              onKeyDown={onEnter}
+                            />
+                          </Field>
+                        </div>
+                      )}
                       <Field label={t("search.editor.auth")}>
                         <Select<SearchAuth>
                           value={f.searchAuth}

@@ -5801,7 +5801,7 @@ fn search_conn(case: &SearchCase, host: &str, port: u16) -> Connection {
         },
         search: SearchConfig {
             auth: case.auth,
-            path: String::new(),
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -6400,7 +6400,7 @@ async fn search_auth(f: &Fixture, c: &Containers) {
         password: key["encoded"].as_str().unwrap().into(),
         search: SearchConfig {
             auth: SearchAuth::ApiKey,
-            path: String::new(),
+            ..Default::default()
         },
         ..base.clone()
     });

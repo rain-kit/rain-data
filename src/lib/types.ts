@@ -219,6 +219,8 @@ export interface SearchConfig {
   auth: SearchAuth;
   /** 经反向代理访问时的路径前缀，如 /es。 */
   path?: string;
+  /** 编辑窗口里按主机和端口分开填写（默认按完整地址），只影响界面。 */
+  hostPort?: boolean;
 }
 
 /** 对象树里的一个数据库分组，一个数据库只属于一个分组。 */
