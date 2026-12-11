@@ -857,7 +857,6 @@ export default function Workbench({
                     conn={c}
                     index={x.index}
                     onBusy={setTabBusy(x.key)}
-                    onOpenConsole={(text) => openSearchConsole(c, text)}
                     onStatus={(s) => setRunStatus(x.key, s)}
                   />
                 ) : x.type === "searchconsole" ? (

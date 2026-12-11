@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Copy, FileDown, FileUp, Filter, ListChecks, Loader2, PanelRight, Pencil, Plus, RefreshCw, Sigma, SquareTerminal, Trash2, TriangleAlert, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, Download, Filter, ListChecks, Loader2, Minus, PanelRight, Pencil, Plus, Sigma, Trash2, TriangleAlert, X } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
 import DocGrid from "../components/DocGrid";
@@ -6,7 +6,7 @@ import FilterBuilder from "../components/FilterBuilder";
 import type { GridHandle } from "../components/ResultGrid";
 import SearchDialog, { type SearchTask } from "../components/SearchDialogs";
 import { SqlViewer } from "../components/SqlEditor";
-import { Button, cx, IconButton, Input, Menu, Segmented, Select, TextArea, type MenuItem } from "../components/ui";
+import { Button, cx, IconButton, Input, Menu, Segmented, TextArea, type MenuItem } from "../components/ui";
 import { errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
 import { activeSorts, newSort, type FilterNode, type FilterOp, type SortRule } from "../lib/filter";
@@ -15,6 +15,7 @@ import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../locales/zh-CN";
 import type { RunStatus } from "../lib/runStatus";
 import {
+  ALL_FIELDS,
   docFilter,
   enc,
   filterFields,
@@ -32,11 +33,12 @@ import {
   type SearchHit,
   type SortKey,
 } from "../lib/search";
-import { useToast } from "../lib/store";
+import { useSettings, useToast } from "../lib/store";
 import type { Column, ConnView } from "../lib/types";
 
-const PAGE_SIZES = [20, 50, 100, 200, 500, 1000];
-const SIZE_KEY = "search.docs.size";
+const DEFAULT_PAGE_SIZE = 500;
+/** 后端一次最多取的文档数，见 service/search.rs 的 docs。 */
+const MAX_PAGE_SIZE = 10_000;
 const FILTER_OPEN_KEY = "search.docs.filterOpen";
 const EMPTY_FILTER_KEY = JSON.stringify({ nodes: [] } satisfies DocFilter);
 
@@ -103,13 +105,11 @@ export default function SearchDocsTab({
   conn,
   index,
   onBusy,
-  onOpenConsole,
   onStatus,
 }: {
   conn: ConnView;
   index: string;
   onBusy: (busy: boolean) => void;
-  onOpenConsole: (text: string) => void;
   onStatus: (s: RunStatus | null) => void;
 }) {
   const { t } = useI18n();
@@ -125,8 +125,6 @@ export default function SearchDocsTab({
   const [panelOpen, setPanelOpen] = useState(() => localStorage.getItem(FILTER_OPEN_KEY) !== "0");
   const [nodes, setNodes] = useState<FilterNode[]>([]);
   const [sorts, setSorts] = useState<SortRule[]>([]);
-  /** 快速搜索（query_string），和条件或 DSL 同时生效。 */
-  const [text, setText] = useState("");
   const [dslMode, setDslMode] = useState(false);
   const [dsl, setDsl] = useState("");
   /** 改过 DSL；没改过时 DSL 只是当前条件的展示，应用时仍按条件。 */
@@ -137,10 +135,8 @@ export default function SearchDocsTab({
   const [sort, setSort] = useState<SortKey[]>([]);
   /** 只取这些顶层字段的 _source，为空时取完整的。 */
   const [source, setSource] = useState<string[]>([]);
-  const [size, setSize] = useState(() => {
-    const n = Number(localStorage.getItem(SIZE_KEY));
-    return PAGE_SIZES.includes(n) ? n : 50;
-  });
+  const { settings } = useSettings();
+  const size = Math.min(settings?.data.pageSize ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
   const [page, setPage] = useState<DocsPage | null>(null);
   const [cursors, setCursors] = useState<Cursor[]>([{}]);
   const [loading, setLoading] = useState(false);
@@ -212,6 +208,14 @@ export default function SearchDocsTab({
     };
   }, []);
 
+  // 设置里的每页行数改了以后从第一页重新读取。
+  const loadedSize = useRef(size);
+  useEffect(() => {
+    if (loadedSize.current === size) return;
+    loadedSize.current = size;
+    first({ size });
+  }, [size]);
+
   // 映射或索引被修改后重新读取映射。
   useEffect(
     () =>
@@ -221,7 +225,10 @@ export default function SearchDocsTab({
     [],
   );
 
-  const columns = useMemo<Column[]>(() => fields.map((f) => ({ name: f.path, typeName: f.type, numeric: isNumericType(f.type) })), [fields]);
+  const columns = useMemo<Column[]>(
+    () => [{ name: ALL_FIELDS, typeName: "", numeric: false }, ...fields.map((f) => ({ name: f.path, typeName: f.type, numeric: isNumericType(f.type) }))],
+    [fields],
+  );
   const sortColumns = useMemo<Column[]>(
     () => [
       ...fields.filter((f) => f.sortField && !f.multi).map((f) => ({ name: f.path, typeName: f.type, numeric: isNumericType(f.type) })),
@@ -232,7 +239,7 @@ export default function SearchDocsTab({
   const typeOf = (path: string) => fields.find((f) => f.path === path)?.type ?? "";
   const sortFieldOf = (column: string) => (column === "_score" ? column : findField(mapping?.fields ?? [], column)?.sortField);
 
-  const draftFilter = useMemo(() => docFilter(nodes, fields, text), [nodes, fields, text]);
+  const draftFilter = useMemo(() => docFilter(nodes, fields), [nodes, fields]);
   const draftSort = useMemo(
     () =>
       activeSorts(sorts).flatMap((s): SortKey[] => {
@@ -242,12 +249,12 @@ export default function SearchDocsTab({
     [sorts, mapping],
   );
   const useDsl = dslMode && dslDirty;
-  const draftKey = useDsl ? JSON.stringify({ dsl: dsl.trim(), text: text.trim() }) : JSON.stringify(draftFilter);
+  const draftKey = useDsl ? JSON.stringify({ dsl: dsl.trim() }) : JSON.stringify(draftFilter);
   const unapplied = draftKey !== appliedKey || sortKeyText(draftSort) !== sortKeyText(sort);
   const appliedRules = applied.query !== undefined ? 1 : applied.filter ? countRules(applied.filter.nodes) + (applied.filter.text ? 1 : 0) : 0;
   const hasApplied = appliedRules > 0 || sort.length > 0;
   const activeCount = appliedRules + sort.length;
-  const canClear = hasApplied || nodes.length > 0 || sorts.length > 0 || !!text.trim() || !!dsl.trim();
+  const canClear = hasApplied || nodes.length > 0 || sorts.length > 0 || !!dsl.trim();
 
   const togglePanel = () =>
     setPanelOpen((v) => {
@@ -267,8 +274,6 @@ export default function SearchDocsTab({
           return;
         }
       }
-      const q = text.trim();
-      if (q) query = { bool: { must: [{ query_string: { query: q, lenient: true } }, ...(query === undefined ? [] : [query])] } };
       next = query === undefined ? {} : { query };
     } else next = isEmptyFilter(draftFilter) ? {} : { filter: draftFilter };
     setDslError("");
@@ -281,7 +286,6 @@ export default function SearchDocsTab({
   const clearAll = () => {
     setNodes([]);
     setSorts([]);
-    setText("");
     setDsl("");
     setDslDirty(false);
     setDslError("");
@@ -341,17 +345,28 @@ export default function SearchDocsTab({
     }
   };
 
-  const consoleText = () => {
-    let body: unknown = page?.request;
-    if (useDsl && dsl.trim()) {
-      try {
-        body = { ...(page?.request ?? {}), query: JSON.parse(dsl) };
-      } catch {
-        /* 用上一次执行的请求 */
+  const exportButton = (
+    <Button
+      size="sm"
+      variant="ghost"
+      className="shrink-0"
+      icon={<Download size={13} />}
+      onClick={() =>
+        setTask({
+          type: "exportDocs",
+          conn,
+          index,
+          query: applied.query,
+          filter: applied.filter,
+          sort,
+          fields: source,
+          count: page?.exact ? page.total : undefined,
+        })
       }
-    }
-    return `${requestText(body ?? { query: { match_all: {} } })}\n`;
-  };
+    >
+      {t("export.title")}
+    </Button>
+  );
 
   const reload = () => load(cur, false);
   const selectedHits = () => {
@@ -416,54 +431,23 @@ export default function SearchDocsTab({
             <X size={14} />
           </IconButton>
         )}
-        <Input
-          className="h-7 w-64 min-w-32 shrink text-[13px]"
-          value={text}
-          placeholder={t("search.filter.quickPlaceholder")}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              applyAll();
-            }
-          }}
-        />
-        <span className="flex-1" />
-        <IconButton label={t("common.refresh")} size="sm" onClick={reload} disabled={loading}>
-          {loading ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
-        </IconButton>
-        <IconButton
-          label={t("search.transfer.export")}
-          size="sm"
-          onClick={() =>
-            setTask({
-              type: "exportDocs",
-              conn,
-              index,
-              query: applied.query,
-              filter: applied.filter,
-              sort,
-              fields: source,
-              count: page?.exact ? page.total : undefined,
-            })
-          }
-        >
-          <FileDown size={15} />
-        </IconButton>
-        <IconButton label={t("search.transfer.import")} size="sm" disabled={ro} onClick={() => setTask({ type: "importDocs", conn, index, onDone: () => first() })}>
-          <FileUp size={15} />
-        </IconButton>
-        <Button size="sm" icon={<Plus size={14} />} disabled={ro} onClick={() => edit()}>
-          {t("search.doc.new")}
-        </Button>
-        <Button size="sm" icon={<Trash2 size={14} />} disabled={ro || !hits.length} onClick={() => remove(selectedHits())}>
-          {t("search.doc.deleteSelected")}
-        </Button>
         <Menu
           panelClassName="w-64"
           trigger={(open) => (
-            <Button size="sm" icon={<ListChecks size={14} />} className={source.length ? "text-accent" : undefined} disabled={!mapping?.fields.length} onClick={open}>
-              {source.length ? t("search.docs.sourceSome", { n: source.length }) : t("search.docs.sourceAll")}
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<ListChecks size={14} />}
+              className={cx(source.length > 0 && "bg-accent/10 text-accent hover:bg-accent/16")}
+              disabled={!mapping?.fields.length}
+              onClick={open}
+            >
+              {t("search.docs.columns")}
+              {source.length > 0 && (
+                <span className="ml-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-white tabular-nums">
+                  {source.length}
+                </span>
+              )}
             </Button>
           )}
           footer={
@@ -477,18 +461,8 @@ export default function SearchDocsTab({
             />
           }
         />
-        <Select
-          size="sm"
-          className="w-28"
-          value={String(size)}
-          options={PAGE_SIZES.map((n) => ({ value: String(n), label: t("search.docs.perPage", { n }) }))}
-          onChange={(v) => {
-            const n = Number(v);
-            setSize(n);
-            localStorage.setItem(SIZE_KEY, String(n));
-            first({ size: n });
-          }}
-        />
+        <span className="flex-1" />
+        {!panelOpen && exportButton}
         <Segmented
           value={view}
           onChange={setView}
@@ -509,8 +483,10 @@ export default function SearchDocsTab({
       {panelOpen && (
         <FilterBuilder
           columns={columns}
-          opsOf={(c) => searchOpsFor(typeOf(c))}
+          opsOf={(c) => (c === ALL_FIELDS ? ["queryString"] : searchOpsFor(typeOf(c)))}
           opLabel={(op) => (OP_LABEL[op] ? t(OP_LABEL[op]) : undefined)}
+          columnLabel={(c) => (c === ALL_FIELDS ? t("search.filter.quick") : undefined)}
+          valuePlaceholder={(c) => (c === ALL_FIELDS ? t("search.filter.quickPlaceholder") : undefined)}
           lead=""
           sortColumns={sortColumns}
           orderLabel="sort"
@@ -552,11 +528,7 @@ export default function SearchDocsTab({
           onClear={clearAll}
           onRefresh={reload}
           refreshing={loading}
-          actions={
-            <Button size="sm" variant="ghost" icon={<SquareTerminal size={14} />} onClick={() => onOpenConsole(consoleText())}>
-              {t("search.filter.openInConsole")}
-            </Button>
-          }
+          actions={exportButton}
         />
       )}
       {info && !info.features.pit && (
@@ -626,7 +598,17 @@ export default function SearchDocsTab({
           </aside>
         )}
       </div>
-      <div className="flex h-9 shrink-0 items-center gap-2 border-t border-line px-3 text-xs text-muted">
+      <div className="flex h-9 shrink-0 items-center gap-1 border-t border-line pr-3 pl-1.5 text-xs text-muted">
+        {!ro && (
+          <>
+            <Button size="sm" variant="ghost" icon={<Plus size={14} />} onClick={() => edit()}>
+              {t("table.addRow")}
+            </Button>
+            <Button size="sm" variant="ghost" icon={<Minus size={14} />} disabled={!hits.length} onClick={() => remove(selectedHits())}>
+              {t("table.deleteRow")}
+            </Button>
+          </>
+        )}
         {page?.pit && (
           <span className="flex items-center gap-1" title={t("search.docs.pitHint")}>
             <Sigma size={12} />

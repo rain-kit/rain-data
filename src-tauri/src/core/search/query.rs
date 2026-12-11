@@ -157,6 +157,9 @@ fn clause(r: &Rule) -> (Value, bool) {
         Op::In => json!({ "terms": { f: values(&r.ty, &r.value) } }),
         Op::Match => json!({ "match": { f: { "query": r.value } } }),
         Op::MatchPhrase => json!({ "match_phrase": { f: { "query": r.value } } }),
+        Op::QueryString if f.is_empty() => {
+            json!({ "query_string": { "query": r.value, "lenient": true } })
+        }
         Op::QueryString => json!({ "query_string": { "query": r.value, "default_field": f } }),
         Op::StartsWith => json!({ "prefix": { f: { "value": r.value } } }),
         Op::Wildcard => json!({ "wildcard": { f: { "value": r.value } } }),
@@ -530,6 +533,15 @@ mod tests {
         assert_eq!(
             only_text.to_query(),
             json!({"bool": {"must": [{"query_string": {"query": "hello", "lenient": true}}]}})
+        );
+
+        let all_fields = Filter {
+            nodes: vec![and(rule("", "", Op::QueryString, "a AND b"))],
+            text: String::new(),
+        };
+        assert_eq!(
+            all_fields.to_query(),
+            json!({"bool": {"must": [{"query_string": {"query": "a AND b", "lenient": true}}]}})
         );
 
         let parsed: Filter = serde_json::from_value(json!({"nodes": [

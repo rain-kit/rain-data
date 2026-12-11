@@ -146,6 +146,10 @@ interface Props {
   sortColumns?: Column[];
   /** 排序预览前面的字样。 */
   orderLabel?: string;
+  /** 列在下拉框里显示的名称；不传或返回 undefined 时显示列名。 */
+  columnLabel?: (column: string) => string | undefined;
+  /** 值输入框的提示文字；不传或返回 undefined 时按运算符和列类型。 */
+  valuePlaceholder?: (column: string) => string | undefined;
 }
 
 /** 筛选与排序面板（表数据和搜索引擎的文档共用）：支持可视化 / 文本切换、条件与括号组勾选、多列排序及排序预览。 */
@@ -174,6 +178,8 @@ export default function FilterBuilder({
   lead = "WHERE",
   sortColumns = columns,
   orderLabel = "ORDER BY",
+  columnLabel,
+  valuePlaceholder,
 }: Props) {
   const { t } = useI18n();
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
@@ -181,7 +187,7 @@ export default function FilterBuilder({
   const focusId = useRef<number | null>(null);
 
   const first = columns[0]?.name ?? "";
-  const colOptions = columns.map((c) => ({ value: c.name, label: c.name }));
+  const colOptions = columns.map((c) => ({ value: c.name, label: columnLabel?.(c.name) ?? c.name }));
   const colSearch = columns.length > 8 ? t("grid.columnsSearch") : undefined;
   const sortOptions = sortColumns.map((c) => ({ value: c.name, label: c.name }));
   const sortSearch = sortColumns.length > 8 ? t("grid.columnsSearch") : undefined;
@@ -424,7 +430,10 @@ export default function FilterBuilder({
         mono
         className="h-7.5 rounded-md text-[13px]"
         value={second ? n.value2 : n.value}
-        placeholder={kind ? DATE_FORMAT[kind] : n.op === "in" || n.op === "notIn" ? t("filter.listPlaceholder") : t("filter.value")}
+        placeholder={
+          valuePlaceholder?.(n.column) ??
+          (kind ? DATE_FORMAT[kind] : n.op === "in" || n.op === "notIn" ? t("filter.listPlaceholder") : t("filter.value"))
+        }
         onChange={(e) => set(e.target.value)}
         onKeyDown={onValueKey}
         suffix={

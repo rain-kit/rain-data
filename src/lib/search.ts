@@ -287,8 +287,11 @@ export function searchOpsFor(type: string): FilterOp[] {
   return ["eq", "ne", "notNull", "isNull", "queryString"];
 }
 
+/** 筛选面板里“快速搜索”的字段：在所有字段里用 query_string 查找，发给后端时字段为空。 */
+export const ALL_FIELDS = "*";
+
 /** 把筛选面板的条件树转成请求里的条件：停用的项、没填完的条件、找不到的字段和空括号去掉。 */
-export function docFilter(nodes: FilterNode[], fields: SearchField[], text: string): DocFilter {
+export function docFilter(nodes: FilterNode[], fields: SearchField[]): DocFilter {
   const byPath = new Map(fields.map((f) => [f.path, f]));
   const walk = (list: FilterNode[]): DocFilterNode[] =>
     list.flatMap((n): DocFilterNode[] => {
@@ -297,13 +300,13 @@ export function docFilter(nodes: FilterNode[], fields: SearchField[], text: stri
         const children = walk(n.children);
         return children.length ? [{ kind: "group", join: n.join, children }] : [];
       }
+      if (!isComplete(n)) return [];
+      if (n.column === ALL_FIELDS) return [{ kind: "rule", join: n.join, field: "", type: "", op: "queryString", value: n.value }];
       const f = byPath.get(n.column);
-      if (!f || !isComplete(n)) return [];
+      if (!f) return [];
       return [{ kind: "rule", join: n.join, field: f.path, type: f.type, op: n.op, value: n.value, value2: n.value2, nested: f.nested }];
     });
-  const out: DocFilter = { nodes: walk(nodes) };
-  if (text.trim()) out.text = text.trim();
-  return out;
+  return { nodes: walk(nodes) };
 }
 
 export const isEmptyFilter = (f: DocFilter) => !f.nodes.length && !f.text;
