@@ -177,7 +177,7 @@ export default function StatusBar({
         {run && (
           <>
             {sqlLine && (
-              <span className="flex min-w-0 items-center gap-1">
+              <span className="flex min-w-0 max-w-[50%] items-center gap-1">
                 <button
                   type="button"
                   className="min-w-0 truncate font-mono hover:text-ink"
