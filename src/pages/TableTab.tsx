@@ -814,31 +814,29 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
 
   return (
     <div ref={box} className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>
+      {editable && (
+        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
+          <Button size="sm" variant="ghost" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} disabled={!dirty || saving} onClick={requestCommit}>
+            {t("table.commit")}
+          </Button>
+          <Button size="sm" variant="ghost" icon={<Undo2 size={14} />} disabled={!dirty || saving} onClick={clearChanges}>
+            {t("table.revert")}
+          </Button>
+          <Button size="sm" variant="ghost" icon={<FileCode2 size={14} />} disabled={!dirty} onClick={showPreview}>
+            {t("table.previewSql")}
+          </Button>
+          {dirty && <span className="ml-1 min-w-0 truncate text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>}
+        </div>
+      )}
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
-        {editable ? (
+        {!editable && readOnlyReason && (
           <>
-            <Button size="sm" variant="ghost" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} disabled={!dirty || saving} onClick={requestCommit}>
-              {t("table.commit")}
-            </Button>
-            <Button size="sm" variant="ghost" icon={<Undo2 size={14} />} disabled={!dirty || saving} onClick={clearChanges}>
-              {t("table.revert")}
-            </Button>
-            <Button size="sm" variant="ghost" icon={<FileCode2 size={14} />} disabled={!dirty} onClick={showPreview}>
-              {t("table.previewSql")}
-            </Button>
-            {dirty && <span className="ml-1 text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>}
+            <span className="flex min-w-0 items-center gap-1.5 px-1 text-muted" title={readOnlyReason}>
+              <Lock size={13} className="shrink-0" />
+              <span className="truncate">{t("table.readOnly", { reason: readOnlyReason })}</span>
+            </span>
             <span className="mx-1 h-3.5 w-px bg-line" />
           </>
-        ) : (
-          readOnlyReason && (
-            <>
-              <span className="flex min-w-0 items-center gap-1.5 px-1 text-muted" title={readOnlyReason}>
-                <Lock size={13} className="shrink-0" />
-                <span className="truncate">{t("table.readOnly", { reason: readOnlyReason })}</span>
-              </span>
-              <span className="mx-1 h-3.5 w-px bg-line" />
-            </>
-          )
         )}
         <Button
           size="sm"

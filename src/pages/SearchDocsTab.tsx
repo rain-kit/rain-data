@@ -579,7 +579,7 @@ export default function SearchDocsTab({
             <Button size="sm" variant="ghost" icon={<Undo2 size={14} />} disabled={!dirty || saving} onClick={() => setEdits(new Map())}>
               {t("table.revert")}
             </Button>
-            {dirty && <span className="text-xs text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>}
+            {dirty && <span className="shrink-0 text-xs whitespace-nowrap text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>}
             <span className="mx-0.5 h-3.5 w-px bg-line" />
           </>
         )}

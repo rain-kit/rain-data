@@ -438,7 +438,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
                   <FileCode2 size={12} />
                   {t("table.previewSql")}
                 </button>
-                <span className="ml-1 text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>
+                <span className="ml-1 whitespace-nowrap text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>
               </>
             )}
           </span>

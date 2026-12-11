@@ -6,6 +6,11 @@
 缺少当前版本的内容时，发布会失败。
 -->
 
+## v0.1.25
+
+- 可以编辑的表，数据标签里的“提交”“撤销”“预览 SQL”和“N 处修改未提交”移到工具栏上方单独一行，筛选、列、导出等按钮留在下面一行，标签变窄时不再互相挤压。
+- 修复 Elasticsearch / OpenSearch 文档标签的工具栏变窄时，“N 处修改未提交”被挤成一个字一行竖着显示的问题。
+
 ## v0.1.24
 
 - 新增 Elasticsearch（7.0 及以上，含 7.x 的 OSS 发行版）和 OpenSearch（1.0 及以上）连接：地址默认填写 `http://es.example.com` 或 `http://10.0.0.1:9200/es` 这样的完整 URL，不写端口时 HTTP 用 80、HTTPS 用 443，也可以切换到“主机和端口”分开填写主机、端口、协议和路径前缀；认证方式有不认证、用户名和密码、API Key（Elasticsearch）、Bearer Token 和 AWS IAM（SigV4），也可以经 SSH 隧道和代理连接。AWS IAM 用于 Amazon OpenSearch Service：填写 Access Key ID 和 Secret Access Key（临时凭证再填 Session Token）；区域留空时从 `search-xxx.us-east-1.es.amazonaws.com` 这样的地址识别。测试连接时显示服务器的发行版和版本，连接类型选错或版本不支持深翻页时给出提示；低于 7.0 的 Elasticsearch 不能连接。
