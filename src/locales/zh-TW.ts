@@ -2442,9 +2442,9 @@ const zhTW: Messages = {
   "search.docs.open": "瀏覽文件",
   "search.docs.total": "共 {total} 筆",
   "search.docs.exactCount": "精確計數",
-  "search.docs.table": "表格",
   "search.docs.sourceAll": "全部欄位",
   "search.docs.columns": "欄位",
+  "search.docs.jsonView": "JSON 檢視",
   "search.docs.sourceHint": "不選時取全部欄位",
   "search.docs.noPit": "這個版本不支援 PIT，只能翻到前 {n} 筆",
   "search.docs.sourceDisabled": "這個索引關閉了 _source，文件內容無法顯示",
@@ -2466,7 +2466,6 @@ const zhTW: Messages = {
   "search.doc.deleteMany": "刪除選取的 {count} 份文件？",
   "search.doc.deleted": "已刪除 {count} 份文件",
   "search.doc.view": "檢視文件",
-  "search.doc.detail": "文件詳細資料",
   "search.doc.copyJson": "複製為 JSON",
   "search.doc.copyId": "複製 _id",
 

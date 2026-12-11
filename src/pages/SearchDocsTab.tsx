@@ -1,12 +1,32 @@
-import { ChevronLeft, ChevronRight, Copy, Download, Filter, ListChecks, Loader2, Minus, PanelRight, Pencil, Plus, Sigma, Trash2, TriangleAlert, X } from "lucide-react";
+import {
+  Braces,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Filter,
+  ListChecks,
+  Loader2,
+  Minus,
+  PanelRight,
+  Pencil,
+  Plus,
+  Rows3,
+  Sigma,
+  SquareStack,
+  Trash2,
+  TriangleAlert,
+  X,
+} from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState } from "react";
 import DocGrid from "../components/DocGrid";
 import FilterBuilder from "../components/FilterBuilder";
+import RecordForm from "../components/RecordForm";
 import type { GridHandle } from "../components/ResultGrid";
 import SearchDialog, { type SearchTask } from "../components/SearchDialogs";
 import { SqlViewer } from "../components/SqlEditor";
-import { Button, cx, IconButton, Input, Menu, Segmented, TextArea, type MenuItem } from "../components/ui";
+import { Button, cx, IconButton, Input, Menu, TextArea, type MenuItem } from "../components/ui";
 import { errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
 import { activeSorts, newSort, type FilterNode, type FilterOp, type SortRule } from "../lib/filter";
@@ -16,7 +36,9 @@ import type { MessageKey } from "../locales/zh-CN";
 import type { RunStatus } from "../lib/runStatus";
 import {
   ALL_FIELDS,
+  docColumns,
   docFilter,
+  docGrid,
   enc,
   filterFields,
   findField,
@@ -141,9 +163,12 @@ export default function SearchDocsTab({
   const [cursors, setCursors] = useState<Cursor[]>([{}]);
   const [loading, setLoading] = useState(false);
   const [counting, setCounting] = useState(false);
-  const [view, setView] = useState<"table" | "json">("table");
+  const [view, setView] = useState<"grid" | "form" | "json">("grid");
+  const [formIndex, setFormIndex] = useState(0);
+  const [formCol, setFormCol] = useState<number>();
+  const [longCell, setLongCell] = useState(false);
+  const [longHintClosed, setLongHintClosed] = useState(false);
   const [detail, setDetail] = useState<SearchHit | null>(null);
-  const [showDetail, setShowDetail] = useState(true);
   const [task, setTask] = useState<SearchTask | null>(null);
   const seq = useRef(0);
   const ro = !!conn.readOnly;
@@ -306,7 +331,9 @@ export default function SearchDocsTab({
   const cur = cursors[cursors.length - 1];
   const from = cur.from ?? 0;
   const pageNo = cursors.length;
-  const hits = page?.hits ?? [];
+  const hits = useMemo(() => page?.hits ?? [], [page]);
+  const formGrid = useMemo(() => (view === "form" && hits.length ? docGrid(hits, docColumns(hits, mapping), mapping) : null), [view, hits, mapping]);
+  const formAt = Math.min(formIndex, Math.max(0, hits.length - 1));
   const nextCursor: Cursor | null = !page || hits.length < size ? null : page.pit ? (page.next ? { after: page.next } : null) : { from: from + size };
   const blocked = !!nextCursor && !page?.pit && page?.window !== undefined && from + size >= page.window;
 
@@ -370,9 +397,20 @@ export default function SearchDocsTab({
 
   const reload = () => load(cur, false);
   const selectedHits = () => {
+    if (view === "form") return hits[formAt] ? [hits[formAt]] : [];
     const rows = grid.current?.rangeRows() ?? [];
     return rows.map((r) => hits[r]).filter(Boolean);
   };
+  /** 打开表单视图，定位到表格里选中的单元格。 */
+  const openForm = () => {
+    if (view === "grid") {
+      const cell = grid.current?.selected();
+      setFormCol(cell?.c);
+      if (cell) setFormIndex(cell.r);
+    }
+    setView("form");
+  };
+  const longHint = longCell && view === "grid" && hits.length > 0 && !longHintClosed;
   const edit = async (hit?: SearchHit) => {
     // 只取了部分字段时先读出完整的文档，避免保存时丢掉其他字段。
     if (hit && source.length) {
@@ -392,7 +430,7 @@ export default function SearchDocsTab({
     const hit = hits[r];
     if (!hit) return [];
     return [
-      { label: t("search.doc.view"), icon: <PanelRight size={14} />, divider: true, onClick: () => (setDetail(hit), setShowDetail(true)) },
+      { label: t("search.doc.view"), icon: <PanelRight size={14} />, divider: true, onClick: () => setDetail(hit) },
       { label: t("search.doc.copyJson"), icon: <Copy size={14} />, onClick: () => writeText(JSON.stringify(hit._source ?? {}, null, 2)).catch(toast.error) },
       { label: t("search.doc.copyId"), onClick: () => writeText(hit._id).catch(toast.error) },
       { label: t("common.edit"), icon: <Pencil size={14} />, divider: true, disabled: ro, onClick: () => edit(hit) },
@@ -463,22 +501,39 @@ export default function SearchDocsTab({
         />
         <span className="flex-1" />
         {!panelOpen && exportButton}
-        <Segmented
-          value={view}
-          onChange={setView}
-          options={[
-            { value: "table" as const, label: t("search.docs.table") },
-            { value: "json" as const, label: "JSON" },
-          ]}
-        />
-        <IconButton
-          label={t("search.doc.detail")}
-          size="sm"
-          className={showDetail ? "bg-accent/10 text-accent" : undefined}
-          onClick={() => setShowDetail((v) => !v)}
-        >
-          <PanelRight size={15} />
-        </IconButton>
+        <span className="mx-0.5 h-3.5 w-px bg-line" />
+        {(
+          [
+            ["grid", <Rows3 size={14} />, t("table.gridView")],
+            ["form", <SquareStack size={14} />, t("table.formView")],
+            ["json", <Braces size={14} />, t("search.docs.jsonView")],
+          ] as const
+        ).map(([v, icon, label]) => (
+          <span key={v} className="relative">
+            <Button
+              size="sm"
+              variant="ghost"
+              className={cx("shrink-0", view === v && "bg-accent/10 text-accent hover:bg-accent/16")}
+              icon={icon}
+              disabled={v === "form" && !hits.length}
+              onClick={() => view !== v && (v === "form" ? openForm() : setView(v))}
+            >
+              {label}
+            </Button>
+            {v === "form" && longHint && (
+              <div className="absolute top-full right-0 z-30 mt-1.5 flex items-center gap-2 rounded-lg border border-line bg-surface py-1.5 pr-1.5 pl-3 text-xs whitespace-nowrap shadow-lg">
+                <span className="absolute -top-1 right-2.5 size-2 rotate-45 border-t border-l border-line bg-surface" />
+                <span className="text-ink">{t("table.longCellHint")}</span>
+                <Button size="sm" variant="primary" onClick={openForm}>
+                  {t("table.longCellOpen")}
+                </Button>
+                <IconButton label={t("common.close")} size="sm" className="size-5" onClick={() => setLongHintClosed(true)}>
+                  <X size={12} />
+                </IconButton>
+              </div>
+            )}
+          </span>
+        ))}
       </div>
       {panelOpen && (
         <FilterBuilder
@@ -545,7 +600,20 @@ export default function SearchDocsTab({
       )}
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          {view === "table" ? (
+          {view === "form" && formGrid ? (
+            <RecordForm
+              columns={formGrid.columns}
+              info={[]}
+              rows={formGrid.rows}
+              index={formAt}
+              keyCols={[0]}
+              rowMark={() => undefined}
+              edited={() => false}
+              cellMark={() => undefined}
+              onMove={setFormIndex}
+              focusCol={formCol}
+            />
+          ) : view !== "json" ? (
             <DocGrid
               ref={grid}
               connId={conn.id}
@@ -555,20 +623,18 @@ export default function SearchDocsTab({
               rowOffset={page?.pit ? (pageNo - 1) * size : from}
               sort={sort}
               onSort={onSort}
-              onActivate={(r) => {
-                setDetail(hits[r] ?? null);
-                setShowDetail(true);
-              }}
+              onActivate={(r) => setDetail(hits[r] ?? null)}
               cellMenu={cellMenu}
               onRefresh={reload}
               refreshing={loading}
               idWarning={page?.idSort ? t("search.warn.idSort") : undefined}
+              onLongCell={setLongCell}
             />
           ) : (
             <SqlViewer kind={conn.kind} language="json" value={JSON.stringify(hits, null, 2)} className="flex-1" />
           )}
         </div>
-        {showDetail && detail && (
+        {view === "grid" && detail && (
           <aside className="flex w-[380px] shrink-0 flex-col border-l border-line">
             <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2">
               <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium" title={detail._id}>

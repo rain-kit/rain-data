@@ -31,8 +31,10 @@ const DocGrid = forwardRef<
     refreshing: boolean;
     /** _id 列需要注意的问题，列头显示为黄色，鼠标移上去显示。 */
     idWarning?: string;
+    /** 选中的单元格内容比列宽长很多时为 true。 */
+    onLongCell?: (long: boolean) => void;
   }
->(function DocGrid({ connId, index, hits, mapping, rowOffset, sort, onSort, onActivate, cellMenu, onRefresh, refreshing, idWarning }, ref) {
+>(function DocGrid({ connId, index, hits, mapping, rowOffset, sort, onSort, onActivate, cellMenu, onRefresh, refreshing, idWarning, onLongCell }, ref) {
   const key = layoutKey(connId, index);
   const [layout, setLayout] = useState(() => loadLayout(key));
   const { columns, rows } = useMemo(() => docGrid(hits, docColumns(hits, mapping), mapping), [hits, mapping]);
@@ -54,6 +56,7 @@ const DocGrid = forwardRef<
       }}
       onRefresh={onRefresh}
       refreshing={refreshing}
+      onLongCell={onLongCell}
     />
   );
 });

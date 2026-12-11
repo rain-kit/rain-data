@@ -2490,9 +2490,9 @@ const en: Messages = {
   "search.docs.open": "Browse documents",
   "search.docs.total": "{total} total",
   "search.docs.exactCount": "Exact count",
-  "search.docs.table": "Table",
   "search.docs.sourceAll": "All fields",
   "search.docs.columns": "Columns",
+  "search.docs.jsonView": "JSON view",
   "search.docs.sourceHint": "Leave empty to fetch all fields",
   "search.docs.noPit": "This version does not support PIT; only the first {n} results can be paged",
   "search.docs.sourceDisabled": "_source is disabled for this index; document content cannot be shown",
@@ -2515,7 +2515,6 @@ const en: Messages = {
   "search.doc.deleted": "Deleted {count} documents",
   "search.doc.deleted_one": "Deleted {count} document",
   "search.doc.view": "View document",
-  "search.doc.detail": "Document details",
   "search.doc.copyJson": "Copy as JSON",
   "search.doc.copyId": "Copy _id",
 

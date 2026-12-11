@@ -2441,9 +2441,9 @@ const zhCN = {
   "search.docs.open": "浏览文档",
   "search.docs.total": "共 {total} 条",
   "search.docs.exactCount": "精确计数",
-  "search.docs.table": "表格",
   "search.docs.sourceAll": "全部字段",
   "search.docs.columns": "列",
+  "search.docs.jsonView": "JSON 视图",
   "search.docs.sourceHint": "不选时取全部字段",
   "search.docs.noPit": "这个版本不支持 PIT，只能翻到前 {n} 条",
   "search.docs.sourceDisabled": "这个索引关闭了 _source，文档内容不能显示",
@@ -2465,7 +2465,6 @@ const zhCN = {
   "search.doc.deleteMany": "删除选中的 {count} 个文档？",
   "search.doc.deleted": "已删除 {count} 个文档",
   "search.doc.view": "查看文档",
-  "search.doc.detail": "文档详情",
   "search.doc.copyJson": "复制为 JSON",
   "search.doc.copyId": "复制 _id",
 
