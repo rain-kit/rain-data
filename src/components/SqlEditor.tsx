@@ -655,6 +655,29 @@ const changeCase = (upper: boolean) => (v: EditorView) => {
   return true;
 };
 
+/**
+ * 没有焦点时点击编辑器，先自己获得焦点再还原滚动位置。WebKit 26 的 focus({ preventScroll }) 不起作用，
+ * 会滚回失去焦点前光标所在的位置，拖动选择时就从点击处一直选到那里；Tauri 在 macOS 上的 UA 不带 Safari 版本号，
+ * CodeMirror 认不出来，不会自己绕开。
+ */
+const focusKeepScroll = EditorView.domEventHandlers({
+  mousedown(e, v) {
+    if (e.button !== 0 || v.hasFocus) return false;
+    const stack: [Element, number, number][] = [];
+    for (let el: Element | null = v.scrollDOM; el; el = el.parentElement) stack.push([el, el.scrollLeft, el.scrollTop]);
+    const restore = () => {
+      for (const [el, left, top] of stack) {
+        if (el.scrollLeft !== left) el.scrollLeft = left;
+        if (el.scrollTop !== top) el.scrollTop = top;
+      }
+    };
+    v.contentDOM.focus();
+    restore();
+    requestAnimationFrame(restore);
+    return false;
+  },
+});
+
 /** 去掉 CodeMirror 自带的、已经改成可自定义的按键，改了快捷键后原来的按键不再生效。 */
 const without = (list: readonly KeyBinding[], ...runs: Command[]) => list.filter((b) => !b.run || !runs.includes(b.run));
 const builtinKeys = [
@@ -807,6 +830,7 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
           placeholder(p.placeholder ?? ""),
           EditorState.readOnly.of(!!p.readOnly),
           theme,
+          focusKeepScroll,
           marks,
           lang.current.of(langExt(p)),
           font.current.of(fontExt(p)),
@@ -1030,6 +1054,7 @@ export function SqlViewer({
           keymap.of(viewerKeys),
           EditorState.readOnly.of(true),
           viewerTheme,
+          focusKeepScroll,
           lang.current.of(language === "json" ? searchLanguage : DIALECT[kind].language),
           font.current.of(fontExt(size, family, compact)),
           phrases.current.of(phrasesExt()),
