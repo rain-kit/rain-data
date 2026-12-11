@@ -121,6 +121,7 @@ pub fn run() {
             commands::db::sql_split,
             commands::db::lint_refresh,
             commands::db::sql_lint,
+            commands::search::search_aws_profiles,
             commands::search::search_info,
             commands::search::search_indices,
             commands::search::search_mapping,

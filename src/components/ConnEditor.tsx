@@ -5,7 +5,8 @@ import { loadGroups } from "../lib/groups";
 import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, type ConnColor } from "../lib/format";
 import { tm, useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
-import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type SaveConnReq, type SearchAuth, type SslMode } from "../lib/types";
+import { awsRegionOf, searchApi } from "../lib/search";
+import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type AwsSource, type ConnView, type DbKind, type KindInfo, type SaveConnReq, type SearchAuth, type SslMode } from "../lib/types";
 import { netFromConn, netToReq, ProxyFields, SecretInput, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
 import KindIcon from "./KindIcon";
 import { SshPanel } from "./SshEditor";
@@ -79,6 +80,12 @@ interface Form {
   /** 搜索引擎按完整地址填写；保存时拆成协议、主机、端口和路径前缀。 */
   searchUrlMode: boolean;
   searchUrl: string;
+  /** IAM 认证：Access Key ID 填在 user，Secret Access Key 填在 password。 */
+  awsSource: AwsSource;
+  awsProfile: string;
+  awsRegion: string;
+  awsTemporary: boolean;
+  awsSessionToken: string;
   net: NetForm;
 }
 
@@ -227,6 +234,11 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     searchPath: c?.search?.path ?? "",
     searchUrlMode: !c?.search?.hostPort,
     searchUrl: "",
+    awsSource: c?.search?.aws?.source ?? "keys",
+    awsProfile: c?.search?.aws?.profile ?? "",
+    awsRegion: c?.search?.aws?.region ?? "",
+    awsTemporary: !!c?.search?.aws?.temporary,
+    awsSessionToken: "",
     net: withSearchSsl(netFromConn(c), c ? null : k),
   };
   return isSearchKind(k) && form.searchUrlMode ? { ...form, searchUrl: searchUrlOf(form) } : form;
@@ -284,7 +296,23 @@ function toReq(form: Form, id: string): SaveConnReq {
         : undefined,
       cluster: f.cluster && !f.sentinel ? { enabled: true, nodes: clusterNodes(f) } : undefined,
     },
-    search: isSearchKind(f.kind) ? { auth: f.searchAuth, path: f.searchPath.trim(), hostPort: !f.searchUrlMode || undefined } : undefined,
+    search: isSearchKind(f.kind)
+      ? {
+          auth: f.searchAuth,
+          path: f.searchPath.trim(),
+          hostPort: !f.searchUrlMode || undefined,
+          aws:
+            f.searchAuth === "aws"
+              ? {
+                  source: f.awsSource,
+                  profile: f.awsProfile.trim(),
+                  region: f.awsRegion.trim(),
+                  temporary: f.awsTemporary,
+                  sessionToken: f.awsSessionToken.trim(),
+                }
+              : undefined,
+        }
+      : undefined,
     ...netToReq(f.net),
   };
 }
@@ -336,6 +364,14 @@ export default function ConnEditor({
   const search = isSearchKind(f.kind);
   const sql = !kv && !search;
   const https = isHttps(f.net.ssl.mode);
+  const aws = search && f.searchAuth === "aws";
+  const detectedRegion = aws ? awsRegionOf(f.searchUrlMode ? (parseFormUrl(f)?.host ?? "") : f.host) : "";
+  const [awsProfiles, setAwsProfiles] = useState<string[]>([]);
+  const loadProfiles = open && aws && f.awsSource === "profile";
+
+  useEffect(() => {
+    if (loadProfiles) searchApi.awsProfiles().then(setAwsProfiles, () => setAwsProfiles([]));
+  }, [loadProfiles]);
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => {
     setF((cur) => ({ ...cur, [k]: v }));
@@ -428,6 +464,12 @@ export default function ConnEditor({
         if (search && !SEARCH_PATH_RE.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
       }
       if (!f.user.trim() && !info?.caps.optionalUser) e.user = t("err.conn.userRequired");
+      if (aws) {
+        const region = f.awsRegion.trim().toLowerCase();
+        if (f.awsSource === "keys" && !f.user.trim()) e.user = t("err.conn.awsKeyRequired");
+        if (!/^[a-z0-9-]*$/.test(region)) e.awsRegion = t("err.conn.awsRegionInvalid", { value: f.awsRegion.trim() });
+        else if (f.awsSource === "keys" && !region && !detectedRegion) e.awsRegion = t("err.conn.awsRegionRequired");
+      }
       if (kv) {
         const bad = (v: string) => v && !/^\d+$/.test(v);
         if (!f.cluster && bad(f.database.trim())) e.database = t("err.conn.dbNumberInvalid", { value: f.database.trim() });
@@ -793,12 +835,44 @@ export default function ConnEditor({
                         <Select<SearchAuth>
                           value={f.searchAuth}
                           onChange={(v) => set("searchAuth", v)}
-                          options={(["none", "basic", ...(f.kind === "elasticsearch" ? ["apiKey" as const] : []), "bearer"] as SearchAuth[]).map((a) => ({
+                          options={(["none", "basic", ...(f.kind === "elasticsearch" ? ["apiKey" as const] : []), "bearer", "aws"] as SearchAuth[]).map((a) => ({
                             value: a,
                             label: t(`search.auth.${a}`),
                           }))}
                         />
                       </Field>
+                      {aws && (
+                        <>
+                          <div className="flex items-start gap-3">
+                            <Field label={t("search.aws.source")}>
+                              <Segmented<AwsSource>
+                                className="self-start"
+                                value={f.awsSource}
+                                options={[
+                                  { value: "keys", label: "Access Key" },
+                                  { value: "profile", label: t("search.aws.sourceProfile") },
+                                ]}
+                                onChange={(v) => set("awsSource", v)}
+                              />
+                            </Field>
+                            <Field label={t("search.aws.region")} error={errors.awsRegion} hint={t("search.aws.regionHint")} className="min-w-0 flex-1">
+                              <Input
+                                mono
+                                placeholder={detectedRegion || "us-east-1"}
+                                value={f.awsRegion}
+                                invalid={!!errors.awsRegion}
+                                onChange={(e) => set("awsRegion", e.target.value)}
+                                onKeyDown={onEnter}
+                              />
+                            </Field>
+                          </div>
+                          {f.awsSource === "profile" && (
+                            <Field label={t("search.aws.profile")} hint={t("search.aws.profileHint")}>
+                              <ComboInput value={f.awsProfile} options={awsProfiles} placeholder="default" onChange={(v) => set("awsProfile", v)} />
+                            </Field>
+                          )}
+                        </>
+                      )}
                     </>
                   )}
                   {f.cluster && (
@@ -816,11 +890,11 @@ export default function ConnEditor({
                       />
                     </Field>
                   )}
-                  {!(search && f.searchAuth === "none") && (
+                  {!(search && f.searchAuth === "none") && !(aws && f.awsSource === "profile") && (
                     <>
                       <div className="flex items-start gap-3">
-                        {!(search && f.searchAuth !== "basic") && (
-                          <Field label={t("editor.user")} error={errors.user} className="min-w-0 flex-1">
+                        {!(search && f.searchAuth !== "basic" && !aws) && (
+                          <Field label={aws ? "Access Key ID" : t("editor.user")} error={errors.user} className="min-w-0 flex-1">
                             <Input
                               mono
                               placeholder={info?.caps.optionalUser ? t("editor.userOptional") : undefined}
@@ -832,7 +906,15 @@ export default function ConnEditor({
                           </Field>
                         )}
                         <Field
-                          label={search && f.searchAuth === "apiKey" ? "API Key" : search && f.searchAuth === "bearer" ? t("search.auth.token") : t("conn.password")}
+                          label={
+                            search && f.searchAuth === "apiKey"
+                              ? "API Key"
+                              : search && f.searchAuth === "bearer"
+                                ? t("search.auth.token")
+                                : aws
+                                  ? "Secret Access Key"
+                                  : t("conn.password")
+                          }
                           className="min-w-0 flex-1"
                           hint={
                             conn?.hasPassword && f.savePassword && !f.clearPassword
@@ -851,6 +933,25 @@ export default function ConnEditor({
                           />
                         </Field>
                       </div>
+                      {aws && (
+                        <>
+                          <SwitchRow
+                            title={t("search.aws.temporary")}
+                            desc={t("search.aws.temporaryDesc")}
+                            checked={f.awsTemporary}
+                            onChange={(v) => set("awsTemporary", v)}
+                          />
+                          {f.awsTemporary && (
+                            <SecretInput
+                              label="Session Token"
+                              value={f.awsSessionToken}
+                              saved={!!conn?.savedSecrets.includes("aws.sessionToken")}
+                              onChange={(v) => set("awsSessionToken", v)}
+                              onEnter={onEnter}
+                            />
+                          )}
+                        </>
+                      )}
                       <SwitchRow
                         title={t("editor.savePassword")}
                         desc={t(f.savePassword ? "editor.savePasswordDesc" : "editor.askPasswordDesc")}

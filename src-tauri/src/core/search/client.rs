@@ -13,6 +13,7 @@ use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::aws::AwsSigner;
 use crate::core::db::postgres::tls_connector;
 use crate::core::db::{ConnectOptions, DbError, DbResult, SslMode};
 use crate::core::forward::Forwarder;
@@ -31,13 +32,15 @@ pub enum Auth {
     /// Elasticsearch 的 API Key：填 `id:key` 时转成 Base64，已经编码过的原样使用。
     ApiKey(String),
     Bearer(String),
+    /// Amazon OpenSearch Service 的 IAM 认证，每个请求单独签名。
+    Aws(AwsSigner),
 }
 
 impl Auth {
     fn header(&self) -> Option<String> {
         let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
         match self {
-            Auth::None => None,
+            Auth::None | Auth::Aws(_) => None,
             Auth::Basic { user, password } if user.is_empty() && password.is_empty() => None,
             Auth::Basic { user, password } => {
                 Some(format!("Basic {}", b64(&format!("{user}:{password}"))))
@@ -180,6 +183,7 @@ pub struct SearchClient {
     /// scheme://host:port/前缀，不以 / 结尾。
     base: String,
     auth: Option<HeaderValue>,
+    aws: Option<Arc<AwsSigner>>,
     /// 转发端口在客户端存在期间保持。
     _forward: Option<Arc<Forwarder>>,
 }
@@ -202,7 +206,7 @@ impl SearchClient {
         }
         let http = b.build().map_err(|e| DbError::new(e.to_string()))?;
         let scheme = if https { "https" } else { "http" };
-        let auth = auth
+        let header = auth
             .header()
             .map(|h| HeaderValue::from_str(&h).map_err(|e| DbError::new(e.to_string())))
             .transpose()?
@@ -218,9 +222,43 @@ impl SearchClient {
                 opts.port,
                 path.trim_end_matches('/')
             ),
-            auth,
+            auth: header,
+            aws: match auth {
+                Auth::Aws(s) => Some(Arc::new(s.clone())),
+                _ => None,
+            },
             _forward: opts.forward.clone(),
         })
+    }
+
+    /// 带上认证和请求体；IAM 认证按方法、地址和请求体签名。
+    fn request(&self, method: Method, path: &str, body: Body) -> DbResult<reqwest::RequestBuilder> {
+        let url = reqwest::Url::parse(&self.url(path)).map_err(|e| DbError::new(e.to_string()))?;
+        let (content_type, body) = match body {
+            Body::None => (None, None),
+            Body::Json(s) => (Some("application/json"), Some(s)),
+            Body::Ndjson(s) => (Some("application/x-ndjson"), Some(s)),
+        };
+        let signed = self.aws.as_ref().map(|s| {
+            let bytes = body.as_deref().unwrap_or_default().as_bytes();
+            s.sign(method.as_str(), &url, bytes, chrono::Utc::now())
+        });
+        let mut req = self.http.request(method, url);
+        if let Some(a) = &self.auth {
+            req = req.header(header::AUTHORIZATION, a.clone());
+        }
+        for (k, v) in signed.into_iter().flatten() {
+            let mut v = HeaderValue::from_str(&v).map_err(|e| DbError::new(e.to_string()))?;
+            v.set_sensitive(k == "authorization" || k == "x-amz-security-token");
+            req = req.header(k, v);
+        }
+        if let Some(t) = content_type {
+            req = req.header(header::CONTENT_TYPE, t);
+        }
+        if let Some(b) = body {
+            req = req.body(b);
+        }
+        Ok(req)
     }
 
     /// 完整地址：path 以 / 开头，可以带查询参数。
@@ -242,23 +280,13 @@ impl SearchClient {
         timeout: Option<Duration>,
         limit: Option<usize>,
     ) -> DbResult<Response> {
-        let mut req = self.http.request(method, self.url(path));
-        if let Some(a) = &self.auth {
-            req = req.header(header::AUTHORIZATION, a.clone());
-        }
+        let mut req = self.request(method, path, body)?;
         if let Some(id) = opaque_id {
             req = req.header("X-Opaque-Id", id);
         }
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
-        req = match body {
-            Body::None => req,
-            Body::Json(s) => req.header(header::CONTENT_TYPE, "application/json").body(s),
-            Body::Ndjson(s) => req
-                .header(header::CONTENT_TYPE, "application/x-ndjson")
-                .body(s),
-        };
         let mut resp = req.send().await.map_err(net_error)?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
@@ -300,18 +328,7 @@ impl SearchClient {
         out: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> DbResult<u64> {
         use tokio::io::AsyncWriteExt;
-        let mut req = self.http.request(method, self.url(path));
-        if let Some(a) = &self.auth {
-            req = req.header(header::AUTHORIZATION, a.clone());
-        }
-        req = match body {
-            Body::None => req,
-            Body::Json(s) => req.header(header::CONTENT_TYPE, "application/json").body(s),
-            Body::Ndjson(s) => req
-                .header(header::CONTENT_TYPE, "application/x-ndjson")
-                .body(s),
-        };
-        let mut resp = req.send().await.map_err(net_error)?;
+        let mut resp = self.request(method, path, body)?.send().await.map_err(net_error)?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.bytes().await.map_err(net_error)?;
@@ -442,6 +459,89 @@ mod tests {
             ),
             "[types removal] Specifying types is deprecated."
         );
+    }
+
+    /// 签名用的 Host 和实际发出的一致，签名头都带上。
+    #[tokio::test]
+    async fn aws_signed_request() {
+        use super::super::aws::AwsCredentials;
+        use crate::core::db::{DbKind, SslConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8(buf).unwrap().to_ascii_lowercase()
+        });
+
+        let opts = ConnectOptions {
+            kind: DbKind::Opensearch,
+            host: "127.0.0.1".into(),
+            port,
+            user: String::new(),
+            password: String::new(),
+            database: String::new(),
+            file: Default::default(),
+            connect_timeout: Duration::from_secs(5),
+            read_only: false,
+            charset: String::new(),
+            time_zone: String::new(),
+            init_sql: String::new(),
+            ssl: SslConfig {
+                mode: SslMode::Disable,
+                ..Default::default()
+            },
+            tls_host: String::new(),
+            dialer: None,
+            forward: None,
+            sentinel: None,
+            cluster: None,
+        };
+        let signer = AwsSigner {
+            creds: AwsCredentials {
+                access_key: "AKID".into(),
+                secret_key: "secret".into(),
+                session_token: "tok".into(),
+            },
+            region: "us-east-1".into(),
+            service: "es".into(),
+        };
+        let client = SearchClient::new(&opts, &Auth::Aws(signer.clone()), "").unwrap();
+        let path = "/_cat/indices?v&s=index:desc";
+        let r = client
+            .send(Method::GET, path, Body::None, None, None, None)
+            .await
+            .unwrap();
+        assert!(r.ok());
+
+        let req = server.await.unwrap();
+        let header = |name: &str| {
+            req.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(header("host"), format!("127.0.0.1:{port}"));
+        assert_eq!(header("x-amz-security-token"), "tok");
+        let now = chrono::NaiveDateTime::parse_from_str(&header("x-amz-date"), "%Y%m%dt%H%M%Sz")
+            .unwrap()
+            .and_utc();
+        let url = reqwest::Url::parse(&client.url(path)).unwrap();
+        let signed = signer.sign("GET", &url, b"", now);
+        let auth = signed.iter().find(|(k, _)| *k == "authorization").unwrap();
+        assert_eq!(header("authorization"), auth.1.to_ascii_lowercase());
     }
 
     #[test]

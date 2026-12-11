@@ -1,6 +1,7 @@
 //! 搜索引擎（Elasticsearch 7.0 起、OpenSearch 1.0 起）：共用一个 HTTP 客户端，按版本选择请求的写法。
 //! 不依赖 Tauri，连接、缓存和取消在 `service::search`。
 
+pub mod aws;
 pub mod bulk;
 pub mod cat;
 pub mod client;

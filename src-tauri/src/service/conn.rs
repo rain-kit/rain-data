@@ -18,14 +18,15 @@ use crate::core::db::{self, ConnectOptions, Dialer, SentinelOptions, Session};
 use crate::core::proxy::ProxyConfig;
 use crate::core::redis::KvSession;
 use crate::core::redis::cluster::{Connector, format_addr};
+use crate::core::search::aws::{self, AwsCredentials, AwsSigner};
 use crate::core::search::{self, Auth, SearchClient, SearchInfo};
 use crate::core::ssh::jump;
 use crate::error::{self, ApiError, ApiResult};
 use crate::events::{self, EventSink};
 use crate::i18n::pick;
 use crate::model::{
-    ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq, SearchAuth,
-    SshProfile, TestResult, parse_addr,
+    AwsSource, ConnView, Connection, DbGroup, ProxyMode, REDIS_PORT, SENTINEL_PORT, SaveConnReq,
+    SearchAuth, SshProfile, TestResult, parse_addr,
 };
 use crate::secrets::{self, Secrets};
 use crate::store::{ConnStore, StoreError};
@@ -79,9 +80,10 @@ pub async fn open_session(opts: &ConnectOptions) -> ApiResult<Box<dyn Session>> 
         .unwrap_or_else(|_| Err(connect_timeout(&opts)))
 }
 
-/// 搜索引擎的认证：password 里是密码、API Key 或令牌。
-pub fn search_auth(c: &Connection, password: &str) -> Auth {
-    match c.search.auth {
+/// 搜索引擎的认证：password 里是密码、API Key、令牌或 Secret Access Key。
+/// IAM 认证读取配置文件时，配置不存在或没有访问密钥返回错误。
+pub fn search_auth(c: &Connection, password: &str) -> ApiResult<Auth> {
+    Ok(match c.search.auth {
         SearchAuth::None => Auth::None,
         SearchAuth::Basic => Auth::Basic {
             user: c.user.clone(),
@@ -89,7 +91,55 @@ pub fn search_auth(c: &Connection, password: &str) -> Auth {
         },
         SearchAuth::ApiKey => Auth::ApiKey(password.to_string()),
         SearchAuth::Bearer => Auth::Bearer(password.to_string()),
-    }
+        SearchAuth::Aws => Auth::Aws(aws_signer(c, password)?),
+    })
+}
+
+fn aws_signer(c: &Connection, password: &str) -> ApiResult<AwsSigner> {
+    let a = &c.search.aws;
+    let (creds, profile_region) = match a.source {
+        AwsSource::Keys => (
+            AwsCredentials {
+                access_key: c.user.clone(),
+                secret_key: password.to_string(),
+                session_token: a.session_token.clone(),
+            },
+            String::new(),
+        ),
+        AwsSource::Profile => {
+            let p = aws::load_profile(&a.profile).map_err(|e| {
+                error::CONN_INVALID.msg(match e {
+                    aws::ProfileError::NotFound(name) => msg!(
+                        "err.conn.awsProfileNotFound",
+                        "AWS 配置文件里没有配置 {name}",
+                        name
+                    ),
+                    aws::ProfileError::NoKeys(name) => msg!(
+                        "err.conn.awsProfileNoKeys",
+                        "AWS 配置 {name} 里没有 aws_access_key_id 和 aws_secret_access_key（不支持 SSO、AssumeRole 和 credential_process）",
+                        name
+                    ),
+                })
+            })?;
+            (p.creds, p.region)
+        }
+    };
+    let region = [a.region.clone()]
+        .into_iter()
+        .chain(aws::region_from_host(&c.host))
+        .chain([profile_region])
+        .find(|r| !r.is_empty())
+        .ok_or_else(|| {
+            error::CONN_INVALID.msg(msg!(
+                "err.conn.awsRegionRequired",
+                "无法从地址识别区域，请填写区域，例如 us-east-1"
+            ))
+        })?;
+    Ok(AwsSigner {
+        creds,
+        region,
+        service: aws::SERVICE.to_string(),
+    })
 }
 
 /// 连接搜索引擎并识别版本。经隧道时先准备好转发端口，超过 connect_timeout 时放弃。
@@ -99,7 +149,7 @@ pub async fn open_search(
 ) -> ApiResult<(SearchClient, SearchInfo)> {
     let opts = dial(opts).await?;
     let connect = async {
-        let client = SearchClient::new(&opts, &search_auth(c, &opts.password), &c.search.path)
+        let client = SearchClient::new(&opts, &search_auth(c, &opts.password)?, &c.search.path)
             .map_err(|e| connect_error(&opts, e))?;
         let info = search::identify(&client).await.map_err(|e| match e {
             search::IdentifyError::Db(e) => connect_error(&opts, e),

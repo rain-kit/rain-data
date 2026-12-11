@@ -120,6 +120,45 @@ pub enum SearchAuth {
     /// `Authorization: ApiKey xxx`，只有 Elasticsearch 有。
     ApiKey,
     Bearer,
+    /// Amazon OpenSearch Service 的 IAM 认证（SigV4 签名），见 [`AwsConfig`]。
+    Aws,
+}
+
+/// IAM 凭证从哪里来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AwsSource {
+    /// user 里是 Access Key ID，password 里是 Secret Access Key。
+    #[default]
+    Keys,
+    /// 每次打开连接时读取 AWS 共享配置文件（~/.aws/credentials、~/.aws/config）里的配置。
+    Profile,
+}
+
+/// IAM 认证的选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AwsConfig {
+    #[serde(default)]
+    pub source: AwsSource,
+    /// 为空时用环境变量 AWS_PROFILE，再没有时用 default。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+    /// 为空时从终端节点地址识别，再识别不出时用配置文件里的区域。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    /// 填写临时凭证的会话令牌。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
+    /// 只在请求里出现，保存时移到 secrets。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_token: String,
+}
+
+impl AwsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == AwsConfig::default()
+    }
 }
 
 /// 搜索引擎连接的选项。是否用 HTTPS 由 SSL 决定：关闭 SSL 时用 HTTP。
@@ -128,6 +167,9 @@ pub enum SearchAuth {
 pub struct SearchConfig {
     #[serde(default)]
     pub auth: SearchAuth,
+    /// 只在认证方式是 IAM 时有内容。
+    #[serde(default, skip_serializing_if = "AwsConfig::is_default")]
+    pub aws: AwsConfig,
     /// 经反向代理访问时的路径前缀，如 /es，为空表示根路径。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
@@ -572,6 +614,28 @@ impl Connection {
                 }
                 SearchAuth::ApiKey | SearchAuth::Bearer => self.user.clear(),
                 SearchAuth::Basic => {}
+                SearchAuth::Aws => {
+                    let a = &mut s.aws;
+                    trim(&mut a.profile);
+                    trim(&mut a.region);
+                    a.region.make_ascii_lowercase();
+                    a.session_token = a.session_token.trim().to_string();
+                    match a.source {
+                        AwsSource::Keys => a.profile.clear(),
+                        AwsSource::Profile => {
+                            self.user.clear();
+                            self.password.clear();
+                            self.save_password = true;
+                            a.temporary = false;
+                        }
+                    }
+                    if !a.temporary {
+                        a.session_token.clear();
+                    }
+                }
+            }
+            if s.auth != SearchAuth::Aws {
+                s.aws = AwsConfig::default();
             }
             if self.kind != DbKind::Elasticsearch && s.auth == SearchAuth::ApiKey {
                 s.auth = SearchAuth::Basic;
@@ -810,6 +874,33 @@ impl Connection {
                 value
             ));
         }
+        if self.search.auth == SearchAuth::Aws {
+            let a = &self.search.aws;
+            if a.source == AwsSource::Keys && self.user.is_empty() {
+                return Err(msg!("err.conn.awsKeyRequired", "请填写 Access Key ID"));
+            }
+            if !a
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                let value = &a.region;
+                return Err(msg!(
+                    "err.conn.awsRegionInvalid",
+                    "区域应写成 us-east-1 这样的代码：{value}",
+                    value
+                ));
+            }
+            if a.source == AwsSource::Keys
+                && a.region.is_empty()
+                && crate::core::search::aws::region_from_host(&self.host).is_none()
+            {
+                return Err(msg!(
+                    "err.conn.awsRegionRequired",
+                    "无法从地址识别区域，请填写区域，例如 us-east-1"
+                ));
+            }
+        }
         if self.kv.separator.chars().count() > MAX_SEPARATOR_LEN {
             let max = MAX_SEPARATOR_LEN;
             return Err(msg!(
@@ -845,6 +936,7 @@ impl Connection {
         self.proxy.password.clear();
         self.ssl.password.clear();
         self.kv.sentinel.password.clear();
+        self.search.aws.session_token.clear();
     }
 
     /// 要保存的密码类字段：(凭据种类, 值)。数据库密码只在勾选保存密码时保存，代理等的密码只在用到时保存。
@@ -865,6 +957,9 @@ impl Connection {
         }
         if self.kv.sentinel.enabled() {
             out.push(("sentinel.password".to_string(), &mut self.kv.sentinel.password));
+        }
+        if self.search.auth == SearchAuth::Aws && self.search.aws.temporary {
+            out.push(("aws.sessionToken".to_string(), &mut self.search.aws.session_token));
         }
         out
     }
@@ -1009,6 +1104,58 @@ pub(crate) mod tests {
         m.search.path = "/es".into();
         m.normalize();
         assert!(m.search.is_default());
+    }
+
+    #[test]
+    fn normalize_search_aws() {
+        let mut c = Connection {
+            kind: DbKind::Opensearch,
+            host: "search-logs.us-east-1.es.amazonaws.com".into(),
+            user: " AKID ".into(),
+            password: "secret".into(),
+            search: SearchConfig {
+                auth: SearchAuth::Aws,
+                aws: AwsConfig {
+                    profile: "dev".into(),
+                    region: " EU-West-1 ".into(),
+                    temporary: true,
+                    session_token: " tok ".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!(c.user, "AKID");
+        assert_eq!(c.search.aws.region, "eu-west-1");
+        assert!(c.search.aws.profile.is_empty(), "填写密钥时不用配置文件");
+        assert_eq!(c.search.aws.session_token, "tok");
+        assert!(c.secrets_mut().iter().any(|(k, _)| k == "aws.sessionToken"));
+        assert!(c.validate().is_ok());
+
+        c.search.aws.region.clear();
+        assert!(c.validate().is_ok(), "区域从地址识别");
+        c.host = "es.example.com".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.awsRegionRequired");
+        c.search.aws.region = "us_east".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.awsRegionInvalid");
+        c.search.aws.region = "us-east-1".into();
+        c.user.clear();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.awsKeyRequired");
+
+        c.search.aws.source = AwsSource::Profile;
+        c.search.aws.profile = "dev".into();
+        c.save_password = false;
+        c.normalize();
+        assert!(c.user.is_empty() && c.password.is_empty() && c.save_password);
+        assert!(!c.search.aws.temporary && c.search.aws.session_token.is_empty());
+        assert!(!c.secrets_mut().iter().any(|(k, _)| k == "aws.sessionToken"));
+        assert!(c.validate().is_ok());
+
+        c.search.auth = SearchAuth::Basic;
+        c.normalize();
+        assert!(c.search.aws.is_default());
     }
 
     #[test]

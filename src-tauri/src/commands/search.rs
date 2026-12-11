@@ -23,6 +23,12 @@ use crate::service::search::{
 
 type S<'a> = State<'a, AppState>;
 
+/// AWS 共享配置文件里的配置名，连接编辑窗口里选择。
+#[tauri::command]
+pub fn search_aws_profiles() -> Vec<String> {
+    crate::core::search::aws::profile_names()
+}
+
 /// 发行版、版本和可用的功能。
 #[tauri::command]
 pub async fn search_info(s: S<'_>, id: String) -> ApiResult<SearchInfo> {

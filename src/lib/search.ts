@@ -240,6 +240,8 @@ function channel<T>(fn: (p: T) => void) {
 }
 
 export const searchApi = {
+  /** AWS 共享配置文件（~/.aws/credentials、~/.aws/config）里的配置名。 */
+  awsProfiles: () => invoke<string[]>("search_aws_profiles"),
   info: (id: string) => invoke<SearchInfo>("search_info", { id }),
   indices: (id: string) => invoke<IndexList>("search_indices", { id }),
   mapping: (id: string, index: string, refresh = false) => invoke<SearchMapping>("search_mapping", { id, index, refresh }),
@@ -414,6 +416,22 @@ export function docGrid(hits: SearchHit[], fields: string[], mapping: SearchMapp
   return { columns, rows };
 }
 
+/** 从 Amazon OpenSearch Service 的终端节点地址识别区域，规则与后端的 region_from_host 一致。 */
+export function awsRegionOf(host: string): string {
+  const labels = host.trim().replace(/\.$/, "").toLowerCase().split(".");
+  const n = labels.length;
+  const tail = (...s: string[]) => s.every((x, i) => labels[n - s.length + i] === x);
+  const region =
+    n >= 4 && tail("es", "amazonaws", "com")
+      ? labels[n - 4]
+      : n >= 5 && tail("es", "amazonaws", "com", "cn")
+        ? labels[n - 5]
+        : n >= 4 && tail("on", "aws") && labels[n - 4] === "aos"
+          ? labels[n - 3]
+          : "";
+  return region.includes("-") && /^[a-z0-9-]+$/.test(region) ? region : "";
+}
+
 /** 连接的访问地址，复制为 curl 时用。 */
 export function baseUrl(c: Connection): string {
   const https = (c.ssl?.mode ?? "disable") !== "disable";
@@ -429,6 +447,13 @@ export function curlOf(c: Connection, method: string, path: string, body?: strin
   if (c.search?.auth === "basic" && c.user) parts.push(`-u ${shellQuote(`${c.user}:<password>`)}`);
   if (c.search?.auth === "apiKey") parts.push(`-H ${shellQuote("Authorization: ApiKey <api-key>")}`);
   if (c.search?.auth === "bearer") parts.push(`-H ${shellQuote("Authorization: Bearer <token>")}`);
+  if (c.search?.auth === "aws") {
+    const aws = c.search.aws;
+    parts.push(`--aws-sigv4 ${shellQuote(`aws:amz:${aws?.region || awsRegionOf(c.host ?? "") || "<region>"}:es`)}`);
+    const user = aws?.source === "keys" && c.user ? c.user : "<access-key-id>";
+    parts.push(`-u ${shellQuote(`${user}:<secret-access-key>`)}`);
+    if (aws?.source === "keys" && aws.temporary) parts.push(`-H ${shellQuote("x-amz-security-token: <session-token>")}`);
+  }
   if (body) {
     parts.push(`-H ${shellQuote(`Content-Type: application/${ndjson ? "x-ndjson" : "json"}`)}`);
     parts.push(ndjson ? `--data-binary ${shellQuote(body)}` : `-d ${shellQuote(body)}`);

@@ -6,6 +6,7 @@ import { cacheKey, useDb } from "../lib/db";
 import { DEFAULT_PORT, formatBytes, formatNumber, hostPort, KIND_LABEL, sshAddress } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, isRelation, OBJECT_KINDS } from "../lib/objects";
+import { awsRegionOf } from "../lib/search";
 import { useConns, useSettings, useSshProfiles, useToast } from "../lib/store";
 import type { ConnView, DatabaseInfo, ObjectKind, ObjRef, TableStat } from "../lib/types";
 import ConnFlags from "./ConnFlags";
@@ -214,6 +215,9 @@ export default function InfoPanel({
       [t("search.editor.path"), c.search?.path],
       [t("search.editor.auth"), c.search && t(`search.auth.${c.search.auth}`)],
       [t("editor.user"), !c.search || c.search.auth === "basic" ? c.user : ""],
+      ["Access Key ID", c.search?.auth === "aws" && c.search.aws?.source !== "profile" ? c.user : ""],
+      [t("search.aws.profile"), c.search?.auth === "aws" && c.search.aws?.source === "profile" ? c.search.aws.profile || "default" : ""],
+      [t("search.aws.region"), c.search?.auth === "aws" ? c.search.aws?.region || awsRegionOf(c.host ?? "") : ""],
       [t("editor.sentinelMaster"), kv?.sentinel?.master],
       [t("info.ssh"), ssh && `${ssh.name === sshAddr ? sshAddr : `${ssh.name} · ${sshAddr}`}${ssh.jumps?.length ? t("info.viaJumps", { n: ssh.jumps.length }) : ""}`],
       [t("info.ssl"), c.ssl && c.ssl.mode !== "disable" ? t(`ssl.mode.${c.ssl.mode}`) : ""],

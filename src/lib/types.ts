@@ -211,12 +211,30 @@ export interface Connection {
   createdAt?: string;
 }
 
-/** 搜索引擎的认证方式；API Key 和 Bearer 令牌填在 password 里。 */
-export type SearchAuth = "none" | "basic" | "apiKey" | "bearer";
+/** 搜索引擎的认证方式；API Key、Bearer 令牌和 IAM 的 Secret Access Key 填在 password 里。 */
+export type SearchAuth = "none" | "basic" | "apiKey" | "bearer" | "aws";
+
+/** IAM 凭证：keys 是 user 里的 Access Key ID 加 password 里的 Secret Access Key，profile 读取 AWS 共享配置文件。 */
+export type AwsSource = "keys" | "profile";
+
+/** Amazon OpenSearch Service 的 IAM 认证（SigV4 签名）。 */
+export interface AwsConfig {
+  source: AwsSource;
+  /** 为空时用 AWS_PROFILE 或 default。 */
+  profile?: string;
+  /** 为空时从终端节点地址识别。 */
+  region?: string;
+  /** 填写临时凭证的会话令牌。 */
+  temporary?: boolean;
+  /** 只在保存请求里出现。 */
+  sessionToken?: string;
+}
 
 /** 搜索引擎连接的选项。HTTP 还是 HTTPS 由 SSL 决定。 */
 export interface SearchConfig {
   auth: SearchAuth;
+  /** 只在认证方式是 aws 时出现。 */
+  aws?: AwsConfig;
   /** 经反向代理访问时的路径前缀，如 /es。 */
   path?: string;
   /** 编辑窗口里按主机和端口分开填写（默认按完整地址），只影响界面。 */
@@ -342,7 +360,7 @@ export interface ProxyConfig {
 
 export interface ConnView extends Connection {
   hasPassword: boolean;
-  /** 已保存的密码种类：password、proxy.password、ssl.password、sentinel.password。 */
+  /** 已保存的密码种类：password、proxy.password、ssl.password、sentinel.password、aws.sessionToken。 */
   savedSecrets: string[];
   caps: Capabilities;
 }
