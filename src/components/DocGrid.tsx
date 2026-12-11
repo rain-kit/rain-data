@@ -14,7 +14,7 @@ function loadLayout(key: string): GridLayout | null {
   }
 }
 
-/** 文档表格：_id、_index、_score 加上 _source 的顶层字段；隐藏和冻结的列按「连接 + 索引」记住。 */
+/** 文档表格：_id、_score（有分数时）加上 _source 的顶层字段；隐藏和冻结的列按「连接 + 索引」记住。 */
 const DocGrid = forwardRef<
   GridHandle,
   {

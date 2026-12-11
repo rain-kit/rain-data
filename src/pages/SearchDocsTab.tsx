@@ -224,7 +224,7 @@ export default function SearchDocsTab({
   const onSort = (column: string, desc: boolean | null) => {
     let next: SortKey[] = [];
     if (desc !== null) {
-      const field = column === "_score" || column === "_index" ? column : findField(mapping?.fields ?? [], column)?.sortField;
+      const field = column === "_score" ? column : findField(mapping?.fields ?? [], column)?.sortField;
       if (!field) return toast.info(t("search.docs.cannotSort", { name: column }));
       next = [{ field, desc, column }];
     }
@@ -297,17 +297,9 @@ export default function SearchDocsTab({
         <span className="max-w-72 truncate font-mono text-[13px] font-medium" title={index}>
           {index}
         </span>
-        {page && (
-          <span className="flex items-center gap-1 text-xs text-muted tabular-nums">
-            {t("search.docs.total", { total: totalText })}
-            {!page.exact && (
-              <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={counting} onClick={exactCount}>
-                {counting ? <Loader2 size={12} className="animate-spin" /> : t("search.docs.exactCount")}
-              </button>
-            )}
-            <span className="ml-2">{formatDuration(page.took)}</span>
-          </span>
-        )}
+        <IconButton label={t("common.copy")} size="sm" className="-ml-1.5" onClick={() => writeText(index).then(() => toast.success(t("common.copied")), toast.error)}>
+          <Copy size={13} />
+        </IconButton>
         <span className="flex-1" />
         <IconButton label={t("common.refresh")} size="sm" onClick={reload} disabled={loading}>
           {loading ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />}
@@ -479,14 +471,25 @@ export default function SearchDocsTab({
           </span>
         )}
         <span className="flex-1" />
+        {page && (
+          <span className="flex shrink-0 items-center gap-1 tabular-nums">
+            {t("search.docs.total", { total: totalText })}
+            {!page.exact && (
+              <button type="button" className="text-accent hover:underline disabled:opacity-50" disabled={counting} onClick={exactCount}>
+                {counting ? <Loader2 size={12} className="animate-spin" /> : t("search.docs.exactCount")}
+              </button>
+            )}
+          </span>
+        )}
         {hits.length > 0 && (
-          <span className="tabular-nums">
+          <span className="ml-1 shrink-0 tabular-nums">
             {t("search.docs.range", {
               from: formatNumber((page?.pit ? (pageNo - 1) * size : from) + 1),
               to: formatNumber((page?.pit ? (pageNo - 1) * size : from) + hits.length),
             })}
           </span>
         )}
+        {page && <span className="mr-2 ml-1 shrink-0 tabular-nums">{formatDuration(page.took)}</span>}
         <IconButton label={t("search.docs.prev")} size="sm" disabled={loading || cursors.length < 2} onClick={prev}>
           <ChevronLeft size={15} />
         </IconButton>

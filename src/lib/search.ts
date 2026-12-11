@@ -330,7 +330,7 @@ export function findField(fields: SearchField[], path: string): SearchField | un
 }
 
 /** 表格里的元数据列。 */
-export const META_COLUMNS = ["_id", "_index", "_score"] as const;
+export const META_COLUMNS = ["_id", "_score"] as const;
 
 /** 单元格显示的值：对象和数组转成 JSON。 */
 export function cellOf(v: unknown): Cell {
@@ -363,13 +363,14 @@ export function docColumns(hits: SearchHit[], mapping: SearchMapping | null): st
 
 export function docGrid(hits: SearchHit[], fields: string[], mapping: SearchMapping | null): { columns: Column[]; rows: Cell[][] } {
   const typeOf = (name: string) => mapping?.fields.find((f) => f.name === name && !f.multi)?.type ?? "";
+  // 只有查询计算了相关度时才有分数：没有条件、只有过滤条件或按字段排序时都没有，这时不显示 _score 列。
+  const scored = hits.some((h) => h._score !== null && h._score !== undefined);
   const columns: Column[] = [
     { name: "_id", typeName: "_id", numeric: false },
-    { name: "_index", typeName: "_index", numeric: false },
-    { name: "_score", typeName: "float", numeric: true },
+    ...(scored ? [{ name: "_score", typeName: "float", numeric: true }] : []),
     ...fields.map((f) => ({ name: f, typeName: typeOf(f), numeric: NUMERIC.has(typeOf(f)) })),
   ];
-  const rows = hits.map((h) => [cellOf(h._id), cellOf(h._index), cellOf(h._score), ...fields.map((f) => cellOf(h._source?.[f]))]);
+  const rows = hits.map((h) => [cellOf(h._id), ...(scored ? [cellOf(h._score)] : []), ...fields.map((f) => cellOf(h._source?.[f]))]);
   return { columns, rows };
 }
 
