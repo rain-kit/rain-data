@@ -5,7 +5,7 @@ import { dbApi, errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
 import { DEFAULT_PORT, formatClock, formatLatency, hostPort } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { useRunStatus, useTabFacts } from "../lib/runStatus";
+import { useRunStatus, useSelStats, useTabFacts } from "../lib/runStatus";
 import { useToast } from "../lib/store";
 import type { ConnView } from "../lib/types";
 import { SqlText } from "./SqlEditor";
@@ -109,6 +109,7 @@ export default function StatusBar({
   const lat = useLatency(conn?.id ?? null, active && open);
   const run = useRunStatus(tabKey);
   const facts = useTabFacts(tabKey);
+  const sel = useSelStats(tabKey);
 
   const broken = open && lat.fails >= PING_FAILS;
   const status = !conn ? null : broken ? "broken" : (state?.status ?? "closed");
@@ -142,7 +143,7 @@ export default function StatusBar({
         .join("\n")
     : "";
 
-  const copySql = (sql: string) => writeText(sql).then(() => toast.success(t("common.copied")), toast.error);
+  const copyText = (text: string) => writeText(text).then(() => toast.success(t("common.copied")), toast.error);
   const sqlLine = run?.sql.replace(/\s+/g, " ").trim() ?? "";
 
   return (
@@ -182,7 +183,7 @@ export default function StatusBar({
                   type="button"
                   className="min-w-0 truncate font-mono hover:text-ink"
                   title={`${run.sql}\n\n${t("status.copySql")}`}
-                  onClick={() => copySql(run.sql)}
+                  onClick={() => copyText(run.sql)}
                 >
                   {conn && conn.caps.model !== "keyValue" ? (
                     <SqlText kind={conn.kind} sql={sqlLine} language={conn.caps.model === "search" ? "json" : "sql"} />
@@ -190,24 +191,40 @@ export default function StatusBar({
                     sqlLine
                   )}
                 </button>
-                <IconButton label={t("status.copySql")} size="sm" className="shrink-0" onClick={() => copySql(run.sql)}>
+                <IconButton label={t("status.copySql")} size="sm" className="shrink-0" onClick={() => copyText(run.sql)}>
                   <Copy size={12} />
                 </IconButton>
               </span>
             )}
-            {run.state === "running" ? (
-              <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          </>
+        )}
+        {(sel || (run && run.state !== "done")) && (
+          <span className="ml-auto flex shrink-0 items-center gap-4">
+            {run?.state === "running" ? (
+              <span className="flex items-center gap-1.5">
                 <Loader2 size={12} className="animate-spin" />
                 {t("status.running")}
               </span>
-            ) : run.state === "error" ? (
-              <span className="ml-auto shrink-0 text-red-600 dark:text-red-400" title={run.error}>
+            ) : run?.state === "error" ? (
+              <span className="text-red-600 dark:text-red-400" title={run.error}>
                 {t("status.failed")}
               </span>
-            ) : run.state === "cancelled" ? (
-              <span className="ml-auto shrink-0 text-amber-600 dark:text-amber-400">{t("query.cancelled")}</span>
+            ) : run?.state === "cancelled" ? (
+              <span className="text-amber-600 dark:text-amber-400">{t("query.cancelled")}</span>
             ) : null}
-          </>
+            {sel &&
+              (
+                [
+                  ["status.selCount", String(sel.rows)],
+                  ["status.selSum", sel.sum],
+                  ["status.selAvg", sel.avg],
+                ] as const
+              ).map(([k, v]) => (
+                <button key={k} type="button" className="group hover:text-ink" title={t("status.copyValue")} onClick={() => copyText(v)}>
+                  {t(k)}: <span className="text-ink/80 tabular-nums group-hover:text-ink group-hover:underline">{v}</span>
+                </button>
+              ))}
+          </span>
         )}
       </div>
       <div

@@ -412,7 +412,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" onKeyDown={onKey}>
-      <ResultGrid ref={grid} columns={columns} rows={rows} sqlTable={sqlTable} edit={gridEdit} columnIcon={columnIcon} cellMenu={fkMenu} />
+      <ResultGrid ref={grid} selectionStats columns={columns} rows={rows} sqlTable={sqlTable} edit={gridEdit} columnIcon={columnIcon} cellMenu={fkMenu} />
       <div className="flex h-7 shrink-0 items-center gap-3 border-t border-line px-3 text-xs text-muted">
         {editable ? (
           <span className="flex shrink-0 items-center gap-0.5">

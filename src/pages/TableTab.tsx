@@ -966,6 +966,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         ) : data ? (
           <ResultGrid
             ref={grid}
+            selectionStats
             columns={columns}
             rows={rows}
             rowOffset={from}

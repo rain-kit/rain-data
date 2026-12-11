@@ -59,6 +59,7 @@ const DocGrid = forwardRef<
   return (
     <ResultGrid
       ref={ref}
+      selectionStats
       columns={columns}
       rows={rows}
       rowOffset={rowOffset}

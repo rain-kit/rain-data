@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import {
   forwardRef,
+  useContext,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -40,6 +41,7 @@ import { editorFont } from "../lib/fonts";
 import { cellCopyText, cellText, MOD, sqlDateText } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { eventKey, hotkey, isHotkey, useKeymap, withHotkey } from "../lib/keys";
+import { cellStats, setSelStats, TabKeyContext } from "../lib/runStatus";
 import { useSettings, useToast } from "../lib/store";
 import type { Cell, Column, ColumnChoice, EditValue, Sort } from "../lib/types";
 import { ChoicePopup, type ChoiceItem } from "./ChoiceList";
@@ -289,6 +291,8 @@ interface Props {
   findCurrent?: { r: number; c: number } | null;
   /** 选中的单元格内容要比列宽多 LONG_RATIO 倍才显示得下时为 true，选中别的单元格时为 false。 */
   onLongCell?: (long: boolean) => void;
+  /** 选中多个单元格时在底部栏显示行数、求和与平均值（所在标签由 TabKeyContext 给出）。 */
+  selectionStats?: boolean;
 }
 
 /** 文本的显示宽度，以等宽字符为单位：中日韩文字和全角符号约占 1.7 个。 */
@@ -393,7 +397,7 @@ function ColumnsDialog({
 
 /** 结果表格：虚拟滚动、拖动列宽、隐藏和冻结列、单元格选择和复制；传入 edit 时可以就地编辑。 */
 export default forwardRef<GridHandle, Props>(function ResultGrid(
-  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, columnWarning, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing, findHits, findCurrent, onLongCell },
+  { columns, rows, rowOffset = 0, sort, onSort, edit, sqlTable, columnIcon, columnWarning, cellMenu, onActivate, layout, onLayoutChange, rowMark, cellMark, onRefresh, refreshing, findHits, findCurrent, onLongCell, selectionStats },
   ref,
 ) {
   const { t } = useI18n();
@@ -469,6 +473,21 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   useEffect(() => {
     if (sel && sel.r >= rows.length) setSel(rows.length ? { r: rows.length - 1, c: sel.c } : null);
   }, [rows.length]);
+
+  const tabKey = useContext(TabKeyContext);
+  const statsKey = selectionStats ? tabKey : null;
+  useEffect(() => {
+    if (!statsKey) return;
+    if (!multi || !bounds || !rows.length) return setSelStats(statsKey, null);
+    const r1 = Math.min(bounds.r1, rows.length - 1);
+    const cols = order.slice(bounds.c0, bounds.c1 + 1);
+    const cells: { value: Cell; numeric: boolean }[] = [];
+    if (cols.every((c) => columns[c].numeric)) {
+      for (let r = bounds.r0; r <= r1; r++) for (const c of cols) cells.push({ value: rows[r][c], numeric: true });
+    } else cells.push({ value: "", numeric: false });
+    setSelStats(statsKey, { rows: r1 - bounds.r0 + 1, ...cellStats(cells) });
+  }, [statsKey, range, rows, order, columns]);
+  useEffect(() => () => void (statsKey && setSelStats(statsKey, null)), [statsKey]);
 
   useLayoutEffect(() => {
     const el = box.current;

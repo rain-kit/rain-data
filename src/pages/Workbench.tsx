@@ -21,7 +21,7 @@ import { bytesEq, bytesLabel, type Bytes } from "../lib/kv";
 import { useKv } from "../lib/kvStore";
 import { isRelation, objId, objLabel } from "../lib/objects";
 import { addRecentFile, removeRecentFile, type RecentFile } from "../lib/recent";
-import { setRunStatus, setTabFacts } from "../lib/runStatus";
+import { setRunStatus, setSelStats, setTabFacts, TabKeyContext } from "../lib/runStatus";
 import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { ConnView, ObjectOp, ObjRef, SavedQueryInfo } from "../lib/types";
@@ -267,6 +267,7 @@ export default function Workbench({
       mounted.current.delete(k);
       setRunStatus(k, null);
       setTabFacts(k, null);
+      setSelStats(k, null);
     }
     const cur = tabsRef.current;
     const left = cur.filter((x) => !gone.has(x.key));
@@ -777,143 +778,145 @@ export default function Workbench({
             if (!c || !mounted.current.has(x.key)) return null;
             return (
               <div key={x.key} className={cx("absolute inset-0 flex flex-col", x.key !== active && "invisible")}>
-                {x.type === "query" ? (
-                  <QueryTab
-                    conn={c}
-                    database={x.database}
-                    initialSql={x.sql}
-                    initialDirty={x.dirty}
-                    path={x.path}
-                    saved={x.saved}
-                    name={baseTitle(x)}
-                    active={visible && x.key === active}
-                    onBusy={setTabBusy(x.key)}
-                    onDirty={setTabDirty(x.key)}
-                    onDraft={setDraft(x.key)}
-                    onSaved={(ref) => setSaved(x.key, ref)}
-                    autoRun={x.run}
-                    onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
-                    onConn={(id, d) => setQueryTarget(x.key, id, d)}
-                    onDatabase={(d) => setQueryTarget(x.key, x.connId, d)}
-                    onStatus={(s) => setRunStatus(x.key, s)}
-                  />
-                ) : x.type === "view" ? (
-                  <ViewEditor
-                    conn={c}
-                    database={x.database}
-                    schema={x.schema}
-                    view={x.view}
-                    onDirty={setTabDirty(x.key)}
-                    onSaved={(name) => setViewName(x.key, name)}
-                  />
-                ) : x.type === "routine" ? (
-                  <RoutineEditor
-                    conn={c}
-                    database={x.database}
-                    schema={x.schema}
-                    kind={x.kind}
-                    obj={x.obj}
-                    onDirty={setTabDirty(x.key)}
-                    onSaved={(obj) => setRoutineObj(x.key, obj)}
-                  />
-                ) : x.type === "kvcli" ? (
-                  <KvConsole
-                    conn={c}
-                    database={Number(x.database)}
-                    initialText={x.text}
-                    autoRun={x.run}
-                    active={visible && x.key === active}
-                    onBusy={setTabBusy(x.key)}
-                    onDirty={setTabDirty(x.key)}
-                    onDraft={setDraft(x.key)}
-                    onOpenPubSub={() => openPubSub(c)}
-                  />
-                ) : x.type === "kvpubsub" ? (
-                  <PubSubTab conn={c} />
-                ) : x.type === "kvlua" ? (
-                  <LuaTab
-                    conn={c}
-                    database={Number(x.database)}
-                    initial={x.draft}
-                    active={visible && x.key === active}
-                    onBusy={setTabBusy(x.key)}
-                    onDraft={(d) => setDraft(x.key)(JSON.stringify(d))}
-                  />
-                ) : x.type === "kvanalyze" ? (
-                  <KeyAnalysisTab conn={c} database={Number(x.database)} onOpenKey={(d, k, ty) => openKey(c, d, k, ty)} />
-                ) : x.type === "kvkey" ? (
-                  <KeyTab
-                    conn={c}
-                    db={Number(x.database)}
-                    name={x.name}
-                    keyType={x.keyType}
-                    onDirty={setTabDirty(x.key)}
-                    onType={(keyType) => setTabs((l) => l.map((y) => (y.key === x.key && y.type === "kvkey" ? { ...y, keyType } : y)))}
-                    onOpenConsole={(text) => newConsole(c, x.database, text)}
-                    onFacts={(f) => setTabFacts(x.key, f)}
-                  />
-                ) : x.type === "searchindices" ? (
-                  <SearchIndicesTab
-                    conn={c}
-                    active={visible && x.key === active}
-                    onOpenDocs={(index) => openSearchDocs(c, index)}
-                    onOpenConsole={(text) => openSearchConsole(c, text)}
-                  />
-                ) : x.type === "searchdocs" ? (
-                  <SearchDocsTab
-                    conn={c}
-                    index={x.index}
-                    onBusy={setTabBusy(x.key)}
-                    onDirty={setTabDirty(x.key)}
-                    onStatus={(s) => setRunStatus(x.key, s)}
-                  />
-                ) : x.type === "searchconsole" ? (
-                  <SearchConsole
-                    conn={c}
-                    initialText={x.text}
-                    append={x.append}
-                    active={visible && x.key === active}
-                    onBusy={setTabBusy(x.key)}
-                    onDraft={setDraft(x.key)}
-                  />
-                ) : x.type === "server" ? (
-                  <ServerTab conn={c} active={visible && x.key === active} />
-                ) : x.type === "users" ? (
-                  <UsersTab conn={c} onDirty={setTabDirty(x.key)} />
-                ) : x.type === "objects" ? (
-                  <ObjectsTab
-                    conn={c}
-                    database={x.database}
-                    schema={x.schema}
-                    focus={x.focus}
-                    onOpenTable={openTable}
-                    onNewQuery={(cn, d, sql) => newQuery(cn, d, sql)}
-                    onFocus={setInfo}
-                  />
-                ) : x.type === "design" ? (
-                  <TableDesigner
-                    conn={c}
-                    database={x.database}
-                    schema={x.schema}
-                    table={x.table}
-                    reload={x.reload}
-                    onDirty={setTabDirty(x.key)}
-                    onSaved={(name) => setDesignTable(x.key, name)}
-                  />
-                ) : (
-                  <TableTab
-                    conn={c}
-                    database={x.database}
-                    schema={x.schema}
-                    table={x.table}
-                    filterRequest={x.filter}
-                    onBusy={setTabBusy(x.key)}
-                    onDirty={setTabDirty(x.key)}
-                    onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
-                    onStatus={(s) => setRunStatus(x.key, s)}
-                    onClose={() => remove([x.key])}
-                  />
-                )}
+                <TabKeyContext.Provider value={x.key}>
+                  {x.type === "query" ? (
+                    <QueryTab
+                      conn={c}
+                      database={x.database}
+                      initialSql={x.sql}
+                      initialDirty={x.dirty}
+                      path={x.path}
+                      saved={x.saved}
+                      name={baseTitle(x)}
+                      active={visible && x.key === active}
+                      onBusy={setTabBusy(x.key)}
+                      onDirty={setTabDirty(x.key)}
+                      onDraft={setDraft(x.key)}
+                      onSaved={(ref) => setSaved(x.key, ref)}
+                      autoRun={x.run}
+                      onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
+                      onConn={(id, d) => setQueryTarget(x.key, id, d)}
+                      onDatabase={(d) => setQueryTarget(x.key, x.connId, d)}
+                      onStatus={(s) => setRunStatus(x.key, s)}
+                    />
+                  ) : x.type === "view" ? (
+                    <ViewEditor
+                      conn={c}
+                      database={x.database}
+                      schema={x.schema}
+                      view={x.view}
+                      onDirty={setTabDirty(x.key)}
+                      onSaved={(name) => setViewName(x.key, name)}
+                    />
+                  ) : x.type === "routine" ? (
+                    <RoutineEditor
+                      conn={c}
+                      database={x.database}
+                      schema={x.schema}
+                      kind={x.kind}
+                      obj={x.obj}
+                      onDirty={setTabDirty(x.key)}
+                      onSaved={(obj) => setRoutineObj(x.key, obj)}
+                    />
+                  ) : x.type === "kvcli" ? (
+                    <KvConsole
+                      conn={c}
+                      database={Number(x.database)}
+                      initialText={x.text}
+                      autoRun={x.run}
+                      active={visible && x.key === active}
+                      onBusy={setTabBusy(x.key)}
+                      onDirty={setTabDirty(x.key)}
+                      onDraft={setDraft(x.key)}
+                      onOpenPubSub={() => openPubSub(c)}
+                    />
+                  ) : x.type === "kvpubsub" ? (
+                    <PubSubTab conn={c} />
+                  ) : x.type === "kvlua" ? (
+                    <LuaTab
+                      conn={c}
+                      database={Number(x.database)}
+                      initial={x.draft}
+                      active={visible && x.key === active}
+                      onBusy={setTabBusy(x.key)}
+                      onDraft={(d) => setDraft(x.key)(JSON.stringify(d))}
+                    />
+                  ) : x.type === "kvanalyze" ? (
+                    <KeyAnalysisTab conn={c} database={Number(x.database)} onOpenKey={(d, k, ty) => openKey(c, d, k, ty)} />
+                  ) : x.type === "kvkey" ? (
+                    <KeyTab
+                      conn={c}
+                      db={Number(x.database)}
+                      name={x.name}
+                      keyType={x.keyType}
+                      onDirty={setTabDirty(x.key)}
+                      onType={(keyType) => setTabs((l) => l.map((y) => (y.key === x.key && y.type === "kvkey" ? { ...y, keyType } : y)))}
+                      onOpenConsole={(text) => newConsole(c, x.database, text)}
+                      onFacts={(f) => setTabFacts(x.key, f)}
+                    />
+                  ) : x.type === "searchindices" ? (
+                    <SearchIndicesTab
+                      conn={c}
+                      active={visible && x.key === active}
+                      onOpenDocs={(index) => openSearchDocs(c, index)}
+                      onOpenConsole={(text) => openSearchConsole(c, text)}
+                    />
+                  ) : x.type === "searchdocs" ? (
+                    <SearchDocsTab
+                      conn={c}
+                      index={x.index}
+                      onBusy={setTabBusy(x.key)}
+                      onDirty={setTabDirty(x.key)}
+                      onStatus={(s) => setRunStatus(x.key, s)}
+                    />
+                  ) : x.type === "searchconsole" ? (
+                    <SearchConsole
+                      conn={c}
+                      initialText={x.text}
+                      append={x.append}
+                      active={visible && x.key === active}
+                      onBusy={setTabBusy(x.key)}
+                      onDraft={setDraft(x.key)}
+                    />
+                  ) : x.type === "server" ? (
+                    <ServerTab conn={c} active={visible && x.key === active} />
+                  ) : x.type === "users" ? (
+                    <UsersTab conn={c} onDirty={setTabDirty(x.key)} />
+                  ) : x.type === "objects" ? (
+                    <ObjectsTab
+                      conn={c}
+                      database={x.database}
+                      schema={x.schema}
+                      focus={x.focus}
+                      onOpenTable={openTable}
+                      onNewQuery={(cn, d, sql) => newQuery(cn, d, sql)}
+                      onFocus={setInfo}
+                    />
+                  ) : x.type === "design" ? (
+                    <TableDesigner
+                      conn={c}
+                      database={x.database}
+                      schema={x.schema}
+                      table={x.table}
+                      reload={x.reload}
+                      onDirty={setTabDirty(x.key)}
+                      onSaved={(name) => setDesignTable(x.key, name)}
+                    />
+                  ) : (
+                    <TableTab
+                      conn={c}
+                      database={x.database}
+                      schema={x.schema}
+                      table={x.table}
+                      filterRequest={x.filter}
+                      onBusy={setTabBusy(x.key)}
+                      onDirty={setTabDirty(x.key)}
+                      onOpenTable={(d, s, tbl, f) => openTable(c, d, s, tbl, f)}
+                      onStatus={(s) => setRunStatus(x.key, s)}
+                      onClose={() => remove([x.key])}
+                    />
+                  )}
+                </TabKeyContext.Provider>
               </div>
             );
           })}
