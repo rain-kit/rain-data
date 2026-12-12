@@ -237,6 +237,7 @@ const zhCN = {
   "design.col.autoIncrement": "自增",
   "design.col.default": "默认值",
   "design.col.comment": "注释",
+  "design.commentEdit": "编辑注释 {name}",
   "design.onUpdate": "更新时设为",
   "design.generated": "生成列表达式",
   "design.generatedHint": "填写后这一列的值由表达式计算，不能写入",

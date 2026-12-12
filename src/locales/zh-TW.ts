@@ -239,6 +239,7 @@ const zhTW: Messages = {
   "design.col.autoIncrement": "自動遞增",
   "design.col.default": "預設值",
   "design.col.comment": "註解",
+  "design.commentEdit": "編輯註解 {name}",
   "design.onUpdate": "更新時設為",
   "design.generated": "計算欄位運算式",
   "design.generatedHint": "填寫後這個欄位的值由運算式計算，無法寫入",

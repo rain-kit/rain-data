@@ -1,11 +1,11 @@
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { ArrowDown, ArrowUp, BetweenHorizontalStart, Check, ClipboardPaste, Copy, Key, Loader2, Lock, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, BetweenHorizontalStart, Check, ClipboardPaste, Copy, Ellipsis, Key, Loader2, Lock, Plus, Trash2 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
 import { useObjectActions } from "../components/ObjectActions";
 import PartsPicker, { columnPart } from "../components/PartsPicker";
 import { SqlViewer } from "../components/SqlEditor";
-import { Button, Confirm, ContextMenu, cx, Field, IconButton, Input, Segmented, Select, Switch, Tag, type MenuItem } from "../components/ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Segmented, Select, Switch, Tag, TextArea, type MenuItem } from "../components/ui";
 import { dbApi, designApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { clipText, DESIGN_PARTS, makeClip, newColumn, parseClip, pasteClip, type DesignClip, type DesignPart } from "../lib/designClip";
@@ -227,6 +227,8 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
   const [preview, setPreview] = useState<{ sql: string[] } | { error: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  /** 在窗口里编辑的字段注释：行号和草稿。 */
+  const [commentEdit, setCommentEdit] = useState<{ row: number; value: string } | null>(null);
 
   const load = async (name: string) => {
     try {
@@ -467,6 +469,10 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
     e.preventDefault();
     setMenu({ x: e.clientX, y: e.clientY, onRow: false });
   };
+  const applyComment = () => {
+    if (commentEdit) setCol(commentEdit.row, { comment: commentEdit.value });
+    setCommentEdit(null);
+  };
 
   const requestSave = () => {
     if (!dirty || ro || saving) return;
@@ -661,7 +667,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                   <Th className="w-14 text-center">{t("design.col.primaryKey")}</Th>
                   <Th className="w-14 text-center">{t("design.col.autoIncrement")}</Th>
                   <Th className="min-w-32">{t("design.col.default")}</Th>
-                  {caps.comments && <Th className="min-w-40">{t("design.col.comment")}</Th>}
+                  {caps.comments && <Th className="w-72 min-w-72">{t("design.col.comment")}</Th>}
                 </tr>
               </thead>
               <tbody>
@@ -719,7 +725,28 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                       </Td>
                       {caps.comments && (
                         <Td>
-                          <CellInput value={c.comment} onChange={(e) => setCol(i, { comment: e.target.value })} />
+                          <div className="group relative">
+                            <CellInput
+                              className="pr-6"
+                              value={c.comment}
+                              title={c.comment || undefined}
+                              onChange={(e) => setCol(i, { comment: e.target.value })}
+                              onDoubleClick={(e) => {
+                                const el = e.currentTarget;
+                                if (el.scrollWidth > el.clientWidth) setCommentEdit({ row: i, value: c.comment });
+                              }}
+                            />
+                            <button
+                              type="button"
+                              tabIndex={-1}
+                              title={t("design.commentEdit", { name: c.name })}
+                              aria-label={t("design.commentEdit", { name: c.name })}
+                              className="absolute inset-y-1 right-1 flex w-5 items-center justify-center rounded text-muted opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-subtle hover:text-ink"
+                              onClick={() => setCommentEdit({ row: i, value: c.comment })}
+                            >
+                              <Ellipsis size={14} />
+                            </button>
+                          </div>
                         </Td>
                       )}
                     </tr>
@@ -1015,6 +1042,39 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
         onConfirm={save}
         onClose={() => setConfirm(false)}
       />
+      <Dialog
+        open={!!commentEdit}
+        onClose={() => setCommentEdit(null)}
+        title={t("design.commentEdit", { name: (commentEdit && def.columns[commentEdit.row]?.name) || "" })}
+        width="max-w-lg"
+        footer={
+          <>
+            <Button onClick={() => setCommentEdit(null)}>{t("common.cancel")}</Button>
+            <Button variant="primary" title={`${MOD}+Enter`} onClick={applyComment}>
+              {t("common.confirm")}
+            </Button>
+          </>
+        }
+      >
+        <div
+          onKeyDown={(e) => {
+            if (e.key === "Escape") return;
+            e.stopPropagation();
+            if (eventKey(e) === "Mod-Enter") {
+              e.preventDefault();
+              applyComment();
+            }
+          }}
+        >
+          <TextArea
+            autoFocus
+            rows={8}
+            className="w-full font-sans!"
+            value={commentEdit?.value ?? ""}
+            onChange={(e) => setCommentEdit((s) => s && { ...s, value: e.target.value })}
+          />
+        </div>
+      </Dialog>
       {part && <ContextMenu at={menu} onClose={() => setMenu(null)} items={menu ? menuItems(part, menu.onRow) : []} />}
     </div>
   );

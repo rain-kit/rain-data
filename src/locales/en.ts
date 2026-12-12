@@ -239,6 +239,7 @@ const en: Messages = {
   "design.col.autoIncrement": "Auto Inc",
   "design.col.default": "Default",
   "design.col.comment": "Comment",
+  "design.commentEdit": "Edit Comment {name}",
   "design.onUpdate": "On update",
   "design.generated": "Generated expression",
   "design.generatedHint": "The column's value is computed from this expression and can't be written",
