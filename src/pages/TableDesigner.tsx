@@ -1,16 +1,19 @@
-import { ArrowDown, ArrowUp, BetweenHorizontalStart, Check, Key, Loader2, Lock, Plus, Trash2 } from "lucide-react";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { ArrowDown, ArrowUp, BetweenHorizontalStart, Check, ClipboardPaste, Copy, Key, Loader2, Lock, Plus, Trash2 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
 import { useObjectActions } from "../components/ObjectActions";
 import { SqlViewer } from "../components/SqlEditor";
-import { Button, Confirm, cx, Field, IconButton, Input, Segmented, Select, Switch, Tag } from "../components/ui";
+import { Button, Confirm, ContextMenu, cx, Field, IconButton, Input, Segmented, Select, Switch, Tag, type MenuItem } from "../components/ui";
 import { designApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { formatDuration } from "../lib/format";
+import { clipText, DESIGN_PARTS, makeClip, newColumn, parseClip, pasteClip, type DesignClip, type DesignPart } from "../lib/designClip";
+import { formatDuration, isMac, MOD } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { isHotkey, useKeymap } from "../lib/keys";
+import { eventKey, isHotkey, useKeymap } from "../lib/keys";
 import { useToast } from "../lib/store";
 import type { CheckDef, ColumnDef, ConnView, DesignInfo, ForeignKeyDef, IndexDef, IndexPart, TableDef } from "../lib/types";
+import type { MessageKey } from "../locales/zh-CN";
 
 interface Props {
   conn: ConnView;
@@ -25,22 +28,21 @@ interface Props {
   onSaved: (table: string) => void;
 }
 
-type Sub = "columns" | "indexes" | "foreignKeys" | "checks" | "options" | "sql";
+type Sub = DesignPart | "options" | "sql";
 
-const newColumn = (): ColumnDef => ({
-  name: "",
-  dataType: "",
-  notNull: false,
-  default: "",
-  autoIncrement: false,
-  generated: "",
-  stored: false,
-  onUpdate: "",
-  charset: "",
-  collation: "",
-  comment: "",
-  orig: "",
-});
+type Picked = Record<DesignPart, number[]>;
+const noPicks = (): Picked => ({ columns: [], indexes: [], foreignKeys: [], checks: [] });
+
+const isPart = (s: Sub): s is DesignPart => (DESIGN_PARTS as Sub[]).includes(s);
+
+const isTextInput = (el: EventTarget | null) =>
+  (el instanceof HTMLInputElement && el.type !== "checkbox" && el.type !== "radio") || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
+
+/** 输入框里选中了文字，或页面上选中了文字时，复制交给系统。 */
+function hasTextSelection(el: EventTarget | null) {
+  if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.selectionStart !== el.selectionEnd) return true;
+  return !!window.getSelection()?.toString();
+}
 
 const newTable = (): TableDef => ({
   name: "",
@@ -185,6 +187,12 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
   const [error, setError] = useState<string | null>(null);
   const [sub, setSub] = useState<Sub>("columns");
   const [sel, setSel] = useState(0);
+  /** 各个分页里选中的行，按住 Ctrl（macOS 上是 ⌘）或 Shift 点击可以多选。 */
+  const [picked, setPicked] = useState<Picked>(noPicks);
+  const anchor = useRef<Partial<Record<DesignPart, number>>>({});
+  /** onRow 为 false 时是在列表空白处右键，只能添加和粘贴。 */
+  const [menu, setMenu] = useState<{ x: number; y: number; onRow: boolean } | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const [preview, setPreview] = useState<{ sql: string[] } | { error: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirm, setConfirm] = useState(false);
@@ -197,6 +205,8 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
       setInitial(init);
       setDef(init);
       setSel((s) => Math.min(s, Math.max(init.columns.length - 1, 0)));
+      setPicked(noPicks());
+      anchor.current = {};
       setError(null);
     } catch (e) {
       setError(errorMessage(e));
@@ -250,13 +260,39 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
       if (d.primaryKey.includes(name)) return { ...d, primaryKey: d.primaryKey.filter((n) => n !== name) };
       return { ...d, primaryKey: [...d.primaryKey, name], columns: d.columns.map((c, j) => (j === i ? { ...c, notNull: true } : c)) };
     });
+  const pickOnly = (part: DesignPart, rows: number[]) => {
+    setPicked((p) => ({ ...p, [part]: rows }));
+    anchor.current[part] = rows[0];
+  };
+  /** 选中的行，从上到下；字段页没有选中时是当前行。 */
+  const rowsOf = (part: DesignPart) => {
+    const len = def ? def[part].length : 0;
+    const rows = [...new Set(picked[part])].filter((i) => i < len).sort((a, b) => a - b);
+    return rows.length || part !== "columns" || sel >= len ? rows : [sel];
+  };
   const addColumn = (at: number) => {
     update((d) => ({ ...d, columns: [...d.columns.slice(0, at), newColumn(), ...d.columns.slice(at)] }));
     setSel(at);
+    pickOnly("columns", [at]);
   };
-  const deleteColumn = (i: number) => {
-    update((d) => dropRefs({ ...d, columns: d.columns.filter((_, j) => j !== i) }, d.columns[i].name));
-    setSel((s) => Math.max(0, Math.min(s, (def?.columns.length ?? 1) - 2)));
+  const deleteRows = (part: DesignPart, rows: number[]) => {
+    if (!def || !rows.length) return;
+    const drop = new Set(rows);
+    const without = <T,>(list: T[]) => list.filter((_, j) => !drop.has(j));
+    if (part === "columns") {
+      update((d) => rows.reduce((acc, i) => dropRefs(acc, d.columns[i].name), { ...d, columns: without(d.columns) }));
+      const s = Math.max(0, Math.min(rows[0], def.columns.length - rows.length - 1));
+      setSel(s);
+      pickOnly("columns", [s]);
+      return;
+    }
+    update((d) => ({
+      ...d,
+      indexes: part === "indexes" ? without(d.indexes) : d.indexes,
+      foreignKeys: part === "foreignKeys" ? without(d.foreignKeys) : d.foreignKeys,
+      checks: part === "checks" ? without(d.checks) : d.checks,
+    }));
+    pickOnly(part, []);
   };
   /** 不能调整已有列顺序的数据库，只能在新加的列之间移动。 */
   const canMove = (i: number, j: number) => {
@@ -272,6 +308,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
       return { ...d, columns: cols };
     });
     setSel(j);
+    pickOnly("columns", [j]);
   };
 
   const setIndex = (i: number, patch: Partial<IndexDef>) => update((d) => ({ ...d, indexes: d.indexes.map((x, j) => (j === i ? { ...x, ...patch } : x)) }));
@@ -282,6 +319,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
   const add = () => {
     if (!def) return;
     if (sub === "columns") return addColumn(def.columns.length);
+    if (isPart(sub)) pickOnly(sub, [def[sub].length]);
     if (sub === "indexes")
       return update((d) => ({
         ...d,
@@ -296,6 +334,84 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
         ],
       }));
     if (sub === "checks") return update((d) => ({ ...d, checks: [...d.checks, { name: `ck_${tableName}_${d.checks.length + 1}`, expr: "" }] }));
+  };
+
+  const copyRows = (part: DesignPart) => {
+    const rows = rowsOf(part);
+    if (!def || !rows.length) return;
+    writeText(clipText(makeClip(def, conn.kind, part, rows)))
+      .then(() => toast.success(t("design.copied", { n: rows.length })))
+      .catch(toast.error);
+  };
+  /** 粘贴到选中的最后一行后面；字段页选中的是一个空行时替换它。 */
+  const applyClip = (clip: DesignClip) => {
+    if (!def) return;
+    // 先让正在编辑的输入框提交草稿。
+    rootRef.current?.focus();
+    const part = clip.part;
+    const rows = sub === part ? rowsOf(part) : [];
+    const first = def.columns[rows[0]];
+    const blank = part === "columns" && rows.length === 1 && !!first && !first.orig && !first.name.trim() && !first.dataType.trim();
+    const prepare = (d: TableDef) => (blank ? { ...d, columns: d.columns.filter((_, j) => j !== rows[0]) } : d);
+    const target = { kind: conn.kind, caps, info, at: blank ? rows[0] : rows.length ? rows[rows.length - 1] + 1 : def[part].length };
+    update((d) => pasteClip(prepare(d), clip, target).def);
+    const added = pasteClip(prepare(def), clip, target).rows;
+    setSub(part);
+    pickOnly(part, added);
+    if (part === "columns") setSel(added[0]);
+  };
+  const pasteRows = async () => {
+    const clip = parseClip(await readText().catch(() => ""));
+    if (clip) applyClip(clip);
+    else toast.info(t("design.pasteEmpty"));
+  };
+
+  const pickRow = (part: DesignPart, i: number, e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    const toggle = isMac ? e.metaKey : e.ctrlKey;
+    const control = e.target instanceof HTMLElement && !!e.target.closest("input, select, textarea, button");
+    if (toggle || e.shiftKey || !control) {
+      // 多选时不进入输入框；点在空白处时让键盘复制粘贴落在设计器上。
+      e.preventDefault();
+      rootRef.current?.focus();
+    }
+    const cur = rowsOf(part);
+    const from = anchor.current[part] ?? (part === "columns" ? sel : undefined);
+    if (e.shiftKey && from !== undefined) {
+      const [a, b] = from < i ? [from, i] : [i, from];
+      setPicked((p) => ({ ...p, [part]: Array.from({ length: b - a + 1 }, (_, k) => a + k) }));
+      if (part === "columns") setSel(i);
+      return;
+    }
+    if (toggle && cur.includes(i)) {
+      const next = cur.filter((x) => x !== i);
+      setPicked((p) => ({ ...p, [part]: next }));
+      if (part === "columns" && sel === i && next.length) setSel(next[next.length - 1]);
+      return;
+    }
+    if (part === "columns") setSel(i);
+    if (toggle) {
+      setPicked((p) => ({ ...p, [part]: [...cur, i] }));
+      anchor.current[part] = i;
+    } else pickOnly(part, [i]);
+  };
+  const focusRow = (part: DesignPart, i: number) => {
+    if (part === "columns") setSel(i);
+    if (!rowsOf(part).includes(i)) pickOnly(part, [i]);
+  };
+  const openMenu = (part: DesignPart, i: number, e: React.MouseEvent) => {
+    if (hasTextSelection(e.target)) return;
+    e.preventDefault();
+    if (!rowsOf(part).includes(i)) {
+      pickOnly(part, [i]);
+      if (part === "columns") setSel(i);
+    }
+    setMenu({ x: e.clientX, y: e.clientY, onRow: true });
+  };
+  const openBlankMenu = (e: React.MouseEvent) => {
+    if (e.defaultPrevented || hasTextSelection(e.target)) return;
+    e.preventDefault();
+    setMenu({ x: e.clientX, y: e.clientY, onRow: false });
   };
 
   const requestSave = () => {
@@ -322,13 +438,40 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
 
   const saveRef = useRef(requestSave);
   saveRef.current = requestSave;
+  /** 复制粘贴的快捷键只在行列表里（或点过行之后）生效，表名和字段属性的输入框照常。 */
+  const inRows = (el: EventTarget | null) => el === rootRef.current || (el instanceof HTMLElement && !!el.closest("tbody"));
   const onKey = (e: React.KeyboardEvent) => {
     if (!e.defaultPrevented && isHotkey(e, km, "save")) {
       e.preventDefault();
       // 先让正在编辑的输入框提交草稿，渲染后再保存。
       (document.activeElement as HTMLElement | null)?.blur();
       setTimeout(() => saveRef.current());
+      return;
     }
+    if (e.defaultPrevented || !isPart(sub) || !inRows(e.target)) return;
+    const key = eventKey(e);
+    const text = isTextInput(e.target);
+    if (key === "Mod-c" && !hasTextSelection(e.target)) {
+      e.preventDefault();
+      copyRows(sub);
+    } else if (key === "Mod-v" && !text) {
+      e.preventDefault();
+      void pasteRows();
+    } else if (key === "Mod-a" && !text) {
+      e.preventDefault();
+      pickOnly(sub, Array.from({ length: def?.[sub].length ?? 0 }, (_, i) => i));
+    } else if (key === "Delete" && e.target === rootRef.current) {
+      e.preventDefault();
+      deleteRows(sub, rowsOf(sub));
+    }
+  };
+  /** 输入框里粘贴的是复制的表结构时，按行粘贴。 */
+  const onPaste = (e: React.ClipboardEvent) => {
+    if (!isPart(sub) || !isTextInput(e.target) || !inRows(e.target)) return;
+    const clip = parseClip(e.clipboardData.getData("text/plain"));
+    if (!clip) return;
+    e.preventDefault();
+    applyClip(clip);
   };
 
   if (error && !def)
@@ -354,9 +497,39 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
   const collations = (charset: string) => (info?.collations ?? []).filter((c) => !charset || !c.charset || c.charset === charset);
   const opt = (values: string[]) => [{ value: "", label: t("obj.default") }, ...values.map((v) => ({ value: v, label: v }))];
   const rules = info?.fkRules ?? [];
+  const part = isPart(sub) ? sub : null;
+  const partRows = part ? rowsOf(part) : [];
+  const copyLabel = partRows.length > 1 ? t("design.copyN", { n: partRows.length }) : t("design.copy");
+  const menuLabels: Record<DesignPart, { add: MessageKey; del: MessageKey }> = {
+    columns: { add: "design.menu.add.columns", del: "design.menu.delete.columns" },
+    indexes: { add: "design.menu.add.indexes", del: "design.menu.delete.indexes" },
+    foreignKeys: { add: "design.menu.add.foreignKeys", del: "design.menu.delete.foreignKeys" },
+    checks: { add: "design.menu.add.checks", del: "design.menu.delete.checks" },
+  };
+  const menuItems = (p: DesignPart, onRow: boolean): MenuItem[] => {
+    const one = partRows.length === 1 ? partRows[0] : -1;
+    const items: MenuItem[] = [{ label: t(menuLabels[p].add), icon: <Plus size={14} />, onClick: add }];
+    if (onRow && p === "columns" && partRows.length)
+      items.push({ label: t("design.menu.insertColumn"), icon: <BetweenHorizontalStart size={14} />, onClick: () => addColumn(partRows[0]) });
+    if (onRow) items.push({ label: copyLabel, hint: `${MOD}+C`, icon: <Copy size={14} />, divider: true, disabled: !partRows.length, onClick: () => copyRows(p) });
+    items.push({ label: t("design.paste"), hint: `${MOD}+V`, icon: <ClipboardPaste size={14} />, divider: !onRow, onClick: () => void pasteRows() });
+    if (onRow && p === "columns" && one >= 0)
+      items.push(
+        { label: t("design.moveUp"), icon: <ArrowUp size={14} />, divider: true, disabled: !canMove(one, one - 1), onClick: () => move(one, one - 1) },
+        { label: t("design.moveDown"), icon: <ArrowDown size={14} />, disabled: !canMove(one, one + 1), onClick: () => move(one, one + 1) },
+      );
+    if (onRow) items.push({ label: t(menuLabels[p].del), icon: <Trash2 size={14} />, danger: true, divider: true, disabled: !partRows.length, onClick: () => deleteRows(p, partRows) });
+    return items;
+  };
+  const rowProps = (p: DesignPart, i: number) => ({
+    onMouseDown: (e: React.MouseEvent) => pickRow(p, i, e),
+    onFocus: () => focusRow(p, i),
+    onContextMenu: (e: React.MouseEvent) => openMenu(p, i, e),
+    className: partRows.includes(i) ? "bg-accent/10" : "hover:bg-subtle/60",
+  });
 
   return (
-    <div className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>
+    <div ref={rootRef} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none" onKeyDown={onKey} onPaste={onPaste}>
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
         <span className="shrink-0 text-xs text-muted">{t("design.tableName")}</span>
         <div className="w-64 min-w-0">
@@ -388,15 +561,26 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
             <Button size="sm" variant="ghost" icon={<BetweenHorizontalStart size={14} />} onClick={() => addColumn(Math.min(sel, def.columns.length))}>
               {t("design.insert")}
             </Button>
-            <Button size="sm" variant="ghost" icon={<Trash2 size={14} />} disabled={!col} onClick={() => deleteColumn(sel)}>
+            <Button size="sm" variant="ghost" icon={<Trash2 size={14} />} disabled={!partRows.length} onClick={() => deleteRows("columns", partRows)}>
               {t("design.delete")}
             </Button>
-            <IconButton label={t("design.moveUp")} size="sm" disabled={!canMove(sel, sel - 1)} onClick={() => move(sel, sel - 1)}>
+            <IconButton label={t("design.moveUp")} size="sm" disabled={partRows.length > 1 || !canMove(sel, sel - 1)} onClick={() => move(sel, sel - 1)}>
               <ArrowUp size={14} />
             </IconButton>
-            <IconButton label={t("design.moveDown")} size="sm" disabled={!canMove(sel, sel + 1)} onClick={() => move(sel, sel + 1)}>
+            <IconButton label={t("design.moveDown")} size="sm" disabled={partRows.length > 1 || !canMove(sel, sel + 1)} onClick={() => move(sel, sel + 1)}>
               <ArrowDown size={14} />
             </IconButton>
+          </>
+        )}
+        {part && (
+          <>
+            <span className="mx-1 h-4 w-px bg-line" />
+            <Button size="sm" variant="ghost" icon={<Copy size={14} />} title={`${MOD}+C`} disabled={!partRows.length} onClick={() => copyRows(part)}>
+              {copyLabel}
+            </Button>
+            <Button size="sm" variant="ghost" icon={<ClipboardPaste size={14} />} title={`${MOD}+V`} onClick={() => void pasteRows()}>
+              {t("design.paste")}
+            </Button>
           </>
         )}
       </div>
@@ -410,7 +594,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
 
       {sub === "columns" ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-auto">
+          <div className="min-h-0 flex-1 overflow-auto" onContextMenu={openBlankMenu}>
             <table className="w-full border-separate border-spacing-0">
               <thead>
                 <tr>
@@ -428,7 +612,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                 {def.columns.map((c, i) => {
                   const pk = !!c.name && def.primaryKey.includes(c.name);
                   return (
-                    <tr key={i} onFocus={() => setSel(i)} onMouseDown={() => setSel(i)} className={sel === i ? "bg-accent/10" : "hover:bg-subtle/60"}>
+                    <tr key={i} {...rowProps("columns", i)}>
                       <Td className="text-center text-amber-500">{pk && <Key size={12} className="inline" />}</Td>
                       <Td>
                         <CellInput value={c.name} autoFocus={!table && i === 0 && !!def.name} onChange={(e) => setCol(i, { name: e.target.value })} />
@@ -496,7 +680,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
           )}
         </div>
       ) : sub === "indexes" ? (
-        <div className="min-h-0 flex-1 overflow-auto">
+        <div className="min-h-0 flex-1 overflow-auto" onContextMenu={openBlankMenu}>
           <table className="w-full border-separate border-spacing-0">
             <thead>
               <tr>
@@ -509,7 +693,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
             </thead>
             <tbody>
               {def.indexes.map((x, i) => (
-                <tr key={i} className="hover:bg-subtle/60">
+                <tr key={i} {...rowProps("indexes", i)}>
                   <Td>
                     <div className="flex items-center gap-1">
                       <CellInput value={x.name} placeholder={x.constraint ? t("obj.default") : undefined} onChange={(e) => setIndex(i, { name: e.target.value })} />
@@ -550,7 +734,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                     </Td>
                   )}
                   <Td className="text-center">
-                    <IconButton label={t("design.delete")} size="sm" tone="danger" onClick={() => update((d) => ({ ...d, indexes: d.indexes.filter((_, j) => j !== i) }))}>
+                    <IconButton label={t("design.delete")} size="sm" tone="danger" onClick={() => deleteRows("indexes", [i])}>
                       <Trash2 size={13} />
                     </IconButton>
                   </Td>
@@ -561,7 +745,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
           {!def.indexes.length && <div className="px-4 py-6 text-center text-xs text-muted">{t("design.index.empty")}</div>}
         </div>
       ) : sub === "foreignKeys" ? (
-        <div className="min-h-0 flex-1 overflow-auto">
+        <div className="min-h-0 flex-1 overflow-auto" onContextMenu={openBlankMenu}>
           <table className="w-full border-separate border-spacing-0">
             <thead>
               <tr>
@@ -576,7 +760,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
             </thead>
             <tbody>
               {def.foreignKeys.map((x, i) => (
-                <tr key={i} className="hover:bg-subtle/60">
+                <tr key={i} {...rowProps("foreignKeys", i)}>
                   <Td>
                     <CellInput value={x.name} placeholder={t("obj.default")} onChange={(e) => setFk(i, { name: e.target.value })} />
                   </Td>
@@ -611,7 +795,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                     </Td>
                   ))}
                   <Td className="text-center">
-                    <IconButton label={t("design.delete")} size="sm" tone="danger" onClick={() => update((d) => ({ ...d, foreignKeys: d.foreignKeys.filter((_, j) => j !== i) }))}>
+                    <IconButton label={t("design.delete")} size="sm" tone="danger" onClick={() => deleteRows("foreignKeys", [i])}>
                       <Trash2 size={13} />
                     </IconButton>
                   </Td>
@@ -622,7 +806,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
           {!def.foreignKeys.length && <div className="px-4 py-6 text-center text-xs text-muted">{t("design.fk.empty")}</div>}
         </div>
       ) : sub === "checks" ? (
-        <div className="min-h-0 flex-1 overflow-auto">
+        <div className="min-h-0 flex-1 overflow-auto" onContextMenu={openBlankMenu}>
           <table className="w-full border-separate border-spacing-0">
             <thead>
               <tr>
@@ -633,7 +817,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
             </thead>
             <tbody>
               {def.checks.map((x, i) => (
-                <tr key={i} className="hover:bg-subtle/60">
+                <tr key={i} {...rowProps("checks", i)}>
                   <Td>
                     <CellInput value={x.name} placeholder={t("obj.default")} onChange={(e) => setCheck(i, { name: e.target.value })} />
                   </Td>
@@ -641,7 +825,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                     <CellInput mono value={x.expr} placeholder="price > 0" onChange={(e) => setCheck(i, { expr: e.target.value })} />
                   </Td>
                   <Td className="text-center">
-                    <IconButton label={t("design.delete")} size="sm" tone="danger" onClick={() => update((d) => ({ ...d, checks: d.checks.filter((_, j) => j !== i) }))}>
+                    <IconButton label={t("design.delete")} size="sm" tone="danger" onClick={() => deleteRows("checks", [i])}>
                       <Trash2 size={13} />
                     </IconButton>
                   </Td>
@@ -719,6 +903,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
         onConfirm={save}
         onClose={() => setConfirm(false)}
       />
+      {part && <ContextMenu at={menu} onClose={() => setMenu(null)} items={menu ? menuItems(part, menu.onRow) : []} />}
     </div>
   );
 }
