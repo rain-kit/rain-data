@@ -3,9 +3,10 @@ import { ArrowDown, ArrowUp, BetweenHorizontalStart, Check, ClipboardPaste, Copy
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
 import { useObjectActions } from "../components/ObjectActions";
+import PartsPicker, { columnPart } from "../components/PartsPicker";
 import { SqlViewer } from "../components/SqlEditor";
 import { Button, Confirm, ContextMenu, cx, Field, IconButton, Input, Segmented, Select, Switch, Tag, type MenuItem } from "../components/ui";
-import { designApi, errorMessage } from "../lib/api";
+import { dbApi, designApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { clipText, DESIGN_PARTS, makeClip, newColumn, parseClip, pasteClip, type DesignClip, type DesignPart } from "../lib/designClip";
 import { formatDuration, isMac, MOD } from "../lib/format";
@@ -103,6 +104,8 @@ function parseParts(s: string): IndexPart[] {
 }
 
 const parseList = (s: string) => splitTop(s);
+const formatList = (parts: IndexPart[]) => parts.map((p) => p.column).join(", ");
+const parseListParts = (s: string) => parseList(s).map(columnPart);
 
 const SIZE = /^(.*?)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)(.*)$/s;
 /** 长度插在这些后缀前面：`int unsigned` → `int(11) unsigned`、`timestamp with time zone`、`varchar[]`。 */
@@ -158,28 +161,10 @@ function dropRefs(d: TableDef, name: string): TableDef {
 const cellInput =
   "h-7 w-full min-w-0 rounded border border-transparent bg-transparent px-1.5 text-[13px] text-ink outline-none placeholder:text-muted/50 hover:border-line focus:border-accent focus:bg-surface disabled:opacity-50";
 const cellSelect = cx(cellInput, "pr-1");
+const cellPicker = cx(cellInput, "font-mono text-xs");
 
 function CellInput({ mono, className, ...rest }: React.InputHTMLAttributes<HTMLInputElement> & { mono?: boolean }) {
   return <input spellCheck={false} autoComplete="off" className={cx(cellInput, mono && "font-mono text-xs", className)} {...rest} />;
-}
-
-/** 编辑时先改草稿，离开输入框或按回车时才解析提交。 */
-function DraftInput({ value, onCommit, ...rest }: Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange"> & { value: string; onCommit: (v: string) => void }) {
-  const [draft, setDraft] = useState<string | null>(null);
-  return (
-    <CellInput
-      mono
-      {...rest}
-      value={draft ?? value}
-      onFocus={() => setDraft(value)}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => {
-        if (draft !== null && draft !== value) onCommit(draft);
-        setDraft(null);
-      }}
-      onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-    />
-  );
 }
 
 /** 每次输入都提交，编辑时显示原样的输入，不被拆分后的结果打断（如名称末尾的空格、刚输入的括号）。 */
@@ -376,6 +361,14 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
   const setFk = (i: number, patch: Partial<ForeignKeyDef>) => update((d) => ({ ...d, foreignKeys: d.foreignKeys.map((x, j) => (j === i ? { ...x, ...patch } : x)) }));
   const setCheck = (i: number, patch: Partial<CheckDef>) => update((d) => ({ ...d, checks: d.checks.map((x, j) => (j === i ? { ...x, ...patch } : x)) }));
   const tableName = def?.name.trim() || "t";
+  const columnNames = (def?.columns ?? []).map((c) => c.name.trim()).filter(Boolean);
+  /** 外键引用的表的列；引用本表时取设计器里的列（包括还没保存的）。 */
+  const refColumns = async (fk: ForeignKeyDef) => {
+    const self = !fk.refSchema && fk.refTable.trim() === def?.name.trim();
+    if (self) return columnNames;
+    const [d, s] = caps.schemas ? [database, fk.refSchema || schema] : [fk.refSchema || database, schema];
+    return (await dbApi.columns(conn.id, d, s, fk.refTable.trim())).map((c) => c.name);
+  };
 
   const add = () => {
     if (!def) return;
@@ -793,7 +786,16 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                     </div>
                   </Td>
                   <Td>
-                    <DraftInput value={formatParts(x.columns)} placeholder={t("design.index.columnsHint")} onCommit={(v) => setIndex(i, { columns: parseParts(v) })} />
+                    <PartsPicker
+                      className={cellPicker}
+                      parts={x.columns}
+                      columns={columnNames}
+                      order
+                      format={formatParts}
+                      parse={parseParts}
+                      placeholder={t("design.index.columnsHint")}
+                      onChange={(columns) => setIndex(i, { columns })}
+                    />
                   </Td>
                   <Td>
                     <select
@@ -857,7 +859,15 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                     <CellInput value={x.name} placeholder={t("obj.default")} onChange={(e) => setFk(i, { name: e.target.value })} />
                   </Td>
                   <Td>
-                    <DraftInput value={x.columns.join(", ")} placeholder="a, b" onCommit={(v) => setFk(i, { columns: parseList(v) })} />
+                    <PartsPicker
+                      className={cellPicker}
+                      parts={x.columns.map(columnPart)}
+                      columns={columnNames}
+                      format={formatList}
+                      parse={parseListParts}
+                      placeholder="a, b"
+                      onChange={(ps) => setFk(i, { columns: ps.map((p) => p.column) })}
+                    />
                   </Td>
                   <Td>
                     <CellInput
@@ -872,7 +882,17 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                     />
                   </Td>
                   <Td>
-                    <DraftInput value={x.refColumns.join(", ")} placeholder="id" onCommit={(v) => setFk(i, { refColumns: parseList(v) })} />
+                    <PartsPicker
+                      key={`${x.refSchema}.${x.refTable}`}
+                      className={cellPicker}
+                      parts={x.refColumns.map(columnPart)}
+                      columns={x.refTable.trim() ? () => refColumns(x) : []}
+                      format={formatList}
+                      parse={parseListParts}
+                      placeholder="id"
+                      emptyText={x.refTable.trim() ? undefined : t("design.parts.noRefTable")}
+                      onChange={(ps) => setFk(i, { refColumns: ps.map((p) => p.column) })}
+                    />
                   </Td>
                   {(["onUpdate", "onDelete"] as const).map((k) => (
                     <Td key={k}>

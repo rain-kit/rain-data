@@ -992,6 +992,7 @@ export function Menu({
   items = [],
   footer,
   panelClassName,
+  anchorClassName,
   align = "end",
 }: {
   trigger: (open: () => void, isOpen: boolean) => ReactNode;
@@ -1000,6 +1001,8 @@ export function Menu({
   footer?: ReactNode | ((close: () => void) => ReactNode);
   /** 加在浮层上的样式，例如固定宽度。 */
   panelClassName?: string;
+  /** 加在按钮外层的样式，例如让按钮占满表格单元格。 */
+  anchorClassName?: string;
   /** 浮层与按钮的左边（start）还是右边（end）对齐。 */
   align?: "start" | "end";
 }) {
@@ -1022,7 +1025,7 @@ export function Menu({
 
   return (
     <>
-      <span ref={anchor} className="inline-flex">
+      <span ref={anchor} className={cx("inline-flex", anchorClassName)}>
         {trigger(() => setOpen((v) => !v), open)}
       </span>
       {open &&
