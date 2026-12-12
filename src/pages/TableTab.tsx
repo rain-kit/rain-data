@@ -815,7 +815,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   return (
     <div ref={box} className="flex h-full min-h-0 flex-col" onKeyDown={onKey}>
       {editable && (
-        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
+        <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-line px-2 py-1 text-xs">
           <Button size="sm" variant="ghost" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} disabled={!dirty || saving} onClick={requestCommit}>
             {t("table.commit")}
           </Button>
@@ -828,7 +828,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           {dirty && <span className="ml-1 min-w-0 truncate text-amber-600 dark:text-amber-400">{t("table.pending", { n: dirtyCount })}</span>}
         </div>
       )}
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2 text-xs">
+      <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-line px-2 py-1 text-xs">
         {!editable && readOnlyReason && (
           <>
             <span className="flex min-w-0 items-center gap-1.5 px-1 text-muted" title={readOnlyReason}>

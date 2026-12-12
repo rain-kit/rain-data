@@ -591,7 +591,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
 
   return (
     <div ref={rootRef} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none" onKeyDown={onKey} onPaste={onPaste}>
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1.5">
         <span className="shrink-0 text-xs text-muted">{t("design.tableName")}</span>
         <div className="w-64 min-w-0">
           <Input className="h-7.5" value={def.name} autoFocus={!table} onChange={(e) => setTable({ name: e.target.value })} />
@@ -609,7 +609,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
         <ConnFlags conn={conn} />
       </div>
 
-      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line px-2">
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1 border-b border-line px-2 py-1">
         <Segmented className="h-7.5" value={sub} onChange={setSub} options={subs} />
         <span className="flex-1" />
         {sub !== "options" && sub !== "sql" && (

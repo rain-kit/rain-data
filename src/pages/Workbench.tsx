@@ -772,7 +772,7 @@ export default function Workbench({
             }}
           />
         )}
-        <div className="relative min-h-0 flex-1">
+        <div className="relative min-h-0 flex-1 overflow-hidden">
           {tabs.map((x) => {
             const c = byId.get(x.connId);
             if (!c || !mounted.current.has(x.key)) return null;
