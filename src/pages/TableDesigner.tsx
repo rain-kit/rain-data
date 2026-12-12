@@ -104,6 +104,32 @@ function parseParts(s: string): IndexPart[] {
 
 const parseList = (s: string) => splitTop(s);
 
+const SIZE = /^(.*?)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)(.*)$/s;
+/** 长度插在这些后缀前面：`int unsigned` → `int(11) unsigned`、`timestamp with time zone`、`varchar[]`。 */
+const SIZE_BEFORE = /\s+(?:unsigned|signed|zerofill|with(?:out)?\s+time\s+zone)\b|\s*\[/i;
+
+/** 类型拆成名称、长度和小数位：`decimal(10,2) unsigned` → `decimal unsigned`、10、2；括号里不是数字时（如 enum 的值）不拆。 */
+function splitType(t: string) {
+  const m = SIZE.exec(t);
+  return m ? { name: m[1] + m[4], length: m[2], scale: m[3] ?? "" } : { name: t, length: "", scale: "" };
+}
+
+/** 去掉 unsigned 这类后缀后的小写类型名，用来查默认长度。 */
+function baseType(name: string) {
+  const n = name.trim();
+  const m = SIZE_BEFORE.exec(n);
+  return (m ? n.slice(0, m.index) : n).trim().toLowerCase();
+}
+
+/** 名称里自己带了括号（直接输入 `varchar(20)`、enum 的值）时以它为准。 */
+function joinType(name: string, length: string, scale: string) {
+  const n = name.trim();
+  if (!length || n.includes("(")) return n;
+  const size = `(${length}${scale ? `,${scale}` : ""})`;
+  const m = SIZE_BEFORE.exec(n);
+  return m ? n.slice(0, m.index) + size + n.slice(m.index) : n + size;
+}
+
 /** 列改名时，主键、索引和外键里的引用跟着改。 */
 function renameRefs(d: TableDef, from: string, to: string): TableDef {
   if (!from) return d;
@@ -152,6 +178,26 @@ function DraftInput({ value, onCommit, ...rest }: Omit<React.InputHTMLAttributes
         setDraft(null);
       }}
       onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+    />
+  );
+}
+
+/** 每次输入都提交，编辑时显示原样的输入，不被拆分后的结果打断（如名称末尾的空格、刚输入的括号）。 */
+function LiveInput({ value, onCommit, ...rest }: Omit<React.ComponentProps<typeof CellInput>, "value" | "onChange"> & { value: string; onCommit: (v: string) => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <CellInput
+      {...rest}
+      value={draft ?? value}
+      onFocus={(e) => {
+        setDraft(value);
+        rest.onFocus?.(e);
+      }}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        onCommit(e.target.value);
+      }}
+      onBlur={() => setDraft(null)}
     />
   );
 }
@@ -253,6 +299,21 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
       const next = { ...d, columns: d.columns.map((c, j) => (j === i ? { ...c, ...patch } : c)) };
       return patch.name !== undefined && patch.name !== old.name ? renameRefs(next, old.name, patch.name) : next;
     });
+  /** 开始编辑类型时的完整类型；输入过程中每次都从它算长度，中途碰到的类型名不影响结果。 */
+  const typeStart = useRef<{ row: number; type: string } | null>(null);
+  const setType = (i: number, name: string) => {
+    const cur = splitType(def?.columns[i]?.dataType ?? "");
+    const start = typeStart.current?.row === i ? splitType(typeStart.current.type) : cur;
+    let { length, scale } = start;
+    if (baseType(name) !== baseType(start.name)) {
+      const size = info?.sizes.find((s) => s.name === baseType(name));
+      if (size) {
+        length = size.length?.toString() ?? "";
+        scale = size.length !== null ? (size.scale?.toString() ?? "") : "";
+      }
+    }
+    setCol(i, { dataType: joinType(name, length, scale) });
+  };
   const togglePk = (i: number) =>
     update((d) => {
       const name = d.columns[i].name;
@@ -600,7 +661,9 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                 <tr>
                   <Th className="w-7" />
                   <Th className="min-w-36">{t("design.col.name")}</Th>
-                  <Th className="min-w-40">{t("design.col.type")}</Th>
+                  <Th className="min-w-36">{t("design.col.type")}</Th>
+                  <Th className="w-20 min-w-20">{t("design.col.length")}</Th>
+                  <Th className="w-20 min-w-20">{t("design.col.scale")}</Th>
                   <Th className="w-16 text-center">{t("design.col.notNull")}</Th>
                   <Th className="w-14 text-center">{t("design.col.primaryKey")}</Th>
                   <Th className="w-14 text-center">{t("design.col.autoIncrement")}</Th>
@@ -611,6 +674,8 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
               <tbody>
                 {def.columns.map((c, i) => {
                   const pk = !!c.name && def.primaryKey.includes(c.name);
+                  const ty = splitType(c.dataType);
+                  const sized = !ty.name.includes("(");
                   return (
                     <tr key={i} {...rowProps("columns", i)}>
                       <Td className="text-center text-amber-500">{pk && <Key size={12} className="inline" />}</Td>
@@ -618,7 +683,34 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                         <CellInput value={c.name} autoFocus={!table && i === 0 && !!def.name} onChange={(e) => setCol(i, { name: e.target.value })} />
                       </Td>
                       <Td>
-                        <CellInput mono list={`${listId}-types`} value={c.dataType} onChange={(e) => setCol(i, { dataType: e.target.value })} />
+                        <LiveInput
+                          mono
+                          list={`${listId}-types`}
+                          value={ty.name}
+                          onFocus={() => (typeStart.current = { row: i, type: c.dataType })}
+                          onCommit={(name) => setType(i, name)}
+                        />
+                      </Td>
+                      <Td>
+                        <CellInput
+                          mono
+                          inputMode="numeric"
+                          value={ty.length}
+                          disabled={!sized}
+                          onChange={(e) => {
+                            const length = e.target.value.replace(/\D/g, "");
+                            setCol(i, { dataType: joinType(ty.name, length, length ? ty.scale : "") });
+                          }}
+                        />
+                      </Td>
+                      <Td>
+                        <CellInput
+                          mono
+                          inputMode="numeric"
+                          value={ty.scale}
+                          disabled={!sized || !ty.length}
+                          onChange={(e) => setCol(i, { dataType: joinType(ty.name, ty.length, e.target.value.replace(/\D/g, "")) })}
+                        />
                       </Td>
                       <Td className="text-center">
                         <Checkbox checked={c.notNull} onChange={(v) => setCol(i, { notNull: v })} />

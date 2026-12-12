@@ -14,7 +14,7 @@ use super::{
 };
 use crate::core::schema::{
     CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, IndexDef, IndexPart,
-    RoutineDef, TableDef, ViewDef, strip_parens,
+    RoutineDef, TableDef, TypeSize, ViewDef, strip_parens,
 };
 use crate::core::sql::lexer::{Lexer, Tok};
 use crate::core::sql::view::parse_create_view;
@@ -621,6 +621,10 @@ impl Session for SqliteSession {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         Ok(DesignInfo {
             types: list(&["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME", "VARCHAR"]),
+            sizes: TypeSize::list(
+                &[("VARCHAR", 255, None)],
+                &["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME"],
+            ),
             collations: ["BINARY", "NOCASE", "RTRIM"]
                 .iter()
                 .map(|n| Collation { name: n.to_string(), charset: String::new() })

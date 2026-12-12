@@ -21,7 +21,7 @@ use super::{
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
     Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel,
-    IndexDef, IndexPart, LevelInfo, Privilege, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef,
+    IndexDef, IndexPart, LevelInfo, Privilege, RoleGrant, RoutineDef, RoutineParam, TableDef, TypeSize, UserDef,
     UserInfo, UserItem, ViewDef, strip_parens,
 };
 use crate::core::sql::dml::text_literal;
@@ -1447,6 +1447,7 @@ impl Session for MysqlSession {
             index_kinds: vec!["FULLTEXT".into(), "SPATIAL".into()],
             index_methods: vec!["BTREE".into(), "HASH".into()],
             fk_rules: FK_RULES.iter().map(|s| s.to_string()).collect(),
+            sizes: mysql_type_sizes(),
         })
     }
 
@@ -1925,6 +1926,12 @@ const MYSQL_TYPES: &[&str] = &[
     "tinyblob", "blob", "mediumblob", "longblob", "enum", "set", "date", "time", "datetime",
     "timestamp", "year", "json", "geometry", "point", "linestring", "polygon",
 ];
+
+/// char、binary 的长度因用途而异，换过去时保留原来的长度。
+fn mysql_type_sizes() -> Vec<TypeSize> {
+    let plain: Vec<&str> = MYSQL_TYPES.iter().copied().filter(|t| !matches!(*t, "char" | "binary")).chain(["integer", "bool", "boolean", "real", "numeric"]).collect();
+    TypeSize::list(&[("varchar", 255, None), ("varbinary", 255, None), ("decimal", 10, Some(2)), ("numeric", 10, Some(2))], &plain)
+}
 
 /// 实际行格式优先。列是空或 DEFAULT 时才用 CREATE_OPTIONS 里写明的值。
 fn mysql_row_format(actual: &str, explicit: &str) -> String {

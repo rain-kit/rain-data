@@ -145,6 +145,33 @@ pub struct DesignInfo {
     pub index_kinds: Vec<String>,
     pub index_methods: Vec<String>,
     pub fk_rules: Vec<String>,
+    /// 在类型框里换成这些类型时自动填写的长度和小数位，没列出的类型保留原来的长度。
+    pub sizes: Vec<TypeSize>,
+}
+
+/// 类型的默认长度和小数位，length 为 None 时换成这个类型会清空长度。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeSize {
+    /// 小写的类型名，不含长度和 unsigned 这类后缀。
+    pub name: String,
+    pub length: Option<u32>,
+    pub scale: Option<u32>,
+}
+
+impl TypeSize {
+    /// `sized` 是有默认长度的类型；`plain` 里的其他类型换过去时清空长度。
+    pub fn list(sized: &[(&str, u32, Option<u32>)], plain: &[&str]) -> Vec<TypeSize> {
+        let mut out: Vec<TypeSize> =
+            sized.iter().map(|&(name, length, scale)| TypeSize { name: name.to_ascii_lowercase(), length: Some(length), scale }).collect();
+        for name in plain {
+            let name = name.to_ascii_lowercase();
+            if !out.iter().any(|t| t.name == name) {
+                out.push(TypeSize { name, length: None, scale: None });
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -509,6 +536,17 @@ pub fn strip_parens(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_sizes() {
+        let list = TypeSize::list(&[("VARCHAR", 255, None), ("decimal", 10, Some(2))], &["int", "Decimal", "TEXT"]);
+        let size = |n: &str| list.iter().find(|t| t.name == n).map(|t| (t.length, t.scale));
+        assert_eq!(size("varchar"), Some((Some(255), None)));
+        assert_eq!(size("decimal"), Some((Some(10), Some(2))));
+        assert_eq!(size("int"), Some((None, None)));
+        assert_eq!(size("text"), Some((None, None)));
+        assert_eq!(list.len(), 4);
+    }
 
     #[test]
     fn strip_outer_parens() {

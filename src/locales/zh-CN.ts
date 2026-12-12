@@ -230,6 +230,8 @@ const zhCN = {
   "design.pasteEmpty": "剪贴板里没有从表设计器复制的字段、索引、外键或检查约束",
   "design.col.name": "名称",
   "design.col.type": "类型",
+  "design.col.length": "长度",
+  "design.col.scale": "小数点",
   "design.col.notNull": "不是 NULL",
   "design.col.primaryKey": "主键",
   "design.col.autoIncrement": "自增",

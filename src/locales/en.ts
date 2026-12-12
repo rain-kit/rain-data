@@ -232,6 +232,8 @@ const en: Messages = {
   "design.pasteEmpty": "The clipboard has no columns, indexes, foreign keys or checks copied from the table designer",
   "design.col.name": "Name",
   "design.col.type": "Type",
+  "design.col.length": "Length",
+  "design.col.scale": "Decimals",
   "design.col.notNull": "Not NULL",
   "design.col.primaryKey": "Key",
   "design.col.autoIncrement": "Auto Inc",

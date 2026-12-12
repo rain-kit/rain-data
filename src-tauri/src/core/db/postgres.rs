@@ -20,7 +20,7 @@ use crate::core::forward::Forwarder;
 use crate::core::schema::{
     Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DefaultGrant, DefaultInfo, DefaultObject, DesignInfo,
     FK_RULES, ForeignKeyDef,
-    Grant, GrantLevel, IndexDef, IndexPart, LevelInfo, RoleGrant, RoutineDef, RoutineParam, TableDef, UserDef,
+    Grant, GrantLevel, IndexDef, IndexPart, LevelInfo, RoleGrant, RoutineDef, RoutineParam, TableDef, TypeSize, UserDef,
     UserInfo, UserItem, ViewDef, strip_parens,
 };
 use crate::core::sql::{classify, user as user_sql};
@@ -1302,6 +1302,7 @@ impl Session for PgSession {
             collations,
             index_methods,
             fk_rules: FK_RULES.iter().map(|s| s.to_string()).collect(),
+            sizes: pg_type_sizes(),
             ..Default::default()
         })
     }
@@ -1769,3 +1770,13 @@ const PG_TYPES: &[&str] = &[
     "boolean", "char", "varchar", "text", "bytea", "date", "time", "timestamp", "timestamptz",
     "interval", "uuid", "json", "jsonb", "inet", "cidr", "macaddr", "xml", "money", "point",
 ];
+
+/// char 的长度因用途而异，换过去时保留原来的长度。
+fn pg_type_sizes() -> Vec<TypeSize> {
+    let aliases = ["int", "int2", "int4", "int8", "float4", "float8", "bool", "smallserial", "serial4", "serial8", "timetz"];
+    let plain: Vec<&str> = PG_TYPES.iter().copied().filter(|t| *t != "char").chain(aliases).collect();
+    TypeSize::list(
+        &[("varchar", 255, None), ("character varying", 255, None), ("numeric", 10, Some(2)), ("decimal", 10, Some(2))],
+        &plain,
+    )
+}

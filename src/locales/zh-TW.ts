@@ -232,6 +232,8 @@ const zhTW: Messages = {
   "design.pasteEmpty": "剪貼簿裡沒有從資料表設計器複製的欄位、索引、外部索引鍵或檢查約束",
   "design.col.name": "名稱",
   "design.col.type": "類型",
+  "design.col.length": "長度",
+  "design.col.scale": "小數點",
   "design.col.notNull": "不是 NULL",
   "design.col.primaryKey": "主索引鍵",
   "design.col.autoIncrement": "自動遞增",

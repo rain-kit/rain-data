@@ -676,6 +676,8 @@ export interface DesignInfo {
   indexKinds: string[];
   indexMethods: string[];
   fkRules: string[];
+  /** 换成这些类型时自动填写的长度和小数位，length 为 null 时清空长度；没列出的类型保留原来的长度。 */
+  sizes: { name: string; length: number | null; scale: number | null }[];
 }
 
 export interface DesignReq {
