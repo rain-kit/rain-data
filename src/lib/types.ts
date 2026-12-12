@@ -1538,7 +1538,16 @@ export interface Profile<T = unknown> {
   updatedAt: number;
   /** 列表里的位置，由后端维护，保存时不用填。 */
   order?: number;
+  /** 所在分组的 ID，空为不分组。只在新建时生效，保存已有的配置时保留原来的分组。 */
+  group?: string;
   config: T;
+}
+
+/** 保存的配置的分组，只放同一种配置。 */
+export interface ProfileGroup {
+  id: string;
+  name: string;
+  kind: Profile["kind"];
 }
 
 export type RunStatus = "success" | "failed" | "stopped";

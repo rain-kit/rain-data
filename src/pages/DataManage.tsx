@@ -1,20 +1,55 @@
-import { ArrowLeft, ArrowRight, ArrowRightLeft, Bookmark, CopyPlus, DatabaseZap, Ellipsis, GitCompareArrows, Pencil, Play, Plus, ScrollText, Search, Trash2, TriangleAlert } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowRightLeft,
+  Bookmark,
+  ChevronRight,
+  CopyPlus,
+  DatabaseZap,
+  Ellipsis,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  GitCompareArrows,
+  Pencil,
+  Play,
+  Plus,
+  ScrollText,
+  Search,
+  Trash2,
+  TriangleAlert,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useObjectActions, type ObjTarget } from "../components/ObjectActions";
 import PageHeader from "../components/PageHeader";
 import { endpointText } from "../components/TransferWizard";
-import { Button, Card, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Menu } from "../components/ui";
+import { Button, Card, Confirm, ContextMenu, cx, Dialog, Empty, Field, IconButton, Input, Menu, type MenuItem } from "../components/ui";
 import { profileApi, runLogApi, syncApi } from "../lib/api";
 import { fileName, fileStamp, formatDateTime, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
-import type { ConnView, DataSyncConfig, Profile, RunLog, SchemaSyncConfig, TransferEndpoint, TransferReq } from "../lib/types";
+import type { ConnView, DataSyncConfig, Profile, ProfileGroup, RunLog, SchemaSyncConfig, TransferEndpoint, TransferReq } from "../lib/types";
 
 type Kind = Profile["kind"];
 
 const KINDS: Kind[] = ["transfer", "structureSync", "dataSync"];
 
 const DRAG_THRESHOLD = 4;
+
+const COLLAPSED_KEY = "dataManage.collapsedGroups";
+
+function loadCollapsed(): Set<string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]") as unknown;
+    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+/** 拖动时放下的位置：配置行的上方或下方、某个分组（空为未分组）的末尾，或分组的上方或下方。 */
+type Drop = { kind: "row"; id: string; group: string; after: boolean } | { kind: "into"; group: string } | { kind: "group"; id: string; after: boolean };
 
 const TOOL = {
   transfer: { Icon: ArrowRightLeft, title: "transfer.dataTransfer", desc: "dataManage.transferDesc" },
@@ -59,9 +94,18 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
   const [runs, setRuns] = useState<RunLog[] | null>(null);
   const [viewing, setViewing] = useState<RunLog | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [groups, setGroups] = useState<ProfileGroup[]>([]);
+  const [collapsed, setCollapsed] = useState(loadCollapsed);
+  /** 新建（group 为 null）或重命名分组的对话框。 */
+  const [groupEdit, setGroupEdit] = useState<{ group: ProfileGroup | null; name: string } | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState<ProfileGroup | null>(null);
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; items: MenuItem[] } | null>(null);
 
   useEffect(() => {
-    const load = () => profileApi.listAll().then(setProfiles).catch(toast.error);
+    const load = () => {
+      profileApi.listAll().then(setProfiles).catch(toast.error);
+      profileApi.groups().then(setGroups).catch(toast.error);
+    };
     load();
     return profileApi.onChanged(load);
   }, []);
@@ -148,65 +192,128 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
 
   const tool = kind === "runs" ? null : kind;
   const ofKind = useMemo(() => (profiles ?? []).filter((p) => p.kind === tool), [profiles, tool]);
+  const kindGroups = useMemo(() => groups.filter((g) => g.kind === tool), [groups, tool]);
+  /** 配置所在的分组，分组已经不存在时算作未分组。 */
+  const groupOf = useMemo(() => {
+    const ids = new Set(kindGroups.map((g) => g.id));
+    return (p: Profile) => (p.group && ids.has(p.group) ? p.group : "");
+  }, [kindGroups]);
+  const searching = !!q.trim();
   const shown = useMemo(() => {
     const s = q.trim().toLowerCase();
     return ofKind.filter((p) => !s || p.name.toLowerCase().includes(s));
   }, [ofKind, q]);
 
-  // ---------- 拖动排序 ----------
+  // ---------- 分组 ----------
 
-  const [dragging, setDragging] = useState<string | null>(null);
-  const [dropAt, setDropAt] = useState<{ id: string; after: boolean } | null>(null);
-  /** 拖动结束后紧接着的 click 不打开配置。 */
-  const justDragged = useRef(false);
+  const toggleGroup = (id: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(id)) next.add(id);
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next]));
+      return next;
+    });
 
-  /** 先改本地顺序，拖动时界面不闪动；保存后按后端的结果重新读取。 */
-  const reorder = async (ids: string[]) => {
-    const rank = new Map(ids.map((id, i) => [id, i]));
-    setProfiles((list) => list && [...list].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)));
+  const saveGroup = async () => {
+    const edit = groupEdit;
+    const name = edit?.name.trim();
+    if (!edit || !name || !tool) return;
+    if (edit.group?.name === name) return setGroupEdit(null);
     try {
-      await profileApi.reorder(ids);
+      await profileApi.saveGroup({ id: edit.group?.id ?? "", name, kind: edit.group?.kind ?? tool });
+      setGroupEdit(null);
     } catch (e) {
       toast.error(e);
     }
   };
 
-  /** 按下鼠标后移动超过阈值开始拖动，松开时放下，Esc 取消。搜索时不能拖动。 */
-  const startDrag = (p: Profile, e: React.PointerEvent) => {
-    if (e.button !== 0 || q.trim()) return;
-    const order = ofKind.map((x) => x.id);
+  const removeGroup = async () => {
+    if (!deletingGroup) return;
+    if (collapsed.has(deletingGroup.id)) toggleGroup(deletingGroup.id);
+    try {
+      await profileApi.removeGroup(deletingGroup.id);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  // ---------- 拖动排序 ----------
+
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [dropAt, setDropAt] = useState<Drop | null>(null);
+  /** 拖动结束后紧接着的 click 不打开配置、不折叠分组。 */
+  const justDragged = useRef(false);
+
+  /** 先改本地的顺序和分组，拖动时界面不闪动；保存后按后端的结果重新读取。 */
+  const reorder = async (items: { id: string; group: string }[]) => {
+    const rank = new Map(items.map((x, i) => [x.id, i]));
+    const group = new Map(items.map((x) => [x.id, x.group]));
+    setProfiles(
+      (list) =>
+        list &&
+        list
+          .map((p) => (group.has(p.id) ? { ...p, group: group.get(p.id) } : p))
+          .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)),
+    );
+    try {
+      await profileApi.reorder(items);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  /** 把配置 id 放到 at 指的位置：某一行的上方或下方，或某个分组的末尾。 */
+  const moveProfile = (id: string, at: Exclude<Drop, { kind: "group" }>) => {
+    const before = ofKind.map((x) => ({ id: x.id, group: groupOf(x) }));
+    const items = before.filter((x) => x.id !== id);
+    if (at.kind === "row") {
+      items.splice(items.findIndex((x) => x.id === at.id) + (at.after ? 1 : 0), 0, { id, group: at.group });
+    } else {
+      const last = items.map((x) => x.group).lastIndexOf(at.group);
+      items.splice(last < 0 ? items.length : last + 1, 0, { id, group: at.group });
+    }
+    if (items.some((x, i) => x.id !== before[i].id || x.group !== before[i].group)) reorder(items);
+  };
+
+  const moveGroup = async (id: string, at: { id: string; after: boolean }) => {
+    const before = kindGroups.map((g) => g.id);
+    const ids = before.filter((x) => x !== id);
+    ids.splice(ids.indexOf(at.id) + (at.after ? 1 : 0), 0, id);
+    if (ids.every((x, i) => x === before[i])) return;
+    const rank = new Map(ids.map((x, i) => [x, i]));
+    setGroups((list) => [...list].sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity)));
+    try {
+      await profileApi.reorderGroups(ids);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  /** 按下鼠标后移动超过阈值开始拖动，松开时放到 find 找到的位置，Esc 取消。搜索时不能拖动。 */
+  const startDrag = <T extends Drop>(e: React.PointerEvent, id: string, find: (el: Element, x: number, y: number) => T | null, commit: (at: T) => void) => {
+    if (e.button !== 0 || searching) return;
     const sx = e.clientX;
     const sy = e.clientY;
     let active = false;
-    let at: { id: string; after: boolean } | null = null;
-    const target = (x: number, y: number) => {
-      const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-profile]");
-      const id = row?.dataset.profile;
-      if (!row || !id || id === p.id || !order.includes(id)) return null;
-      const rect = row.getBoundingClientRect();
-      return { id, after: y >= rect.top + rect.height / 2 };
-    };
+    let at: T | null = null;
     const onMove = (ev: PointerEvent) => {
       if (!active) {
         if (Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < DRAG_THRESHOLD) return;
         active = true;
-        setDragging(p.id);
+        setDragging(id);
       }
-      at = target(ev.clientX, ev.clientY);
+      const el = document.elementFromPoint(ev.clientX, ev.clientY);
+      at = el && find(el, ev.clientX, ev.clientY);
       setDropAt(at);
     };
-    const end = (commit: boolean) => {
+    const end = (ok: boolean) => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("keydown", onKey);
       if (active) {
         justDragged.current = true;
         setTimeout(() => (justDragged.current = false));
-        if (commit && at) {
-          const ids = order.filter((id) => id !== p.id);
-          ids.splice(ids.indexOf(at.id) + (at.after ? 1 : 0), 0, p.id);
-          if (ids.some((id, i) => id !== order[i])) reorder(ids);
-        }
+        if (ok && at) commit(at);
       }
       setDragging(null);
       setDropAt(null);
@@ -217,79 +324,227 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
     window.addEventListener("pointerup", onUp);
     window.addEventListener("keydown", onKey);
   };
+
+  /** 拖动配置：放在另一行上时插到它的上方或下方并进入它的分组，放在分组的其他位置时放到这个分组的末尾。 */
+  const dragProfile = (p: Profile, e: React.PointerEvent) =>
+    startDrag<Exclude<Drop, { kind: "group" }>>(
+      e,
+      p.id,
+      (el, _x, y) => {
+        const row = el.closest<HTMLElement>("[data-profile]");
+        if (row) {
+          const id = row.dataset.profile!;
+          if (id === p.id) return null;
+          const rect = row.getBoundingClientRect();
+          return { kind: "row", id, group: row.dataset.group ?? "", after: y >= rect.top + rect.height / 2 };
+        }
+        const box = el.closest<HTMLElement>("[data-group-box]");
+        return box ? { kind: "into", group: box.dataset.groupBox ?? "" } : null;
+      },
+      (at) => moveProfile(p.id, at),
+    );
+
+  /** 拖动分组：放在另一个分组上半部分时插到它的上方，下半部分时插到下方。 */
+  const dragGroup = (g: ProfileGroup, e: React.PointerEvent) =>
+    startDrag<Extract<Drop, { kind: "group" }>>(
+      e,
+      g.id,
+      (el, _x, y) => {
+        const box = el.closest<HTMLElement>("[data-group-box]");
+        const id = box?.dataset.groupBox;
+        if (!box || !id || id === g.id) return null;
+        const rect = box.getBoundingClientRect();
+        return { kind: "group", id, after: y >= rect.top + rect.height / 2 };
+      },
+      (at) => moveGroup(g.id, at),
+    );
+
+  // ---------- 菜单 ----------
+
+  const openMenu = (e: React.MouseEvent, items: MenuItem[]) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMenu({ at: { x: e.clientX, y: e.clientY }, items });
+  };
+
+  const newGroupItem = (divider = false): MenuItem => ({
+    label: t("dataManage.newGroup"),
+    icon: <FolderPlus size={14} />,
+    divider,
+    onClick: () => setGroupEdit({ group: null, name: "" }),
+  });
+
+  const profileItems = (p: Profile): MenuItem[] => {
+    const [src, dst] = ends(p, conns);
+    const current = groupOf(p);
+    const items: MenuItem[] = [
+      { label: t("dataManage.run"), icon: <Play size={14} />, disabled: src === null || dst === null, onClick: () => open(p, true) },
+      { label: t("dataManage.open"), icon: <ArrowRight size={14} />, onClick: () => open(p) },
+      { label: t("dataManage.duplicate"), icon: <CopyPlus size={14} />, onClick: () => duplicate(p) },
+      { label: t("obj.rename"), icon: <Pencil size={14} />, onClick: () => setRenaming({ p, name: p.name }) },
+    ];
+    if (kindGroups.length)
+      items.push({
+        label: t("dataManage.moveTo"),
+        icon: <FolderInput size={14} />,
+        divider: true,
+        items: [
+          ...kindGroups.map((g) => ({ label: g.name, checked: g.id === current, disabled: g.id === current, onClick: () => moveProfile(p.id, { kind: "into", group: g.id }) })),
+          {
+            label: t("dataManage.ungrouped"),
+            checked: !current,
+            disabled: !current,
+            divider: true,
+            onClick: () => moveProfile(p.id, { kind: "into", group: "" }),
+          },
+        ],
+      });
+    items.push({ label: t("profile.delete"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => setDeleting(p) });
+    return items;
+  };
+
+  const groupItems = (g: ProfileGroup): MenuItem[] => [
+    { label: t("dataManage.renameGroup"), icon: <Pencil size={14} />, onClick: () => setGroupEdit({ group: g, name: g.name }) },
+    { label: t("dataManage.deleteGroup"), icon: <Trash2 size={14} />, danger: true, onClick: () => setDeletingGroup(g) },
+    newGroupItem(true),
+  ];
+
+  /** 页面空白处的右键菜单，输入框里保留系统菜单。 */
+  const onPageMenu = (e: React.MouseEvent) => {
+    if (!tool || (e.target as HTMLElement).closest("input, textarea")) return;
+    openMenu(e, [newGroupItem(), { label: t("dataManage.new"), icon: <Plus size={14} />, onClick: () => create(tool) }]);
+  };
+
+  // ---------- 列表 ----------
+
+  const row = (p: Profile) => {
+    const [src, dst] = ends(p, conns);
+    const missing = src === null || dst === null;
+    const end = (label: string | null) => label ?? <span className="text-red-600 dark:text-red-400">{t("dataManage.connDeleted")}</span>;
+    const Icon = TOOL[p.kind].Icon;
+    return (
+      <div
+        key={p.id}
+        data-profile={p.id}
+        data-group={groupOf(p)}
+        className={cx(
+          "group flex items-center gap-3 px-4 py-2.5 select-none",
+          !dragging && "cursor-pointer hover:bg-subtle/60",
+          dragging === p.id && "opacity-50",
+          dropAt?.kind === "row" && dropAt.id === p.id && (dropAt.after ? "shadow-[inset_0_-2px_0_var(--color-accent)]" : "shadow-[inset_0_2px_0_var(--color-accent)]"),
+        )}
+        onPointerDown={(e) => dragProfile(p, e)}
+        onClick={() => !justDragged.current && open(p)}
+        onContextMenu={(e) => openMenu(e, profileItems(p))}
+      >
+        <span className="shrink-0 text-muted">
+          <Icon size={16} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-sm font-medium">{p.name}</span>
+            {missing && (
+              <span title={t("dataManage.connDeletedHint")}>
+                <TriangleAlert size={13} className="shrink-0 text-amber-500" />
+              </span>
+            )}
+          </div>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted">
+            <span className="truncate">{end(src)}</span>
+            <ArrowRight size={12} className="shrink-0" />
+            <span className="truncate">{end(dst)}</span>
+          </div>
+        </div>
+        <span className="shrink-0 text-xs text-muted tabular-nums">{t("dataManage.updated", { time: formatDateTime(p.updatedAt) })}</span>
+        <div className="flex shrink-0 items-center" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+          <IconButton label={t("dataManage.run")} size="sm" disabled={missing} onClick={() => open(p, true)}>
+            <Play size={14} />
+          </IconButton>
+          <Menu
+            trigger={(toggle) => (
+              <IconButton label={t("dataManage.more")} size="sm" onClick={toggle}>
+                <Ellipsis size={15} />
+              </IconButton>
+            )}
+            items={profileItems(p)}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  /** 一个分组（group 为 null 时是未分组的配置）：外层带 data-group-box，拖动配置放在这里时进入这个分组。 */
+  const section = (group: ProfileGroup | null, items: Profile[]) => {
+    const id = group?.id ?? "";
+    const into = dropAt?.kind === "into" && dropAt.group === id;
+    const line = dropAt?.kind === "group" && dropAt.id === id ? (dropAt.after ? "after" : "before") : null;
+    const expanded = searching || !group || !collapsed.has(id);
+    const FolderIcon = expanded ? FolderOpen : Folder;
+    const empty = (text: string) => <div className="px-4 py-3 text-center text-xs text-muted">{text}</div>;
+    return (
+      <div key={id || "-"} data-group-box={id} className={cx("relative", dragging === id && "opacity-50")}>
+        {line && <div className={cx("pointer-events-none absolute inset-x-2 h-0.5 rounded-full bg-accent", line === "before" ? "-top-2" : "-bottom-2")} />}
+        <Card className={cx("overflow-hidden", into && "ring-2 ring-accent")}>
+          {group ? (
+            <div
+              className={cx("group flex items-center gap-2 px-4 py-2 select-none", !dragging && "cursor-pointer hover:bg-subtle/60")}
+              onPointerDown={(e) => dragGroup(group, e)}
+              onClick={() => !justDragged.current && !searching && toggleGroup(id)}
+              onContextMenu={(e) => openMenu(e, groupItems(group))}
+            >
+              <ChevronRight size={14} className={cx("shrink-0 text-muted transition-transform", expanded && "rotate-90")} />
+              <FolderIcon size={15} className="shrink-0 text-accent" />
+              <span className="truncate text-sm font-semibold">{group.name}</span>
+              <span className="text-xs text-muted tabular-nums">{items.length}</span>
+              <div className="ml-auto flex shrink-0 items-center" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+                <Menu
+                  trigger={(toggle) => (
+                    <IconButton label={t("dataManage.more")} size="sm" onClick={toggle}>
+                      <Ellipsis size={15} />
+                    </IconButton>
+                  )}
+                  items={groupItems(group)}
+                />
+              </div>
+            </div>
+          ) : (
+            !!kindGroups.length && (
+              <div className="flex items-center gap-2 px-4 py-2 select-none" onContextMenu={(e) => openMenu(e, [newGroupItem()])}>
+                <span className="text-sm font-semibold text-muted">{t("dataManage.ungrouped")}</span>
+                <span className="text-xs text-muted tabular-nums">{items.length}</span>
+              </div>
+            )
+          )}
+          {expanded &&
+            (items.length ? (
+              <div className={cx("divide-y divide-line", (group || kindGroups.length > 0) && "border-t border-line")}>{items.map(row)}</div>
+            ) : (
+              <div className="border-t border-line">{empty(t(group ? "dataManage.groupEmpty" : "dataManage.ungroupedEmpty"))}</div>
+            ))}
+        </Card>
+      </div>
+    );
+  };
+
   let list: ReactNode;
   if (!profiles) list = null;
-  else if (!ofKind.length)
+  else if (!ofKind.length && !kindGroups.length)
     list = (
       <Card>
         <Empty compact icon={<Bookmark size={20} />} title={t("profile.none")} desc={t("dataManage.noProfilesDesc")} />
       </Card>
     );
-  else if (!shown.length) list = <div className="px-1 py-6 text-center text-xs text-muted">{t("dataManage.noMatch")}</div>;
-  else
+  else if (searching && !shown.length) list = <div className="px-1 py-6 text-center text-xs text-muted">{t("dataManage.noMatch")}</div>;
+  else {
+    const sections = kindGroups.map((g) => [g, shown.filter((p) => groupOf(p) === g.id)] as const).filter(([, items]) => !searching || items.length);
+    const ungrouped = shown.filter((p) => !groupOf(p));
     list = (
-      <Card className={cx("divide-y divide-line overflow-hidden", dragging && "cursor-grabbing")}>
-        {shown.map((p) => {
-          const [src, dst] = ends(p, conns);
-          const missing = src === null || dst === null;
-          const end = (label: string | null) => label ?? <span className="text-red-600 dark:text-red-400">{t("dataManage.connDeleted")}</span>;
-          const Icon = TOOL[p.kind].Icon;
-          return (
-            <div
-              key={p.id}
-              data-profile={p.id}
-              className={cx(
-                "group flex items-center gap-3 px-4 py-2.5 select-none",
-                !dragging && "cursor-pointer hover:bg-subtle/60",
-                dragging === p.id && "opacity-50",
-                dropAt?.id === p.id && (dropAt.after ? "shadow-[inset_0_-2px_0_var(--color-accent)]" : "shadow-[inset_0_2px_0_var(--color-accent)]"),
-              )}
-              onPointerDown={(e) => startDrag(p, e)}
-              onClick={() => !justDragged.current && open(p)}
-            >
-              <span className="shrink-0 text-muted">
-                <Icon size={16} />
-              </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-sm font-medium">{p.name}</span>
-                      {missing && (
-                        <span title={t("dataManage.connDeletedHint")}>
-                          <TriangleAlert size={13} className="shrink-0 text-amber-500" />
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted">
-                      <span className="truncate">{end(src)}</span>
-                      <ArrowRight size={12} className="shrink-0" />
-                      <span className="truncate">{end(dst)}</span>
-                    </div>
-                  </div>
-                  <span className="shrink-0 text-xs text-muted tabular-nums">{t("dataManage.updated", { time: formatDateTime(p.updatedAt) })}</span>
-                  <div className="flex shrink-0 items-center" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
-                    <IconButton label={t("dataManage.run")} size="sm" disabled={missing} onClick={() => open(p, true)}>
-                      <Play size={14} />
-                    </IconButton>
-                    <Menu
-                      trigger={(toggle) => (
-                        <IconButton label={t("dataManage.more")} size="sm" onClick={toggle}>
-                          <Ellipsis size={15} />
-                        </IconButton>
-                      )}
-                      items={[
-                        { label: t("dataManage.run"), icon: <Play size={14} />, disabled: missing, onClick: () => open(p, true) },
-                        { label: t("dataManage.open"), icon: <ArrowRight size={14} />, onClick: () => open(p) },
-                        { label: t("dataManage.duplicate"), icon: <CopyPlus size={14} />, onClick: () => duplicate(p) },
-                        { label: t("obj.rename"), icon: <Pencil size={14} />, onClick: () => setRenaming({ p, name: p.name }) },
-                        { label: t("profile.delete"), icon: <Trash2 size={14} />, danger: true, divider: true, onClick: () => setDeleting(p) },
-                      ]}
-                    />
-                  </div>
-                </div>
-              );
-            })}
-      </Card>
+      <div className={cx("flex flex-col gap-3", dragging && "cursor-grabbing")}>
+        {sections.map(([g, items]) => section(g, items))}
+        {(searching ? ungrouped.length > 0 : ungrouped.length > 0 || kindGroups.length > 0) && section(null, ungrouped)}
+      </div>
     );
+  }
 
   const runGroups = KINDS.filter((k) => runs?.some((r) => r.kind === k));
   const TitleIcon = tool ? TOOL[tool].Icon : ScrollText;
@@ -322,7 +577,7 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
           </>
         }
       />
-      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 [scrollbar-gutter:stable_both-edges]">
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 [scrollbar-gutter:stable_both-edges]" onContextMenu={onPageMenu}>
         <div className="mx-auto flex max-w-4xl flex-col gap-6">
           <p className="text-sm leading-relaxed text-muted">{tool ? t(TOOL[tool].desc) : t("dataManage.runsDesc")}</p>
 
@@ -460,6 +715,37 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
           <div className="text-sm text-muted">{t("dataManage.noLog")}</div>
         )}
       </Dialog>
+      <Dialog
+        open={!!groupEdit}
+        onClose={() => setGroupEdit(null)}
+        title={t(groupEdit?.group ? "dataManage.renameGroup" : "dataManage.newGroup")}
+        footer={
+          <>
+            <Button onClick={() => setGroupEdit(null)}>{t("common.cancel")}</Button>
+            <Button variant="primary" disabled={!groupEdit?.name.trim()} onClick={saveGroup}>
+              {t("common.save")}
+            </Button>
+          </>
+        }
+      >
+        <Field label={t("dataManage.groupName")}>
+          <Input
+            autoFocus
+            value={groupEdit?.name ?? ""}
+            onChange={(e) => setGroupEdit((g) => g && { ...g, name: e.target.value })}
+            onKeyDown={(e) => e.key === "Enter" && saveGroup()}
+          />
+        </Field>
+      </Dialog>
+      <Confirm
+        open={!!deletingGroup}
+        title={t("dataManage.deleteGroup")}
+        message={t("dataManage.deleteGroupMessage", { name: deletingGroup?.name ?? "" })}
+        danger
+        onConfirm={removeGroup}
+        onClose={() => setDeletingGroup(null)}
+      />
+      <ContextMenu at={menu?.at ?? null} items={menu?.items ?? []} onClose={() => setMenu(null)} />
     </>
   );
 }

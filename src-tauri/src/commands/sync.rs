@@ -11,7 +11,7 @@ use crate::error::{self, ApiResult};
 use crate::i18n::pick;
 use crate::service::data_sync::{self, ExecReq, Op, RowsPage, ScriptPreview, TableProgress};
 use crate::service::data_transfer::{self, Endpoint, MapReq, TableMap, TransferEvent, TransferReq, TransferResult};
-use crate::service::profile::Profile;
+use crate::service::profile::{Profile, ProfileGroup, ProfileSlot};
 use crate::service::run_log::{RunLog, RunLogInfo};
 use crate::service::schema_sync::{
     self, CompareReq, CompareResult, ReadProgress, RunEvent, RunReq, RunResult, SnapshotInfo, SnapshotReq,
@@ -228,10 +228,34 @@ pub async fn profile_list(s: S<'_>, kind: String) -> ApiResult<Vec<Profile>> {
     s.profiles.list(&kind)
 }
 
-/// 按 ids 的先后调整配置的顺序。
+/// 按 items 的先后调整配置的顺序，并放进各自的分组。
 #[tauri::command]
-pub async fn profile_reorder(s: S<'_>, ids: Vec<String>) -> ApiResult<()> {
-    s.profiles.reorder(&ids)
+pub async fn profile_reorder(s: S<'_>, items: Vec<ProfileSlot>) -> ApiResult<()> {
+    s.profiles.reorder(&items)
+}
+
+/// 某一种配置的分组（kind 为空时全部），按排好的顺序。
+#[tauri::command]
+pub async fn profile_groups(s: S<'_>, kind: String) -> ApiResult<Vec<ProfileGroup>> {
+    s.profiles.groups(&kind)
+}
+
+/// 新建（ID 为空）或重命名分组。
+#[tauri::command]
+pub async fn profile_group_save(s: S<'_>, group: ProfileGroup) -> ApiResult<ProfileGroup> {
+    s.profiles.save_group(group)
+}
+
+/// 删除分组，里面的配置改为不分组。
+#[tauri::command]
+pub async fn profile_group_delete(s: S<'_>, id: String) -> ApiResult<()> {
+    s.profiles.delete_group(&id)
+}
+
+/// 按 ids 的先后调整分组的顺序。
+#[tauri::command]
+pub async fn profile_group_reorder(s: S<'_>, ids: Vec<String>) -> ApiResult<()> {
+    s.profiles.reorder_groups(&ids)
 }
 
 /// 保存配置，ID 为空时新建；返回保存后的配置。

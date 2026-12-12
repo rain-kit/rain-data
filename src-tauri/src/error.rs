@@ -228,6 +228,8 @@ pub const DATA_SYNC_ORDER: Code = Code(800012, "err.dataSyncOrder", "返回的�
 pub const DATA_SYNC_EXPIRED: Code = Code(800013, "err.dataSyncExpired", "比较结果已失效，请重新比较");
 pub const RUN_LOG_IO: Code = Code(800014, "err.runLogIo", "读写运行记录失败");
 pub const RUN_LOG_NOT_FOUND: Code = Code(800015, "err.runLogNotFound", "运行记录不存在，可能已被清除");
+pub const PROFILE_GROUP_EXISTS: Code = Code(800016, "err.profileGroupExists", "已经有同名的分组");
+pub const PROFILE_GROUP_NOT_FOUND: Code = Code(800017, "err.profileGroupNotFound", "分组不存在，可能已被删除");
 
 // -------------------- Redis 900000 -------------------- //
 pub const KV_KEY_EXISTS: Code = Code(900001, "err.kvKeyExists", "键已存在");

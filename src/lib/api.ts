@@ -62,6 +62,7 @@ import type {
   ObjRef,
   Plan,
   Profile,
+  ProfileGroup,
   RunLog,
   RoutineDef,
   RoutineReq,
@@ -473,9 +474,16 @@ export const profileApi = {
   /** id 为空时新建，排到最后；返回保存后的配置。 */
   save: <T,>(profile: Profile<T>) => invoke<Profile<T>>("profile_save", { profile }).finally(profilesChanged),
   remove: (id: string) => invoke<void>("profile_delete", { id }).finally(profilesChanged),
-  /** 按 ids 的先后调整顺序。 */
-  reorder: (ids: string[]) => invoke<void>("profile_reorder", { ids }).finally(profilesChanged),
-  /** 保存或删除配置后通知，返回取消订阅的函数。 */
+  /** 按 items 的先后调整顺序，并放进各自的分组（空为不分组）。 */
+  reorder: (items: { id: string; group: string }[]) => invoke<void>("profile_reorder", { items }).finally(profilesChanged),
+  /** 三种工具的全部分组，按排好的顺序。 */
+  groups: () => invoke<ProfileGroup[]>("profile_groups", { kind: "" }),
+  /** id 为空时新建，排到最后；否则重命名。 */
+  saveGroup: (group: ProfileGroup) => invoke<ProfileGroup>("profile_group_save", { group }).finally(profilesChanged),
+  /** 删除分组，里面的配置改为不分组。 */
+  removeGroup: (id: string) => invoke<void>("profile_group_delete", { id }).finally(profilesChanged),
+  reorderGroups: (ids: string[]) => invoke<void>("profile_group_reorder", { ids }).finally(profilesChanged),
+  /** 保存、删除配置或修改分组后通知，返回取消订阅的函数。 */
   onChanged: (fn: () => void) => {
     profileListeners.add(fn);
     return () => {
