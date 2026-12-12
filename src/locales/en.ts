@@ -2448,7 +2448,6 @@ const en: Messages = {
   "search.tree.index": "Indices",
   "search.tree.alias": "Aliases",
   "search.tree.stream": "Data streams",
-  "search.tree.console": "Console",
   "search.tree.showHidden": "Show hidden indices",
   "search.tree.queryInConsole": "Query in console",
   "search.tree.copyName": "Copy name",
@@ -2594,8 +2593,6 @@ const en: Messages = {
   "search.op.notNull": "exists",
   "search.op.isNull": "is missing",
 
-  "search.console.new": "New console",
-  "search.console.title": "Console {n}",
   "search.console.placeholder": "Enter requests, e.g. GET /_cat/indices?v. Press {run} to run the request at the cursor",
   "search.console.queryPlaceholder": "Enter {mode} queries separated by semicolons or blank lines. Press {run} to run the query at the cursor",
   "search.console.empty": "Results appear here after running a request",

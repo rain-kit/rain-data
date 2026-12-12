@@ -156,8 +156,7 @@ type Row =
   | { type: "scat"; id: string; depth: number; conn: ConnView; database: string; kind: SearchCat; count: number }
   | { type: "sidx"; id: string; depth: number; conn: ConnView; database: string; index: IndexInfo }
   | { type: "salias"; id: string; depth: number; conn: ConnView; database: string; alias: AliasInfo }
-  | { type: "sstream"; id: string; depth: number; conn: ConnView; database: string; stream: DataStreamInfo }
-  | { type: "sconsole"; id: string; depth: number; conn: ConnView; database: string };
+  | { type: "sstream"; id: string; depth: number; conn: ConnView; database: string; stream: DataStreamInfo };
 
 type SearchCat = "index" | "alias" | "stream";
 /** 显示隐藏索引的连接。 */
@@ -630,7 +629,7 @@ export default function ObjectTree({
       out.push({ type: "kvmore", id: `m${sk}`, depth, conn: c, database, scan });
     };
 
-    /** 搜索引擎：索引、别名、数据流三个分类和保存的查询，最后是控制台。 */
+    /** 搜索引擎：索引、别名、数据流三个分类和保存的查询。 */
     const pushSearch = (c: ConnView, depth: number, all: boolean) => {
       const list = search.lists[c.id];
       if (!list) {
@@ -654,7 +653,6 @@ export default function ObjectTree({
       if (db.states[c.id]?.info?.search?.features.dataStreams && (all || streams.length) && cat("stream", streams.length))
         for (const stream of streams) out.push({ type: "sstream", id: nodeId(`t${c.id}`, stream.name), depth: depth + 1, conn: c, database: "", stream });
       pushQueries(c, "main", depth, all);
-      if (!qn) out.push({ type: "sconsole", id: `x${c.id}`, depth, conn: c, database: "" });
     };
 
     const pushConn = (c: ConnView, depth: number) => {
@@ -754,8 +752,8 @@ export default function ObjectTree({
   const selectedRow = rows.find((r) => r.id === selected) ?? null;
   const queryConn =
     activeConn ?? (selectedRow && selectedRow.type !== "group" && selectedRow.type !== "loading" && selectedRow.type !== "empty" ? selectedRow.conn : null);
-  const queryKv = !!queryConn && (isKv(queryConn) || isSearch(queryConn));
-  const queryLabel = queryConn && isSearch(queryConn) ? "search.console.new" : queryKv ? "kv.console.new" : "query.new";
+  const queryKv = !!queryConn && isKv(queryConn);
+  const queryLabel = queryKv ? "kv.console.new" : "query.new";
   const selTarget = target(selectedRow);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
@@ -791,7 +789,6 @@ export default function ObjectTree({
     const c = row.conn;
     if (isSearch(c)) {
       if (row.type === "scat" && row.kind === "index") onOpenSearchIndices(c);
-      else if (row.type === "sconsole") onOpenSearchConsole(c);
       return;
     }
     if (row.type === "conn") {
@@ -1207,7 +1204,7 @@ export default function ObjectTree({
     const c = row.conn;
     const ro = !!c.readOnly;
     const open = db.states[c.id]?.status === "open";
-    const newConsole: MenuItem = { label: t("search.console.new"), icon: <SquareTerminal size={14} />, onClick: () => onNewQuery(c, "") };
+    const newQueryItem: MenuItem = { label: t("query.new"), icon: <FileCode2 size={14} />, onClick: () => onNewQuery(c, "") };
     const overview: MenuItem = { label: t("search.indices.open"), icon: <LayoutList size={14} />, onClick: () => onOpenSearchIndices(c) };
     const showHidden: MenuItem = { label: t("search.tree.showHidden"), checked: searchHidden.has(c.id), divider: true, onClick: () => toggleSearchHidden(c.id) };
     const named = (name: string): MenuItem[] => [
@@ -1221,7 +1218,7 @@ export default function ObjectTree({
           open
             ? { label: t("conn.close"), icon: <Unplug size={14} />, onClick: () => db.close(c.id) }
             : { label: t("conn.open"), icon: <Plug size={14} />, onClick: () => openConn(c) },
-          newConsole,
+          newQueryItem,
           ...(open ? [overview, reload, { label: t("server.open"), icon: <Activity size={14} />, divider: true, onClick: () => onOpenServer(c) }] : []),
           { label: t("conn.edit"), icon: <Pencil size={14} />, divider: true, onClick: () => setEditor({ open: true, conn: c }) },
           { label: t("conn.duplicate"), icon: <CopyPlus size={14} />, onClick: () => run(() => connApi.duplicate(c.id), t("conn.duplicated")) },
@@ -1259,15 +1256,13 @@ export default function ObjectTree({
         ];
       case "sstream":
         return [...named(row.stream.name), { ...reload, divider: true }];
-      case "sconsole":
-        return [newConsole];
       case "qcat":
-        return [newConsole, reload];
+        return [newQueryItem, reload];
       case "query": {
         const q = row.query;
         return [
           { label: t("savedQuery.open"), icon: <FileCode2 size={14} />, onClick: () => onOpenSaved(c, q) },
-          { ...newConsole, icon: <Plus size={14} /> },
+          { ...newQueryItem, icon: <Plus size={14} /> },
           {
             label: t("savedQuery.rename"),
             icon: <Pencil size={14} />,
@@ -1403,8 +1398,6 @@ export default function ObjectTree({
         return <Link2 size={14} className="shrink-0 text-indigo-600 dark:text-indigo-400" />;
       case "sstream":
         return <Waves size={14} className="shrink-0 text-sky-600 dark:text-sky-400" />;
-      case "sconsole":
-        return <SquareTerminal size={14} className="shrink-0 text-muted" />;
       default:
         return null;
     }
@@ -1422,8 +1415,7 @@ export default function ObjectTree({
     row.type !== "kvlimit" &&
     row.type !== "sidx" &&
     row.type !== "salias" &&
-    row.type !== "sstream" &&
-    row.type !== "sconsole";
+    row.type !== "sstream";
   /** 键值数据库的工具栏行（选择数据库、搜索框、扫描状态）不留展开箭头的位置，和下面的文件夹左侧对齐。 */
   const isKvBar = (row: Row) => (row.type === "db" && isKv(row.conn)) || row.type === "kvsearch" || row.type === "kvmore";
   const isOpen = (row: Row) => {
@@ -1626,8 +1618,6 @@ export default function ObjectTree({
             <span className="ml-auto text-[11px] text-muted tabular-nums">{row.stream.indices.length}</span>
           </>
         );
-      case "sconsole":
-        return <span className="truncate">{t("search.tree.console")}</span>;
       case "loading":
         return (
           <span className="flex items-center gap-1.5 text-xs text-muted">

@@ -2400,7 +2400,6 @@ const zhCN = {
   "search.tree.index": "索引",
   "search.tree.alias": "别名",
   "search.tree.stream": "数据流",
-  "search.tree.console": "控制台",
   "search.tree.showHidden": "显示隐藏索引",
   "search.tree.queryInConsole": "在控制台中查询",
   "search.tree.copyName": "复制名称",
@@ -2543,8 +2542,6 @@ const zhCN = {
   "search.op.notNull": "有值",
   "search.op.isNull": "没有值",
 
-  "search.console.new": "新建控制台",
-  "search.console.title": "控制台 {n}",
   "search.console.placeholder": "输入请求，例如 GET /_cat/indices?v，按 {run} 执行光标所在的请求",
   "search.console.queryPlaceholder": "输入 {mode} 查询，语句之间用分号或空行隔开，按 {run} 执行光标所在的语句",
   "search.console.empty": "执行请求后在这里显示结果",

@@ -2401,7 +2401,6 @@ const zhTW: Messages = {
   "search.tree.index": "索引",
   "search.tree.alias": "別名",
   "search.tree.stream": "資料流",
-  "search.tree.console": "主控台",
   "search.tree.showHidden": "顯示隱藏索引",
   "search.tree.queryInConsole": "在主控台中查詢",
   "search.tree.copyName": "複製名稱",
@@ -2544,8 +2543,6 @@ const zhTW: Messages = {
   "search.op.notNull": "有值",
   "search.op.isNull": "沒有值",
 
-  "search.console.new": "新增主控台",
-  "search.console.title": "主控台 {n}",
   "search.console.placeholder": "輸入請求，例如 GET /_cat/indices?v，按 {run} 執行游標所在的請求",
   "search.console.queryPlaceholder": "輸入 {mode} 查詢，語句之間用分號或空行隔開，按 {run} 執行游標所在的語句",
   "search.console.empty": "執行請求後在這裡顯示結果",

@@ -663,7 +663,7 @@ export default function Workbench({
     if (x.type === "kvkey") return bytesLabel(x.name);
     if (x.type === "searchindices") return t("search.indices.title", { name: byId.get(x.connId)?.name ?? "" });
     if (x.type === "searchdocs") return x.index;
-    if (x.type === "searchconsole") return x.saved ? x.saved.name : t("search.console.title", { n: x.n });
+    if (x.type === "searchconsole") return x.saved ? x.saved.name : t("query.title", { n: x.n });
     return x.saved ? x.saved.name : x.path ? fileName(x.path) : t("query.title", { n: x.n });
   };
   const title = (x: Tab) => (dirty[x.key] ? `${baseTitle(x)} *` : baseTitle(x));
@@ -788,7 +788,7 @@ export default function Workbench({
                 ...(c
                   ? [
                       {
-                        label: t(c.caps.model === "keyValue" ? "kv.console.new" : c.caps.model === "search" ? "search.console.new" : "query.new"),
+                        label: t(c.caps.model === "keyValue" ? "kv.console.new" : "query.new"),
                         onClick: () => newQueryAt(c, tab),
                       },
                     ]
