@@ -463,6 +463,9 @@ export type QueryMode = "rest" | "sql" | "esql" | "ppl";
 
 export const QUERY_MODE_LABEL: Record<QueryMode, string> = { rest: "REST", sql: "SQL", esql: "ES|QL", ppl: "PPL" };
 
+/** 保存的查询或恢复的标签里记录的模式，认不出时是 REST。 */
+export const asQueryMode = (v: unknown): QueryMode => (typeof v === "string" && Object.hasOwn(QUERY_MODE_LABEL, v) ? (v as QueryMode) : "rest");
+
 export function queryModes(f: SearchFeatures | undefined): QueryMode[] {
   return ["rest", ...(f?.sql ? (["sql"] as const) : []), ...(f?.esql ? (["esql"] as const) : []), ...(f?.ppl ? (["ppl"] as const) : [])];
 }

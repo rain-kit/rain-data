@@ -630,6 +630,7 @@ const zhCN = {
   "savedQuery.renameTitle": "重命名查询",
   "savedQuery.name": "查询名称",
   "savedQuery.hint": "保存后可以在对象树里这个数据库的“查询”中打开",
+  "savedQuery.hintConn": "保存后可以在对象树里这个连接的“查询”中打开",
   "savedQuery.needDatabase": "请选择要保存到的数据库",
   "savedQuery.searchDatabase": "搜索数据库",
   "savedQuery.open": "打开查询",

@@ -44,8 +44,10 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
   const conn = conns.find((c) => c.id === connId);
   const pickDatabase = !!conn?.caps.databases;
   const databases = db.states[connId]?.info?.databases ?? [];
-  const sqlConns = useMemo(() => conns.filter((c) => c.caps.model === "sql" || c.id === connId), [conns, connId]);
-  const connOptions = useConnOptions(sqlConns);
+  /** 只能保存到同一类连接：关系型数据库之间，或搜索引擎之间。 */
+  const model = conns.find((c) => c.id === task?.location?.connId)?.caps.model ?? "sql";
+  const sameConns = useMemo(() => conns.filter((c) => c.caps.model === model || c.id === connId), [conns, connId, model]);
+  const connOptions = useConnOptions(sameConns);
   const dbOptions = useDbOptions(conn, databases);
 
   /** 换连接时先打开它取数据库列表，数据库换成它的默认数据库。 */
@@ -92,7 +94,7 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
       }
     >
       <div className="flex flex-col gap-3">
-        <Field label={t("savedQuery.name")} error={error} hint={task?.location ? t("savedQuery.hint") : undefined}>
+        <Field label={t("savedQuery.name")} error={error} hint={task?.location ? t(model === "search" ? "savedQuery.hintConn" : "savedQuery.hint") : undefined}>
           <Input
             autoFocus
             value={name}

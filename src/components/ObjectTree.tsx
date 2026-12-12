@@ -499,9 +499,9 @@ export default function ObjectTree({
     }
   }, [conns, db.states, expanded, kvDb, kv.scans]);
 
-  // 打开的关系型数据库连接读取一次保存的查询。
+  // 打开的关系型数据库和搜索引擎连接读取一次保存的查询。
   useEffect(() => {
-    for (const c of conns) if (c.caps.model === "sql" && db.states[c.id]?.status === "open") savedQueries.load(c.id);
+    for (const c of conns) if ((c.caps.model === "sql" || isSearch(c)) && db.states[c.id]?.status === "open") savedQueries.load(c.id);
   }, [conns, db.states]);
 
   // 展开着的搜索引擎连接缓存被清掉后（例如刷新）重新读取索引列表。
@@ -562,7 +562,10 @@ export default function ObjectTree({
       if (!qn) return false;
       if (isSearch(c)) {
         const list = search.lists[c.id];
-        return !!list && (list.indices.some(matchObj) || list.aliases.some(matchObj) || list.dataStreams.some(matchObj));
+        return (
+          (!!list && (list.indices.some(matchObj) || list.aliases.some(matchObj) || list.dataStreams.some(matchObj))) ||
+          (saved[c.id] ?? []).some(matchObj)
+        );
       }
       if (hits.get(c.id)!.size) return true;
       const st = db.states[c.id];
@@ -627,11 +630,12 @@ export default function ObjectTree({
       out.push({ type: "kvmore", id: `m${sk}`, depth, conn: c, database, scan });
     };
 
-    /** 搜索引擎：索引、别名、数据流三个分类，最后是控制台。 */
+    /** 搜索引擎：索引、别名、数据流三个分类和保存的查询，最后是控制台。 */
     const pushSearch = (c: ConnView, depth: number, all: boolean) => {
       const list = search.lists[c.id];
       if (!list) {
         if (search.loading[c.id]) out.push({ type: "loading", id: `l${c.id}`, depth });
+        else if (qn) pushQueries(c, "main", depth, all);
         return;
       }
       const cat = (kind: SearchCat, count: number) => {
@@ -649,6 +653,7 @@ export default function ObjectTree({
       const streams = list.dataStreams.filter((s) => (showHidden || !s.hidden) && (all || matchObj(s))).sort(byName);
       if (db.states[c.id]?.info?.search?.features.dataStreams && (all || streams.length) && cat("stream", streams.length))
         for (const stream of streams) out.push({ type: "sstream", id: nodeId(`t${c.id}`, stream.name), depth: depth + 1, conn: c, database: "", stream });
+      pushQueries(c, "main", depth, all);
       if (!qn) out.push({ type: "sconsole", id: `x${c.id}`, depth, conn: c, database: "" });
     };
 
@@ -810,9 +815,9 @@ export default function ObjectTree({
   };
 
   const refresh = (row: Row) => {
+    if (row.type === "qcat" || row.type === "query") return savedQueries.load(row.conn.id, true);
     if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isSearch(row.conn)) return loadIndices(row.conn.id, true);
     if (row.type === "dbgroup") return db.refresh(row.conn.id);
-    if (row.type === "qcat" || row.type === "query") return savedQueries.load(row.conn.id, true);
     if (row.type !== "group" && row.type !== "loading" && row.type !== "empty" && isKv(row.conn)) {
       const c = row.conn;
       kv.loadCounts(c.id);
@@ -1256,6 +1261,23 @@ export default function ObjectTree({
         return [...named(row.stream.name), { ...reload, divider: true }];
       case "sconsole":
         return [newConsole];
+      case "qcat":
+        return [newConsole, reload];
+      case "query": {
+        const q = row.query;
+        return [
+          { label: t("savedQuery.open"), icon: <FileCode2 size={14} />, onClick: () => onOpenSaved(c, q) },
+          { ...newConsole, icon: <Plus size={14} /> },
+          {
+            label: t("savedQuery.rename"),
+            icon: <Pencil size={14} />,
+            divider: true,
+            onClick: () => setQueryTask({ title: t("savedQuery.renameTitle"), name: q.name, submit: (name) => savedQueries.rename(q.id, name) }),
+          },
+          { label: t("savedQuery.delete"), icon: <Trash2 size={14} />, danger: true, onClick: () => setDroppingQuery(q) },
+          { ...reload, divider: true },
+        ];
+      }
       default:
         return [reload];
     }

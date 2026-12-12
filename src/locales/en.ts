@@ -640,6 +640,7 @@ const en: Messages = {
   "savedQuery.renameTitle": "Rename query",
   "savedQuery.name": "Query name",
   "savedQuery.hint": "Open it later from Queries under this database in the object tree",
+  "savedQuery.hintConn": "Open it later from Queries under this connection in the object tree",
   "savedQuery.needDatabase": "Select the database to save to",
   "savedQuery.searchDatabase": "Search databases",
   "savedQuery.open": "Open query",

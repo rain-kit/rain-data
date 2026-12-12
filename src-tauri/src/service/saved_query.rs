@@ -1,4 +1,4 @@
-//! 保存的查询：按连接和数据库保存命名的 SQL，放在数据目录的 queries.json，对象树的“查询”分类里列出。
+//! 保存的查询：按连接和数据库保存命名的 SQL（搜索引擎是控制台的请求），放在数据目录的 queries.json，对象树的“查询”分类里列出。
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -23,6 +23,9 @@ pub struct SavedQuery {
     pub database: String,
     pub name: String,
     pub sql: String,
+    /// 搜索引擎控制台的查询模式（rest、sql、esql、ppl），关系型数据库为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
     /// 最后保存的时间（毫秒时间戳）。
     #[serde(default)]
     pub updated_at: i64,
@@ -200,6 +203,7 @@ mod tests {
             database: database.into(),
             name: name.into(),
             sql: sql.into(),
+            mode: String::new(),
             updated_at: 0,
         }
     }
@@ -237,8 +241,15 @@ mod tests {
         assert_eq!(s.rename(&q1.id, "archive").unwrap_err().code, error::SAVED_QUERY_EXISTS.0);
         assert_eq!(s.rename(&q1.id, "recent").unwrap().name, "recent");
 
+        let mut es = query("es", "main", "health", "GET /_cluster/health");
+        es.mode = "rest".into();
+        let es = s.save(es).unwrap();
+
         let again = SavedQueries::new(path.clone());
         assert_eq!(again.get(&q1.id).unwrap().name, "recent");
+        assert_eq!(again.get(&q1.id).unwrap().mode, "");
+        assert_eq!(again.get(&es.id).unwrap().mode, "rest");
+        again.delete(&es.id).unwrap();
         again.delete(&q1.id).unwrap();
         assert_eq!(again.delete(&q1.id).unwrap_err().code, error::SAVED_QUERY_NOT_FOUND.0);
         assert_eq!(again.get("zzz").unwrap_err().code, error::SAVED_QUERY_NOT_FOUND.0);

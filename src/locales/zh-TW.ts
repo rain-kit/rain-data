@@ -631,6 +631,7 @@ const zhTW: Messages = {
   "savedQuery.renameTitle": "重新命名查詢",
   "savedQuery.name": "查詢名稱",
   "savedQuery.hint": "儲存後可以在物件樹裡這個資料庫的「查詢」中開啟",
+  "savedQuery.hintConn": "儲存後可以在物件樹裡這個連線的「查詢」中開啟",
   "savedQuery.needDatabase": "請選擇要儲存到的資料庫",
   "savedQuery.searchDatabase": "搜尋資料庫",
   "savedQuery.open": "開啟查詢",

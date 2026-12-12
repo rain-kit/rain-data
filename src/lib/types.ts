@@ -1066,6 +1066,8 @@ export interface SavedQueryInfo {
 
 export interface SavedQuery extends SavedQueryInfo {
   sql: string;
+  /** 搜索引擎控制台的查询模式（rest、sql、esql、ppl），关系型数据库没有。 */
+  mode?: string;
 }
 
 export type ExportFormat = "csv" | "json" | "xlsx" | "sql" | "markdown";

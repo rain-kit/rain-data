@@ -1,18 +1,20 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { ChangeSet } from "@codemirror/state";
-import { Columns2, Eraser, History as HistoryIcon, ListVideo, Play, Rows2, Square, Terminal, WandSparkles } from "lucide-react";
+import { Columns2, Eraser, History as HistoryIcon, ListVideo, Play, Rows2, Save, Square, Terminal, WandSparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import ConnFlags from "../components/ConnFlags";
 import HistoryDialog from "../components/HistoryDialog";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
+import SavedQueryDialog, { type SavedQueryTask } from "../components/SavedQueryDialog";
 import SearchResults, { MAX_RESULTS, type ResultItem, type ResultLayout } from "../components/SearchResults";
 import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
 import { Button, Confirm, Dialog, Field, IconButton, Input, Segmented } from "../components/ui";
-import { errorCode, errorMessage, fileApi } from "../lib/api";
+import { ErrorCode, errorCode, errorMessage, fileApi } from "../lib/api";
 import { useDb } from "../lib/db";
 import { formatBytes } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { hotkey, useKeymap } from "../lib/keys";
+import { hotkey, useKeymap, withHotkey } from "../lib/keys";
+import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import {
   curlOf,
   filterFields,
@@ -40,22 +42,40 @@ const LAYOUT_KEY = "search.console.layout";
 
 let resultSeq = 0;
 
-/** 搜索引擎的控制台：一个标签里写多个 REST 请求，Ctrl+Enter 执行光标所在的请求。 */
+/** 搜索引擎的控制台：一个标签里写多个 REST 请求，Ctrl+Enter 执行光标所在的请求；Ctrl+S 保存为查询。 */
 export default function SearchConsole({
   conn,
   initialText,
+  initialMode = "rest",
+  initialDirty,
+  saved,
+  name,
   append,
   active,
   onBusy,
+  onDirty,
   onDraft,
+  onMode,
+  onSaved,
 }: {
   conn: ConnView;
   initialText?: string;
+  initialMode?: QueryMode;
+  /** 恢复的标签上次有未保存的修改。 */
+  initialDirty?: boolean;
+  /** 关联的保存的查询。 */
+  saved?: SavedRef;
+  /** 标签标题，另存时作为默认名称。 */
+  name: string;
   /** 追加到末尾的请求（从文档页、对象树打开），n 变化时追加。 */
   append?: { text: string; n: number };
   active: boolean;
   onBusy: (busy: boolean) => void;
+  onDirty: (dirty: boolean) => void;
+  /** 当前模式的编辑内容。 */
   onDraft?: (text: string) => void;
+  onMode?: (mode: QueryMode) => void;
+  onSaved: (saved: SavedRef) => void;
 }) {
   const { t } = useI18n();
   const toast = useToast();
@@ -63,7 +83,7 @@ export default function SearchConsole({
   const { settings } = useSettings();
   const store = useSearchStore();
   const editor = useRef<SqlEditorHandle>(null);
-  const doc = useRef(initialText ?? EXAMPLE);
+  const doc = useRef(initialText ?? (initialMode === "rest" ? EXAMPLE : queryExample(initialMode)));
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState<ResultItem[]>([]);
   const [layout, setLayoutState] = useState<ResultLayout>(() => (localStorage.getItem(LAYOUT_KEY) === "column" ? "column" : "row"));
@@ -80,7 +100,9 @@ export default function SearchConsole({
   const indices = useMemo(() => store.lists[conn.id]?.indices.map((i) => i.name) ?? [], [store.lists[conn.id]]);
   const info = useDb().states[conn.id]?.info?.search;
   const modes = queryModes(info?.features);
-  const [mode, setModeState] = useState<QueryMode>("rest");
+  const [mode, setModeState] = useState<QueryMode>(initialMode);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   /** 各模式的编辑内容，切换模式时保存和恢复。 */
   const drafts = useRef<Partial<Record<QueryMode, string>>>({});
   const switchMode = (next: QueryMode, text?: string) => {
@@ -90,7 +112,28 @@ export default function SearchConsole({
     ranges.current.clear();
     setFocused(null);
     setModeState(next);
+    onMode?.(next);
+    onDraft?.(doc.current);
   };
+  // 恢复的标签或保存的查询用的模式，这个连接不支持时换成 REST。
+  useEffect(() => {
+    if (info && !modes.includes(mode)) switchMode("rest");
+  }, [info, mode]);
+
+  /** 保存的查询里的模式和内容，null 表示不知道（恢复的标签上次有未保存的修改）。 */
+  const linked = !!saved;
+  const savedDoc = useRef<{ mode: QueryMode; text: string } | null>(initialDirty && linked ? null : { mode: initialMode, text: doc.current });
+  /** 只比较保存时那个模式的内容，切换到别的模式看看不算修改。 */
+  const changed = () => {
+    const s = savedDoc.current;
+    return !s || (s.mode === modeRef.current ? doc.current : drafts.current[s.mode]) !== s.text;
+  };
+  const [dirty, setDirty] = useState(!!initialDirty && linked);
+  // 保存的查询被删除后不再关联，也就没有未保存的修改。
+  useEffect(() => {
+    setDirty(linked && changed());
+  }, [linked]);
+  useEffect(() => onDirty(dirty), [dirty]);
   const indexTables = useMemo(() => Object.fromEntries(indices.map((i) => [i, [] as string[]])), [indices]);
   const fieldsOf = (index: string) => searchStore.loadMapping(conn.id, index).then((m) => filterFields(m.fields).map((f) => ({ path: f.path, type: f.type })));
 
@@ -281,6 +324,42 @@ export default function SearchConsole({
     writeText(curlOf(conn, r.method, r.path, r.body, r.ndjson)).then(() => toast.success(t("common.copied")), toast.error);
   };
 
+  // 搜索引擎没有数据库一层，查询保存在连接的 main 下；保存时可以换到别的搜索引擎连接。
+  const [queryTask, setQueryTask] = useState<SavedQueryTask | null>(null);
+  const saveAsQuery = () => {
+    const here = { connId: conn.id, database: "main" };
+    setQueryTask({
+      title: t("savedQuery.saveTitle"),
+      name: saved?.name ?? name,
+      location: here,
+      submit: async (queryName, at = here) => {
+        const text = doc.current;
+        const m = modeRef.current;
+        const q = await savedQueries.save({ id: "", connId: at.connId, database: at.database, name: queryName, sql: text, mode: m });
+        savedDoc.current = { mode: m, text };
+        setDirty(false);
+        onSaved({ id: q.id, name: q.name });
+        toast.success(t("query.saved"));
+      },
+    });
+  };
+
+  /** 关联了保存的查询时更新它（已被删除时改为另存），否则另存为查询。 */
+  const saveQuery = async () => {
+    if (!saved) return saveAsQuery();
+    try {
+      const text = doc.current;
+      const m = modeRef.current;
+      await savedQueries.save({ id: saved.id, connId: conn.id, database: "main", name: saved.name, sql: text, mode: m });
+      savedDoc.current = { mode: m, text };
+      setDirty(false);
+      toast.success(t("query.saved"));
+    } catch (e) {
+      if (errorCode(e) === ErrorCode.savedQueryNotFound) saveAsQuery();
+      else toast.error(e);
+    }
+  };
+
   const save = async (item: ResultItem) => {
     try {
       const name = item.call.path.replace(/^\/+/, "").replace(/[^\w.-]+/g, "_").slice(0, 60) || "response";
@@ -337,6 +416,9 @@ export default function SearchConsole({
           {t("query.stop")}
         </Button>
         <span className="mx-1 h-4 w-px bg-line" />
+        <IconButton label={withHotkey(t("common.save"), km, "save")} size="sm" onClick={saveQuery}>
+          <Save size={15} />
+        </IconButton>
         <IconButton label={t("query.format")} size="sm" disabled={mode !== "rest"} onClick={format}>
           <WandSparkles size={15} />
         </IconButton>
@@ -375,13 +457,15 @@ export default function SearchConsole({
           placeholder={t(mode === "rest" ? "search.console.placeholder" : "search.console.queryPlaceholder", { run: hotkey(km, "run") || "Ctrl+Enter", mode: QUERY_MODE_LABEL[mode] })}
           onChange={(v) => {
             doc.current = v;
-            if (mode === "rest") onDraft?.(v);
+            onDraft?.(v);
+            if (linked) setDirty(changed());
           }}
           onChanges={mapRanges}
           onCursor={followCursor}
           onRun={() => run(false)}
           onRunAll={() => run(true)}
           onFormat={format}
+          onSave={saveQuery}
           onStop={running ? stop : undefined}
         />
       </div>
@@ -401,6 +485,7 @@ export default function SearchConsole({
       </div>
 
       <HistoryDialog open={historyOpen} connId={conn.id} onClose={() => setHistoryOpen(false)} onPick={insert} dbLabel={() => ""} />
+      <SavedQueryDialog task={queryTask} onClose={() => setQueryTask(null)} />
       {confirm && !confirm.deletes.length && (
         <Confirm
           open

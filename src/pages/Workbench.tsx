@@ -2,7 +2,7 @@ import { Activity, ChartColumnBig, FileCode2, Layers, LayoutList, PencilRuler, R
 import { useEffect, useRef, useState } from "react";
 import KeyTypeIcon from "../components/KeyTypeIcon";
 import InfoPanel, { INFO_WIDTH, type InfoTarget } from "../components/InfoPanel";
-import { searchStore } from "../lib/search";
+import { asQueryMode, searchStore, type QueryMode } from "../lib/search";
 import { NEW_ROUTINE_TITLE, ObjectActionsProvider, isRoutine, type ObjTarget, type RoutineKind } from "../components/ObjectActions";
 import ObjectIcon from "../components/ObjectIcon";
 import ObjectTree, { TREE_WIDTH, type TreeTarget } from "../components/ObjectTree";
@@ -86,8 +86,19 @@ type Tab =
   | { key: string; type: "searchindices"; connId: string; database: string }
   /** 搜索引擎的文档：index 是索引、别名、数据流或通配符。 */
   | { key: string; type: "searchdocs"; connId: string; database: string; index: string }
-  /** 搜索引擎的控制台；append 是要追加到末尾的请求，n 每次设置时递增。 */
-  | { key: string; type: "searchconsole"; connId: string; database: string; n: number; text?: string; append?: { text: string; n: number } };
+  /** 搜索引擎的控制台；append 是要追加到末尾的请求，n 每次设置时递增；saved 是关联的保存的查询。 */
+  | {
+      key: string;
+      type: "searchconsole";
+      connId: string;
+      database: string;
+      n: number;
+      text?: string;
+      mode?: QueryMode;
+      saved?: SavedRef;
+      dirty?: boolean;
+      append?: { text: string; n: number };
+    };
 
 let seq = 0;
 const newKey = () => `t${++seq}`;
@@ -104,7 +115,7 @@ type SavedTab =
   | { type: "query"; connId: string; database: string; sql?: string; path?: string; saved?: SavedRef; dirty?: boolean }
   | { type: "kvcli"; connId: string; database: string; text?: string }
   | { type: "kvlua"; connId: string; database: string; draft?: LuaDraft }
-  | { type: "searchconsole"; connId: string; database: string; text?: string }
+  | { type: "searchconsole"; connId: string; database: string; text?: string; mode?: QueryMode; saved?: SavedRef; dirty?: boolean }
   | WithoutKey<Exclude<Tab, { type: "query" | "kvcli" | "kvlua" | "searchconsole" }>>;
 
 function loadSaved(): { tabs: SavedTab[]; active: number } | null {
@@ -189,9 +200,11 @@ export default function Workbench({
     const list = saved.tabs
       .filter((x) => ids.has(x.connId))
       .map((x): Tab =>
-        x.type === "query" || x.type === "kvcli" || x.type === "kvlua" || x.type === "searchconsole"
-          ? { ...x, key: newKey(), n: ++queryNo.current }
-          : { ...x, key: newKey() },
+        x.type === "searchconsole"
+          ? { ...x, key: newKey(), n: ++queryNo.current, mode: asQueryMode(x.mode) }
+          : x.type === "query" || x.type === "kvcli" || x.type === "kvlua"
+            ? { ...x, key: newKey(), n: ++queryNo.current }
+            : { ...x, key: newKey() },
       );
     for (const x of list) {
       if (x.type === "query" && x.sql) drafts.current[x.key] = x.sql;
@@ -199,7 +212,7 @@ export default function Workbench({
     }
     if (!list.length) return;
     setTabs((cur) => [...list, ...cur]);
-    setDirty((d) => ({ ...d, ...Object.fromEntries(list.filter((x) => x.type === "query" && x.dirty).map((x) => [x.key, true])) }));
+    setDirty((d) => ({ ...d, ...Object.fromEntries(list.filter((x) => (x.type === "query" || x.type === "searchconsole") && x.dirty).map((x) => [x.key, true])) }));
     setActive((a) => a ?? list[Math.min(Math.max(saved.active, 0), list.length - 1)].key);
   }, [loaded, settings]);
 
@@ -224,7 +237,15 @@ export default function Workbench({
       }
       if (x.type === "searchconsole") {
         const text = drafts.current[key] ?? x.text ?? "";
-        return { type: "searchconsole", connId: x.connId, database: x.database, text: text.length <= MAX_DRAFT ? text : "" };
+        return {
+          type: "searchconsole",
+          connId: x.connId,
+          database: x.database,
+          text: text.length <= MAX_DRAFT ? text : "",
+          mode: x.mode,
+          saved: x.saved,
+          dirty: dirtyRef.current[key] || undefined,
+        };
       }
       if (x.type === "kvlua") {
         const raw = drafts.current[key];
@@ -335,17 +356,19 @@ export default function Workbench({
     [],
   );
 
-  const newSearchConsole = (conn: ConnView, text?: string) => {
-    const tab: Tab = { key: newKey(), type: "searchconsole", connId: conn.id, database: "", n: ++queryNo.current, text };
+  const newSearchConsole = (conn: ConnView, text?: string, mode?: QueryMode, saved?: SavedRef) => {
+    const tab: Tab = { key: newKey(), type: "searchconsole", connId: conn.id, database: "", n: ++queryNo.current, text, mode, saved };
     if (text) drafts.current[tab.key] = text;
     setTabs((l) => [...l, tab]);
     setActive(tab.key);
   };
 
-  /** 打开连接的控制台：已经有控制台标签时切换过去，text 追加到末尾；没有时新建。 */
+  /** 打开连接的控制台：切换到当前的或没有关联保存的查询的控制台标签，text 追加到末尾；没有时新建。 */
   const openSearchConsole = (conn: ConnView, text?: string) => {
     const cur = tabsRef.current;
-    const hit = cur.find((x) => x.type === "searchconsole" && x.connId === conn.id && x.key === activeRef.current) ?? cur.find((x) => x.type === "searchconsole" && x.connId === conn.id);
+    const hit =
+      cur.find((x) => x.type === "searchconsole" && x.connId === conn.id && x.key === activeRef.current) ??
+      cur.find((x) => x.type === "searchconsole" && x.connId === conn.id && !x.saved);
     if (!hit) return newSearchConsole(conn, text);
     if (text) setTabs((l) => l.map((x) => (x.key === hit.key && x.type === "searchconsole" ? { ...x, append: { text, n: ++filterSeq } } : x)));
     setActive(hit.key);
@@ -392,13 +415,15 @@ export default function Workbench({
     }
   };
 
-  /** 打开保存的查询：已经在标签里打开时切换过去，否则读取 SQL 后在它所在的数据库上打开。 */
+  /** 打开保存的查询：已经在标签里打开时切换过去，否则读取 SQL 后在它所在的数据库上打开；搜索引擎按保存时的模式打开控制台。 */
   const openSaved = async (conn: ConnView, q: SavedQueryInfo) => {
-    const hit = tabsRef.current.find((x) => x.type === "query" && x.saved?.id === q.id);
+    const hit = tabsRef.current.find((x) => (x.type === "query" || x.type === "searchconsole") && x.saved?.id === q.id);
     if (hit) return setActive(hit.key);
     try {
       const full = await savedQueries.get(q.id);
-      newQuery(conn, full.database, full.sql, undefined, false, { id: full.id, name: full.name });
+      const ref = { id: full.id, name: full.name };
+      if (conn.caps.model === "search") newSearchConsole(conn, full.sql, asQueryMode(full.mode), ref);
+      else newQuery(conn, full.database, full.sql, undefined, false, ref);
     } catch (e) {
       toast.error(e);
       savedQueries.load(conn.id, true);
@@ -411,8 +436,10 @@ export default function Workbench({
       savedQueries.onEvent((e) => {
         const id = e.type === "saved" ? e.query.id : e.id;
         const next = e.type === "saved" ? { id, name: e.query.name } : undefined;
-        if (!tabsRef.current.some((x) => x.type === "query" && x.saved?.id === id && x.saved.name !== next?.name)) return;
-        setTabs((l) => l.map((x) => (x.type === "query" && x.saved?.id === id ? { ...x, saved: next } : x)));
+        const linked = (x: Tab): x is Extract<Tab, { type: "query" | "searchconsole" }> =>
+          (x.type === "query" || x.type === "searchconsole") && x.saved?.id === id;
+        if (!tabsRef.current.some((x) => linked(x) && x.saved?.name !== next?.name)) return;
+        setTabs((l) => l.map((x) => (linked(x) ? { ...x, saved: next } : x)));
       }),
     [],
   );
@@ -636,12 +663,14 @@ export default function Workbench({
     if (x.type === "kvkey") return bytesLabel(x.name);
     if (x.type === "searchindices") return t("search.indices.title", { name: byId.get(x.connId)?.name ?? "" });
     if (x.type === "searchdocs") return x.index;
-    if (x.type === "searchconsole") return t("search.console.title", { n: x.n });
+    if (x.type === "searchconsole") return x.saved ? x.saved.name : t("search.console.title", { n: x.n });
     return x.saved ? x.saved.name : x.path ? fileName(x.path) : t("query.title", { n: x.n });
   };
   const title = (x: Tab) => (dirty[x.key] ? `${baseTitle(x)} *` : baseTitle(x));
   const setSaved = (key: string, saved: SavedRef) =>
-    setTabs((l) => l.map((x) => (x.key === key && x.type === "query" ? { ...x, saved, path: undefined } : x)));
+    setTabs((l) =>
+      l.map((x) => (x.key !== key ? x : x.type === "query" ? { ...x, saved, path: undefined } : x.type === "searchconsole" ? { ...x, saved } : x)),
+    );
   /** 查询标签换了连接或数据库。 */
   const setQueryTarget = (key: string, connId: string, database: string) => {
     const tab = tabsRef.current.find((x) => x.key === key);
@@ -873,10 +902,17 @@ export default function Workbench({
                     <SearchConsole
                       conn={c}
                       initialText={x.text}
+                      initialMode={x.mode}
+                      initialDirty={x.dirty}
+                      saved={x.saved}
+                      name={baseTitle(x)}
                       append={x.append}
                       active={visible && x.key === active}
                       onBusy={setTabBusy(x.key)}
+                      onDirty={setTabDirty(x.key)}
                       onDraft={setDraft(x.key)}
+                      onMode={(mode) => setTabs((l) => l.map((y) => (y.key === x.key && y.type === "searchconsole" ? { ...y, mode } : y)))}
+                      onSaved={(ref) => setSaved(x.key, ref)}
                     />
                   ) : x.type === "server" ? (
                     <ServerTab conn={c} active={visible && x.key === active} />
