@@ -67,7 +67,7 @@ import ObjectIcon from "./ObjectIcon";
 import SqlEditor, { SqlViewer } from "./SqlEditor";
 import { FilePicker, ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
 import { EndPicker, endpointOf, endpointText, keepConn } from "./TransferWizard";
-import { Button, Confirm, cx, Dialog, Field, IconButton, Input, Menu, Segmented, SwitchRow, Tag } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Menu, Segmented, SwitchRow, Tag } from "./ui";
 
 /** 与后端 CompareOptions 的默认值一致。 */
 const DEFAULT_OPTIONS: SchemaCompareOptions = {
@@ -682,6 +682,7 @@ export function SchemaSyncWizard({
   const [collapsedKinds, setCollapsedKinds] = useState<Set<ObjectKind>>(new Set());
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("diff");
   const [search, setSearch] = useState("");
+  const [listMenu, setListMenu] = useState<{ x: number; y: number } | null>(null);
   const [focus, setFocus] = useState("");
   const [highlightItemId, setHighlightItemId] = useState("");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("ddl");
@@ -1663,7 +1664,26 @@ export function SchemaSyncWizard({
               <div className="border-l border-line px-3">{t("sync.colChanges")}</div>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto select-none">
+            <ContextMenu
+              at={listMenu}
+              onClose={() => setListMenu(null)}
+              items={[
+                {
+                  label: t("common.selectAll"),
+                  disabled: visibleAllCount === visibleSelectable.length,
+                  onClick: () => toggleObjectList(visibleSelectable, true),
+                },
+                { label: t("common.selectNone"), disabled: visibleAnyCount === 0, onClick: () => toggleObjectList(visibleSelectable, false) },
+              ]}
+            />
+            <div
+              className="min-h-0 flex-1 overflow-y-auto select-none"
+              onContextMenu={(e) => {
+                if (!visibleSelectable.length) return;
+                e.preventDefault();
+                setListMenu({ x: e.clientX, y: e.clientY });
+              }}
+            >
               {!filteredDiffs.length ? (
                 <div className="px-3 py-8 text-center text-xs text-muted">
                   {diffs.every((d) => d.status === "same") && !search ? t("sync.allSame") : t("sync.noMatch")}

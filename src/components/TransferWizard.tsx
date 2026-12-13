@@ -47,7 +47,7 @@ import { useConnOptions, useDbOptions } from "./ConnOptions";
 import type { ObjTarget } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
 import { ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
-import { Button, Confirm, cx, Dialog, Field, Input, Menu, Segmented, Select, SwitchRow, Tag, type SelectOption } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, Input, Menu, Segmented, Select, SwitchRow, Tag, type SelectOption } from "./ui";
 
 /** 与后端 TransferOptions 的默认值一致。 */
 const DEFAULT_OPTIONS: TransferOptions = {
@@ -286,6 +286,7 @@ export function TransferWizard({
   const [tableOpts, setTableOpts] = useState<Record<string, TransferTableOpt>>({});
   const [options, setOptions] = useState<TransferOptions>(DEFAULT_OPTIONS);
   const [search, setSearch] = useState("");
+  const [listMenu, setListMenu] = useState<{ x: number; y: number } | null>(null);
   const [focus, setFocus] = useState("");
   const [maps, setMaps] = useState<Record<string, TableMap>>({});
   const [mapError, setMapError] = useState("");
@@ -580,27 +581,41 @@ export function TransferWizard({
   } else if (step === 1) {
     const focusMap = focus ? maps[focus] : undefined;
     const focusOpt = focus ? opt(focus) : null;
+    const selectShown = () => setChecked((c) => new Set([...c, ...shown.filter(available).map(objId)]));
+    const clearShown = () => {
+      const ids = new Set(shown.map(objId));
+      setChecked((c) => new Set([...c].filter((id) => !ids.has(id))));
+    };
+    const shownOn = shown.filter((o) => available(o) && checked.has(objId(o))).length;
     body = (
       <div className="grid h-[26rem] grid-cols-[17rem_1fr] gap-4">
         <div className="flex min-h-0 flex-col gap-2">
           <Input value={search} placeholder={t("transfer.searchObjects")} onChange={(e) => setSearch(e.target.value)} />
           <div className="flex items-center gap-1 text-xs">
             <span className="flex-1 text-muted">{t("transfer.objects", { n: selected.length, total: list?.length ?? 0 })}</span>
-            <Button size="sm" variant="ghost" onClick={() => setChecked((c) => new Set([...c, ...shown.filter(available).map(objId)]))}>
+            <Button size="sm" variant="ghost" onClick={selectShown}>
               {t("transfer.selectAll")}
             </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                const ids = new Set(shown.map(objId));
-                setChecked((c) => new Set([...c].filter((id) => !ids.has(id))));
-              }}
-            >
+            <Button size="sm" variant="ghost" onClick={clearShown}>
               {t("transfer.selectNone")}
             </Button>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-line py-1">
+          <ContextMenu
+            at={listMenu}
+            onClose={() => setListMenu(null)}
+            items={[
+              { label: t("transfer.selectAll"), disabled: shownOn === shown.filter(available).length, onClick: selectShown },
+              { label: t("transfer.selectNone"), disabled: shownOn === 0, onClick: clearShown },
+            ]}
+          />
+          <div
+            className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-line py-1"
+            onContextMenu={(e) => {
+              if (!shown.length) return;
+              e.preventDefault();
+              setListMenu({ x: e.clientX, y: e.clientY });
+            }}
+          >
             {!list ? (
               <div className="flex items-center gap-2 px-3 py-2 text-xs text-muted">
                 <Loader2 size={12} className="animate-spin" />

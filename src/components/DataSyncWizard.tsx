@@ -155,6 +155,7 @@ export function DataSyncWizard({
   const [result, setResult] = useState<DataCompareResult | null>(null);
   const [sels, setSels] = useState<Sels[]>([]);
   const [rowMenu, setRowMenu] = useState<{ x: number; y: number } | null>(null);
+  const [tableMenu, setTableMenu] = useState<{ x: number; y: number } | null>(null);
   const [focusIdx, setFocusIdx] = useState(-1);
   const [tab, setTab] = useState<DataSyncOp>("insert");
   const [page, setPage] = useState(0);
@@ -623,6 +624,15 @@ export function DataSyncWizard({
     const keyCols = pair?.key.length ? pair.key : autoKey;
     const allIds = shownTables;
     const on = allIds.filter((n) => checked.has(n)).length;
+    const checkShown = (v: boolean) =>
+      setChecked((c) => {
+        const next = new Set(c);
+        for (const n of allIds) {
+          if (v) next.add(n);
+          else next.delete(n);
+        }
+        return next;
+      });
     body = (
       <div className="grid h-[28rem] grid-cols-[22rem_1fr] gap-4">
         <div className="flex min-h-0 flex-col gap-2">
@@ -636,20 +646,18 @@ export function DataSyncWizard({
               ref={(el) => {
                 if (el) el.indeterminate = on > 0 && on < allIds.length;
               }}
-              onChange={() =>
-                setChecked((c) => {
-                  const next = new Set(c);
-                  for (const n of allIds) {
-                    if (on < allIds.length) next.add(n);
-                    else next.delete(n);
-                  }
-                  return next;
-                })
-              }
+              onChange={() => checkShown(on < allIds.length)}
             />
             <span className="flex-1">{t("dataSync.tablesPicked", { n: selectedPairs.length, total: srcTables?.length ?? 0 })}</span>
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-line py-1">
+          <div
+            className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-line py-1"
+            onContextMenu={(e) => {
+              if (!allIds.length) return;
+              e.preventDefault();
+              setTableMenu({ x: e.clientX, y: e.clientY });
+            }}
+          >
             {!srcTables || !dstTables ? (
               <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted">
                 <Loader2 size={12} className="animate-spin" />
@@ -701,6 +709,14 @@ export function DataSyncWizard({
           ) : (
             !compareOps.update && <div className="px-1 text-xs text-muted">{t("dataSync.opsNoUpdate")}</div>
           )}
+          <ContextMenu
+            at={tableMenu}
+            onClose={() => setTableMenu(null)}
+            items={[
+              { label: t("common.selectAll"), disabled: on === allIds.length, onClick: () => checkShown(true) },
+              { label: t("common.selectNone"), disabled: on === 0, onClick: () => checkShown(false) },
+            ]}
+          />
         </div>
         <div className="flex min-h-0 flex-col gap-3">
           {!focusTable || !pair ? (
@@ -1024,8 +1040,8 @@ export function DataSyncWizard({
           at={rowMenu}
           onClose={() => setRowMenu(null)}
           items={[
-            { label: t("dataSync.selectAll"), disabled: !focused || tabPending === focused[tab], onClick: () => setAll(focusIdx, tab, true) },
-            { label: t("dataSync.selectNone"), disabled: !tabPending, onClick: () => setAll(focusIdx, tab, false) },
+            { label: t("common.selectAll"), disabled: !focused || tabPending === focused[tab], onClick: () => setAll(focusIdx, tab, true) },
+            { label: t("common.selectNone"), disabled: !tabPending, onClick: () => setAll(focusIdx, tab, false) },
           ]}
         />
       </div>
