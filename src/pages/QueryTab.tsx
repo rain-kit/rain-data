@@ -27,6 +27,7 @@ import ConnFlags from "../components/ConnFlags";
 import { useConnOptions, useDbOptions } from "../components/ConnOptions";
 import ExportDialog from "../components/ExportDialog";
 import SavedQueryDialog, { type SavedQueryTask } from "../components/SavedQueryDialog";
+import BulkRunDialog, { BULK_MIN } from "../components/BulkRunDialog";
 import { Button, Confirm, cx, Select, Switch } from "../components/ui";
 import { dbApi, ErrorCode, errorCode, errorMessage, tabApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
@@ -38,7 +39,7 @@ import type { RunStatus } from "../lib/runStatus";
 import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useConns, useSettings, useToast } from "../lib/store";
-import type { ApiErrorBody, Cell, Column, ConnView, Danger, DbKind, Plan, QueryEvent, Relation } from "../lib/types";
+import type { ApiErrorBody, BulkOpts, Cell, Column, ConnView, Danger, DbKind, Plan, QueryEvent, Relation } from "../lib/types";
 
 const RESULTS: SizeSpec = { key: "query.results", initial: 0.45, min: 0.15, max: 0.85 };
 
@@ -66,6 +67,29 @@ interface StmtResult {
 interface Summary {
   elapsedMs: number;
   cancelled: boolean;
+}
+
+/** 批量执行：选项，以及执行前从拆分结果得到的语句总数、有没有 DDL 和改变表名查找范围的语句。 */
+interface BulkRun {
+  opts: BulkOpts;
+  total: number;
+  ddl: boolean;
+  scope: boolean;
+}
+
+/** 写入语句很多、等用户选择执行方式的 SQL。 */
+interface BulkAsk extends Omit<BulkRun, "opts"> {
+  sql: string;
+  base: number;
+  dml: number;
+}
+
+/** 批量执行的进度，结束后带上汇总。 */
+interface BulkState {
+  done: number;
+  total: number;
+  errors: number;
+  summary: { statements: number; affected: number; committed: boolean; rolledBack: boolean } | null;
 }
 
 interface Props {
@@ -203,7 +227,10 @@ export default function QueryTab({
   const [summary, setSummary] = useState<Summary | null>(null);
   const [view, setView] = useState<"messages" | "plan" | number>("messages");
   const [plan, setPlan] = useState<Plan | null>(null);
-  const [confirm, setConfirm] = useState<{ sql: string; base: number; writes: number; dangers: Danger[] } | null>(null);
+  const [confirm, setConfirm] = useState<{ sql: string; base: number; writes: number; dangers: Danger[]; bulk: BulkAsk | null } | null>(null);
+  const [bulkAsk, setBulkAsk] = useState<BulkAsk | null>(null);
+  const bulkLive = useRef<BulkState | null>(null);
+  const [bulk, setBulk] = useState<BulkState | null>(null);
   const [height, setHeight, commitHeight] = useStoredSize(RESULTS);
   const live = useRef<StmtResult[]>([]);
   const frame = useRef(0);
@@ -388,6 +415,8 @@ export default function QueryTab({
     if (shownConn.current === conn.id) return;
     shownConn.current = conn.id;
     live.current = [];
+    bulkLive.current = null;
+    setBulk(null);
     setResults([]);
     setSummary(null);
     setPlan(null);
@@ -503,6 +532,7 @@ export default function QueryTab({
   const flush = () => {
     frame.current = 0;
     setResults(live.current.map((r) => ({ ...r })));
+    setBulk(bulkLive.current && { ...bulkLive.current });
     const id = sid.current;
     for (; acks.current > 0; acks.current--) if (id) tabApi.ack(id).catch(() => {});
   };
@@ -511,12 +541,14 @@ export default function QueryTab({
   };
 
   const run = useCallback(
-    async (sql: string, base: number) => {
+    async (sql: string, base: number, bulkRun?: BulkRun) => {
       if (running || !sql.trim()) return;
       editor.current?.markError(null);
       live.current = [];
       acks.current = 0;
       stmtTotal.current = 0;
+      bulkLive.current = bulkRun ? { done: 0, total: bulkRun.total, errors: 0, summary: null } : null;
+      setBulk(bulkLive.current);
       setResults([]);
       setSummary(null);
       setPlan(null);
@@ -583,6 +615,38 @@ export default function QueryTab({
               if (at !== undefined) editor.current?.markError({ from: at, to: e.error.position !== undefined ? wordEnd(doc.current, at) : (cur?.end ?? at + 1) });
             }
             break;
+          case "progress":
+            if (bulkLive.current) Object.assign(bulkLive.current, { done: e.done, total: e.total, errors: e.errors });
+            break;
+          case "stmtError": {
+            // 编辑器里只标出第一条出错的语句。
+            const pos = e.error.position;
+            if (!failed) editor.current?.markError({ from: pos ?? e.start, to: pos !== undefined ? wordEnd(doc.current, pos) : e.end });
+            failed = true;
+            live.current.push({
+              index: e.index,
+              start: e.start,
+              end: e.end,
+              sql: sql.slice(e.start - base, e.end - base),
+              columns: null,
+              rows: [],
+              affected: null,
+              rowCount: 0,
+              truncated: false,
+              elapsedMs: null,
+              error: e.error,
+              database: runDb,
+            });
+            break;
+          }
+          case "summary":
+            if (bulkLive.current)
+              Object.assign(bulkLive.current, {
+                done: e.statements,
+                errors: e.errors,
+                summary: { statements: e.statements, affected: e.affected, committed: e.committed, rolledBack: e.rolledBack },
+              });
+            break;
           case "finished":
             for (const r of live.current) if (r.elapsedMs === null && !r.error) r.cancelled = true;
             cancelAnimationFrame(frame.current);
@@ -591,8 +655,8 @@ export default function QueryTab({
             setSummary({ elapsedMs: e.elapsedMs, cancelled: e.cancelled });
             setInTx(e.inTx);
             if (e.database) session.setDatabase(e.database);
-            if (live.current.some((r) => !r.error && isDdl(r.sql))) db.reloadObjects(conn.id);
-            if (live.current.some((r) => !r.error && changesScope(r.sql))) setLoose(true);
+            if (bulkRun?.ddl || live.current.some((r) => !r.error && isDdl(r.sql))) db.reloadObjects(conn.id);
+            if (bulkRun?.scope || live.current.some((r) => !r.error && changesScope(r.sql))) setLoose(true);
             if (failed || e.cancelled) setView("messages");
             finish();
             return;
@@ -604,7 +668,7 @@ export default function QueryTab({
           (id) =>
             new Promise<void>((resolve, reject) => {
               sid.current = id;
-              tabApi.run(id, sql, base, manual, (e) => onEvent(e, resolve)).catch(reject);
+              tabApi.run(id, sql, base, manual, bulkRun?.opts ?? null, (e) => onEvent(e, resolve)).catch(reject);
             }),
         );
       } catch (e) {
@@ -645,7 +709,10 @@ export default function QueryTab({
     editor.current?.focus();
   };
 
-  /** 有危险语句（不带 WHERE 的 UPDATE / DELETE、DROP、TRUNCATE），或生产连接上有写入语句时先确认。 */
+  /**
+   * 有危险语句（不带 WHERE 的 UPDATE / DELETE、DROP、TRUNCATE），或生产连接上有写入语句时先确认；
+   * 增删改语句超过 BULK_MIN 条时再选择批量执行的方式。
+   */
   const guardedRun = useCallback(
     async (sql: string, base: number) => {
       if (running || !sql.trim()) return;
@@ -653,7 +720,12 @@ export default function QueryTab({
         const stmts = await dbApi.split(conn.kind, sql);
         const dangers = [...new Set(stmts.flatMap((s) => (s.danger ? [s.danger] : [])))];
         const writes = conn.production ? stmts.filter((s) => !s.readOnly).length : 0;
-        if (dangers.length || writes) return setConfirm({ sql, base, writes, dangers });
+        const dml = stmts.filter((s) => s.dml).length;
+        const texts = dml > BULK_MIN ? stmts.map((s) => sql.slice(s.start, s.end)) : [];
+        const bulkAsk: BulkAsk | null =
+          dml > BULK_MIN ? { sql, base, dml, total: stmts.length, ddl: texts.some(isDdl), scope: texts.some(changesScope) } : null;
+        if (dangers.length || writes) return setConfirm({ sql, base, writes, dangers, bulk: bulkAsk });
+        if (bulkAsk) return setBulkAsk(bulkAsk);
       } catch (e) {
         return toast.error(e);
       }
@@ -661,6 +733,11 @@ export default function QueryTab({
     },
     [run, running, conn.kind, conn.production],
   );
+
+  const runBulk = (ask: BulkAsk, opts: BulkOpts | null) => {
+    if (opts) run(ask.sql, ask.base, { opts, total: ask.total, ddl: ask.ddl, scope: ask.scope });
+    else run(ask.sql, ask.base);
+  };
 
   /** 选中的内容，没有选中时是光标所在的语句。 */
   const currentStmt = useCallback(async (): Promise<{ sql: string; base: number } | null> => {
@@ -699,6 +776,8 @@ export default function QueryTab({
     if (!cur || !cur.sql.trim()) return;
     editor.current?.markError(null);
     live.current = [];
+    bulkLive.current = null;
+    setBulk(null);
     setResults([]);
     setSummary(null);
     setPlan(null);
@@ -807,6 +886,9 @@ export default function QueryTab({
     if (view === "plan" && plan) {
       return onStatus({ sql: plan.sql, state: "done" });
     }
+    if (running && bulk) {
+      return onStatus({ sql: "", state: "running", progress: { current: bulk.done, total: bulk.total } });
+    }
     const r = shown ?? results.find((x) => x.error) ?? results[results.length - 1];
     if (!r) return onStatus(running ? { sql: "", state: "running" } : null);
     // 超过 PROGRESS_MIN 条时显示进度，语句之间的空档也算执行中，免得底部栏闪烁。
@@ -818,7 +900,7 @@ export default function QueryTab({
       error: r.error ? (r.error.i18n ? tm(r.error) : errorMessage(r.error)) : undefined,
       progress,
     });
-  }, [results, view, plan, running]);
+  }, [results, view, plan, running, bulk]);
 
   const status = () =>
     running && (
@@ -1012,7 +1094,8 @@ export default function QueryTab({
           </EditableResult>
         ) : (
           <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[12.5px] selectable">
-            {results.length === 0 && !running && <div className="pt-6 text-center font-sans text-xs text-muted">{t("query.noResult")}</div>}
+            {results.length === 0 && !running && !bulk && <div className="pt-6 text-center font-sans text-xs text-muted">{t("query.noResult")}</div>}
+            {bulk && <BulkSummary bulk={bulk} running={running} summary={summary} listed={results.length} />}
             {results.map((r, i) => (
               <div key={i} className="flex gap-2 border-b border-line/60 py-1.5 last:border-0">
                 {r.error ? (
@@ -1080,9 +1163,19 @@ export default function QueryTab({
         }
         confirmText={t("query.run")}
         danger
-        onConfirm={() => confirm && run(confirm.sql, confirm.base)}
+        onConfirm={() => confirm && (confirm.bulk ? setBulkAsk(confirm.bulk) : run(confirm.sql, confirm.base))}
         onClose={() => {
           setConfirm(null);
+          editor.current?.focus();
+        }}
+      />
+      <BulkRunDialog
+        ask={bulkAsk}
+        caps={conn.caps}
+        inTx={manual || inTx}
+        onRun={(opts) => bulkAsk && runBulk(bulkAsk, opts)}
+        onClose={() => {
+          setBulkAsk(null);
           editor.current?.focus();
         }}
       />
@@ -1099,6 +1192,40 @@ export default function QueryTab({
         }}
         onClose={() => setDiscardThen(null)}
       />
+    </div>
+  );
+}
+
+/** 批量执行的进度和汇总，显示在信息页最上面；出错的语句列在下面，listed 是列出的条数。 */
+function BulkSummary({ bulk, running, summary, listed }: { bulk: BulkState; running: boolean; summary: Summary | null; listed: number }) {
+  const { t } = useI18n();
+  const s = bulk.summary;
+  const detail = s
+    ? [
+        t("query.affected", { n: s.affected }),
+        s.committed && t("query.bulk.committed"),
+        s.rolledBack && t("query.bulk.rolledBack"),
+        summary && formatDuration(summary.elapsedMs),
+      ].filter((x): x is string => !!x)
+    : [];
+  return (
+    <div className="flex gap-2 border-b border-line/60 py-1.5 font-sans">
+      {running || !s ? (
+        <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin text-muted" />
+      ) : summary?.cancelled ? (
+        <CircleSlash size={14} className="mt-0.5 shrink-0 text-amber-500" />
+      ) : bulk.errors || s.rolledBack ? (
+        <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-500" />
+      ) : (
+        <CheckCircle2 size={14} className="mt-0.5 shrink-0 text-emerald-500" />
+      )}
+      <div className="min-w-0 flex-1 text-xs">
+        <div className="text-ink">
+          {t(s ? "query.bulk.done" : "query.bulk.progress", { done: bulk.done, total: bulk.total, errors: bulk.errors })}
+        </div>
+        {detail.length > 0 && <div className="mt-0.5 text-muted">{detail.join(" · ")}</div>}
+        {bulk.errors > listed && <div className="mt-0.5 text-muted">{t("query.bulk.moreErrors", { n: listed })}</div>}
+      </div>
     </div>
   );
 }

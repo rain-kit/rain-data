@@ -843,6 +843,9 @@ impl Session for MysqlSession {
                 break;
             }
         }
+        // 一次发送多条语句时，后面的语句出错只存在待读的结果里，columns() 拿不到，再读一次才返回错误；
+        // 不读的话错误会留到这条连接的下一次请求。
+        result.next().await.map_err(|e| fail(e, &self.closed))?;
         Ok(())
     }
 

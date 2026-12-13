@@ -83,6 +83,7 @@ import type {
   PageReq,
   PageResult,
   ProxyInput,
+  BulkOpts,
   QueryEvent,
   Relation,
   SaveConnReq,
@@ -306,13 +307,13 @@ export const tabApi = {
   close: (id: string) => invoke<void>("tab_close", { id }),
   /**
    * 执行 sql，结果从 onEvent 推出，finished 一定是最后一条。base 是 sql 在编辑器里的起始偏移。
-   * manual 为手动提交：没有事务时先开始事务。
+   * manual 为手动提交：没有事务时先开始事务。bulk 为批量执行：只推送进度、出错的语句和汇总。
    * 每处理完一批 rows 要调用 ack，否则后端发出几批未确认的结果后会暂停。
    */
-  run: (id: string, sql: string, base: number, manual: boolean, onEvent: (e: QueryEvent) => void) => {
+  run: (id: string, sql: string, base: number, manual: boolean, bulk: BulkOpts | null, onEvent: (e: QueryEvent) => void) => {
     const channel = new Channel<QueryEvent>();
     channel.onmessage = onEvent;
-    return invoke<void>("query_run", { id, sql, base, manual, channel });
+    return invoke<void>("query_run", { id, sql, base, manual, bulk, channel });
   },
   ack: (id: string) => invoke<void>("query_ack", { id }),
   cancel: (id: string) => invoke<void>("query_cancel", { id }),

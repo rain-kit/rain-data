@@ -40,6 +40,7 @@ Languages: [English](../README.md) · [简体中文](./README_zh-CN.md) · 繁�
   - 即時語法檢查：輸入時在本機檢查，中斷連線也能用；標出語法錯誤、未閉合的引號和括號、目前伺服器版本不支援的寫法，以及不存在的資料庫、資料表和欄位（同一連線下其他資料庫的資料表也會檢查）、未定義的別名和有歧義的欄位。
   - `Ctrl+Enter` 執行游標所在陳述式或選取的部分，`Ctrl+Shift+Enter` 執行全部，執行中隨時停止；多個陳述式的結果分別顯示，出錯時在編輯器裡標出位置。
   - 執行計畫、手動交易，危險陳述式執行前確認。
+  - 執行的 INSERT、UPDATE、DELETE 超過 1000 條時先選擇執行方式：出錯時繼續、每次執行多條陳述式、關閉自動提交（在一個交易裡執行、執行完再提交），只顯示進度和出錯的陳述式。
 - **結果表格**：虛擬捲動，十萬列結果也流暢；凍結和隱藏欄位、多選、複製為 INSERT / CSV / JSON / Markdown；來自單一資料表的結果可以直接修改。
 - **資料表資料**：分頁，篩選與多欄排序面板（依欄位組合條件、加上括號或手寫 WHERE 條件，多欄遞增或遞減排序）；直接編輯儲存格、新增刪除列，提交前預覽 SQL，失敗時整批復原；外部索引鍵跳轉和選擇參考值。
 - **設計和編輯**：資料表設計工具（欄位、索引、外部索引鍵、條件約束、資料表選項），檢視、函式、預存程序、MySQL 事件編輯。
@@ -80,7 +81,7 @@ cd src-tauri && cargo run --example dev_db -- --rows 100000
 cd src-tauri && cargo run --example dev_db -- --redis 127.0.0.1:6379 --redis-password redispw
 ```
 
-效能測試預設略過，設定 `RAIN_DATA_PERF=1` 執行（`RAIN_DATA_PERF_ROWS`、`RAIN_DATA_PERF_TABLES`、`RAIN_DATA_PERF_SQL_MB` 調整關聯式負載的規模，`RAIN_DATA_PERF_MEMBERS` 調整 Redis 大型 hash 和大型 zset 的成員數）：
+效能測試預設略過，設定 `RAIN_DATA_PERF=1` 執行（`RAIN_DATA_PERF_ROWS`、`RAIN_DATA_PERF_TABLES`、`RAIN_DATA_PERF_SQL_MB` 調整關聯式負載的規模，`RAIN_DATA_PERF_STMTS` 調整批次執行測試的 INSERT 條數，`RAIN_DATA_PERF_MEMBERS` 調整 Redis 大型 hash 和大型 zset 的成員數）：
 
 ```shell
 cd src-tauri && cargo test --release --test perf -- --nocapture

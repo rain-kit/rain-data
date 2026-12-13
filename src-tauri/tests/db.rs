@@ -44,7 +44,7 @@ use rain_data::service::kv::{BatchAction, BatchReq, MemberRef, ScanReq, ZsetQuer
 use rain_data::service::lint::{LintReq, LintService};
 use rain_data::service::object::{self, ObjectReq};
 use rain_data::service::pool::{DbPool, Tab};
-use rain_data::service::query::{PageReq, QueryService, Sort};
+use rain_data::service::query::{BulkOpts, PageReq, QueryService, Sort};
 use rain_data::service::routine::{self, CallReq, RoutineReq};
 use rain_data::service::schema_sync::{
     self, CompareReq, CompareResult, RunReq, SchemaSyncs, SnapshotReq,
@@ -154,6 +154,22 @@ impl Fixture {
     }
 
     async fn run_with(&self, tab_id: &str, sql: &str, manual: bool, max_rows: usize) -> Vec<Value> {
+        self.run_opts(tab_id, sql, manual, None, max_rows).await
+    }
+
+    /// 批量执行，见 service/query/bulk.rs。
+    async fn run_bulk(&self, tab_id: &str, sql: &str, manual: bool, opts: BulkOpts) -> Vec<Value> {
+        self.run_opts(tab_id, sql, manual, Some(opts), 100).await
+    }
+
+    async fn run_opts(
+        &self,
+        tab_id: &str,
+        sql: &str,
+        manual: bool,
+        bulk: Option<BulkOpts>,
+        max_rows: usize,
+    ) -> Vec<Value> {
         let events = Arc::new(Mutex::new(Vec::<Value>::new()));
         let (sink, queries, id) = (events.clone(), self.queries.clone(), tab_id.to_string());
         let ch = Channel::new(move |body| {
@@ -169,7 +185,7 @@ impl Fixture {
         });
         let tab = self.pool.tab(tab_id).unwrap();
         self.queries
-            .run(tab, sql.to_string(), 0, manual, max_rows, ch)
+            .run(tab, sql.to_string(), 0, manual, bulk, max_rows, ch)
             .unwrap();
         wait_finished(&events).await
     }
@@ -4122,6 +4138,81 @@ fn conn_file(f: &Fixture) {
     f.conns.delete(&new.conn.id).unwrap();
 }
 
+/// 批量执行大量写入语句：合并发送、出错时继续、关掉自动提交的各种组合，出错的语句都要定位准确。
+async fn bulk_run(f: &Fixture, id: &str, database: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, database).await.unwrap();
+    let ev = f
+        .run(
+            &tab.id,
+            "DROP TABLE IF EXISTS bulk_t; CREATE TABLE bulk_t (id INT PRIMARY KEY, v INT)",
+            10,
+        )
+        .await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    // 450 条跨过几批；100、300 主键重复，250 有语法错误，5 的末尾是单行注释。
+    let mut script = String::new();
+    for i in 0..450 {
+        let line = match i {
+            100 | 300 => "INSERT INTO bulk_t VALUES (0, 0);\n".to_string(),
+            250 => "INSERT INTO bulk_t VALUES (250 250);\n".to_string(),
+            5 => "INSERT INTO bulk_t VALUES (5, 5) -- 注释\n;\n".to_string(),
+            _ => format!("INSERT INTO bulk_t VALUES ({i}, {i});\n"),
+        };
+        script.push_str(&line);
+    }
+    let count = |ev: Vec<Value>| -> u64 {
+        let v = &of_type(&ev, "rows")[0]["rows"][0][0];
+        v.as_u64().unwrap_or_else(|| v.as_str().unwrap().parse().unwrap())
+    };
+    let opts = |continue_on_error, batch, no_autocommit| BulkOpts {
+        continue_on_error,
+        batch,
+        no_autocommit,
+    };
+    let cases = [
+        // (选项, 出错的语句, 执行到第几条, 剩下的行数, 提交, 回滚)
+        (opts(true, true, true), vec![100, 250, 300], 450, 447, true, false),
+        (opts(true, true, false), vec![100, 250, 300], 450, 447, false, false),
+        (opts(true, false, true), vec![100, 250, 300], 450, 447, true, false),
+        (opts(false, true, false), vec![100], 101, 100, false, false),
+        (opts(false, true, true), vec![100], 101, 0, false, true),
+    ];
+    for (opts, errors, statements, rows, committed, rolled_back) in cases {
+        let ev = f.run(&tab.id, "DELETE FROM bulk_t", 10).await;
+        assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+        let ev = f.run_bulk(&tab.id, &script, false, opts).await;
+        let failed: Vec<u64> = of_type(&ev, "stmtError")
+            .iter()
+            .map(|e| e["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(failed, errors, "{opts:?} {ev:?}");
+        for e in of_type(&ev, "stmtError") {
+            if let Some(p) = e["error"]["position"].as_u64() {
+                assert!(e["start"].as_u64().unwrap() <= p && p <= e["end"].as_u64().unwrap(), "{e}");
+            }
+        }
+        let summary = of_type(&ev, "summary")[0];
+        assert_eq!(summary["statements"], statements, "{opts:?} {summary}");
+        assert_eq!(summary["errors"], errors.len(), "{opts:?} {summary}");
+        assert_eq!(summary["committed"], committed, "{opts:?} {summary}");
+        assert_eq!(summary["rolledBack"], rolled_back, "{opts:?} {summary}");
+        assert!(of_type(&ev, "stmt").is_empty() && of_type(&ev, "rows").is_empty());
+        assert_eq!(ev.last().unwrap()["inTx"], false, "{opts:?}");
+        let n = count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await);
+        assert_eq!(n, rows, "{opts:?}");
+    }
+    // 手动提交模式下执行完不提交，留给用户回滚。
+    f.run(&tab.id, "DELETE FROM bulk_t", 10).await;
+    let ev = f.run_bulk(&tab.id, &script, true, opts(true, true, true)).await;
+    assert_eq!(of_type(&ev, "summary")[0]["committed"], false, "{ev:?}");
+    assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
+    f.queries.end_tx(&f.pool.tab(&tab.id).unwrap(), false).await.unwrap();
+    assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 0);
+    f.run(&tab.id, "DROP TABLE bulk_t", 10).await;
+    f.pool.close(id);
+}
+
 /// 停止执行：长时间运行的语句被中断，会话之后还能用。
 async fn cancel_long_query(f: &Fixture, id: &str, database: &str, sleep_sql: &str) {
     f.pool.open(id, None).await.unwrap();
@@ -4136,7 +4227,7 @@ async fn cancel_long_query(f: &Fixture, id: &str, database: &str, sleep_sql: &st
     });
     let begin = std::time::Instant::now();
     f.queries
-        .run(tab.clone(), sleep_sql.into(), 0, false, 100, ch)
+        .run(tab.clone(), sleep_sql.into(), 0, false, None, 100, ch)
         .unwrap();
     tokio::time::sleep(Duration::from_millis(800)).await;
     f.queries.cancel(&tab).await;
@@ -4205,6 +4296,7 @@ async fn sqlite_end_to_end() {
     exercise(&f, &id, DbKind::Sqlite, "main", "").await;
     lint(&f, &id, DbKind::Sqlite, "main", "").await;
     manual_tx(&f, &id, "main").await;
+    bulk_run(&f, &id, "main").await;
     export_data(&f, &id, DbKind::Sqlite, "main", "").await;
     binary_cell(&f, &id, "main", "").await;
     type_coverage(&f, &id, DbKind::Sqlite, "main", "").await;
@@ -4422,6 +4514,7 @@ async fn servers_body() {
     exercise(&f, &my, DbKind::Mysql, "shop", "").await;
     lint(&f, &my, DbKind::Mysql, "shop", "").await;
     manual_tx(&f, &my, "shop").await;
+    bulk_run(&f, &my, "shop").await;
     users(&f, &my, DbKind::Mysql, c.port("mysql", "3306"), "shop", "").await;
     export_data(&f, &my, DbKind::Mysql, "shop", "").await;
     binary_cell(&f, &my, "shop", "").await;
@@ -4489,6 +4582,7 @@ async fn servers_body() {
     exercise(&f, &pg, DbKind::Postgres, "shop", "public").await;
     lint(&f, &pg, DbKind::Postgres, "shop", "public").await;
     manual_tx(&f, &pg, "shop").await;
+    bulk_run(&f, &pg, "shop").await;
     meta_sessions(&f, &pg, "shop", "public").await;
     users(&f, &pg, DbKind::Postgres, c.port("postgres", "5432"), "shop", "public").await;
     export_data(&f, &pg, DbKind::Postgres, "shop", "public").await;

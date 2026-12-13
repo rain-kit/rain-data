@@ -154,6 +154,8 @@ export interface Capabilities {
   timeZone: boolean;
   /** 能管理用户、角色和权限。 */
   users: boolean;
+  /** 一次请求能不能发送多条语句：sequential 依次执行到出错为止，atomic 整批在一个隐式事务里。 */
+  batch: "none" | "sequential" | "atomic";
   /** 系统自带的数据库，列表里排在最后并标为系统。 */
   systemDatabases: string[];
 }
@@ -543,6 +545,8 @@ export interface Stmt {
   readOnly: boolean;
   /** 执行前需要确认的危险语句。 */
   danger?: Danger;
+  /** 增删改语句（INSERT、UPDATE、DELETE、REPLACE）。 */
+  dml?: boolean;
 }
 
 export type Danger = "updateNoWhere" | "deleteNoWhere" | "drop" | "truncate";
@@ -948,7 +952,21 @@ export type QueryEvent =
   | { type: "rows"; rows: Cell[][] }
   | { type: "done"; affected: number | null; rows: number; truncated: boolean; elapsedMs: number }
   | { type: "error"; error: ApiErrorBody }
+  /** 以下三种只在批量执行时出现，见 service/query/bulk.rs。 */
+  | { type: "progress"; done: number; total: number; errors: number }
+  | { type: "stmtError"; index: number; start: number; end: number; error: ApiErrorBody }
+  | { type: "summary"; statements: number; errors: number; affected: number; committed: boolean; rolledBack: boolean }
   | { type: "finished"; elapsedMs: number; cancelled: boolean; database: string; inTx: boolean };
+
+/** 批量执行大量写入语句的选项。 */
+export interface BulkOpts {
+  /** 出错后继续执行后面的语句。 */
+  continueOnError: boolean;
+  /** 相邻的增删改语句合并成一次请求发送。 */
+  batch: boolean;
+  /** 关掉自动提交：在一个事务里执行，执行完再提交。 */
+  noAutocommit: boolean;
+}
 
 export interface Sort {
   column: string;

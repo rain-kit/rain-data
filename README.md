@@ -42,6 +42,7 @@ Go to the [Release page](https://github.com/rain-kit/rain-data/releases) to down
   - Live syntax checking runs locally as you type and works while disconnected. It marks syntax errors, unclosed quotes and brackets, syntax the current server version does not support, missing databases, tables and columns (tables in other databases on the same connection are checked too), undefined aliases, and ambiguous columns.
   - `Ctrl+Enter` runs the statement at the cursor or the selection, and `Ctrl+Shift+Enter` runs everything; stop at any time. Results of multiple statements are shown separately, and errors are marked in the editor.
   - Execution plans, manual transactions, and confirmation before dangerous statements.
+  - Running more than 1,000 INSERT / UPDATE / DELETE statements asks how to run them first: continue on error, send several statements per request, and turn off auto-commit (run in one transaction and commit at the end). Only progress and failed statements are shown.
 - **Result grid**: virtual scrolling keeps 100,000-row results smooth. Freeze and hide columns, multi-select, and copy as INSERT / CSV / JSON / Markdown. Results from a single table can be edited in place.
 - **Table data**: pagination, and a filter and multi-column sort panel (combine conditions per column, add parentheses or write a WHERE clause by hand, and sort ascending or descending by several columns). Edit cells and add or delete rows directly, preview the SQL before committing, and roll back everything if anything fails. Follow foreign keys and pick referenced values.
 - **Design and editing**: table designer (columns, indexes, foreign keys, constraints, table options), and editors for views, functions, stored procedures and MySQL events.
@@ -82,7 +83,7 @@ cd src-tauri && cargo run --example dev_db -- --rows 100000
 cd src-tauri && cargo run --example dev_db -- --redis 127.0.0.1:6379 --redis-password redispw
 ```
 
-Performance tests are skipped by default; set `RAIN_DATA_PERF=1` to run them (`RAIN_DATA_PERF_ROWS`, `RAIN_DATA_PERF_TABLES` and `RAIN_DATA_PERF_SQL_MB` adjust the size of the relational workload, and `RAIN_DATA_PERF_MEMBERS` sets the member count of the large Redis hash and zset):
+Performance tests are skipped by default; set `RAIN_DATA_PERF=1` to run them (`RAIN_DATA_PERF_ROWS`, `RAIN_DATA_PERF_TABLES` and `RAIN_DATA_PERF_SQL_MB` adjust the size of the relational workload, `RAIN_DATA_PERF_STMTS` sets how many INSERT statements the batch-execution test runs, and `RAIN_DATA_PERF_MEMBERS` sets the member count of the large Redis hash and zset):
 
 ```shell
 cd src-tauri && cargo test --release --test perf -- --nocapture

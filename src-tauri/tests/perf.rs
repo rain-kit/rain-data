@@ -1,12 +1,14 @@
 //! 性能测试，统计每一步的耗时和堆内存峰值：
 //! - `data_sync_million_rows`：百万行表的数据同步；
-//! - `large_workloads`：十万行的查询结果、百万行表的分页 / 计数 / 导出、千张表的库、上 GB 的 SQL 文件。
+//! - `large_workloads`：十万行的查询结果、百万行表的分页 / 计数 / 导出、千张表的库、上 GB 的 SQL 文件；
+//! - `bulk_inserts`：查询标签里十万条单行 INSERT 逐条执行和批量执行的耗时。
 //!
 //! 耗时较长，设置环境变量 RAIN_DATA_PERF 时才运行，建议用 release 编译：
 //! `RAIN_DATA_PERF=1 cargo test --release --test perf -- --nocapture`，只跑一项时在后面加测试名。
 //! - RAIN_DATA_PERF_ROWS：大表的行数（默认 1000000，取 200 的整数倍）；
 //! - RAIN_DATA_PERF_TABLES：千张表的库里的表数（默认 1000）；
 //! - RAIN_DATA_PERF_SQL_MB：SQL 文件的大小（默认 1024 MB）；
+//! - RAIN_DATA_PERF_STMTS：批量执行的 INSERT 条数（默认 100000）；
 //! - RAIN_DATA_PERF_DIR：SQLite 文件、SQL 文件和导出文件放在哪里（默认系统临时目录）。
 //!
 //! MySQL 和 PostgreSQL 用 tests/docker 里的容器，没有 docker 或设置了 RAIN_DATA_SKIP_DOCKER 时只测 SQLite。
@@ -31,7 +33,7 @@ use rain_data::service::export::{self, ExportReq};
 use rain_data::service::hostkey::HostKeyService;
 use rain_data::service::kv::{ScanReq, ZsetQuery};
 use rain_data::service::pool::{DbPool, Tab};
-use rain_data::service::query::{PageReq, QueryService};
+use rain_data::service::query::{BulkOpts, PageReq, QueryService};
 use rain_data::service::schema_sync;
 use rain_data::service::sqlfile::{self, RunFileReq};
 use rain_data::service::task::Tasks;
@@ -654,12 +656,13 @@ struct QueryOutcome {
     error: Option<String>,
 }
 
-/// 像前端一样执行查询：每收到一批行先解析 JSON 再确认，直到 finished。
+/// 像前端一样执行查询：每收到一批行先解析 JSON 再确认，直到 finished。bulk 为批量执行。
 async fn query_all(
     queries: &Arc<QueryService>,
     tab: &Arc<Tab>,
     sql: &str,
     max_rows: usize,
+    bulk: Option<BulkOpts>,
 ) -> QueryOutcome {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let tx = Mutex::new(Some(tx));
@@ -684,7 +687,7 @@ async fn query_all(
                 q.ack(&id);
             }
             Some("done") if v["truncated"] == true => tr.store(true, Ordering::Relaxed),
-            Some("error") => *er.lock().unwrap() = Some(v["error"].to_string()),
+            Some("error" | "stmtError") => *er.lock().unwrap() = Some(v["error"].to_string()),
             Some("finished") => {
                 if let Some(tx) = tx.lock().unwrap().take() {
                     let _ = tx.send(());
@@ -695,7 +698,7 @@ async fn query_all(
         Ok(())
     });
     queries
-        .run(tab.clone(), sql.to_string(), 0, false, max_rows, ch)
+        .run(tab.clone(), sql.to_string(), 0, false, bulk, max_rows, ch)
         .unwrap();
     rx.await.unwrap();
     QueryOutcome {
@@ -749,6 +752,7 @@ async fn big_table_perf(
         &tab,
         &format!("SELECT * FROM {table}"),
         limit,
+        None,
     ))
     .await;
     assert!(m.value.error.is_none(), "{kind:?}: {:?}", m.value.error);
@@ -1106,6 +1110,97 @@ async fn large_workloads() {
         "shop",
     )
     .await;
+    f.pool.close_all();
+}
+
+/// n 条单行 INSERT：逐条执行（每条自动提交）和批量执行（合并发送、关闭自动提交）各跑一次。
+async fn bulk_insert_perf(
+    f: &Fixture,
+    queries: &Arc<QueryService>,
+    kind: DbKind,
+    e: End<'_>,
+    setup_db: &str,
+    n: u64,
+) {
+    let db = if setup_db.is_empty() {
+        e.database
+    } else {
+        setup_db
+    };
+    f.exec(e.id, db, &reset_sql(kind, e)).await;
+    let table = kind.qualified(e.database, e.schema, "bulk_perf");
+    let mut script = String::new();
+    for i in 0..n {
+        script.push_str(&format!("INSERT INTO {table} VALUES ({i}, 'name-{i}');\n"));
+    }
+    let tab = f.pool.tab_open(e.id, e.database).await.unwrap();
+    let bulk = BulkOpts {
+        continue_on_error: true,
+        batch: true,
+        no_autocommit: true,
+    };
+    for (label, bulk) in [("逐条执行", None), ("批量执行", Some(bulk))] {
+        let setup = format!(
+            "DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (id INT PRIMARY KEY, name VARCHAR(20))"
+        );
+        let r = query_all(queries, &tab, &setup, 10, None).await;
+        assert!(r.error.is_none(), "{kind:?}: {:?}", r.error);
+        let m = measure(query_all(queries, &tab, &script, 10, bulk)).await;
+        assert!(m.value.error.is_none(), "{kind:?} {label}: {:?}", m.value.error);
+        report(kind, &format!("{label} {n} 条单行 INSERT"), &m);
+        let count = queries
+            .count(&tab, &page_req(e, "bulk_perf", 0, &[]))
+            .await
+            .unwrap()
+            .count;
+        assert_eq!(count, n, "{kind:?} {label}");
+    }
+    f.pool.tab_close(&tab.id);
+    f.exec(e.id, db, &drop_sql(kind, e)).await;
+}
+
+/// 十万条单行 INSERT 逐条执行和批量执行的耗时，RAIN_DATA_PERF_STMTS 改语句条数。
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_inserts() {
+    if !perf_enabled() {
+        return;
+    }
+    let n = env_num("RAIN_DATA_PERF_STMTS", 100_000).max(1000);
+    let f = Fixture::new();
+    let queries = Arc::new(QueryService::default());
+    let end = |id, database, schema| End {
+        id,
+        database,
+        schema,
+    };
+    let lite = f.add(sqlite_conn(&f, "bulk.db")).await;
+    bulk_insert_perf(&f, &queries, DbKind::Sqlite, end(&lite, "main", ""), "", n).await;
+    f.remove_files(std::slice::from_ref(&lite), &["bulk.db"]).await;
+
+    if !docker_available() {
+        eprintln!("没有 docker，跳过 MySQL / PostgreSQL");
+        return;
+    }
+    let _docker = DOCKER.lock().await;
+    let c = Containers::up();
+    let my = f
+        .add(server(
+            DbKind::Mysql,
+            c.port("mysql", "3306"),
+            "root",
+            "rootpw",
+        ))
+        .await;
+    bulk_insert_perf(&f, &queries, DbKind::Mysql, end(&my, "perf_bulk", ""), "shop", n).await;
+    let pg = f
+        .add(server(
+            DbKind::Postgres,
+            c.port("postgres", "5432"),
+            "postgres",
+            "pgpw",
+        ))
+        .await;
+    bulk_insert_perf(&f, &queries, DbKind::Postgres, end(&pg, "shop", "perf_bulk"), "shop", n).await;
     f.pool.close_all();
 }
 

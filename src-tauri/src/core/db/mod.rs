@@ -68,6 +68,18 @@ pub enum DataModel {
     Search,
 }
 
+/// 一次请求发送多条语句时的执行方式，大量写入语句据此合并发送。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Batch {
+    /// 不合并发送。
+    None,
+    /// 依次执行，遇到出错的语句停下，前面的已经生效；每条语句回报一个结果（MySQL）。
+    Sequential,
+    /// 整批在一个隐式事务里，出错时整批都不生效，语法错误时一条都不执行；出错位置按整批算（PostgreSQL）。
+    Atomic,
+}
+
 /// 驱动支持的能力，界面据此显示或隐藏功能。
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +133,10 @@ pub struct Capabilities {
     pub time_zone: bool,
     /// 能管理用户、角色和权限。
     pub users: bool,
+    /// 一次请求能不能发送多条语句，以及出错时这一批的结果。
+    pub batch: Batch,
+    /// 事务里有语句出错后，整个事务只能回滚（PostgreSQL）；出错后还要继续时用保存点隔开。
+    pub error_aborts_tx: bool,
     /// 系统自带的数据库，列表里排在最后并标为系统。
     pub system_databases: &'static [&'static str],
 }
@@ -169,6 +185,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: true,
                 users: true,
+                batch: Batch::Sequential,
+                error_aborts_tx: false,
                 system_databases: &["information_schema", "mysql", "performance_schema", "sys"],
             },
             DbKind::Postgres => Capabilities {
@@ -197,6 +215,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: true,
                 users: true,
+                batch: Batch::Atomic,
+                error_aborts_tx: true,
                 system_databases: &["postgres"],
             },
             DbKind::Sqlite => Capabilities {
@@ -225,6 +245,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: false,
                 users: false,
+                batch: Batch::None,
+                error_aborts_tx: false,
                 system_databases: &[],
             },
             DbKind::Redis => Capabilities {
@@ -253,6 +275,8 @@ impl DbKind {
                 slowlog: true,
                 time_zone: false,
                 users: false,
+                batch: Batch::None,
+                error_aborts_tx: false,
                 system_databases: &[],
             },
             DbKind::Elasticsearch | DbKind::Opensearch => Capabilities {
@@ -281,6 +305,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: false,
                 users: false,
+                batch: Batch::None,
+                error_aborts_tx: false,
                 system_databases: &[],
             },
         }

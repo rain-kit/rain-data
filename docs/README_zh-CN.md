@@ -40,6 +40,7 @@ Languages: [English](../README.md) · 简体中文 · [繁體中文](./README_zh
   - 实时语法检查：输入时在本地检查，断开连接也能用；标出语法错误、未闭合的引号和括号、当前服务器版本不支持的写法，以及不存在的数据库、表和列（同一连接下其他数据库的表也检查）、未定义的别名和有歧义的列。
   - `Ctrl+Enter` 执行光标所在语句或选中部分，`Ctrl+Shift+Enter` 执行全部，执行中随时停止；多条语句的结果分别显示，出错时在编辑器里标出位置。
   - 执行计划、手动事务，危险语句执行前确认。
+  - 执行的 INSERT、UPDATE、DELETE 超过 1000 条时先选择执行方式：出错时继续、每次执行多条语句、关闭自动提交（在一个事务里执行、执行完再提交），只显示进度和出错的语句。
 - **结果表格**：虚拟滚动，十万行结果也流畅；冻结和隐藏列、多选、复制为 INSERT / CSV / JSON / Markdown；来自单表的结果可以直接修改。
 - **表数据**：分页，筛选与多列排序面板（按列组合条件、添加括号或手写 WHERE 条件，多列升序或降序排序）；直接编辑单元格、增删行，提交前预览 SQL，失败整体回滚；外键跳转和选择参考值。
 - **设计和编辑**：表设计器（字段、索引、外键、约束、表选项），视图、函数、存储过程、MySQL 事件编辑。
@@ -80,7 +81,7 @@ cd src-tauri && cargo run --example dev_db -- --rows 100000
 cd src-tauri && cargo run --example dev_db -- --redis 127.0.0.1:6379 --redis-password redispw
 ```
 
-性能测试默认跳过，设置 `RAIN_DATA_PERF=1` 运行（`RAIN_DATA_PERF_ROWS`、`RAIN_DATA_PERF_TABLES`、`RAIN_DATA_PERF_SQL_MB` 调整关系型负载的规模，`RAIN_DATA_PERF_MEMBERS` 调整 Redis 大 hash 和大 zset 的成员数）：
+性能测试默认跳过，设置 `RAIN_DATA_PERF=1` 运行（`RAIN_DATA_PERF_ROWS`、`RAIN_DATA_PERF_TABLES`、`RAIN_DATA_PERF_SQL_MB` 调整关系型负载的规模，`RAIN_DATA_PERF_STMTS` 调整批量执行测试的 INSERT 条数，`RAIN_DATA_PERF_MEMBERS` 调整 Redis 大 hash 和大 zset 的成员数）：
 
 ```shell
 cd src-tauri && cargo test --release --test perf -- --nocapture

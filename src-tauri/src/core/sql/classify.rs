@@ -89,6 +89,14 @@ pub fn returns_rows(sql: &str, kind: DbKind) -> bool {
     )
 }
 
+/// 增删改语句：INSERT、UPDATE、DELETE，以及 MySQL、SQLite 的 REPLACE。
+pub fn is_dml(sql: &str, kind: DbKind) -> bool {
+    matches!(
+        first_keyword(sql, kind).as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "REPLACE"
+    )
+}
+
 /// 只读取数据的语句，只读连接只允许执行这些。
 /// 白名单之外的都算写入：SET、BEGIN 等也可能把会话改回可写（数据库层面另有只读设置兜底）。
 pub fn is_read_only(sql: &str, kind: DbKind) -> bool {
@@ -320,5 +328,10 @@ mod tests {
         assert_eq!(first_keyword("", DbKind::Sqlite), "");
         assert!(returns_rows("explain select 1", DbKind::Postgres));
         assert!(!returns_rows("insert into t values (1)", DbKind::Postgres));
+        assert!(is_dml("/* x */ insert into t values (1)", DbKind::Mysql));
+        assert!(is_dml("REPLACE INTO t VALUES (1)", DbKind::Mysql));
+        assert!(is_dml("delete from t", DbKind::Postgres));
+        assert!(!is_dml("select 1", DbKind::Postgres));
+        assert!(!is_dml("create table t (a int)", DbKind::Sqlite));
     }
 }

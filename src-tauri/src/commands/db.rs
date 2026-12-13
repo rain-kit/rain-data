@@ -13,7 +13,7 @@ use crate::error::{self, ApiResult};
 use crate::service::edit::{self, ApplyResult, EditReq, RowsReq};
 use crate::service::lint::LintReq;
 use crate::service::pool::{OpenInfo, TableMeta};
-use crate::service::query::{CountResult, PageReq, PageResult, QueryEvent};
+use crate::service::query::{BulkOpts, CountResult, PageReq, PageResult, QueryEvent};
 
 type S<'a> = State<'a, AppState>;
 
@@ -178,11 +178,12 @@ pub async fn query_run(
     sql: String,
     base: usize,
     manual: bool,
+    bulk: Option<BulkOpts>,
     channel: Channel<QueryEvent>,
 ) -> ApiResult<()> {
     let tab = s.pool.tab(&id)?;
     let max_rows = s.config.lock().unwrap().data.max_rows as usize;
-    s.queries.run(tab, sql, base, manual, max_rows, channel)
+    s.queries.run(tab, sql, base, manual, bulk, max_rows, channel)
 }
 
 #[tauri::command]
@@ -280,6 +281,9 @@ pub struct StmtInfo {
     /// 危险语句，执行前要确认。
     #[serde(skip_serializing_if = "Option::is_none")]
     danger: Option<classify::Danger>,
+    /// 增删改语句，数量很多时执行前让用户选择批量执行的方式。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dml: bool,
 }
 
 /// 拆分语句，前端用来找光标所在的语句。
@@ -292,6 +296,7 @@ pub async fn sql_split(kind: DbKind, sql: String) -> ApiResult<Vec<StmtInfo>> {
             StmtInfo {
                 read_only: classify::is_read_only(text, kind),
                 danger: classify::danger(text, kind),
+                dml: classify::is_dml(text, kind),
                 stmt,
             }
         })

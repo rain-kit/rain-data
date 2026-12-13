@@ -12,6 +12,10 @@ use tauri::ipc::Channel;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
+mod bulk;
+
+pub use bulk::BulkOpts;
+
 use super::history::{History, HistoryEntry};
 use super::pool::Tab;
 use crate::core::db::explain::{self, Plan};
@@ -53,6 +57,27 @@ pub enum QueryEvent {
     },
     Error {
         error: ApiError,
+    },
+    /// 批量执行的进度：已经执行了 done 条（含出错的），共 total 条，其中 errors 条出错。
+    Progress {
+        done: usize,
+        total: usize,
+        errors: usize,
+    },
+    /// 批量执行时出错的语句，最多回报 [`super::sqlfile::MAX_LOG`] 条；start/end 是它在编辑器里的 UTF-16 偏移。
+    StmtError {
+        index: usize,
+        start: usize,
+        end: usize,
+        error: ApiError,
+    },
+    /// 批量执行结束。committed、rolled_back 表示最后提交或回滚了批量执行开始的事务。
+    Summary {
+        statements: usize,
+        errors: usize,
+        affected: u64,
+        committed: bool,
+        rolled_back: bool,
     },
     /// 全部结束。database 是执行后所在的数据库（可能被 USE 改变），in_tx 表示还有没结束的事务。
     Finished {
@@ -276,12 +301,15 @@ impl QueryService {
 
     /// 在标签的会话上执行 sql。base 是 sql 在编辑器里的起始 UTF-16 偏移，用于回报语句和出错位置。
     /// manual 为手动提交：没有事务时先开始事务，由用户提交或回滚。
+    /// bulk 为批量执行（大量写入语句）：只回报进度和出错的语句，见 [`bulk`]。
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         self: &Arc<Self>,
         tab: Arc<Tab>,
         sql: String,
         base: usize,
         manual: bool,
+        bulk: Option<BulkOpts>,
         max_rows: usize,
         ch: Channel<QueryEvent>,
     ) -> ApiResult<()> {
@@ -317,71 +345,87 @@ impl QueryService {
             let database = st.database.clone();
             let mut tx = st.tx;
             let mut failed = false;
-            for (index, stmt) in stmts.iter().enumerate() {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (start, end) = (base + stmt.start16, base + stmt.end16);
-                sink.send(QueryEvent::Stmt {
-                    index,
-                    total: stmts.len(),
-                    start,
-                    end,
-                });
-                sink.started = Instant::now();
-                failed = true;
-                if !st.connected() {
-                    tx = false;
-                }
-                let session = match st.session(&tab).await {
-                    Ok(s) => s,
-                    Err(error) => {
+            if let Some(opts) = bulk {
+                let ctx = bulk::Ctx {
+                    tab: &tab,
+                    sql: &sql,
+                    stmts: &stmts,
+                    base,
+                    manual,
+                    opts,
+                    sink: &sink,
+                    stop: &stop,
+                };
+                let r = bulk::run(ctx, &mut st, tx).await;
+                tx = r.tx;
+                failed = r.failed;
+            } else {
+                for (index, stmt) in stmts.iter().enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (start, end) = (base + stmt.start16, base + stmt.end16);
+                    sink.send(QueryEvent::Stmt {
+                        index,
+                        total: stmts.len(),
+                        start,
+                        end,
+                    });
+                    sink.started = Instant::now();
+                    failed = true;
+                    if !st.connected() {
+                        tx = false;
+                    }
+                    let session = match st.session(&tab).await {
+                        Ok(s) => s,
+                        Err(error) => {
+                            sink.send(QueryEvent::Error { error });
+                            break;
+                        }
+                    };
+                    let text = stmt.text(&sql);
+                    if tab.read_only() && !classify::is_read_only(text, tab.kind) {
+                        let mut error = error::READ_ONLY.err();
+                        error.position = Some(start);
                         sink.send(QueryEvent::Error { error });
                         break;
                     }
-                };
-                let text = stmt.text(&sql);
-                if tab.read_only() && !classify::is_read_only(text, tab.kind) {
-                    let mut error = error::READ_ONLY.err();
-                    error.position = Some(start);
-                    sink.send(QueryEvent::Error { error });
-                    break;
-                }
-                let effect = classify::tx_effect(text, tab.kind);
-                let begin = manual && !tx && effect.is_none();
-                let r = async {
-                    if begin {
-                        session
-                            .execute(dml::begin(tab.kind), &mut Collect::with_limit(1))
-                            .await
-                            .map_err(|mut e| {
-                                e.position = None;
-                                e
-                            })?;
-                        tx = true;
+                    let effect = classify::tx_effect(text, tab.kind);
+                    let begin = manual && !tx && effect.is_none();
+                    let r = async {
+                        if begin {
+                            session
+                                .execute(dml::begin(tab.kind), &mut Collect::with_limit(1))
+                                .await
+                                .map_err(|mut e| {
+                                    e.position = None;
+                                    e
+                                })?;
+                            tx = true;
+                        }
+                        session.execute(text, &mut sink).await
                     }
-                    session.execute(text, &mut sink).await
-                }
-                .await;
-                if let Err(e) = r {
-                    let lost = e.connection_lost;
-                    let mut error = ApiError::from(e);
-                    error.position = error.position.map(|p| start + char_to_utf16(text, p));
-                    if lost {
-                        st.discard();
-                        tx = false;
+                    .await;
+                    if let Err(e) = r {
+                        let lost = e.connection_lost;
+                        let mut error = ApiError::from(e);
+                        error.position = error.position.map(|p| start + char_to_utf16(text, p));
+                        if lost {
+                            st.discard();
+                            tx = false;
+                        }
+                        if !stop.load(Ordering::Relaxed) {
+                            sink.send(QueryEvent::Error { error });
+                        }
+                        break;
                     }
-                    if !stop.load(Ordering::Relaxed) {
-                        sink.send(QueryEvent::Error { error });
+                    match effect {
+                        Some(Tx::Begin) => tx = true,
+                        Some(Tx::End) => tx = false,
+                        None => {}
                     }
-                    break;
+                    failed = false;
                 }
-                match effect {
-                    Some(Tx::Begin) => tx = true,
-                    Some(Tx::End) => tx = false,
-                    None => {}
-                }
-                failed = false;
             }
             st.tx = tx;
             st.refresh_database(&tab).await;
