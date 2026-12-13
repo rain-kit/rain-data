@@ -3924,6 +3924,16 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
         "{kind:?}: {res:?} {ev:?}"
     );
 
+    // 挑选模式：只执行列出的行，列表为空时这一类都不执行。
+    let picked = serde_json::json!({ "tables": [{
+        "index": 0, "insert": true, "update": true,
+        "pickInsert": true, "skipInsert": [1], "pickUpdate": true,
+    }] });
+    let script = data_sync::script(&syncs, "first", &serde_json::from_value(picked).unwrap()).unwrap();
+    let stmts = |op: &str| script.sql.lines().filter(|l| l.starts_with(op)).count();
+    assert_eq!((stmts("INSERT"), stmts("UPDATE")), (1, 0), "{kind:?}:\n{}", script.sql);
+    assert!(script.sql.contains("(12, 3, 1)") && !script.sql.contains("(11, 5, 7)"), "{kind:?}:\n{}", script.sql);
+
     // 互换的修改不执行，pair_key 的那一行删除不执行。
     let all = |i: usize| serde_json::json!({ "index": i, "insert": true, "update": true, "delete": true });
     let mut tables: Vec<Value> = (0..4).map(all).collect();

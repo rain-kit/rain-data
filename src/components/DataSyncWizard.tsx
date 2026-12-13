@@ -49,7 +49,7 @@ import type { ObjTarget } from "./ObjectActions";
 import SqlEditor from "./SqlEditor";
 import { ProductionWarning, ProgressBar, Steps } from "./TransferDialogs";
 import { EndPicker, endpointOf, endpointText, keepConn } from "./TransferWizard";
-import { Button, Confirm, cx, Dialog, Field, IconButton, Input, Menu, Segmented, Select, SwitchRow } from "./ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Menu, Segmented, Select, SwitchRow } from "./ui";
 
 const OPS: DataSyncOp[] = ["insert", "update", "delete"];
 const PAGE = 100;
@@ -72,10 +72,17 @@ interface PairOpt {
 }
 
 type OpFlags = Record<DataSyncOp, boolean>;
-type Skips = Record<DataSyncOp, Set<number>>;
+/** 一种差异勾选了哪些行：pick 为 false 时 rows 是取消勾选的行，为 true 时是勾选的行。 */
+interface RowSel {
+  pick: boolean;
+  rows: Set<number>;
+}
+type Sels = Record<DataSyncOp, RowSel>;
 
 const allOps = (): OpFlags => ({ insert: true, update: true, delete: true });
-const noSkips = (): Skips => ({ insert: new Set(), update: new Set(), delete: new Set() });
+const rowSel = (on: boolean): RowSel => ({ pick: !on, rows: new Set() });
+const allSels = (): Sels => ({ insert: rowSel(true), update: rowSel(true), delete: rowSel(true) });
+const rowOn = (sel: RowSel | undefined, index: number) => !!sel && sel.rows.has(index) === sel.pick;
 const differs = (s: DataTableSummary) => s.insert + s.update + s.delete > 0;
 const checkbox = "accent-[var(--color-accent)]";
 
@@ -146,8 +153,8 @@ export function DataSyncWizard({
   const [progress, setProgress] = useState<DataTableProgress | null>(null);
   const [compareTotal, setCompareTotal] = useState(0);
   const [result, setResult] = useState<DataCompareResult | null>(null);
-  const [ops, setOps] = useState<OpFlags[]>([]);
-  const [skips, setSkips] = useState<Skips[]>([]);
+  const [sels, setSels] = useState<Sels[]>([]);
+  const [rowMenu, setRowMenu] = useState<{ x: number; y: number } | null>(null);
   const [focusIdx, setFocusIdx] = useState(-1);
   const [tab, setTab] = useState<DataSyncOp>("insert");
   const [page, setPage] = useState(0);
@@ -286,8 +293,7 @@ export function DataSyncWizard({
         return null;
       }
       setResult(r);
-      setOps(r.tables.map(() => ({ ...r.ops })));
-      setSkips(r.tables.map(noSkips));
+      setSels(r.tables.map(allSels));
       const first = r.tables.findIndex((s) => differs(s) || s.error);
       setFocusIdx(first >= 0 ? first : r.tables.length ? 0 : -1);
       setPage(0);
@@ -337,28 +343,29 @@ export function DataSyncWizard({
   /** 勾选了要执行的行数。 */
   const pending = (i: number, op: DataSyncOp) => {
     const s = tables[i];
-    return s && s.state === "done" && ops[i]?.[op] ? countOf(s, op) - (skips[i]?.[op].size ?? 0) : 0;
+    const sel = sels[i]?.[op];
+    if (!s || s.state !== "done" || !sel) return 0;
+    return sel.pick ? sel.rows.size : countOf(s, op) - sel.rows.size;
   };
   const totals = useMemo(() => {
     const out: Record<DataSyncOp, number> = { insert: 0, update: 0, delete: 0 };
     tables.forEach((_, i) => OPS.forEach((op) => (out[op] += pending(i, op))));
     return out;
-  }, [tables, ops, skips]);
+  }, [tables, sels]);
   const totalPending = totals.insert + totals.update + totals.delete;
 
-  const setOp = (i: number, op: DataSyncOp, on: boolean) => setOps((l) => l.map((f, j) => (j === i ? { ...f, [op]: on } : f)));
-  const setSkip = (i: number, op: DataSyncOp, indexes: number[], skip: boolean) =>
-    setSkips((l) =>
-      l.map((s, j) => {
-        if (j !== i) return s;
-        const next = new Set(s[op]);
-        for (const x of indexes) {
-          if (skip) next.add(x);
-          else next.delete(x);
-        }
-        return { ...s, [op]: next };
-      }),
-    );
+  const patchSel = (i: number, op: DataSyncOp, f: (s: RowSel) => RowSel) => setSels((l) => l.map((s, j) => (j === i ? { ...s, [op]: f(s[op]) } : s)));
+  /** 全选或取消全选一张表的一种差异。 */
+  const setAll = (i: number, op: DataSyncOp, on: boolean) => patchSel(i, op, () => rowSel(on));
+  const setRowsOn = (i: number, op: DataSyncOp, indexes: number[], on: boolean) =>
+    patchSel(i, op, (s) => {
+      const rows = new Set(s.rows);
+      for (const x of indexes) {
+        if (on === s.pick) rows.add(x);
+        else rows.delete(x);
+      }
+      return { pick: s.pick, rows };
+    });
 
   const execReq = (): DataExecReq => ({
     tables: tables
@@ -366,12 +373,15 @@ export function DataSyncWizard({
       .filter(({ s, i }) => s.state === "done" && OPS.some((op) => pending(i, op) > 0))
       .map(({ i }) => ({
         index: i,
-        insert: ops[i].insert,
-        update: ops[i].update,
-        delete: ops[i].delete,
-        skipInsert: [...skips[i].insert],
-        skipUpdate: [...skips[i].update],
-        skipDelete: [...skips[i].delete],
+        insert: pending(i, "insert") > 0,
+        update: pending(i, "update") > 0,
+        delete: pending(i, "delete") > 0,
+        skipInsert: [...sels[i].insert.rows],
+        skipUpdate: [...sels[i].update.rows],
+        skipDelete: [...sels[i].delete.rows],
+        pickInsert: sels[i].insert.pick,
+        pickUpdate: sels[i].update.pick,
+        pickDelete: sels[i].delete.pick,
       })),
     options,
   });
@@ -791,9 +801,9 @@ export function DataSyncWizard({
     const conflicts = tables.reduce((n, s) => n + s.conflicts, 0);
     const keyText = (s: DataTableSummary) => s.columns.slice(0, s.key).join(", ");
     const pageRows = rows?.rows ?? [];
-    const opOn = focused ? !!ops[focusIdx]?.[tab] : false;
-    const skipSet = skips[focusIdx]?.[tab];
-    const pageOn = pageRows.filter((r) => !skipSet?.has(r.index)).length;
+    const tabSel = sels[focusIdx]?.[tab];
+    const pageOn = pageRows.filter((r) => rowOn(tabSel, r.index)).length;
+    const tabPending = focused ? pending(focusIdx, tab) : 0;
     body = (
       <div className="flex flex-col gap-3">
         <div className="flex items-center gap-3 text-xs">
@@ -858,8 +868,16 @@ export function DataSyncWizard({
                         <span className="text-xs text-muted">{s.error ? "" : t("dataSync.notCompared")}</span>
                       ) : s[op] > 0 ? (
                         <label className="inline-flex cursor-pointer items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                          <input type="checkbox" className={checkbox} checked={!!ops[i]?.[op]} onChange={() => setOp(i, op, !ops[i]?.[op])} />
-                          <span className={ops[i]?.[op] ? OP_COLOR[op] : "text-muted"}>{formatNumber(ops[i]?.[op] ? pending(i, op) : s[op])}</span>
+                          <input
+                            type="checkbox"
+                            className={checkbox}
+                            checked={pending(i, op) > 0}
+                            ref={(el) => {
+                              if (el) el.indeterminate = pending(i, op) > 0 && pending(i, op) < s[op];
+                            }}
+                            onChange={() => setAll(i, op, pending(i, op) < s[op])}
+                          />
+                          <span className={pending(i, op) > 0 ? OP_COLOR[op] : "text-muted"}>{formatNumber(pending(i, op) || s[op])}</span>
                           {op === "update" && s.conflicts > 0 && <TriangleAlert size={11} className="text-amber-500" />}
                         </label>
                       ) : (
@@ -906,7 +924,14 @@ export function DataSyncWizard({
                 </span>
               )}
             </div>
-            <div className="h-64 overflow-auto rounded-lg border border-line">
+            <div
+              className="h-64 overflow-auto rounded-lg border border-line"
+              onContextMenu={(e) => {
+                if (!focused[tab]) return;
+                e.preventDefault();
+                setRowMenu({ x: e.clientX, y: e.clientY });
+              }}
+            >
               {focused[tab] === 0 ? (
                 <div className="px-3 py-2 text-xs text-muted">{t("dataSync.noRows")}</div>
               ) : (
@@ -917,17 +942,17 @@ export function DataSyncWizard({
                         <input
                           type="checkbox"
                           className={checkbox}
-                          disabled={!opOn || !pageRows.length}
-                          checked={opOn && !!pageRows.length && pageOn === pageRows.length}
+                          disabled={!pageRows.length}
+                          checked={!!pageRows.length && pageOn === pageRows.length}
                           ref={(el) => {
-                            if (el) el.indeterminate = opOn && pageOn > 0 && pageOn < pageRows.length;
+                            if (el) el.indeterminate = pageOn > 0 && pageOn < pageRows.length;
                           }}
                           onChange={() =>
-                            setSkip(
+                            setRowsOn(
                               focusIdx,
                               tab,
                               pageRows.map((r) => r.index),
-                              pageOn === pageRows.length,
+                              pageOn < pageRows.length,
                             )
                           }
                         />
@@ -945,11 +970,11 @@ export function DataSyncWizard({
                   </thead>
                   <tbody>
                     {pageRows.map((r) => {
-                      const on = opOn && !skipSet?.has(r.index);
+                      const on = rowOn(tabSel, r.index);
                       const box = (
                         <td rowSpan={tab === "update" ? 2 : 1} className="px-2 py-1 text-center align-top">
                           <span className="inline-flex items-center gap-1">
-                            <input type="checkbox" className={checkbox} disabled={!opOn} checked={on} onChange={() => setSkip(focusIdx, tab, [r.index], on)} />
+                            <input type="checkbox" className={checkbox} checked={on} onChange={() => setRowsOn(focusIdx, tab, [r.index], !on)} />
                             {r.conflict && (
                               <span title={t("dataSync.conflictHint")}>
                                 <TriangleAlert size={11} className="text-amber-500" />
@@ -995,6 +1020,14 @@ export function DataSyncWizard({
             {focused ? t(partial ? "dataSync.tableSamePartial" : "dataSync.tableSame") : t("dataSync.pickResult")}
           </div>
         )}
+        <ContextMenu
+          at={rowMenu}
+          onClose={() => setRowMenu(null)}
+          items={[
+            { label: t("dataSync.selectAll"), disabled: !focused || tabPending === focused[tab], onClick: () => setAll(focusIdx, tab, true) },
+            { label: t("dataSync.selectNone"), disabled: !tabPending, onClick: () => setAll(focusIdx, tab, false) },
+          ]}
+        />
       </div>
     );
   } else {

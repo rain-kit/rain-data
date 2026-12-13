@@ -884,7 +884,7 @@ pub fn rows(syncs: &DataSyncs, id: &str, table: usize, op: Op, offset: u64, limi
 
 // ---------------- 生成语句 ---------------- //
 
-/// 一张表要执行哪些差异，skip 是取消勾选的行的序号。
+/// 一张表要执行哪些差异，skip 是取消勾选的行的序号；对应的 pick 为 true 时 skip 改为勾选的行，其余的都不执行。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TableSel {
@@ -895,6 +895,9 @@ pub struct TableSel {
     pub skip_insert: Vec<u64>,
     pub skip_update: Vec<u64>,
     pub skip_delete: Vec<u64>,
+    pub pick_insert: bool,
+    pub pick_update: bool,
+    pub pick_delete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -922,7 +925,15 @@ pub struct ExecReq {
 
 struct Sel {
     on: [bool; 3],
-    skip: [HashSet<u64>; 3],
+    /// pick 为 false 时是不执行的行，为 true 时是要执行的行。
+    rows: [HashSet<u64>; 3],
+    pick: [bool; 3],
+}
+
+impl Sel {
+    fn includes(&self, op: Op, index: u64) -> bool {
+        self.rows[op.slot()].contains(&index) == self.pick[op.slot()]
+    }
 }
 
 /// 一条语句和它涉及的行，出错且继续时逐行重试。
@@ -963,7 +974,11 @@ impl<'a> Planner<'a> {
                 let set = |v: &[u64]| v.iter().copied().collect::<HashSet<u64>>();
                 (
                     t.index,
-                    Sel { on: [t.insert, t.update, t.delete], skip: [set(&t.skip_insert), set(&t.skip_update), set(&t.skip_delete)] },
+                    Sel {
+                        on: [t.insert, t.update, t.delete],
+                        rows: [set(&t.skip_insert), set(&t.skip_update), set(&t.skip_delete)],
+                        pick: [t.pick_insert, t.pick_update, t.pick_delete],
+                    },
                 )
             })
             .collect();
@@ -982,8 +997,9 @@ impl<'a> Planner<'a> {
         let mut out = [0; 3];
         for &(op, t) in &self.steps {
             let count = self.data.tables[t].files[op.slot()].count;
-            let skipped = self.sels[&t].skip[op.slot()].iter().filter(|&&i| i < count).count() as u64;
-            out[op.slot()] += count - skipped;
+            let sel = &self.sels[&t];
+            let listed = sel.rows[op.slot()].iter().filter(|&&i| i < count).count() as u64;
+            out[op.slot()] += if sel.pick[op.slot()] { listed } else { count - listed };
         }
         out
     }
@@ -1024,12 +1040,12 @@ impl<'a> Planner<'a> {
                 self.iter = Some(self.data.tables[t].files[op.slot()].iter()?);
             }
             let iter = self.iter.as_mut().expect("刚打开");
-            let skip = &self.sels[&t].skip[op.slot()];
+            let sel = &self.sels[&t];
             let mut records = Vec::new();
             let mut bytes = 0;
             for item in iter.by_ref() {
                 let (i, r) = item?;
-                if skip.contains(&i) {
+                if !sel.includes(op, i) {
                     continue;
                 }
                 bytes += approx_size(&r);

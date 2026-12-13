@@ -1052,6 +1052,8 @@ const en: Messages = {
   "dataSync.sum.updateSkipped": "updates not compared",
   "dataSync.sum.deleteSkipped": "deletes not compared",
   "dataSync.notCompared": "Not compared",
+  "dataSync.selectAll": "Select All",
+  "dataSync.selectNone": "Deselect All",
   "dataSync.both": "In both",
   "dataSync.failedTables": "{n} tables failed to compare",
   "dataSync.failedTables_one": "{n} table failed to compare",

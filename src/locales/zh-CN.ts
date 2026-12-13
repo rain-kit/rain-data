@@ -1032,6 +1032,8 @@ const zhCN = {
   "dataSync.sum.updateSkipped": "修改不比较",
   "dataSync.sum.deleteSkipped": "删除不比较",
   "dataSync.notCompared": "不比较",
+  "dataSync.selectAll": "全选",
+  "dataSync.selectNone": "取消全选",
   "dataSync.both": "两边都有",
   "dataSync.failedTables": "{n} 张表比较失败",
   "dataSync.showSame": "显示相同的表",

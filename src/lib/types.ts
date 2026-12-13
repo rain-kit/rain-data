@@ -1484,7 +1484,7 @@ export interface DataRowsPage {
   rows: DataDiffRow[];
 }
 
-/** 一张表要执行哪些差异，skip 是取消勾选的行的序号。 */
+/** 一张表要执行哪些差异，skip 是取消勾选的行的序号；对应的 pick 为 true 时 skip 改为勾选的行。 */
 export interface DataTableSel {
   index: number;
   insert: boolean;
@@ -1493,6 +1493,9 @@ export interface DataTableSel {
   skipInsert: number[];
   skipUpdate: number[];
   skipDelete: number[];
+  pickInsert: boolean;
+  pickUpdate: boolean;
+  pickDelete: boolean;
 }
 
 export interface DataExecOptions {
