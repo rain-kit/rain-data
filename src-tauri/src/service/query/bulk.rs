@@ -4,7 +4,7 @@
 //! 合并发送时出错的语句：依次执行的数据库（MySQL）按已经回报的结果数确定，前面的已经生效；
 //! 整批不生效的数据库（PostgreSQL）先按出错位置、再按结果数确定，然后重新执行这一批里它前面的语句。
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ use crate::service::sqlfile::MAX_LOG;
 use crate::service::task::Throttle;
 
 /// 一次请求最多合并的语句数。
-const BATCH_STMTS: usize = 200;
+const BATCH_STMTS: usize = 500;
 /// 一次请求最多合并的字节数，低于 MySQL 较早版本默认的 max_allowed_packet（1 MB）。
 const BATCH_BYTES: usize = 512 * 1024;
 const SAVEPOINT: &str = "rain_data_bulk";
@@ -87,8 +87,9 @@ enum Step {
     Ok,
     /// 第 n 条出错，这一批里它前面的已经生效。
     Failed(usize),
-    /// 第 n 条出错，整批都没有生效，它前面的要重新执行。
-    Undone(usize),
+    /// 第 n 条出错，整批都没有生效，它前面的要重新执行。前面的语句也可能出错，
+    /// 这条的错误等重新执行到它时再报，出错的语句才按顺序列出。
+    Undone(usize, ApiError),
     /// 不能再继续（连接断开、被取消、事务已经不能用），参数是已经处理到的位置。
     Halt(usize),
 }
@@ -251,33 +252,38 @@ impl<'a> Runner<'a> {
             .map(|p| self.c.base + self.c.stmts[at].start16 + char_to_utf16(text, p));
         let mut error = ApiError::from(e);
         error.position = position;
-        self.record(at, error);
         if lost {
+            self.record(at, error);
             st.discard();
             self.set_tx(false);
             return Step::Halt(at + 1);
         }
         if multi && self.batch == Batch::Sequential {
+            self.record(at, error);
             self.affected += counter.affected;
             return Step::Failed(at);
         }
         if !self.aborts_tx {
+            self.record(at, error);
             return Step::Failed(at);
         }
         if self.tx && !wrap {
+            self.record(at, error);
             return Step::Halt(at + 1);
         }
         if wrap {
             // 撤销到保存点后保存点还在，下一次请求接着用。
             let undo = format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}");
-            if let Err(error) = self.control(st, &undo).await {
+            if let Err(undo_error) = self.control(st, &undo).await {
                 self.record(at, error);
+                self.record(at, undo_error);
                 return Step::Halt(at + 1);
             }
         }
         if multi {
-            Step::Undone(at)
+            Step::Undone(at, error)
         } else {
+            self.record(at, error);
             Step::Failed(at)
         }
     }
@@ -301,7 +307,7 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
     // 批量执行自己开始的事务，结束时提交或回滚；手动提交模式下留给用户。
     let mut began = false;
     // 整批撤销后要跳过的语句：先重新执行它前面的，到它时跳过（不继续时停下）。
-    let mut undone = BTreeSet::new();
+    let mut undone = BTreeMap::new();
     let mut halted = false;
     let mut i = 0;
     while i < total {
@@ -309,7 +315,8 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
             halted = true;
             break;
         }
-        if undone.remove(&i) {
+        if let Some(error) = undone.remove(&i) {
+            r.record(i, error);
             i += 1;
             if !opts.continue_on_error {
                 halted = true;
@@ -338,9 +345,10 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
             r.set_tx(true);
             began |= !r.c.manual;
         }
-        let cap = undone.range(i..).next().copied().unwrap_or(total);
+        let cap = undone.range(i..).next().map_or(total, |(&k, _)| k);
         let j = r.batch_end(i, cap);
-        let wrap = r.aborts_tx && r.tx && opts.continue_on_error && effect.is_none();
+        // 不继续时也要隔开：整批被撤销后要重新执行出错位置前面的语句，才知道第一条出错的是哪条。
+        let wrap = r.aborts_tx && r.tx && effect.is_none();
         match r.exec(st, i, j, wrap).await {
             Step::Ok => {
                 match effect {
@@ -357,8 +365,8 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
                     break;
                 }
             }
-            Step::Undone(at) => {
-                undone.insert(at);
+            Step::Undone(at, error) => {
+                undone.insert(at, error);
             }
             Step::Halt(at) => {
                 i = at;

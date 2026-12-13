@@ -4150,11 +4150,12 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
         )
         .await;
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
-    // 450 条跨过几批；100、300 主键重复，250 有语法错误，5 的末尾是单行注释。
+    // 1200 条跨过几批；100、300、1100 主键重复，250 有语法错误（同一批里排在主键重复后面），
+    // 5 的末尾是单行注释。
     let mut script = String::new();
-    for i in 0..450 {
+    for i in 0..1200 {
         let line = match i {
-            100 | 300 => "INSERT INTO bulk_t VALUES (0, 0);\n".to_string(),
+            100 | 300 | 1100 => "INSERT INTO bulk_t VALUES (0, 0);\n".to_string(),
             250 => "INSERT INTO bulk_t VALUES (250 250);\n".to_string(),
             5 => "INSERT INTO bulk_t VALUES (5, 5) -- 注释\n;\n".to_string(),
             _ => format!("INSERT INTO bulk_t VALUES ({i}, {i});\n"),
@@ -4172,9 +4173,9 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
     };
     let cases = [
         // (选项, 出错的语句, 执行到第几条, 剩下的行数, 提交, 回滚)
-        (opts(true, true, true), vec![100, 250, 300], 450, 447, true, false),
-        (opts(true, true, false), vec![100, 250, 300], 450, 447, false, false),
-        (opts(true, false, true), vec![100, 250, 300], 450, 447, true, false),
+        (opts(true, true, true), vec![100, 250, 300, 1100], 1200, 1196, true, false),
+        (opts(true, true, false), vec![100, 250, 300, 1100], 1200, 1196, false, false),
+        (opts(true, false, true), vec![100, 250, 300, 1100], 1200, 1196, true, false),
         (opts(false, true, false), vec![100], 101, 100, false, false),
         (opts(false, true, true), vec![100], 101, 0, false, true),
     ];
