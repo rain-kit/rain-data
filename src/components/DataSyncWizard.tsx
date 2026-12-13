@@ -137,6 +137,8 @@ export function DataSyncWizard({
   /** 表列表读到后要套用的配对：载入的配置。 */
   const wanted = useRef<DataSyncPair[] | null>(null);
   const [search, setSearch] = useState("");
+  /** 比较哪几种差异。 */
+  const [compareOps, setCompareOps] = useState<OpFlags>(allOps);
   const [focusTable, setFocusTable] = useState("");
   const [meta, setMeta] = useState<TableMeta | null>(null);
 
@@ -201,7 +203,7 @@ export function DataSyncWizard({
     .filter((n) => checked.has(n))
     .map((n) => ({ source: n, ...pairOf(n) }))
     .filter((p) => p.target);
-  const canCompare = srcReady && dstReady && !kindMismatch && selectedPairs.length > 0;
+  const canCompare = srcReady && dstReady && !kindMismatch && selectedPairs.length > 0 && OPS.some((op) => compareOps[op]);
 
   const reloadProfiles = () => profileApi.list<DataSyncConfig>("dataSync").then(setProfiles).catch(toast.error);
   useEffect(() => {
@@ -277,14 +279,14 @@ export function DataSyncWizard({
     setProgress(null);
     setCompareTotal(tables.length);
     try {
-      const r = await dataSyncApi.compare(id, { source, target, tables }, setProgress);
+      const r = await dataSyncApi.compare(id, { source, target, tables, ops: compareOps }, setProgress);
       if (r.cancelled) {
         dataSyncApi.close(r.id).catch(() => {});
         toast.info(t("transfer.cancelled"));
         return null;
       }
       setResult(r);
-      setOps(r.tables.map(allOps));
+      setOps(r.tables.map(() => ({ ...r.ops })));
       setSkips(r.tables.map(noSkips));
       const first = r.tables.findIndex((s) => differs(s) || s.error);
       setFocusIdx(first >= 0 ? first : r.tables.length ? 0 : -1);
@@ -481,7 +483,7 @@ export function DataSyncWizard({
 
   // ---------------- 配置 ---------------- //
 
-  const buildConfig = (): DataSyncConfig => ({ source, target, tables: selectedPairs, options });
+  const buildConfig = (): DataSyncConfig => ({ source, target, tables: selectedPairs, options, ops: compareOps });
 
   const loadProfile = (p: Profile<DataSyncConfig>, quiet = false) => {
     const c = p.config;
@@ -493,6 +495,7 @@ export function DataSyncWizard({
     setSource(src);
     setTarget(dst);
     setOptions({ ...DEFAULT_OPTIONS, ...c.options });
+    setCompareOps({ ...allOps(), ...c.ops });
     setProfile(p);
     setResult(null);
     setRunResult(null);
@@ -674,6 +677,20 @@ export function DataSyncWizard({
               })
             )}
           </div>
+          <div className="flex items-center gap-3 px-1 text-xs">
+            <span className="text-muted">{t("dataSync.compareOps")}</span>
+            {OPS.map((op) => (
+              <label key={op} className="flex cursor-pointer items-center gap-1.5">
+                <input type="checkbox" className={checkbox} checked={compareOps[op]} onChange={() => setCompareOps((o) => ({ ...o, [op]: !o[op] }))} />
+                {t(`dataSync.op.${op}`)}
+              </label>
+            ))}
+          </div>
+          {!OPS.some((op) => compareOps[op]) ? (
+            <div className="px-1 text-xs text-amber-600 dark:text-amber-400">{t("dataSync.opsNone")}</div>
+          ) : (
+            !compareOps.update && <div className="px-1 text-xs text-muted">{t("dataSync.opsNoUpdate")}</div>
+          )}
         </div>
         <div className="flex min-h-0 flex-col gap-3">
           {!focusTable || !pair ? (
@@ -758,8 +775,18 @@ export function DataSyncWizard({
       </div>
     );
   } else if (step === 2) {
-    const visible = tables.map((s, i) => ({ s, i })).filter(({ s }) => showSame || differs(s) || s.error);
+    const compared = result?.ops ?? allOps();
+    const partial = OPS.some((op) => !compared[op]);
+    // 只比较了一部分差异时列出全部表，没有差异的表也能看到哪几种没有比较。
+    const visible = tables.map((s, i) => ({ s, i })).filter(({ s }) => partial || showSame || differs(s) || s.error);
     const sum = (k: "same" | DataSyncOp) => tables.reduce((n, s) => n + s[k], 0);
+    const shownOps = OPS.filter((op) => compared[op]);
+    const sameKey = compared.update ? "same" : "both";
+    const sumText = (k: DataSyncOp | typeof sameKey) => {
+      if (k !== "same" && k !== "both" && !compared[k]) return t(`dataSync.sum.${k}Skipped`);
+      const n = sum(k === "both" ? "same" : k);
+      return t(`dataSync.sum.${k}`, { count: n, n: formatNumber(n) });
+    };
     const failed = tables.filter((s) => s.error).length;
     const conflicts = tables.reduce((n, s) => n + s.conflicts, 0);
     const keyText = (s: DataTableSummary) => s.columns.slice(0, s.key).join(", ");
@@ -772,18 +799,20 @@ export function DataSyncWizard({
         <div className="flex items-center gap-3 text-xs">
           <span className="flex-1 text-muted">
             {t("dataSync.summary", {
-              insert: formatNumber(sum("insert")),
-              update: formatNumber(sum("update")),
-              delete: formatNumber(sum("delete")),
-              same: formatNumber(sum("same")),
+              insert: sumText("insert"),
+              update: sumText("update"),
+              delete: sumText("delete"),
+              same: sumText(sameKey),
               time: formatDuration(result?.elapsedMs ?? 0),
             })}
             {failed > 0 && <span className="ml-2 text-red-600 dark:text-red-400">{t("dataSync.failedTables", { n: failed })}</span>}
           </span>
-          <label className="flex cursor-pointer items-center gap-1.5">
-            <input type="checkbox" className={checkbox} checked={showSame} onChange={() => setShowSame((v) => !v)} />
-            {t("dataSync.showSame")}
-          </label>
+          {!partial && (
+            <label className="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" className={checkbox} checked={showSame} onChange={() => setShowSame((v) => !v)} />
+              {t("dataSync.showSame")}
+            </label>
+          )}
         </div>
         {conflicts > 0 && (
           <div className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
@@ -798,11 +827,11 @@ export function DataSyncWizard({
                 <th className="px-2.5 py-1.5 text-left font-medium">{t("transfer.sourceTable")}</th>
                 <th className="px-2.5 py-1.5 text-left font-medium">{t("dataSync.key")}</th>
                 {OPS.map((op) => (
-                  <th key={op} className={cx("w-24 px-2.5 py-1.5 text-right font-medium", OP_COLOR[op])}>
+                  <th key={op} className={cx("w-24 px-2.5 py-1.5 text-right font-medium", compared[op] && OP_COLOR[op])}>
                     {t(`dataSync.op.${op}`)}
                   </th>
                 ))}
-                <th className="w-24 px-2.5 py-1.5 text-right font-medium">{t("dataSync.same")}</th>
+                <th className="w-24 px-2.5 py-1.5 text-right font-medium">{t(compared.update ? "dataSync.same" : "dataSync.both")}</th>
               </tr>
             </thead>
             <tbody>
@@ -825,7 +854,9 @@ export function DataSyncWizard({
                   <td className="max-w-[10rem] truncate px-2.5 py-1 font-mono text-xs text-muted">{keyText(s)}</td>
                   {OPS.map((op) => (
                     <td key={op} className="px-2.5 py-1 text-right tabular-nums">
-                      {s[op] > 0 ? (
+                      {!compared[op] ? (
+                        <span className="text-xs text-muted">{s.error ? "" : t("dataSync.notCompared")}</span>
+                      ) : s[op] > 0 ? (
                         <label className="inline-flex cursor-pointer items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                           <input type="checkbox" className={checkbox} checked={!!ops[i]?.[op]} onChange={() => setOp(i, op, !ops[i]?.[op])} />
                           <span className={ops[i]?.[op] ? OP_COLOR[op] : "text-muted"}>{formatNumber(ops[i]?.[op] ? pending(i, op) : s[op])}</span>
@@ -856,7 +887,7 @@ export function DataSyncWizard({
                   setTab(v);
                   setPage(0);
                 }}
-                options={OPS.map((op) => ({ value: op, label: `${t(`dataSync.op.${op}`)} ${formatNumber(focused[op])}` }))}
+                options={shownOps.map((op) => ({ value: op, label: `${t(`dataSync.op.${op}`)} ${formatNumber(focused[op])}` }))}
               />
               <span className="flex-1 truncate font-mono text-xs text-muted">{focused.target}</span>
               {rows && rows.total > PAGE && (
@@ -961,7 +992,7 @@ export function DataSyncWizard({
           </div>
         ) : (
           <div className="flex h-20 items-center justify-center rounded-lg border border-dashed border-line text-xs text-muted">
-            {focused ? t("dataSync.tableSame") : t("dataSync.pickResult")}
+            {focused ? t(partial ? "dataSync.tableSamePartial" : "dataSync.tableSame") : t("dataSync.pickResult")}
           </div>
         )}
       </div>

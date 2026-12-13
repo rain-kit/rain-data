@@ -1422,10 +1422,14 @@ export interface DataSyncPair {
   exclude: string[];
 }
 
+/** 比较哪几种差异。不比较修改时，两边都有的行只核对比较键，都算相同。 */
+export type DataCompareOps = Record<DataSyncOp, boolean>;
+
 export interface DataCompareReq {
   source: TransferEndpoint;
   target: TransferEndpoint;
   tables: DataSyncPair[];
+  ops: DataCompareOps;
 }
 
 /** 一张表的比较结果，比较过程中也用它推送进度。 */
@@ -1455,6 +1459,8 @@ export interface DataCompareResult {
   id: string;
   kind: DbKind;
   tables: DataTableSummary[];
+  /** 这次比较了哪几种差异。 */
+  ops: DataCompareOps;
   elapsedMs: number;
   cancelled: boolean;
 }
@@ -1528,6 +1534,8 @@ export interface DataSyncConfig {
   target: TransferEndpoint;
   tables: DataSyncPair[];
   options: DataExecOptions;
+  /** 旧的配置没有这一项，按全部比较。 */
+  ops?: DataCompareOps;
 }
 
 /** 保存的配置，config 由各功能自己解释。 */

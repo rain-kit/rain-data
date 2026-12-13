@@ -59,12 +59,28 @@ pub struct TablePair {
     pub exclude: Vec<String>,
 }
 
+/// 比较哪几种差异。没勾选的不比较，也不统计：不比较修改时，两边都有的行只核对比较键，都算相同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CompareOps {
+    pub insert: bool,
+    pub update: bool,
+    pub delete: bool,
+}
+
+impl Default for CompareOps {
+    fn default() -> Self {
+        CompareOps { insert: true, update: true, delete: true }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CompareReq {
     pub source: Endpoint,
     pub target: Endpoint,
     pub tables: Vec<TablePair>,
+    pub ops: CompareOps,
 }
 
 /// 一张表的比较结果，比较过程中也用它推送进度。
@@ -106,6 +122,8 @@ pub struct CompareResult {
     pub id: String,
     pub kind: DbKind,
     pub tables: Vec<TableSummary>,
+    /// 这次比较了哪几种差异。
+    pub ops: CompareOps,
     pub elapsed_ms: u64,
     pub cancelled: bool,
 }
@@ -321,6 +339,7 @@ struct Resolved {
 /// 正在比较的一张表：差异写入文件，统计行数，推送进度。
 struct TableRun<'a> {
     index: usize,
+    ops: CompareOps,
     summary: &'a mut TableSummary,
     writers: [DiffWriter; 3],
     swap: SwapCheck,
@@ -345,6 +364,11 @@ impl TableRun<'_> {
                 s.rows += 1;
                 Ok(())
             }
+            Diff::Insert(_) if !self.ops.insert => {
+                s.rows += 1;
+                Ok(())
+            }
+            Diff::Delete(_) if !self.ops.delete => Ok(()),
             Diff::Insert(source) => {
                 s.insert += 1;
                 s.rows += 1;
@@ -390,8 +414,13 @@ async fn merge_range(
     conds: (&str, &str),
     run: &mut TableRun<'_>,
 ) -> ApiResult<()> {
-    let qs = select_sql(kind, &r.src_table, &r.src_cols, &r.spec.orders, conds.0);
-    let qt = select_sql(kind, &r.dst_table, &r.dst_cols, &r.spec.orders, conds.1);
+    // 不比较修改时，不比较新增就只读源的比较键，不比较删除就只读目标的比较键。
+    let k = r.spec.orders.len();
+    let ops = run.ops;
+    let src_cols = if ops.update || ops.insert { &r.src_cols[..] } else { &r.src_cols[..k] };
+    let dst_cols = if ops.update || ops.delete { &r.dst_cols[..] } else { &r.dst_cols[..k] };
+    let qs = select_sql(kind, &r.src_table, src_cols, &r.spec.orders, conds.0);
+    let qt = select_sql(kind, &r.dst_table, dst_cols, &r.spec.orders, conds.1);
     let (stx, srx) = mpsc::channel(4);
     let (ttx, trx) = mpsc::channel(4);
     let read_src = async {
@@ -582,6 +611,7 @@ impl Comparer<'_> {
         let spec = Spec {
             orders: picked[..k].iter().map(|&p| key_order(kind, &tcol(p).data_type)).collect(),
             values: picked.iter().map(|&p| value_kind(kind, &tcol(p).data_type)).collect(),
+            compare_values: self.req.ops.update,
         };
         // 分段的范围条件按数据库自己的顺序比较，只有键的顺序与它一致时才能分段。
         let segmentable = spec.orders.iter().all(|o| o.native())
@@ -649,6 +679,7 @@ impl Comparer<'_> {
         ];
         let mut run = TableRun {
             index,
+            ops: self.req.ops,
             summary: &mut data.summary,
             writers,
             swap: SwapCheck::new(r.swap_sets.clone(), r.spec.values.clone()),
@@ -705,6 +736,8 @@ impl Comparer<'_> {
                 let sw = RowSql { kind, table: &r.src_table, columns: &r.src_cols, values: &r.spec.values, key: k, backslash: true, overriding: false };
                 let tw = RowSql { table: &r.dst_table, columns: &r.dst_cols, ..sw };
                 let bounds = &keys.bounds;
+                // 不比较修改时只校验比较键，值不同的段也可以跳过。
+                let sum_cols = if self.req.ops.update { r.src_cols.len() } else { k };
                 for seg in 0..=bounds.len() {
                     if self.ctl.stopped() {
                         break;
@@ -712,8 +745,8 @@ impl Comparer<'_> {
                     let lo = seg.checked_sub(1).map(|j| bounds[j].as_slice());
                     let hi = bounds.get(seg).map(Vec::as_slice);
                     let (cs, ct) = (sw.range(lo, hi), tw.range(lo, hi));
-                    let qs = checksum_sql(kind, &r.src_table, &r.src_cols, &cs).expect("SQLite 不分段");
-                    let qt = checksum_sql(kind, &r.dst_table, &r.dst_cols, &ct).expect("SQLite 不分段");
+                    let qs = checksum_sql(kind, &r.src_table, &r.src_cols[..sum_cols], &cs).expect("SQLite 不分段");
+                    let qt = checksum_sql(kind, &r.dst_table, &r.dst_cols[..sum_cols], &ct).expect("SQLite 不分段");
                     let (a, b) = tokio::join!(query_strings(src, &qs), query_strings(dst, &qt));
                     let a = a?;
                     if a == b? {
@@ -740,7 +773,8 @@ pub async fn compare(
     channel: Channel<TableProgress>,
 ) -> ApiResult<CompareResult> {
     let started = Instant::now();
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    let ops = req.ops;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || !(ops.insert || ops.update || ops.delete) {
         return Err(error::PARAM_INVALID.err());
     }
     let kind = pool.conn(&req.target.conn_id)?.kind;
@@ -785,8 +819,8 @@ pub async fn compare(
     let data = SyncData { dir, kind, source: req.source.clone(), target: req.target.clone(), backslash, tables, order };
     syncs.map.lock().unwrap().insert(id.to_string(), Arc::new(data));
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    info!(tables = summaries.len(), elapsed_ms, cancelled, "数据比较结束");
-    Ok(CompareResult { id: id.to_string(), kind, tables: summaries, elapsed_ms, cancelled })
+    info!(tables = summaries.len(), ?ops, elapsed_ms, cancelled, "数据比较结束");
+    Ok(CompareResult { id: id.to_string(), kind, tables: summaries, ops, elapsed_ms, cancelled })
 }
 
 // ---------------- 差异明细 ---------------- //

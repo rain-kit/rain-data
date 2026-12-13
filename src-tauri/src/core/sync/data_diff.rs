@@ -294,6 +294,8 @@ impl RowStream {
 pub struct Spec {
     pub orders: Vec<KeyOrder>,
     pub values: Vec<ValueKind>,
+    /// 比较键相同的行是否比较其他列；为 false 时都算相同。
+    pub compare_values: bool,
 }
 
 /// 归并两边的行，每得到一个结果调用一次 emit，emit 返回 false 时停下。返回 true 表示两边都读完了。
@@ -315,7 +317,8 @@ pub async fn merge(src: &mut RowStream, dst: &mut RowStream, spec: &Spec, mut em
             Ordering::Equal => {
                 let s = src.take(orders)?;
                 let t = dst.take(orders)?;
-                let changed: Vec<u32> = (k..s.len().min(t.len()))
+                let compared = if spec.compare_values { s.len().min(t.len()) } else { k };
+                let changed: Vec<u32> = (k..compared)
                     .filter(|&i| !same_value(&s[i], &t[i], spec.values[i]))
                     .map(|i| i as u32)
                     .collect();
@@ -657,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn merge_rows() {
-        let spec = Spec { orders: vec![KeyOrder::Number], values: vec![ValueKind::Number, ValueKind::Other] };
+        let spec = Spec { orders: vec![KeyOrder::Number], values: vec![ValueKind::Number, ValueKind::Other], compare_values: true };
         let mut s = stream(vec![row("1", "a"), row("2", "b"), row("4", "d"), row("10", "x")], Side::Source);
         let mut d = stream(vec![row("2", "B"), row("3", "c"), row("4", "d"), row("11", "y")], Side::Target);
         let mut out = Vec::new();
@@ -674,13 +677,21 @@ mod tests {
             ]
         );
 
+        // 不比较值：比较键相同就算相同，目标可以只读比较键。
+        let keys_only = Spec { compare_values: false, ..spec.clone() };
+        let mut s = stream(vec![row("1", "a"), row("2", "b")], Side::Source);
+        let mut d = stream(vec![vec![t("2")], vec![t("3")]], Side::Target);
+        let mut out = Vec::new();
+        assert_eq!(merge(&mut s, &mut d, &keys_only, |x| { out.push(x); true }).await, Ok(true));
+        assert_eq!(out, vec![Diff::Insert(row("1", "a")), Diff::Same, Diff::Delete(vec![t("3")])]);
+
         let mut s = stream(vec![row("1", "a"), row("1", "b")], Side::Source);
         let mut d = stream(vec![], Side::Target);
         assert_eq!(merge(&mut s, &mut d, &spec, |_| true).await, Err(MergeError::Duplicate(Side::Source, vec![t("1")])));
 
         let mut s = stream(vec![], Side::Source);
         let mut d = stream(vec![row("b", ""), row("a", "")], Side::Target);
-        let text = Spec { orders: vec![KeyOrder::Text], values: spec.values.clone() };
+        let text = Spec { orders: vec![KeyOrder::Text], ..spec.clone() };
         assert_eq!(merge(&mut s, &mut d, &text, |_| true).await, Err(MergeError::Order(Side::Target)));
 
         let mut s = stream(vec![row("1", "a"), row("2", "b")], Side::Source);

@@ -3683,12 +3683,27 @@ async fn ds_compare(
     t: End<'_>,
     tables: Value,
 ) -> DsResult {
+    let all = serde_json::json!({ "insert": true, "update": true, "delete": true });
+    ds_compare_ops(f, syncs, id, s, t, tables, all).await
+}
+
+/// 只比较 ops 里勾选的差异。
+async fn ds_compare_ops(
+    f: &Fixture,
+    syncs: &DataSyncs,
+    id: &str,
+    s: End<'_>,
+    t: End<'_>,
+    tables: Value,
+    ops: Value,
+) -> DsResult {
     let tasks = Tasks::default();
     let g = tasks.start("x").unwrap();
     let req: data_sync::CompareReq = serde_json::from_value(serde_json::json!({
         "source": { "connId": s.id, "database": s.database, "schema": s.schema },
         "target": { "connId": t.id, "database": t.database, "schema": t.schema },
         "tables": tables,
+        "ops": ops,
     }))
     .unwrap();
     data_sync::compare(syncs, &f.pool, &g.ctl, id, &req, Channel::new(|_| Ok(())))
@@ -3875,6 +3890,32 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
         swaps.rows
     );
 
+    // 只比较一部分差异：没勾选的种类不统计，不比较修改时两边都有的行都算相同。
+    let only = |op: &str| {
+        serde_json::json!({ "insert": op == "insert", "update": op == "update", "delete": op == "delete" })
+    };
+    let expect = [
+        ("insert", [[3, 1, 0, 0, 0], [1, 2, 0, 0, 0], [2, 1, 0, 0, 0], [1, 1, 0, 0, 0], [2, 0, 0, 0, 0]]),
+        ("update", [[1, 0, 2, 0, 0], [0, 0, 1, 0, 0], [1, 0, 1, 0, 0], [1, 0, 0, 0, 0], [0, 0, 2, 0, 2]]),
+        ("delete", [[3, 0, 0, 2, 0], [1, 0, 0, 2, 0], [2, 0, 0, 1, 0], [1, 0, 0, 1, 0], [2, 0, 0, 0, 0]]),
+    ];
+    for (op, want) in expect {
+        let r = ds_compare_ops(f, &syncs, op, s, t, pairs.clone(), only(op)).await;
+        assert_eq!(r.ops, serde_json::from_value::<data_sync::CompareOps>(only(op)).unwrap(), "{kind:?}");
+        for (name, c) in ["parent", "child", "pair_key", "nokey", "swap"].iter().zip(want) {
+            assert_eq!(counts(name, &r), c, "{kind:?} {op} {name}");
+        }
+        syncs.close(op);
+    }
+    // 只比较新增或删除时，明细里仍是整行的值。
+    let r = ds_compare_ops(f, &syncs, "partial", s, t, pairs.clone(), only("insert")).await;
+    let ins = data_sync::rows(&syncs, "partial", 1, DsOp::Insert, 0, 10).unwrap();
+    assert_eq!(ins.rows[0].source.len(), r.tables[1].columns.len(), "{kind:?}");
+    let r = ds_compare_ops(f, &syncs, "partial", s, t, pairs.clone(), only("delete")).await;
+    let del = data_sync::rows(&syncs, "partial", 1, DsOp::Delete, 0, 10).unwrap();
+    assert_eq!(del.rows[0].target.len(), r.tables[1].columns.len(), "{kind:?}");
+    syncs.close("partial");
+
     // 只执行互换唯一值的修改：违反唯一约束，在事务里整体回滚。
     let swap_only = serde_json::json!({ "tables": [{ "index": 4, "update": true }] });
     let (res, ev) = ds_run(f, &syncs, "first", swap_only).await;
@@ -3997,6 +4038,16 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
         );
         // 分段校验时总行数是数出来的准确值。
         assert_eq!(b.total, Some(u64::from(N) + 1), "{kind:?}");
+        // 不比较修改时只校验比较键，改了值的那一段也算相同。
+        let big_pair = serde_json::json!([{ "source": "big", "target": "big" }]);
+        for (op, want) in [("insert", (u64::from(N) - 1, 2, 0, 0)), ("delete", (u64::from(N) - 1, 0, 0, 1))] {
+            let ops = serde_json::json!({ "insert": op == "insert", "update": false, "delete": op == "delete" });
+            let r = ds_compare_ops(f, &syncs, "big-part", s, t, big_pair.clone(), ops).await;
+            let p = &r.tables[0];
+            assert!(p.error.is_none(), "{kind:?}: {:?}", p.error);
+            assert_eq!((p.same, p.insert, p.update, p.delete), want, "{kind:?} {op}");
+        }
+        syncs.close("big-part");
         let (res, ev) = ds_run(f, &syncs, "big", serde_json::json!({ "tables": [all(0)] })).await;
         assert_eq!(
             (res.errors, res.insert, res.update, res.delete),
