@@ -310,6 +310,8 @@ const zhCN = {
   "status.unstable": "连接异常",
   "status.lastPing": "上次测量：{time}",
   "status.running": "执行中",
+  "status.progress": "进度",
+  "status.stmtCount": "条数",
   "status.failed": "执行失败",
   "status.copySql": "点击复制 SQL",
   "status.selCount": "计数",

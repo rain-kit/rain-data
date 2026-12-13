@@ -100,6 +100,9 @@ interface Props {
   onStatus?: (status: RunStatus | null) => void;
 }
 
+/** 一次执行的语句超过这么多条时，底部栏显示进度和条数。 */
+const PROGRESS_MIN = 10;
+
 const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite", elasticsearch: "sqlite", opensearch: "sqlite" } as const;
 
 const unquote = (name: string) => name.trim().replace(/^[`"[]|[`"\]]$/g, "");
@@ -206,6 +209,8 @@ export default function QueryTab({
   const frame = useRef(0);
   const acks = useRef(0);
   const sid = useRef<string | null>(null);
+  /** 这次执行的语句总数。 */
+  const stmtTotal = useRef(0);
 
   const info = db.states[conn.id]?.info;
   const databases = info?.databases ?? [];
@@ -511,6 +516,7 @@ export default function QueryTab({
       editor.current?.markError(null);
       live.current = [];
       acks.current = 0;
+      stmtTotal.current = 0;
       setResults([]);
       setSummary(null);
       setPlan(null);
@@ -523,6 +529,7 @@ export default function QueryTab({
         const cur = live.current[live.current.length - 1];
         switch (e.type) {
           case "stmt":
+            stmtTotal.current = e.total;
             live.current.push({
               index: e.index,
               start: e.start,
@@ -802,10 +809,14 @@ export default function QueryTab({
     }
     const r = shown ?? results.find((x) => x.error) ?? results[results.length - 1];
     if (!r) return onStatus(running ? { sql: "", state: "running" } : null);
+    // 超过 PROGRESS_MIN 条时显示进度，语句之间的空档也算执行中，免得底部栏闪烁。
+    const total = stmtTotal.current;
+    const progress = running && total > PROGRESS_MIN ? { current: Math.min(results.length, total), total } : undefined;
     onStatus({
       sql: r.sql,
-      state: r.error ? "error" : r.cancelled ? "cancelled" : r.elapsedMs === null ? "running" : "done",
+      state: r.error ? "error" : r.cancelled ? "cancelled" : r.elapsedMs === null || progress ? "running" : "done",
       error: r.error ? (r.error.i18n ? tm(r.error) : errorMessage(r.error)) : undefined,
+      progress,
     });
   }, [results, view, plan, running]);
 

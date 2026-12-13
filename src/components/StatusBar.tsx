@@ -3,7 +3,7 @@ import { Copy, Loader2, PanelLeft, PanelRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { dbApi, errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
-import { DEFAULT_PORT, formatClock, formatLatency, hostPort } from "../lib/format";
+import { DEFAULT_PORT, formatClock, formatLatency, formatPercent, hostPort } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useRunStatus, useSelStats, useTabFacts } from "../lib/runStatus";
 import { useToast } from "../lib/store";
@@ -204,6 +204,19 @@ export default function StatusBar({
               <span className="flex items-center gap-1.5">
                 <Loader2 size={12} className="animate-spin" />
                 {t("status.running")}
+                {run.progress && (
+                  <>
+                    <span className="ml-2.5">
+                      {t("status.progress")}: <span className="text-ink/80 tabular-nums">{formatPercent(run.progress.current, run.progress.total)}</span>
+                    </span>
+                    <span className="ml-2.5">
+                      {t("status.stmtCount")}:{" "}
+                      <span className="text-ink/80 tabular-nums">
+                        {run.progress.current}/{run.progress.total}
+                      </span>
+                    </span>
+                  </>
+                )}
               </span>
             ) : run?.state === "error" ? (
               <span className="text-red-600 dark:text-red-400" title={run.error}>

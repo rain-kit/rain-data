@@ -9,6 +9,8 @@ export interface RunStatus {
   sql: string;
   state: "running" | "done" | "cancelled" | "error";
   error?: string;
+  /** 执行多条语句时正在执行第几条（从 1 开始）和总条数。 */
+  progress?: { current: number; total: number };
 }
 
 /** 放在组件状态之外：查询返回结果时每一帧都会更新，只让底部栏重新渲染。 */

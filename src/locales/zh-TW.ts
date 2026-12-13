@@ -312,6 +312,8 @@ const zhTW: Messages = {
   "status.unstable": "連線異常",
   "status.lastPing": "上次測量：{time}",
   "status.running": "執行中",
+  "status.progress": "進度",
+  "status.stmtCount": "條數",
   "status.failed": "執行失敗",
   "status.copySql": "點擊複製 SQL",
   "status.selCount": "計數",

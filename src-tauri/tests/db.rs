@@ -239,6 +239,7 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     let ev = f.run(&tab.id, &script, 1000).await;
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
     assert_eq!(of_type(&ev, "stmt").len(), 4);
+    assert_eq!(of_type(&ev, "stmt")[3]["total"], 4);
     let done = of_type(&ev, "done");
     assert_eq!(done[2]["affected"], 3, "{ev:?}");
     let cols = &of_type(&ev, "columns")[0]["columns"];

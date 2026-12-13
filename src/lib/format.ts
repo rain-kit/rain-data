@@ -130,6 +130,11 @@ export function formatBytes(n: number): string {
   return i === 0 ? `${n} B` : `${n.toFixed(1)} ${units[i]}`;
 }
 
+/** 进度：100 / 1000 → 10%，向下取整。 */
+export function formatPercent(done: number, total: number): string {
+  return `${total > 0 ? Math.floor((done * 100) / total) : 0}%`;
+}
+
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
 /** 毫秒时间戳 → 14:03:05（本地时间）。 */

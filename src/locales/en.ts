@@ -313,6 +313,8 @@ const en: Messages = {
   "status.unstable": "Connection unstable",
   "status.lastPing": "Last measured: {time}",
   "status.running": "Running",
+  "status.progress": "Progress",
+  "status.stmtCount": "Statements",
   "status.failed": "Failed",
   "status.copySql": "Click to copy SQL",
   "status.selCount": "Count",

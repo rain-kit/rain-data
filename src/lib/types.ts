@@ -943,7 +943,7 @@ export interface ApiErrorBody extends I18nMsg {
 }
 
 export type QueryEvent =
-  | { type: "stmt"; index: number; start: number; end: number }
+  | { type: "stmt"; index: number; total: number; start: number; end: number }
   | { type: "columns"; columns: Column[] }
   | { type: "rows"; rows: Cell[][] }
   | { type: "done"; affected: number | null; rows: number; truncated: boolean; elapsedMs: number }

@@ -30,9 +30,10 @@ const IN_FLIGHT: usize = 4;
     rename_all_fields = "camelCase"
 )]
 pub enum QueryEvent {
-    /// 开始执行第 index 条语句，start/end 是它在编辑器里的 UTF-16 偏移。
+    /// 开始执行第 index 条语句，start/end 是它在编辑器里的 UTF-16 偏移，total 是这次要执行的语句总数。
     Stmt {
         index: usize,
+        total: usize,
         start: usize,
         end: usize,
     },
@@ -321,7 +322,12 @@ impl QueryService {
                     break;
                 }
                 let (start, end) = (base + stmt.start16, base + stmt.end16);
-                sink.send(QueryEvent::Stmt { index, start, end });
+                sink.send(QueryEvent::Stmt {
+                    index,
+                    total: stmts.len(),
+                    start,
+                    end,
+                });
                 sink.started = Instant::now();
                 failed = true;
                 if !st.connected() {
