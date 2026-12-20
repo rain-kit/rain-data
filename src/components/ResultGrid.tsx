@@ -471,7 +471,10 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     if (rows.length) setWidths(autoWidths(columns, rows, charWidth, nullText));
   }, [rows.length === 0]);
   useEffect(() => {
-    if (sel && sel.r >= rows.length) setSel(rows.length ? { r: rows.length - 1, c: sel.c } : null);
+    if (!range) return;
+    const last = rows.length - 1;
+    if (range.f.r > last) setSel(rows.length ? { r: last, c: range.f.c } : null);
+    else if (range.a.r > last) setRange({ a: { r: last, c: range.a.c }, f: range.f });
   }, [rows.length]);
 
   const tabKey = useContext(TabKeyContext);
@@ -592,6 +595,9 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     const viewH = el.clientHeight - headerHeight;
     if (top < viewTop) el.scrollTop = top;
     else if (top + rowHeight > viewTop + viewH) el.scrollTop = top + rowHeight - viewH;
+    // 只渲染可见的行：不等滚动事件，这一次渲染就要画出这一行（例如在里面就地编辑）。
+    const now = el.scrollTop;
+    setScroll((s) => (s.top === now ? s : { ...s, top: now }));
     if (c < nf || lefts[c] === undefined) return;
     const left = lefts[c] - rnWidth - frozenWidth;
     const right = lefts[c] + shownWidths[c];
@@ -715,6 +721,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       return;
     }
     const isDefault = edit!.cellMark(r, c) === "default";
+    reveal(r, shownPos(c));
     setEditing({ r, c, text: initial ?? (isDefault ? "" : (v ?? "")), dirty: initial !== undefined });
   };
 
@@ -1267,13 +1274,15 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
                   e.preventDefault();
                   box.current?.focus();
                   dragSel.current = "col";
-                  setRange((cur) => ({ a: e.shiftKey && cur ? { r: 0, c: cur.a.c } : { r: 0, c }, f: { r: rows.length - 1, c } }));
+                  // 整列选中时当前单元格在第一行，直接输入时在这里编辑。
+                  const end = rows.length - 1;
+                  setRange((cur) => ({ a: e.shiftKey && cur ? { r: end, c: cur.a.c } : { r: end, c }, f: { r: 0, c } }));
                 }}
-                onMouseEnter={() => dragSel.current === "col" && setRange((cur) => cur && { a: cur.a, f: { r: rows.length - 1, c } })}
+                onMouseEnter={() => dragSel.current === "col" && setRange((cur) => cur && { a: cur.a, f: { r: 0, c } })}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  if (rows.length && !colSelected(c)) setRange({ a: { r: 0, c }, f: { r: rows.length - 1, c } });
+                  if (rows.length && !colSelected(c)) setRange({ a: { r: rows.length - 1, c }, f: { r: 0, c } });
                   setMenu({ x: e.clientX, y: e.clientY, col: c });
                 }}
                 className={cx(
