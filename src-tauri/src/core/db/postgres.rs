@@ -598,10 +598,11 @@ impl Session for PgSession {
     }
 
     async fn execute(&mut self, sql: &str, sink: &mut dyn ResultSink) -> DbResult<()> {
-        // 简单查询协议拿不到列类型，返回行的语句先 prepare 取类型；失败时不影响执行，由执行报错。
+        // 简单查询协议拿不到列类型。批量请求可能在查询后附带保存点语句，prepare 会使事务进入失败状态。
         let mut types: Vec<(String, bool)> = Vec::new();
         let mut sources: Vec<Option<ColumnSource>> = Vec::new();
-        if classify::returns_rows(sql, DbKind::Postgres)
+        if sink.wants_column_types()
+            && classify::returns_rows(sql, DbKind::Postgres)
             && let Ok(stmt) = self.client.prepare(sql).await
         {
             types = stmt

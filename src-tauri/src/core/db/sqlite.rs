@@ -116,6 +116,10 @@ impl Session for SqliteSession {
         false
     }
 
+    fn in_transaction(&self) -> Option<bool> {
+        Some(!self.conn.lock().unwrap().is_autocommit())
+    }
+
     async fn execute(&mut self, sql: &str, sink: &mut dyn ResultSink) -> DbResult<()> {
         let conn = self.conn.clone();
         let sql = sql.to_string();

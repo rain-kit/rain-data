@@ -641,6 +641,10 @@ pub trait ResultSink: Send {
     fn binary_limit(&self) -> usize {
         BIN_PREVIEW
     }
+    /// 是否需要额外查询列类型。只计数的批量请求可能含多条语句，不能预处理。
+    fn wants_column_types(&self) -> bool {
+        true
+    }
     /// 需要列的 source。PostgreSQL 要多查一次系统表才能拿到，只在需要时查。
     fn wants_source(&self) -> bool {
         false
@@ -808,6 +812,10 @@ pub trait Session: Send {
     fn canceller(&self) -> Arc<dyn Canceller>;
     /// 连接已经断开。
     fn is_closed(&self) -> bool;
+    /// 驱动能直接取得的事务状态；用于识别语句失败时数据库自动回滚整个事务的情况。
+    fn in_transaction(&self) -> Option<bool> {
+        None
+    }
     /// 执行一条语句，结果写入 sink；存储过程等可能产生多个结果集。
     async fn execute(&mut self, sql: &str, sink: &mut dyn ResultSink) -> DbResult<()>;
     /// 保活：和服务器交互一次，不改变会话状态。

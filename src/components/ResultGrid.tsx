@@ -471,10 +471,16 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     if (rows.length) setWidths(autoWidths(columns, rows, charWidth, nullText));
   }, [rows.length === 0]);
   useEffect(() => {
-    if (!range) return;
+    if (!edit || (editing && editing.r >= rows.length)) setEditing(null);
+  }, [!!edit, rows.length]);
+  useEffect(() => {
     const last = rows.length - 1;
-    if (range.f.r > last) setSel(rows.length ? { r: last, c: range.f.c } : null);
-    else if (range.a.r > last) setRange({ a: { r: last, c: range.a.c }, f: range.f });
+    setRange((cur) => {
+      if (!cur || last < 0) return null;
+      if (cur.a.r <= last && cur.f.r <= last) return cur;
+      const clamp = (p: Pos) => ({ r: Math.min(p.r, last), c: p.c });
+      return { a: clamp(cur.a), f: clamp(cur.f) };
+    });
   }, [rows.length]);
 
   const tabKey = useContext(TabKeyContext);
@@ -710,6 +716,12 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
 
   /** 开始就地编辑；二进制值和多行文本改用值编辑器。initial 是按下的字符，替换原来的内容。 */
   const startEdit = (r: number, c: number, initial?: string) => {
+    // 整列的第一行可能已标记删除，直接输入时仍要能修改选区内其余行。
+    if (initial !== undefined && multi && bounds && edit?.rowMark(r) === "deleted") {
+      r = bounds.r0;
+      while (r <= bounds.r1 && edit.rowMark(r) === "deleted") r++;
+      if (r > bounds.r1) return;
+    }
     if (!canEdit(r, c)) {
       if (initial === undefined) openViewer(r, c);
       return;
@@ -944,7 +956,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
 
   const selCol = sel ? order[sel.c] : undefined;
   const cellItems: MenuItem[] =
-    sel && bounds && selCol !== undefined
+    menu && menu.col === undefined && sel && bounds && selCol !== undefined
       ? [
           {
             label: t(multi ? "grid.copySelection" : "grid.copyValue"),
@@ -1010,8 +1022,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     const active = selRow && sel?.c === c;
     const found = findSet.has(`${r}\0${ci}`);
     const currentHit = findCurrent?.r === r && findCurrent?.c === ci;
-    if (editing && editing.r === r && editing.c === ci) {
-      const choice = edit!.choice?.(ci);
+    if (edit && editing && editing.r === r && editing.c === ci) {
+      const choice = edit.choice?.(ci);
       const pickable = !choice && canPick(r, ci);
       const dk = choice ? null : dateKind(col.typeName);
       const pick = () => {
@@ -1144,8 +1156,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
 
   /** 数据不满一屏时，在最后一行下面补一段空白，让列的分隔线画到底部。 */
   const fillHeight = order.length ? Math.max(0, scroll.height - headerHeight - rows.length * rowHeight) : 0;
-  const visible = [];
-  for (let r = first; r < last; r++) {
+  const visible: ReactNode[] = [];
+  const addRow = (r: number) => {
     const row = rows[r];
     const selRow = sel?.r === r;
     const mark = edit ? edit.rowMark(r) : rowMark?.(r);
@@ -1184,7 +1196,12 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
         {order.map((ci, c) => freeze(c, renderCell(r, row, ci, c, selRow, mark), "bg-surface", rowBg))}
       </div>,
     );
-  }
+  };
+  // 编辑中滚出虚拟窗口时保留这一行，卸载输入框不一定触发 blur。
+  const pinned = editing && rows[editing.r] ? editing.r : null;
+  if (pinned !== null && pinned < first) addRow(pinned);
+  for (let r = first; r < last; r++) addRow(r);
+  if (pinned !== null && pinned >= last) addRow(pinned);
 
   const viewValue = viewing ? rows[viewing.r]?.[viewing.c] : undefined;
   const viewBin = viewing ? asBinary(viewValue, columns[viewing.c]) : null;

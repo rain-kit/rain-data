@@ -89,6 +89,8 @@ interface BulkState {
   done: number;
   total: number;
   errors: number;
+  /** 提交或回滚失败不属于脚本里的任何一条语句。 */
+  txError?: ApiErrorBody;
   summary: { statements: number; affected: number; committed: boolean; rolledBack: boolean } | null;
 }
 
@@ -393,6 +395,21 @@ export default function QueryTab({
 
   const [manual, setManual] = useState(false);
   const [inTx, setInTx] = useState(false);
+  // 事务只在原会话里有效，不能在新会话上重试写入、提交或回滚。
+  const callQuery = useCallback(async <T,>(fn: (id: string) => Promise<T>) => {
+    if (!inTx) return session.call(fn);
+    const id = session.currentId();
+    try {
+      if (!id) throw { code: ErrorCode.sessionNotFound, i18n: "err.sessionNotFound" };
+      return await fn(id);
+    } catch (e) {
+      if (errorCode(e) === ErrorCode.sessionNotFound) {
+        session.reset();
+        setInTx(false);
+      }
+      throw e;
+    }
+  }, [inTx, session.call, session.reset]);
 
   // 查询结果里未提交的修改：重新执行、切换结果或数据库前要确认放弃。
   const [editPending, setEditPending] = useState(0);
@@ -595,6 +612,10 @@ export default function QueryTab({
             break;
           case "error":
             failed = true;
+            if (bulkLive.current) {
+              bulkLive.current.txError = e.error;
+              break;
+            }
             if (cur) cur.error = e.error;
             else
               live.current.push({
@@ -664,7 +685,7 @@ export default function QueryTab({
         schedule();
       };
       try {
-        await session.call(
+        await callQuery(
           (id) =>
             new Promise<void>((resolve, reject) => {
               sid.current = id;
@@ -673,6 +694,8 @@ export default function QueryTab({
         );
       } catch (e) {
         editor.current?.markRunning(null);
+        bulkLive.current = null;
+        setBulk(null);
         if (!isCancelled(e)) {
           live.current.push({
             index: 0,
@@ -694,13 +717,13 @@ export default function QueryTab({
         setCancelling(false);
       }
     },
-    [running, manual, session.call, database, conn.kind],
+    [running, manual, callQuery, database, conn.kind],
   );
 
   const endTx = async (commit: boolean) => {
     if (running) return;
     try {
-      if (session.currentId()) await session.call((id) => tabApi.endTx(id, commit));
+      await callQuery((id) => tabApi.endTx(id, commit));
       setInTx(false);
       toast.success(t(commit ? "query.committed" : "query.rolledBack"));
     } catch (e) {
@@ -783,7 +806,7 @@ export default function QueryTab({
     setPlan(null);
     setRunning(true);
     try {
-      const p = await session.call((id) => {
+      const p = await callQuery((id) => {
         sid.current = id;
         return tabApi.explain(id, cur.sql, cur.base);
       });
@@ -889,6 +912,7 @@ export default function QueryTab({
     if (running && bulk) {
       return onStatus({ sql: "", state: "running", progress: { current: bulk.done, total: bulk.total } });
     }
+    if (bulk?.txError) return onStatus({ sql: "", state: "error", error: tm(bulk.txError) });
     const r = shown ?? results.find((x) => x.error) ?? results[results.length - 1];
     if (!r) return onStatus(running ? { sql: "", state: "running" } : null);
     // 超过 PROGRESS_MIN 条时显示进度，语句之间的空档也算执行中，免得底部栏闪烁。
@@ -1198,7 +1222,7 @@ export default function QueryTab({
 
 /** 批量执行的进度和汇总，显示在信息页最上面；出错的语句列在下面，listed 是列出的条数。 */
 function BulkSummary({ bulk, running, summary, listed }: { bulk: BulkState; running: boolean; summary: Summary | null; listed: number }) {
-  const { t } = useI18n();
+  const { t, tm } = useI18n();
   const s = bulk.summary;
   const detail = s
     ? [
@@ -1212,6 +1236,8 @@ function BulkSummary({ bulk, running, summary, listed }: { bulk: BulkState; runn
     <div className="flex gap-2 border-b border-line/60 py-1.5 font-sans">
       {running || !s ? (
         <Loader2 size={14} className="mt-0.5 shrink-0 animate-spin text-muted" />
+      ) : bulk.txError ? (
+        <CircleX size={14} className="mt-0.5 shrink-0 text-red-500" />
       ) : summary?.cancelled ? (
         <CircleSlash size={14} className="mt-0.5 shrink-0 text-amber-500" />
       ) : bulk.errors || s.rolledBack ? (
@@ -1224,6 +1250,7 @@ function BulkSummary({ bulk, running, summary, listed }: { bulk: BulkState; runn
           {t(s ? "query.bulk.done" : "query.bulk.progress", { done: bulk.done, total: bulk.total, errors: bulk.errors })}
         </div>
         {detail.length > 0 && <div className="mt-0.5 text-muted">{detail.join(" · ")}</div>}
+        {bulk.txError && <div className="mt-0.5 whitespace-pre-wrap text-red-600 dark:text-red-400">{tm(bulk.txError)}</div>}
         {bulk.errors > listed && <div className="mt-0.5 text-muted">{t("query.bulk.moreErrors", { n: listed })}</div>}
       </div>
     </div>

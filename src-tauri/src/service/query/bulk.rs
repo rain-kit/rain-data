@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::{ChannelSink, QueryEvent};
-use crate::core::db::{Batch, Cell, Collect, Column, ResultSink};
+use crate::core::db::{Batch, Cell, Collect, Column, ResultSink, Session};
 use crate::core::sql::classify::{self, Tx};
 use crate::core::sql::split::Stmt;
 use crate::core::sql::{char_to_utf16, dml};
@@ -72,6 +72,9 @@ struct Counter {
 
 #[async_trait]
 impl ResultSink for Counter {
+    fn wants_column_types(&self) -> bool {
+        false
+    }
     async fn columns(&mut self, _columns: Vec<Column>) {}
     async fn rows(&mut self, _rows: Vec<Vec<Cell>>) -> bool {
         self.read_all
@@ -121,9 +124,16 @@ impl<'a> Runner<'a> {
         self.savepoint = false;
     }
 
+    async fn session<'s>(&mut self, st: &'s mut TabState) -> Result<&'s mut Box<dyn Session>, ApiError> {
+        if !self.tx {
+            return st.session(self.c.tab).await;
+        }
+        st.transaction_session().inspect_err(|_| self.set_tx(false))
+    }
+
     /// 执行开始事务、建保存点这类语句，出错时不带位置。
     async fn control(&mut self, st: &mut TabState, sql: &str) -> Result<(), ApiError> {
-        let r = match st.session(self.c.tab).await {
+        let r = match self.session(st).await {
             Ok(s) => s.execute(sql, &mut Collect::with_limit(1)).await,
             Err(e) => return Err(e),
         };
@@ -210,7 +220,7 @@ impl<'a> Runner<'a> {
             affected: 0,
             read_all: joined.is_some(),
         };
-        let session = match st.session(self.c.tab).await {
+        let session = match self.session(st).await {
             Ok(s) => s,
             Err(error) => {
                 self.record(i, error);
@@ -221,14 +231,18 @@ impl<'a> Runner<'a> {
         let e = match r {
             Ok(()) => {
                 self.affected += counter.affected;
-                return if self.stopped() {
-                    Step::Halt(j)
-                } else {
-                    Step::Ok
-                };
+                return Step::Ok;
             }
             Err(e) => e,
         };
+        // SQLite 的 INSERT OR ROLLBACK 等可能已撤销整个事务，不能继续自动提交后面的语句。
+        let auto_rollback = self.tx && session.in_transaction() == Some(false);
+        if e.connection_lost || auto_rollback {
+            if e.connection_lost {
+                st.discard();
+            }
+            self.set_tx(false);
+        }
         if self.stopped() {
             return Step::Halt(i);
         }
@@ -252,10 +266,8 @@ impl<'a> Runner<'a> {
             .map(|p| self.c.base + self.c.stmts[at].start16 + char_to_utf16(text, p));
         let mut error = ApiError::from(e);
         error.position = position;
-        if lost {
+        if lost || auto_rollback {
             self.record(at, error);
-            st.discard();
-            self.set_tx(false);
             return Step::Halt(at + 1);
         }
         if multi && self.batch == Batch::Sequential {
@@ -305,7 +317,7 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
     };
     let mut throttle = Throttle::default();
     // 批量执行自己开始的事务，结束时提交或回滚；手动提交模式下留给用户。
-    let mut began = false;
+    let mut owns_tx = false;
     // 整批撤销后要跳过的语句：先重新执行它前面的，到它时跳过（不继续时停下）。
     let mut undone = BTreeMap::new();
     let mut halted = false;
@@ -343,7 +355,7 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
                 break;
             }
             r.set_tx(true);
-            began |= !r.c.manual;
+            owns_tx = !r.c.manual;
         }
         let cap = undone.range(i..).next().map_or(total, |(&k, _)| k);
         let j = r.batch_end(i, cap);
@@ -351,10 +363,10 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
         let wrap = r.aborts_tx && r.tx && effect.is_none();
         match r.exec(st, i, j, wrap).await {
             Step::Ok => {
-                match effect {
-                    Some(Tx::Begin) => r.set_tx(true),
-                    Some(Tx::End) => r.set_tx(false),
-                    None => {}
+                if let Some(effect) = effect {
+                    // 脚本显式开启的新事务不属于批量执行。
+                    owns_tx = false;
+                    r.set_tx(effect == Tx::Begin);
                 }
                 i = j;
             }
@@ -382,8 +394,9 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
             });
         }
     }
+    halted |= r.stopped();
     let (mut committed, mut rolled_back) = (false, false);
-    if began {
+    if owns_tx {
         if r.tx {
             let commit = !halted;
             match st.end_tx(commit).await {
@@ -393,14 +406,14 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
                     rolled_back = !commit;
                 }
                 Err(error) => {
-                    let alive = st.connected();
-                    r.set_tx(alive);
+                    halted = true;
+                    r.set_tx(st.connected());
                     r.c.sink.send(QueryEvent::Error { error });
                 }
             }
         } else if halted {
-            // 连接断开，事务随连接一起丢掉。
-            rolled_back = !st.connected();
+            // 连接断开或数据库已自动回滚整个事务。
+            rolled_back = true;
         }
     } else if r.tx && r.savepoint {
         // 手动提交模式下事务留给用户，去掉批量执行建的保存点。

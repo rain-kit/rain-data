@@ -373,12 +373,15 @@ impl QueryService {
                     });
                     sink.started = Instant::now();
                     failed = true;
-                    if !st.connected() {
-                        tx = false;
-                    }
-                    let session = match st.session(&tab).await {
+                    let session = if tx {
+                        st.transaction_session()
+                    } else {
+                        st.session(&tab).await
+                    };
+                    let session = match session {
                         Ok(s) => s,
                         Err(error) => {
+                            tx = false;
                             sink.send(QueryEvent::Error { error });
                             break;
                         }
@@ -413,6 +416,8 @@ impl QueryService {
                         if lost {
                             st.discard();
                             tx = false;
+                        } else if let Some(active) = session.in_transaction() {
+                            tx = active;
                         }
                         if !stop.load(Ordering::Relaxed) {
                             sink.send(QueryEvent::Error { error });

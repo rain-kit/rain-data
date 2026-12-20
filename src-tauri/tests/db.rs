@@ -760,6 +760,21 @@ async fn manual_tx(f: &Fixture, id: &str, database: &str) {
     let ev = f.run(&a.id, "BEGIN", 100).await;
     assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
     f.queries.end_tx(&a, false).await.unwrap();
+
+    // 事务期间物理连接失效，不能用重连后的会话继续写入，也不能报告提交成功。
+    for bulk in [None, Some(BulkOpts::default())] {
+        {
+            let mut st = a.state.lock().await;
+            st.discard();
+            st.tx = true;
+        }
+        let ev = f.run_opts(&a.id, insert, false, bulk, 10).await;
+        let event = if bulk.is_some() { "stmtError" } else { "error" };
+        assert!(of_type(&ev, event).iter().any(|e| e["error"]["code"] == 300002), "{ev:?}");
+        assert_eq!(ev.last().unwrap()["inTx"], false, "{ev:?}");
+        assert_eq!(count().await, before);
+        assert_eq!(f.queries.end_tx(&a, true).await.unwrap_err().code, 300002);
+    }
     f.pool.close(id);
 }
 
@@ -4210,6 +4225,63 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
     assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
     f.queries.end_tx(&f.pool.tab(&tab.id).unwrap(), false).await.unwrap();
     assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 0);
+
+    // 脚本结束了批量执行开启的事务，又显式开启一个；后者必须留给用户。
+    let ev = f.run_bulk(
+        &tab.id,
+        "INSERT INTO bulk_t VALUES (1,1); COMMIT; BEGIN; INSERT INTO bulk_t VALUES (2,2)",
+        false,
+        opts(true, true, true),
+    ).await;
+    assert_eq!(of_type(&ev, "summary")[0]["committed"], false, "{ev:?}");
+    assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
+    f.queries.end_tx(&tab, false).await.unwrap();
+    assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 1);
+
+    // 查询夹在写入语句中间时也能正常执行，包括 PostgreSQL 的保存点模式。
+    let ev = f.run_bulk(
+        &tab.id,
+        "INSERT INTO bulk_t VALUES (2,2); SELECT * FROM bulk_t; DELETE FROM bulk_t",
+        false,
+        opts(false, true, true),
+    ).await;
+    assert_eq!(of_type(&ev, "summary")[0]["committed"], true, "{ev:?}");
+    assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 0);
+
+    if tab.kind == DbKind::Sqlite {
+        // 冲突策略撤销了整个事务，后续语句不能落在自动提交模式里。
+        let ev = f.run_bulk(
+            &tab.id,
+            "INSERT INTO bulk_t VALUES (1,1); INSERT OR ROLLBACK INTO bulk_t VALUES (1,2); INSERT INTO bulk_t VALUES (3,3)",
+            false,
+            opts(true, true, true),
+        ).await;
+        let summary = of_type(&ev, "summary")[0];
+        assert_eq!(summary["statements"], 2, "{ev:?}");
+        assert_eq!(summary["rolledBack"], true, "{ev:?}");
+        assert_eq!(ev.last().unwrap()["inTx"], false, "{ev:?}");
+        assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 0);
+
+        // 延迟外键到提交时才报错，必须保留此前的逐条错误和仍未提交的事务。
+        let ev = f.run(
+            &tab.id,
+            "PRAGMA foreign_keys = ON; CREATE TABLE bulk_child (id INT REFERENCES bulk_t(id) DEFERRABLE INITIALLY DEFERRED)",
+            10,
+        ).await;
+        assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+        let ev = f.run_bulk(
+            &tab.id,
+            "INSERT INTO bulk_t VALUES (1,1); INSERT INTO bulk_t VALUES (1,2); INSERT INTO bulk_child VALUES (2)",
+            false,
+            opts(true, true, true),
+        ).await;
+        assert_eq!(of_type(&ev, "stmtError").len(), 1, "{ev:?}");
+        assert_eq!(of_type(&ev, "error").len(), 1, "{ev:?}");
+        assert_eq!(of_type(&ev, "summary")[0]["committed"], false, "{ev:?}");
+        assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
+        f.queries.end_tx(&tab, false).await.unwrap();
+        f.run(&tab.id, "DROP TABLE bulk_child", 10).await;
+    }
     f.run(&tab.id, "DROP TABLE bulk_t", 10).await;
     f.pool.close(id);
 }

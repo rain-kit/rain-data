@@ -171,6 +171,15 @@ impl TabState {
         self.session.as_ref().is_some_and(|s| !s.is_closed())
     }
 
+    /// 事务内只能使用原来的连接，不能重连后在自动提交模式下继续。
+    pub(super) fn transaction_session(&mut self) -> ApiResult<&mut Box<dyn Session>> {
+        if !self.connected() {
+            self.discard();
+            return Err(error::SESSION_NOT_FOUND.err());
+        }
+        Ok(self.session.as_mut().unwrap())
+    }
+
     /// 连接已经不可用，下次使用时重连。没提交的事务随连接一起丢掉。
     pub fn discard(&mut self) {
         self.session = None;
@@ -179,10 +188,7 @@ impl TabState {
 
     /// 提交或回滚当前事务。
     pub async fn end_tx(&mut self, commit: bool) -> ApiResult<()> {
-        let Some(s) = self.session.as_mut().filter(|s| !s.is_closed()) else {
-            self.tx = false;
-            return Ok(());
-        };
+        let s = self.transaction_session()?;
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
         if let Err(e) = s.execute(sql, &mut Collect::with_limit(1)).await {
             if e.connection_lost {
