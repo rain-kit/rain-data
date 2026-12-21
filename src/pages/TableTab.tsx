@@ -607,7 +607,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     else grid.current?.select(r, c, true);
   };
 
-  /** 自增列和生成列：粘贴整行时不写入，留给数据库生成；生成列任何时候都不写入。 */
+  /** 自增列和生成列：自增列粘贴空值或 NULL 时不写入，留给数据库生成；生成列任何时候都不写入。 */
   const autoCols = useMemo(() => {
     const auto = new Set(meta?.columns.filter((c) => c.autoIncrement).map((c) => c.name));
     const gen = new Set(meta?.columns.filter((c) => c.generated).map((c) => c.name));
@@ -656,7 +656,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         onPick: startPick,
         choice: (c) => editChoice(choices.get(columns[c]?.name)),
         onAddRows: addRows,
-        pasteSkip: (c, wide) => !!autoCols.gen[c] || (wide && !!autoCols.auto[c]),
+        pasteSkip: (c, v) => !!autoCols.gen[c] || (!!autoCols.auto[c] && (v.t === "null" || (v.t === "text" && v.v === ""))),
         menu: (r, c): MenuItem[] => {
           const rs = menuRows(r);
           const hint = rs.length > 1 ? t("table.rowCount", { n: rs.length }) : undefined;

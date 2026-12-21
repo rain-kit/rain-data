@@ -138,8 +138,8 @@ export interface GridEdit {
   choice?: (c: number) => ColumnChoice | null;
   /** 粘贴的行超出最后一行时在末尾新增 n 行；不传时多出的部分丢掉。 */
   onAddRows?: (n: number) => void;
-  /** 粘贴时跳过这一列；wide 表示一次粘贴了多列（例如整行）。 */
-  pasteSkip?: (c: number, wide: boolean) => boolean;
+  /** 粘贴时这一列不写入值 v。 */
+  pasteSkip?: (c: number, v: EditValue) => boolean;
 }
 
 const NULL_KEY = "\u0000null";
@@ -653,15 +653,14 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     }
     if (!block.length) return;
     const width = Math.max(...block.map((l) => l.length));
-    const wide = width > 1;
-    const skip = (c: number) => !!edit.pasteSkip?.(c, wide);
+    const skip = (c: number, v: EditValue) => !!edit.pasteSkip?.(c, v);
     const textIntoBinary = (r: number, c: number, v: EditValue) => {
       const cell = rows[r]?.[c];
       return v.t === "text" && cell !== null && cell !== undefined && typeof cell === "object";
     };
     if (block.length === 1 && width === 1 && multi) {
       const v = block[0][0];
-      if (v) writeCells(bounds.r0, order[bounds.c0], (i, j) => (skip(j) || textIntoBinary(i, j, v) ? null : v));
+      if (v) writeCells(bounds.r0, order[bounds.c0], (i, j) => (skip(j, v) || textIntoBinary(i, j, v) ? null : v));
       return;
     }
     const r0 = bounds.r0;
@@ -678,7 +677,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
         if (!v || p >= order.length) return;
         const r = r0 + i;
         const c = order[p];
-        if (!canEdit(r, c) || skip(c) || textIntoBinary(r, c, v)) return;
+        if (!canEdit(r, c) || skip(c, v) || textIntoBinary(r, c, v)) return;
         edit.onEdit(r, c, v);
       });
     }
