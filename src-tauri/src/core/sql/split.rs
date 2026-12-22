@@ -1,5 +1,5 @@
 //! 把一段 SQL 拆成多条语句：识别字符串、引号标识符、注释、PostgreSQL 的 $$ 字符串、
-//! MySQL 的 DELIMITER 命令和 SQLite 触发器里的 BEGIN ... END。
+//! MySQL 的 DELIMITER 命令、SQLite 触发器里的 BEGIN ... END 和 PostgreSQL 函数的 BEGIN ATOMIC ... END。
 
 use serde::Serialize;
 
@@ -36,9 +36,13 @@ struct Splitter<'a> {
     out: Vec<(usize, usize)>,
     /// 当前语句第一个有效字符的位置，还没有内容时为 None。
     start: Option<usize>,
-    /// 当前语句开头的几个关键字（大写），用来识别 CREATE TRIGGER。
+    /// 当前语句开头的几个关键字（大写），用来识别 CREATE TRIGGER、CREATE FUNCTION。
     words: Vec<String>,
-    /// SQLite 触发器体内 BEGIN/CASE 与 END 的嵌套深度。
+    /// 当前语句的主体可以是 BEGIN ... END，里面的分号不结束语句，见 [`Splitter::has_body`]。
+    body: bool,
+    /// 上一个单词是 BEGIN，用来识别 PostgreSQL 的 BEGIN ATOMIC。
+    begin: bool,
+    /// 主体内 BEGIN/CASE 与 END 的嵌套深度。
     depth: usize,
     /// 已经完整处理到的位置：最后一个分隔符或 DELIMITER 命令之后。
     consumed: usize,
@@ -59,6 +63,8 @@ impl<'a> Splitter<'a> {
             out: Vec::new(),
             start: None,
             words: Vec::new(),
+            body: false,
+            begin: false,
             depth: 0,
             consumed: 0,
         }
@@ -87,6 +93,8 @@ impl<'a> Splitter<'a> {
             }
         }
         self.words.clear();
+        self.body = false;
+        self.begin = false;
         self.depth = 0;
     }
 
@@ -190,29 +198,46 @@ impl<'a> Splitter<'a> {
         while self.peek(0).is_some_and(is_ident) {
             self.i += 1;
         }
-        if self.kind != DbKind::Sqlite {
+        if !matches!(self.kind, DbKind::Sqlite | DbKind::Postgres) {
             return;
         }
-        let w = self.src[s..self.i].to_ascii_uppercase();
+        let w = &self.src[s..self.i];
         if self.words.len() < 4 {
-            self.words.push(w.clone());
+            self.words.push(w.to_ascii_uppercase());
+            self.body = self.has_body();
         }
-        if !self.in_trigger() {
+        if !self.body {
             return;
         }
-        match w.as_str() {
-            "BEGIN" | "CASE" => self.depth += 1,
-            "END" => self.depth = self.depth.saturating_sub(1),
-            _ => {}
+        let is = |k: &str| w.eq_ignore_ascii_case(k);
+        // PostgreSQL 只有 BEGIN ATOMIC 开始主体，它之前的 CASE（参数默认值）不算。
+        let opens = if self.kind == DbKind::Postgres {
+            (self.begin && is("ATOMIC")) || (self.depth > 0 && is("CASE"))
+        } else {
+            is("BEGIN") || is("CASE")
+        };
+        self.begin = is("BEGIN");
+        if opens {
+            self.depth += 1;
+        } else if is("END") {
+            self.depth = self.depth.saturating_sub(1);
         }
     }
 
-    fn in_trigger(&self) -> bool {
+    /// SQLite 的触发器，PostgreSQL 的函数和存储过程（主体可以写成 BEGIN ATOMIC ... END）。
+    fn has_body(&self) -> bool {
         let w: Vec<&str> = self.words.iter().map(String::as_str).collect();
-        matches!(
-            w.as_slice(),
-            ["CREATE", "TRIGGER", ..] | ["CREATE", "TEMP" | "TEMPORARY", "TRIGGER", ..]
-        )
+        match self.kind {
+            DbKind::Sqlite => matches!(
+                w.as_slice(),
+                ["CREATE", "TRIGGER", ..] | ["CREATE", "TEMP" | "TEMPORARY", "TRIGGER", ..]
+            ),
+            DbKind::Postgres => matches!(
+                w.as_slice(),
+                ["CREATE", "FUNCTION" | "PROCEDURE", ..] | ["CREATE", "OR", "REPLACE", "FUNCTION" | "PROCEDURE"]
+            ),
+            _ => false,
+        }
     }
 
     /// eof 为 false 时，最后一段没有分隔符结尾的内容不算语句，留给调用方和后面的内容一起再拆。
@@ -435,6 +460,23 @@ mod tests {
             ]
         );
         assert_eq!(texts("BEGIN; COMMIT;", DbKind::Sqlite), ["BEGIN", "COMMIT"]);
+    }
+
+    #[test]
+    fn postgres_begin_atomic() {
+        let f = "CREATE FUNCTION f(a int DEFAULT CASE WHEN true THEN 1 END) RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n  \
+                 SELECT CASE WHEN a > 1 THEN 1 ELSE 2 END;\n  SELECT a;\nEND";
+        let p = "create or replace procedure p(a int) begin /* x; */ atomic insert into t values (a); delete from u; end";
+        let sql = format!("{f};\n{p};\nSELECT 1");
+        assert_eq!(texts(&sql, DbKind::Postgres), [f, p, "SELECT 1"]);
+        for cut in 1..12 {
+            assert_eq!(streamed(&sql, DbKind::Postgres, cut), [f, p, "SELECT 1"], "cut = {cut}");
+        }
+        // 事务的 BEGIN、END 和其他函数照常按分号拆开。
+        assert_eq!(
+            texts("BEGIN; SELECT 1; END; CREATE FUNCTION g() RETURNS int RETURN 1; SELECT 2", DbKind::Postgres),
+            ["BEGIN", "SELECT 1", "END", "CREATE FUNCTION g() RETURNS int RETURN 1", "SELECT 2"]
+        );
     }
 
     /// 按任意位置切成几段依次拆分，结果应与一次拆完相同。

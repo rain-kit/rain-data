@@ -17,7 +17,6 @@ import {
   WandSparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { format } from "sql-formatter";
 import HistoryDialog from "../components/HistoryDialog";
 import PlanView from "../components/PlanView";
 import EditableResult from "../components/EditableResult";
@@ -38,6 +37,7 @@ import { isRelation } from "../lib/objects";
 import type { RunStatus } from "../lib/runStatus";
 import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { isCancelled, useTabSession } from "../lib/session";
+import { formatScript } from "../lib/sqlFormat";
 import { useConns, useSettings, useToast } from "../lib/store";
 import type { ApiErrorBody, BulkOpts, Cell, Column, ConnView, Danger, DbKind, Plan, QueryEvent, Relation } from "../lib/types";
 
@@ -128,8 +128,6 @@ interface Props {
 
 /** 一次执行的语句超过这么多条时，底部栏显示进度和条数。 */
 const PROGRESS_MIN = 10;
-
-const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite", elasticsearch: "sqlite", opensearch: "sqlite" } as const;
 
 const unquote = (name: string) => name.trim().replace(/^[`"[]|[`"\]]$/g, "");
 
@@ -486,7 +484,7 @@ export default function QueryTab({
     const text = v.state.sliceDoc(from, to);
     if (!text.trim()) return;
     try {
-      const out = format(text, { language: FORMAT_LANG[conn.kind], keywordCase: "upper", tabWidth: 2 });
+      const out = formatScript(text, conn.kind, v.state.sliceDoc(0, from));
       v.dispatch({ changes: { from, to, insert: out }, selection: sel.empty ? undefined : { anchor: from, head: from + out.length } });
     } catch (e) {
       toast.error(t("query.formatFailed", { cause: e instanceof Error ? e.message.split("\n")[0] : String(e) }));

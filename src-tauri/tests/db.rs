@@ -2412,6 +2412,24 @@ async fn routines(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
     assert_eq!(last_value(&ev), "10");
 
+    // BEGIN ATOMIC 主体里的分号不结束语句：在查询标签里执行，读回的定义也能再保存。
+    if kind == DbKind::Postgres {
+        let name = q("e_atomic");
+        let source = format!(
+            "CREATE OR REPLACE FUNCTION {name}(a integer) RETURNS integer LANGUAGE sql\nBEGIN ATOMIC\n  \
+             SELECT a;\n  SELECT CASE WHEN a > 1 THEN a * 2 ELSE 0 END;\nEND"
+        );
+        let ev = f.run(&tab.id, &format!("{source};\nSELECT {name}(4);"), 10).await;
+        assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+        assert_eq!(last_value(&ev), "8");
+        let saved = routine::save(&f.pool, id, &rreq(None, source)).await.unwrap();
+        let def = routine::load(&f.pool, id, database, schema, &saved.obj).await.unwrap();
+        assert!(def.source.contains("BEGIN ATOMIC"), "{def:?}");
+        routine::save(&f.pool, id, &rreq(Some(saved.obj), def.source)).await.unwrap();
+        let ev = f.run(&tab.id, &format!("SELECT {name}(5);\nDROP FUNCTION {name}(integer)"), 10).await;
+        assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    }
+
     let cleanup = match kind {
         DbKind::Mysql => format!(
             "DROP FUNCTION IF EXISTS {};\nDROP PROCEDURE IF EXISTS {}",

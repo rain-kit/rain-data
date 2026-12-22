@@ -1,6 +1,6 @@
 import { AlertTriangle, Check, Loader2, Lock, Play, Square, WandSparkles } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { format } from "sql-formatter";
+import { formatScript } from "../lib/sqlFormat";
 import ConnFlags from "../components/ConnFlags";
 import { useObjectActions } from "../components/ObjectActions";
 import { ResizeHandle, useStoredSize, type SizeSpec } from "../components/Resizer";
@@ -29,8 +29,6 @@ interface Props {
 }
 
 const PANEL: SizeSpec = { key: "view.panel", initial: 0.4, min: 0.15, max: 0.8 };
-const FORMAT_LANG = { mysql: "mysql", postgres: "postgresql", sqlite: "sqlite", redis: "sqlite", elasticsearch: "sqlite", opensearch: "sqlite" } as const;
-
 const newView = (): ViewDef => ({ name: "", columns: "", definition: "SELECT\n  ", algorithm: "", definer: "", security: "", checkOption: "" });
 
 /** 出错位置标到所在的单词结尾。 */
@@ -138,7 +136,7 @@ export default function ViewEditor({ conn, database, schema, view, onDirty, onSa
     const v = editor.current?.view();
     if (!v) return;
     try {
-      const out = format(v.state.doc.toString(), { language: FORMAT_LANG[conn.kind], keywordCase: "upper", tabWidth: 2 });
+      const out = formatScript(v.state.doc.toString(), conn.kind);
       v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: out } });
     } catch (e) {
       toast.error(t("query.formatFailed", { cause: e instanceof Error ? e.message.split("\n")[0] : String(e) }));
