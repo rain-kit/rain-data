@@ -62,7 +62,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const COMPOSE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/docker/compose.yaml");
-const WAIT: Duration = Duration::from_secs(20);
+/// 只用来发现卡住：CI 上 SQLite 逐条提交时每条都要等写盘，同时还在启动容器，一千多条要跑一分钟左右。
+const WAIT: Duration = Duration::from_secs(180);
 
 struct Fixture {
     conns: Arc<ConnService>,
