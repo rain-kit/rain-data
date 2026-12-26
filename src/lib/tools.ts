@@ -1,3 +1,5 @@
+import { reformatJson } from "./format";
+
 // 工具页使用的纯函数，不依赖界面。
 
 export const toHex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -44,8 +46,8 @@ export function unicodeUnescape(text: string): string {
   );
 }
 
-export const jsonFormat = (text: string) => JSON.stringify(JSON.parse(text), null, 2);
-export const jsonMinify = (text: string) => JSON.stringify(JSON.parse(text));
+export const jsonFormat = (text: string) => reformatJson(text);
+export const jsonMinify = (text: string) => reformatJson(text, 0);
 export const jsonEscape = (text: string) => JSON.stringify(text).slice(1, -1);
 
 /** 输入可以带或不带两端的引号。 */
@@ -176,7 +178,10 @@ export function parseDateTime(text: string): Date | null {
   const date = m
     ? new Date(+m[1], +m[2] - 1, +m[3], +(m[4] ?? 0), +(m[5] ?? 0), +(m[6] ?? 0), +(m[7] ?? "0").padEnd(3, "0"))
     : new Date(Date.parse(s));
-  return Number.isNaN(date.getTime()) ? null : date;
+  if (Number.isNaN(date.getTime())) return null;
+  // 2 月 30 日、25 点这样的时间会被顺延到后面，当作无效。
+  if (m && (date.getMonth() !== +m[2] - 1 || date.getDate() !== +m[3] || +(m[4] ?? 0) > 23 || +(m[5] ?? 0) > 59 || +(m[6] ?? 0) > 59)) return null;
+  return date;
 }
 
 // ---------- 进制 ----------

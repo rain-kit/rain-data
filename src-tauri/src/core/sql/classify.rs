@@ -58,12 +58,17 @@ pub enum Tx {
 
 /// 开始、结束事务的语句；MySQL 的 DDL 等语句会隐式提交，也算结束。
 pub fn tx_effect(sql: &str, kind: DbKind) -> Option<Tx> {
-    let w = keywords(sql, kind, 2);
+    let w = keywords(sql, kind, 4);
     let second = w.get(1).map_or("", String::as_str);
+    // COMMIT AND CHAIN 结束后立即开始新的事务；ROLLBACK [WORK] TO 只回到保存点。
+    let chain = w.windows(2).any(|p| p[0] == "AND" && p[1] == "CHAIN");
+    let to = second == "TO"
+        || (matches!(second, "WORK" | "TRANSACTION") && w.get(2).is_some_and(|x| x == "TO"));
     match w.first().map_or("", String::as_str) {
         "BEGIN" | "START" => Some(Tx::Begin),
+        "COMMIT" | "END" | "ABORT" | "ROLLBACK" if chain => Some(Tx::Begin),
         "COMMIT" | "END" | "ABORT" => Some(Tx::End),
-        "ROLLBACK" if second != "TO" => Some(Tx::End),
+        "ROLLBACK" if !to => Some(Tx::End),
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "LOCK"
             if kind == DbKind::Mysql && second != "TEMPORARY" =>
         {
@@ -268,6 +273,19 @@ mod tests {
         assert_eq!(tx_effect("commit;", DbKind::Sqlite), Some(Tx::End));
         assert_eq!(tx_effect("rollback", DbKind::Mysql), Some(Tx::End));
         assert_eq!(tx_effect("rollback to sp1", DbKind::Postgres), None);
+        assert_eq!(
+            tx_effect("rollback work to savepoint sp1", DbKind::Postgres),
+            None
+        );
+        assert_eq!(tx_effect("rollback work", DbKind::Postgres), Some(Tx::End));
+        assert_eq!(
+            tx_effect("commit and chain", DbKind::Postgres),
+            Some(Tx::Begin)
+        );
+        assert_eq!(
+            tx_effect("commit and no chain", DbKind::Postgres),
+            Some(Tx::End)
+        );
         assert_eq!(
             tx_effect("create table t (a int)", DbKind::Mysql),
             Some(Tx::End)

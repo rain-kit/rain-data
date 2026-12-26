@@ -218,6 +218,8 @@ pub struct ViewDef {
     pub security: String,
     /// WITH CHECK OPTION：CASCADED、LOCAL，为空表示没有。
     pub check_option: String,
+    /// PostgreSQL 视图的其他选项，如 `security_invoker=true`，逗号分隔。替换视图时要写上，不然会被清掉。
+    pub options: String,
 }
 
 /// 函数或存储过程：编辑用的源码和执行时要填写的参数。

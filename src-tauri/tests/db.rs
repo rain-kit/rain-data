@@ -778,6 +778,240 @@ async fn manual_tx(f: &Fixture, id: &str, database: &str) {
     f.pool.close(id);
 }
 
+/// 自连接、UNION 的结果标记为不能编辑，单表查询不标记。
+async fn repeated_tables(f: &Fixture, id: &str, database: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, database).await.unwrap();
+    for (sql, want) in [
+        ("SELECT id, name FROM item", false),
+        (
+            "SELECT a.id, b.name FROM item a JOIN item b ON a.id <> b.id",
+            true,
+        ),
+    ] {
+        let ev = f.run(&tab.id, sql, 10).await;
+        assert_eq!(
+            of_type(&ev, "columns")[0]["repeated"],
+            want,
+            "{sql}: {ev:?}"
+        );
+    }
+    f.pool.close(id);
+}
+
+/// MySQL：DDL 隐式提交后事务状态跟着变，后面的语句重新开启事务。
+async fn mysql_implicit_commit(f: &Fixture, id: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, "shop").await.unwrap();
+    let ev = f
+        .run_with(
+            &tab.id,
+            "INSERT INTO item (id, name) VALUES (901, 'ddl'); CREATE TABLE tx_ddl (id INT)",
+            true,
+            10,
+        )
+        .await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    assert_eq!(ev.last().unwrap()["inTx"], false, "{ev:?}");
+    let ev = f
+        .run_with(&tab.id, "DELETE FROM item WHERE id = 901", true, 10)
+        .await;
+    assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
+    f.queries.end_tx(&tab, true).await.unwrap();
+    let ev = f.run(&tab.id, "DROP TABLE tx_ddl", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    f.pool.close(id);
+}
+
+/// PostgreSQL：事务里出错后提交要报告已回滚；COPY FROM STDIN 报错后会话还能用；切换数据库后不能把修改写到新库。
+async fn postgres_tx_failed(f: &Fixture, id: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, "shop").await.unwrap();
+    let insert = "INSERT INTO item (id, name) VALUES (902, 'failed')";
+    for typed in [false, true] {
+        f.run_with(&tab.id, insert, true, 10).await;
+        let ev = f.run_with(&tab.id, "SELECT 1 / 0", true, 10).await;
+        assert_eq!(of_type(&ev, "error").len(), 1, "{ev:?}");
+        if typed {
+            let ev = f.run_with(&tab.id, "COMMIT", true, 10).await;
+            assert_eq!(of_type(&ev, "error")[0]["error"]["code"], 400010, "{ev:?}");
+            assert_eq!(ev.last().unwrap()["inTx"], false, "{ev:?}");
+        } else {
+            assert_eq!(f.queries.end_tx(&tab, true).await.unwrap_err().code, 400010);
+        }
+        assert_eq!(
+            query_one(f, &tab, "SELECT COUNT(*) FROM item WHERE id = 902", 0).await,
+            "0"
+        );
+    }
+
+    let ev = f.run(&tab.id, "COPY item FROM STDIN", 10).await;
+    assert_eq!(of_type(&ev, "error").len(), 1, "{ev:?}");
+    assert_eq!(query_one(f, &tab, "SELECT 42", 0).await, "42");
+
+    f.pool.tab_use(&tab.id, "postgres").await.unwrap();
+    let req = EditReq {
+        database: "shop".into(),
+        schema: "public".into(),
+        table: "item".into(),
+        changes: serde_json::from_value(
+            json!([{ "op": "delete", "key": [{ "column": "id", "value": "1" }] }]),
+        )
+        .unwrap(),
+        returning: vec![],
+    };
+    let err = edit::apply(&f.pool, &f.queries, &tab, &req, false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, 500009, "{err}");
+    f.pool.close(id);
+}
+
+/// MySQL 的 BIT 列按数字写入，不存成字符编码。
+async fn mysql_bit(f: &Fixture, id: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, "shop").await.unwrap();
+    let ev = f.run(&tab.id, "CREATE TABLE bit_t (id INT PRIMARY KEY, b BIT(8), one BIT(1)); INSERT INTO bit_t VALUES (1, 1, 0)", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    let req = EditReq {
+        database: "shop".into(),
+        schema: String::new(),
+        table: "bit_t".into(),
+        changes: serde_json::from_value(json!([
+            { "op": "update", "key": [{ "column": "id", "value": "1" }], "set": [{ "column": "b", "value": { "t": "text", "v": "5" } }] },
+            { "op": "insert", "values": [
+                { "column": "id", "value": { "t": "text", "v": "2" } },
+                { "column": "b", "value": { "t": "text", "v": "0x0A" } },
+                { "column": "one", "value": { "t": "text", "v": "1" } },
+            ] },
+        ]))
+        .unwrap(),
+        returning: vec![],
+    };
+    edit::apply(&f.pool, &f.queries, &tab, &req, false)
+        .await
+        .unwrap();
+    let sql = "SELECT GROUP_CONCAT(b + 0, '/', one + 0 ORDER BY id) FROM bit_t";
+    assert_eq!(query_one(f, &tab, sql, 0).await, "5/0,10/1");
+    // 唯一索引含表达式时，其余的列不能单独定位行。
+    let ev = f.run(&tab.id, "CREATE UNIQUE INDEX uq_expr ON bit_t (one, (b + 0)); CREATE UNIQUE INDEX uq_b ON bit_t (b)", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    let mut s = f.pool.temp_session(id, "shop").await.unwrap();
+    assert_eq!(s.unique_keys("shop", "", "bit_t").await.unwrap(), [["b"]]);
+    drop(s);
+    let ev = f.run(&tab.id, "DROP TABLE bit_t", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    f.pool.close(id);
+}
+
+/// SQLite 重建表：引用它的子表的行保留，表达式默认值还在。
+async fn sqlite_rebuild(f: &Fixture, id: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, "main").await.unwrap();
+    let ev = f
+        .run(
+            &tab.id,
+            "CREATE TABLE rb_parent (id INTEGER PRIMARY KEY, at TEXT DEFAULT (datetime('now')), n INT);\n\
+             CREATE TABLE rb_child (id INTEGER PRIMARY KEY, pid INT REFERENCES rb_parent (id) ON DELETE CASCADE);\n\
+             INSERT INTO rb_parent (id, n) VALUES (1, 1);\nINSERT INTO rb_child VALUES (1, 1), (2, 1)",
+            10,
+        )
+        .await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    let old = design::load(&f.pool, id, "main", "", "rb_parent")
+        .await
+        .unwrap();
+    let mut new = old.clone();
+    new.columns.retain(|c| c.name != "n");
+    let req = DesignReq {
+        database: "main".into(),
+        schema: String::new(),
+        original: Some(old),
+        table: new,
+    };
+    design::save(&f.pool, id, &req).await.unwrap();
+    assert_eq!(
+        query_one(f, &tab, "SELECT COUNT(*) FROM rb_child", 0).await,
+        "2"
+    );
+    let def = design::load(&f.pool, id, "main", "", "rb_parent")
+        .await
+        .unwrap();
+    assert_eq!(def.columns.len(), 2, "{def:?}");
+    assert!(def.columns[1].default.contains("datetime"), "{def:?}");
+    let ev = f
+        .run(&tab.id, "DROP TABLE rb_child; DROP TABLE rb_parent", 10)
+        .await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    f.pool.close(id);
+}
+
+/// PostgreSQL 传输到同一个库的另一个模式：视图、函数建在目标模式里，引用的也是目标模式的对象。
+async fn postgres_transfer_schema(f: &Fixture, id: &str) {
+    f.pool.open(id, None).await.unwrap();
+    let tab = f.pool.tab_open(id, "shop").await.unwrap();
+    let ev = f
+        .run(
+            &tab.id,
+            "DROP SCHEMA IF EXISTS xs_a CASCADE; DROP SCHEMA IF EXISTS xs_b CASCADE; CREATE SCHEMA xs_a; CREATE SCHEMA xs_b;\n\
+             CREATE TABLE xs_a.t (id INT PRIMARY KEY, at TIMESTAMP);\n\
+             CREATE TABLE xs_a.c (id INT PRIMARY KEY, tid INT REFERENCES xs_a.t (id));\n\
+             CREATE FUNCTION xs_a.twice(v INT) RETURNS INT LANGUAGE sql AS $$ SELECT v * 2 $$;\n\
+             CREATE VIEW xs_a.v AS SELECT xs_a.twice(id) AS n FROM xs_a.t;\n\
+             INSERT INTO xs_a.t VALUES (1, NULL), (2, NULL);\nINSERT INTO xs_a.c VALUES (1, 1)",
+            10,
+        )
+        .await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    let req = |options: Value| {
+        json!({
+            "source": { "connId": id, "database": "shop", "schema": "xs_a" },
+            "target": { "connId": id, "database": "shop", "schema": "xs_b" },
+            "options": options,
+        })
+    };
+    let r = transfer(f, req(json!({}))).await;
+    assert_eq!((r.errors, r.tables, r.objects), (0, 2, 2), "{:?}", r.log);
+    // 外键不是级联删除，清空后重写也不能被挡住。
+    let r = transfer(f, req(json!({ "content": "data", "empty": true }))).await;
+    assert_eq!((r.errors, r.rows), (0, 3), "{:?}", r.log);
+    let ev = f.run(&tab.id, "DROP SCHEMA xs_a CASCADE", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    assert_eq!(
+        query_one(f, &tab, "SELECT SUM(n) FROM xs_b.v", 0).await,
+        "6"
+    );
+    // 编辑视图后原来的选项还在。
+    let ev = f
+        .run(
+            &tab.id,
+            "ALTER VIEW xs_b.v SET (security_invoker = true, security_barrier = true)",
+            10,
+        )
+        .await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    let old = view::load(&f.pool, id, "shop", "xs_b", "v").await.unwrap();
+    let changed = ViewDef {
+        definition: "SELECT id AS n FROM xs_b.t".into(),
+        ..old.clone()
+    };
+    let req = ViewReq {
+        database: "shop".into(),
+        schema: "xs_b".into(),
+        original: Some(old.clone()),
+        view: changed,
+    };
+    view::save(&f.pool, id, &req).await.unwrap();
+    let new = view::load(&f.pool, id, "shop", "xs_b", "v").await.unwrap();
+    assert!(
+        new.options.contains("security_invoker=true") && new.options == old.options,
+        "{new:?}"
+    );
+    let ev = f.run(&tab.id, "DROP SCHEMA xs_b CASCADE", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    f.pool.close(id);
+}
+
 /// 元数据会话被慢查询占着时另开一个会话，读取对象列表不用排在后面。
 async fn meta_sessions(f: &Fixture, id: &str, database: &str, schema: &str) {
     f.pool.open(id, None).await.unwrap();
@@ -4387,6 +4621,8 @@ async fn sqlite_end_to_end() {
     exercise(&f, &id, DbKind::Sqlite, "main", "").await;
     lint(&f, &id, DbKind::Sqlite, "main", "").await;
     manual_tx(&f, &id, "main").await;
+    repeated_tables(&f, &id, "main").await;
+    sqlite_rebuild(&f, &id).await;
     bulk_run(&f, &id, "main").await;
     export_data(&f, &id, DbKind::Sqlite, "main", "").await;
     binary_cell(&f, &id, "main", "").await;
@@ -4605,6 +4841,9 @@ async fn servers_body() {
     exercise(&f, &my, DbKind::Mysql, "shop", "").await;
     lint(&f, &my, DbKind::Mysql, "shop", "").await;
     manual_tx(&f, &my, "shop").await;
+    repeated_tables(&f, &my, "shop").await;
+    mysql_implicit_commit(&f, &my).await;
+    mysql_bit(&f, &my).await;
     bulk_run(&f, &my, "shop").await;
     users(&f, &my, DbKind::Mysql, c.port("mysql", "3306"), "shop", "").await;
     export_data(&f, &my, DbKind::Mysql, "shop", "").await;
@@ -4673,6 +4912,9 @@ async fn servers_body() {
     exercise(&f, &pg, DbKind::Postgres, "shop", "public").await;
     lint(&f, &pg, DbKind::Postgres, "shop", "public").await;
     manual_tx(&f, &pg, "shop").await;
+    repeated_tables(&f, &pg, "shop").await;
+    postgres_tx_failed(&f, &pg).await;
+    postgres_transfer_schema(&f, &pg).await;
     bulk_run(&f, &pg, "shop").await;
     meta_sessions(&f, &pg, "shop", "public").await;
     users(&f, &pg, DbKind::Postgres, c.port("postgres", "5432"), "shop", "public").await;
@@ -5169,6 +5411,7 @@ async fn redis(f: &Fixture, c: &Containers) {
             KvOp::HSet {
                 field: k("f3"),
                 value: k("v3"),
+                expect: None,
             },
             KvOp::HDel { field: k("f1") },
         ],
@@ -5243,6 +5486,41 @@ async fn redis(f: &Fixture, c: &Containers) {
     .await
     .unwrap();
     assert_eq!(kv_exec(f, &tab, "SISMEMBER s w").await["value"], "1");
+    // 元素全部换掉时键不会中途消失，过期时间保留。
+    kv_exec(f, &tab, "SADD ttl_s a b").await;
+    kv_exec(f, &tab, "RPUSH ttl_l a").await;
+    kv_exec(f, &tab, "EXPIRE ttl_s 500").await;
+    kv_exec(f, &tab, "EXPIRE ttl_l 500").await;
+    let swap = [
+        KvOp::SRem { member: k("a") },
+        KvOp::SRem { member: k("b") },
+        KvOp::SAdd { member: k("a") },
+        KvOp::SAdd { member: k("c") },
+    ];
+    kv.apply(&id, 1, &k("ttl_s"), &swap).await.unwrap();
+    let swap = [
+        KvOp::LDel {
+            index: 0,
+            expect: e("a"),
+        },
+        KvOp::Push {
+            value: k("z"),
+            head: true,
+        },
+    ];
+    kv.apply(&id, 1, &k("ttl_l"), &swap).await.unwrap();
+    assert_eq!(kv_exec(f, &tab, "SCARD ttl_s").await["value"], "2");
+    assert_eq!(kv_exec(f, &tab, "SISMEMBER ttl_s a").await["value"], "1");
+    assert_eq!(kv_exec(f, &tab, "LLEN ttl_l").await["value"], "1");
+    for key in ["ttl_s", "ttl_l"] {
+        let ttl: i64 = kv_exec(f, &tab, &format!("TTL {key}")).await["value"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(ttl > 0, "{key}: {ttl}");
+        kv_exec(f, &tab, &format!("DEL {key}")).await;
+    }
     // 修改字符串保留过期时间。
     kv.expire(&id, 1, &k("user:1"), Some(100_000))
         .await
@@ -5253,10 +5531,52 @@ async fn redis(f: &Fixture, c: &Containers) {
         &k("user:1"),
         &[KvOp::Set {
             value: Bytes(vec![0, 1]),
+            expect: None,
         }],
     )
     .await
     .unwrap();
+    // 打开后被别人改过的值不覆盖。
+    kv_exec(f, &tab, "SET race new").await;
+    kv_exec(f, &tab, "HSET raceh f new").await;
+    let old = || Some(e("old"));
+    kv.apply(
+        &id,
+        1,
+        &k("race"),
+        &[KvOp::Set {
+            value: k("mine"),
+            expect: old(),
+        }],
+    )
+    .await
+    .unwrap_err();
+    kv.apply(
+        &id,
+        1,
+        &k("raceh"),
+        &[KvOp::HSet {
+            field: k("f"),
+            value: k("mine"),
+            expect: old(),
+        }],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(kv_exec(f, &tab, "GET race").await["value"], "new");
+    kv.apply(
+        &id,
+        1,
+        &k("race"),
+        &[KvOp::Set {
+            value: k("mine"),
+            expect: Some(e("new")),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(kv_exec(f, &tab, "GET race").await["value"], "mine");
+    kv_exec(f, &tab, "DEL race raceh").await;
     let i = kv.key_info(&id, 1, &k("user:1")).await.unwrap();
     assert!(i.ttl > 0 && i.len == Some(2), "{i:?}");
     kv.expire(&id, 1, &k("user:1"), None).await.unwrap();
@@ -5421,6 +5741,25 @@ async fn redis(f: &Fixture, c: &Containers) {
     assert_eq!(
         kv.acl_save(&id, "", &AclEdit { keys: s(&["app:*"]), ..renamed.clone() }, false).await.unwrap_err().code,
         600008
+    );
+    // 名称已被占用时不能新建，default 用户不能改名。
+    assert_eq!(
+        kv.acl_save(&id, "", &renamed, false)
+            .await
+            .unwrap_err()
+            .code,
+        900011
+    );
+    let other = AclEdit {
+        name: "rd_acl3".into(),
+        ..renamed.clone()
+    };
+    assert_eq!(
+        kv.acl_save(&id, "default", &other, false)
+            .await
+            .unwrap_err()
+            .code,
+        900012
     );
     kv.acl_drop(&id, "rd_acl2", false).await.unwrap();
     assert!(!kv.acl_users(&id).await.unwrap().users.iter().any(|u| u.name == "rd_acl2"));
@@ -6405,6 +6744,19 @@ async fn search_exercise(f: &Fixture, case: &SearchCase, conn: Connection) {
         .await
         .unwrap();
     let err = sp.exec(&id, "PUT", &path, Some(changed)).await.unwrap_err();
+    // 编辑窗口用原文读写，超过 2^53 的整数不变。
+    let raw = "{\n  \"big_num\": 9007199254740993,\n  \"n\": 1\n}";
+    sp.exec_text(&id, "PUT", "/rd_items/_doc/raw?refresh=true", raw.into())
+        .await
+        .unwrap();
+    let doc = sp.doc_source(&id, "/rd_items/_doc/raw").await.unwrap();
+    assert!(
+        doc.source.contains("9007199254740993") && doc.seq_no.is_some(),
+        "{doc:?}"
+    );
+    sp.exec(&id, "DELETE", "/rd_items/_doc/raw?refresh=true", None)
+        .await
+        .unwrap();
     assert_eq!(
         err.code,
         rain_data::error::SEARCH_CONFLICT.0,

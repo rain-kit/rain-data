@@ -21,7 +21,7 @@ export type SearchTask =
   | { type: "addAlias"; conn: ConnView; index?: string }
   | { type: "deleteAlias"; conn: ConnView; alias: AliasInfo }
   /** hit 为空时新建文档。 */
-  | { type: "editDoc"; conn: ConnView; index: string; hit?: SearchHit; onSaved?: (id: string) => void }
+  | { type: "editDoc"; conn: ConnView; index: string; hit?: SearchHit; /** 文档原文，没有时用 hit 里的。 */ text?: string; onSaved?: (id: string) => void }
   | { type: "deleteDocs"; conn: ConnView; hits: SearchHit[]; onDone?: () => void }
   | ({ type: "exportDocs" } & DocExportTask)
   | { type: "importDocs"; conn: ConnView; index?: string; onDone?: () => void };
@@ -573,7 +573,7 @@ function EditDoc({ task, onClose }: Props<"editDoc">) {
   const hit = task.hit;
   const [id, setId] = useState(hit?._id ?? "");
   const [routing, setRouting] = useState(hit?._routing ?? "");
-  const [text, setText] = useState(() => JSON.stringify(hit?._source ?? {}, null, 2));
+  const [text, setText] = useState(() => task.text ?? JSON.stringify(hit?._source ?? {}, null, 2));
   const [error, setError] = useState("");
   const ok = () => {
     const v = parseJson(text);
@@ -585,8 +585,10 @@ function EditDoc({ task, onClose }: Props<"editDoc">) {
         routing: routing.trim() || undefined,
         if_seq_no: hit?._seq_no,
         if_primary_term: hit?._primary_term,
+        // 新建时 ID 已经存在就报错，不覆盖原来的文档。
+        op_type: !hit && id.trim() ? "create" : undefined,
       };
-      const r = await searchApi.exec<{ _id?: string }>(task.conn.id, id.trim() ? "PUT" : "POST", docPath(index, id.trim() || undefined, query), v.value);
+      const r = await searchApi.execText<{ _id?: string }>(task.conn.id, id.trim() ? "PUT" : "POST", docPath(index, id.trim() || undefined, query), text);
       task.onSaved?.(r?._id ?? id.trim());
     }, t(hit ? "search.doc.saved" : "search.doc.created"));
   };

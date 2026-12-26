@@ -83,7 +83,8 @@ enum Cat {
     Binary(u32, bool),
     Blob,
     Date,
-    Time(bool),
+    /// 是否带时区、小数秒位数。
+    Time(bool, Option<u32>),
     /// 是否带时区、小数秒位数。
     Timestamp(bool, Option<u32>),
     Year,
@@ -227,7 +228,7 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
             "varbinary" => Cat::Binary(t.n(0).unwrap_or(255), false),
             "tinyblob" | "blob" | "mediumblob" | "longblob" => Cat::Blob,
             "date" => Cat::Date,
-            "time" => Cat::Time(false),
+            "time" => Cat::Time(false, t.n(0)),
             "datetime" => Cat::Timestamp(false, t.n(0)),
             // TIMESTAMP 按 UTC 保存，读写时会话时区都是 UTC。
             "timestamp" => Cat::Timestamp(true, t.n(0)),
@@ -250,8 +251,11 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
             "text" | "xml" | "citext" => Cat::Text,
             "bytea" => return (Cat::Blob, Conv::PgBytea),
             "date" => Cat::Date,
-            "time" | "timetz" => Cat::Time(t.tz || b == "timetz"),
-            "timestamp" | "timestamptz" => Cat::Timestamp(t.tz || b == "timestamptz", t.n(0)),
+            // 不写位数时保留 6 位小数秒。
+            "time" | "timetz" => Cat::Time(t.tz || b == "timetz", t.n(0).or(Some(6))),
+            "timestamp" | "timestamptz" => {
+                Cat::Timestamp(t.tz || b == "timestamptz", t.n(0).or(Some(6)))
+            }
             "interval" => Cat::Interval,
             "json" | "jsonb" => Cat::Json,
             "uuid" => Cat::Uuid,
@@ -276,7 +280,7 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
             "numeric" | "decimal" => Cat::Decimal(t.decimal()),
             "date" => Cat::Date,
             "datetime" | "timestamp" => Cat::Timestamp(false, None),
-            "time" => Cat::Time(false),
+            "time" => Cat::Time(false, None),
             "json" => Cat::Json,
             "uuid" => Cat::Uuid,
             // 其他写法按 SQLite 的类型亲和性规则。
@@ -291,6 +295,14 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
 }
 
 /// 二进制类型（BINARY、VARBINARY、BLOB、BYTEA 等）。
+pub fn is_bit(kind: DbKind, ty: &str) -> bool {
+    kind == DbKind::Mysql
+        && ty
+            .trim_start()
+            .get(..3)
+            .is_some_and(|t| t.eq_ignore_ascii_case("bit"))
+}
+
 pub fn is_binary(kind: DbKind, ty: &str) -> bool {
     matches!(classify(kind, ty).0, Cat::Binary(..) | Cat::Blob)
 }
@@ -322,7 +334,7 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
             Cat::Binary(n, _) if *n <= 65535 => exact(format!("varbinary({n})")),
             Cat::Binary(..) | Cat::Blob => exact("longblob".into()),
             Cat::Date => exact("date".into()),
-            Cat::Time(tz) => ("time".into(), !tz),
+            Cat::Time(tz, p) => (with_precision("time", p.map(|p| p.min(6))), !tz),
             Cat::Timestamp(false, p) => exact(with_precision("datetime", p.map(|p| p.min(6)))),
             Cat::Timestamp(true, p) => lossy(with_precision("datetime", p.map(|p| p.min(6)))),
             Cat::Year => exact("year".into()),
@@ -353,7 +365,14 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
             Cat::Varchar(None) | Cat::Text => exact("text".into()),
             Cat::Binary(..) | Cat::Blob => exact("bytea".into()),
             Cat::Date => exact("date".into()),
-            Cat::Time(tz) => exact(if *tz { "time with time zone" } else { "time" }.into()),
+            Cat::Time(tz, p) => {
+                let base = with_precision("time", *p);
+                exact(if *tz {
+                    format!("{base} with time zone")
+                } else {
+                    base
+                })
+            }
             Cat::Timestamp(tz, p) => {
                 let base = with_precision("timestamp", *p);
                 exact(if *tz { format!("{base} with time zone") } else { base })
@@ -382,7 +401,7 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
             Cat::Varchar(None) | Cat::Text | Cat::Json | Cat::Uuid | Cat::Interval => exact("TEXT".into()),
             Cat::Binary(..) | Cat::Blob => exact("BLOB".into()),
             Cat::Date => exact("DATE".into()),
-            Cat::Time(tz) => ("TIME".into(), !tz),
+            Cat::Time(tz, _) => ("TIME".into(), !tz),
             Cat::Timestamp(..) => exact("DATETIME".into()),
             Cat::Enum(_) | Cat::Set(_) | Cat::Other => lossy("TEXT".into()),
         },
@@ -418,7 +437,11 @@ pub fn map_type(from: DbKind, to: DbKind, ty: &str) -> Mapped {
     // 有转换的值只在目标不是同样的表示时才需要转换。
     let conv = match (conv, &cat, to) {
         (Conv::BoolToInt, _, DbKind::Postgres) => Conv::None,
-        (Conv::None, Cat::Time(true) | Cat::Timestamp(true, _), DbKind::Mysql) if from == DbKind::Postgres => Conv::StripTz,
+        (Conv::None, Cat::Time(true, _) | Cat::Timestamp(true, _), DbKind::Mysql)
+            if from == DbKind::Postgres =>
+        {
+            Conv::StripTz
+        }
         (c, ..) => c,
     };
     Mapped { data_type, exact, conv }
@@ -449,7 +472,7 @@ pub fn family(kind: DbKind, ty: &str) -> Family {
         Cat::Decimal(_) | Cat::Float4 | Cat::Float8 => Family::Numeric,
         Cat::Char(_) | Cat::Varchar(_) | Cat::Text | Cat::Enum(_) | Cat::Set(_) | Cat::Uuid | Cat::Json => Family::Text,
         Cat::Binary(..) | Cat::Blob => Family::Binary,
-        Cat::Date | Cat::Time(_) | Cat::Timestamp(..) => Family::DateTime,
+        Cat::Date | Cat::Time(..) | Cat::Timestamp(..) => Family::DateTime,
         Cat::Interval | Cat::Other => Family::Other,
     }
 }
@@ -524,7 +547,15 @@ mod tests {
         assert_eq!(m(Postgres, Mysql, "numeric"), ("decimal(65,30)".into(), false));
         assert_eq!(m(Postgres, Mysql, "timestamp(3) without time zone"), ("datetime(3)".into(), true));
         let tz = map_type(Postgres, Mysql, "timestamp with time zone");
-        assert_eq!((tz.data_type.as_str(), tz.exact, tz.conv), ("datetime", false, Conv::StripTz));
+        assert_eq!(
+            (tz.data_type.as_str(), tz.exact, tz.conv),
+            ("datetime(6)", false, Conv::StripTz)
+        );
+        assert_eq!(
+            m(Postgres, Mysql, "time without time zone"),
+            ("time(6)".into(), true)
+        );
+        assert_eq!(m(Mysql, Postgres, "time(3)"), ("time(3)".into(), true));
         assert_eq!(m(Postgres, Mysql, "uuid"), ("char(36)".into(), true));
         assert_eq!(m(Postgres, Mysql, "integer[]"), ("longtext".into(), false));
         assert_eq!(map_type(Postgres, Mysql, "bytea").conv, Conv::PgBytea);

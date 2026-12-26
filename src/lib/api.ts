@@ -134,6 +134,7 @@ export const ErrorCode = {
   kvCancelled: 900006,
   savedQueryExists: 400007,
   savedQueryNotFound: 400008,
+  txFailed: 400010,
 } as const;
 
 export const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as ApiError).code : undefined);

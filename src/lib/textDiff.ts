@@ -56,9 +56,13 @@ function inline(a: string, b: string, o: DiffOptions): [DiffPart[], DiffPart[]] 
   if (a.length + b.length > 4000) return [[{ text: a, changed: true }], [{ text: b, changed: true }]];
   const left: DiffPart[] = [];
   const right: DiffPart[] = [];
+  // 忽略大小写时相同的部分只给出一边的写法，两边都从原文里取。
+  let i = 0;
+  let j = 0;
   for (const c of diffChars(a, b, { ignoreCase: o.ignoreCase })) {
-    if (!c.added) left.push({ text: c.value, changed: c.removed });
-    if (!c.removed) right.push({ text: c.value, changed: c.added });
+    const n = c.value.length;
+    if (!c.added) left.push({ text: a.slice(i, (i += n)), changed: c.removed });
+    if (!c.removed) right.push({ text: b.slice(j, (j += n)), changed: c.added });
   }
   return [left, right];
 }

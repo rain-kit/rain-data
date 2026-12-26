@@ -291,11 +291,12 @@ pub fn import(text: &str, password: &str) -> ApiResult<Imported> {
         }
     }
     for c in &mut file.connections {
+        // 先补上旧文件没有的代理方式，不然代理密码没有地方放。
+        c.upgrade();
         c.clear_secrets();
         if let Some(m) = payload.connections.remove(&c.id) {
             put_secrets(c.secrets_mut(), m);
         }
-        c.upgrade();
         c.normalize();
         let invalid = |reason: Msg| {
             let name = &c.name;

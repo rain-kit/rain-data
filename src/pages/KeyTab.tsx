@@ -22,7 +22,7 @@ import KvDialog, { textareaClass, type KvTask } from "../components/KvDialogs";
 import { Button, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, Switch } from "../components/ui";
 import { ErrorCode, errorCode } from "../lib/api";
 import { useDb } from "../lib/db";
-import { formatBytes, formatTtl } from "../lib/format";
+import { formatBytes, formatTtl, reformatJson, keepEol } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import {
   blobBinary,
@@ -560,10 +560,14 @@ function StringView({ ctx }: { ctx: ViewCtx }) {
   const [b64, setB64] = useState("");
   const { busy, run } = useCommit(ctx);
 
-  const load = async (first: boolean) => {
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  /** base 是开始读取（或保存）时的内容，期间又输入过时保留输入的内容。 */
+  const load = async (first: boolean, base = draftRef.current) => {
     try {
       const v = await kvApi.string(ctx.conn.id, ctx.db, ctx.name);
       setValue(v);
+      if (!first && draftRef.current !== base) return;
       setDraft(blobBytes(v));
       setB64(base64Of(bytesOf(blobBytes(v))));
       if (first && !ctx.format && blobBinary(v)) setModeState("hex");
@@ -592,7 +596,7 @@ function StringView({ ctx }: { ctx: ViewCtx }) {
   const json = (() => {
     if (mode !== "json") return null;
     try {
-      return JSON.stringify(JSON.parse(bytesLabel(draft)), null, 2);
+      return reformatJson(bytesLabel(draft));
     } catch {
       return undefined;
     }
@@ -603,7 +607,8 @@ function StringView({ ctx }: { ctx: ViewCtx }) {
     setB64(base64Of(bytesOf(original)));
   };
 
-  const save = () => run([{ op: "set", value: draft }], () => load(false));
+  const ops = (): KvOp[] => [{ op: "set", value: draft, expect: value ? expectOf(value) : undefined }];
+  const save = () => run(ops(), () => load(false, draft));
 
   if (!value) return null;
   const shown = changed ? draft : original;
@@ -630,7 +635,7 @@ function StringView({ ctx }: { ctx: ViewCtx }) {
         {blobTruncated(value) && <span className="truncate text-xs text-amber-700 dark:text-amber-400">{t("kv.string.partial", { size: formatBytes(blobLen(value)) })}</span>}
         {b64Bad && <span className="truncate text-xs text-red-600 dark:text-red-400">{t("kv.string.badBase64")}</span>}
         <div className="ml-auto flex items-center gap-2">
-          <Button size="sm" disabled={!canSave || busy} onClick={() => ctx.preview([{ op: "set", value: draft }])}>
+          <Button size="sm" disabled={!canSave || busy} onClick={() => ctx.preview(ops())}>
             {t("kv.stage.preview")}
           </Button>
           <Button size="sm" disabled={!changed || busy} onClick={revert}>
@@ -673,8 +678,8 @@ function StringView({ ctx }: { ctx: ViewCtx }) {
               className={cx(textareaClass, "h-full min-h-40")}
               spellCheck={false}
               readOnly={!writable || isBinary(draft)}
-              value={bytesLabel(draft)}
-              onChange={(e) => setDraft(e.target.value)}
+              value={bytesLabel(draft).replace(/\r\n/g, "\n")}
+              onChange={(e) => setDraft(keepEol(typeof original === "string" ? original : "", e.target.value))}
             />
           )}
         </div>
@@ -688,7 +693,7 @@ function StringView({ ctx }: { ctx: ViewCtx }) {
 function HashView({ ctx }: { ctx: ViewCtx }) {
   const { t } = useI18n();
   const scan = useScan<FieldValue>((c, p) => kvApi.hash(ctx.conn.id, ctx.db, ctx.name, c, p, PAGE), (x) => bytesId(x.field), ctx.fail);
-  const stage = useStage<{ field: Bytes; value: Bytes | null; isNew: boolean }>(ctx.setDirty);
+  const stage = useStage<{ field: Bytes; value: Bytes | null; isNew: boolean; expect?: Expect }>(ctx.setDirty);
   const [edit, setEdit] = useState<EditReq | null>(null);
   const { busy, run } = useCommit(ctx);
   useEffect(() => {
@@ -697,7 +702,7 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
   useTick(ctx, scan.refresh);
 
   const loaded = new Set(scan.items.map((x) => bytesId(x.field)));
-  const editValue = (field: Bytes, current: KvBlob | Bytes, staged: boolean, isNew: boolean) =>
+  const editValue = (field: Bytes, current: KvBlob | Bytes, staged: boolean, isNew: boolean, expect?: Expect) =>
     setEdit({
       title: t("kv.hash.edit"),
       field: { text: bytesLabel(field), editable: false, binary: isBinary(field) },
@@ -707,7 +712,7 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
         binary: staged ? isBinary(current as Bytes) : blobBinary(current as KvBlob),
         full: !staged && blobTruncated(current as KvBlob) ? () => kvApi.memberValue(ctx.conn.id, ctx.db, ctx.name, { kind: "field", field }) : undefined,
       },
-      onOk: ({ value }) => stage.put(bytesId(field), { field, value, isNew }),
+      onOk: ({ value }) => stage.put(bytesId(field), { field, value, isNew, expect }),
     });
 
   const rows: MemberRow[] = [
@@ -728,7 +733,7 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
         id,
         state: s ? (s.value === null ? ("del" as const) : ("edit" as const)) : undefined,
         cells: [{ plain: x.field }, s?.value != null ? { bytes: s.value } : { blob: x.value }],
-        onEdit: () => (s?.value != null ? editValue(x.field, s.value, true, false) : editValue(x.field, x.value, false, false)),
+        onEdit: () => (s?.value != null ? editValue(x.field, s.value, true, false, s.expect) : editValue(x.field, x.value, false, false, expectOf(x.value))),
         onDelete: () => stage.put(id, { field: x.field, value: null, isNew: false }),
         onUndo: () => stage.drop(id),
         copy: async (fmt: ValueFormat) => {
@@ -740,7 +745,7 @@ function HashView({ ctx }: { ctx: ViewCtx }) {
     }),
   ];
 
-  const ops = () => [...stage.map.values()].map((s): KvOp => (s.value === null ? { op: "hDel", field: s.field } : { op: "hSet", field: s.field, value: s.value }));
+  const ops = () => [...stage.map.values()].map((s): KvOp => (s.value === null ? { op: "hDel", field: s.field } : { op: "hSet", field: s.field, value: s.value, expect: s.expect }));
   const commit = () =>
     run(ops(), () => {
       stage.clear();
@@ -1195,7 +1200,15 @@ function StreamView({ ctx }: { ctx: ViewCtx }) {
       onChange={setTab}
     />
   );
-  return tab === "entries" ? <StreamEntries ctx={ctx} switcher={switcher} /> : <StreamGroups ctx={ctx} switcher={switcher} />;
+  // 切到消费组时只隐藏，还没提交的修改要留着。
+  return (
+    <>
+      <div className={tab === "entries" ? "contents" : "hidden"}>
+        <StreamEntries ctx={ctx} switcher={switcher} />
+      </div>
+      {tab === "groups" && <StreamGroups ctx={ctx} switcher={switcher} />}
+    </>
+  );
 }
 
 function StreamEntries({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode }) {
@@ -1214,17 +1227,17 @@ function StreamEntries({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode })
   const { busy, run } = useCommit(ctx);
   useEffect(() => ctx.setDirty(removes.map.size + adds.length > 0), [removes.map, adds]);
 
-  const load = async (first: boolean, r = rev) => {
+  const load = async (first: boolean, r = rev, count = PAGE) => {
     setLoading(true);
     try {
       const last = first ? null : entries[entries.length - 1]?.id;
       const from = lo.trim() || "-";
       const to = hi.trim() || "+";
       const [start, end] = r ? [from, last ?? to] : [last ?? from, to];
-      let list = await kvApi.stream(ctx.conn.id, ctx.db, ctx.name, start, end, r, PAGE + (last ? 1 : 0));
+      let list = await kvApi.stream(ctx.conn.id, ctx.db, ctx.name, start, end, r, count + (last ? 1 : 0));
       if (last) list = list.filter((e) => e.id !== last);
       setEntries((cur) => (first ? list : [...cur, ...list]));
-      setDone(list.length < PAGE);
+      setDone(list.length < count);
     } catch (e) {
       ctx.fail(e);
     } finally {
@@ -1234,7 +1247,8 @@ function StreamEntries({ ctx, switcher }: { ctx: ViewCtx; switcher: ReactNode })
   useEffect(() => {
     load(true);
   }, []);
-  useTick(ctx, () => load(true));
+  // 自动刷新时保留已经加载的条数，不退回第一页。
+  useTick(ctx, () => load(true, rev, Math.max(PAGE, entries.length)));
 
   const rows: MemberRow[] = [
     ...adds.map((a) => ({

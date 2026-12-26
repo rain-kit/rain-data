@@ -3,7 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
 import type { ApiErrorBody, Cell, Column, Connection, EditValue, SearchFeatures, SearchInfo, SourceOptions } from "./types";
 import { isComplete, type FilterNode, type FilterOp, type Join } from "./filter";
-import { DEFAULT_PORT, hostPort } from "./format";
+import { DEFAULT_PORT, hostPort, reformatJson } from "./format";
 
 export interface IndexInfo {
   name: string;
@@ -129,6 +129,9 @@ export interface DocsPage {
   total: number;
   exact: boolean;
   took: number;
+  /** 查询失败的分片数，大于 0 时结果不完整。 */
+  shardsFailed: number;
+  shardsTotal: number;
   pit: boolean;
   next?: unknown[];
   window?: number;
@@ -256,6 +259,9 @@ export const searchApi = {
   /** 修改文档、索引、别名等，只读连接会被拒绝。 */
   exec: <T = unknown>(id: string, method: string, path: string, body?: unknown) =>
     invoke<T>("search_exec", { id, method, path, body: body ?? null }),
+  /** 请求体是 JSON 原文，原样发送，很大的整数不会变。 */
+  execText: <T = unknown>(id: string, method: string, path: string, text: string) => invoke<T>("search_exec", { id, method, path, text }),
+  docSource: (id: string, path: string) => invoke<{ source: string; seqNo: number | null; primaryTerm: number | null }>("search_doc_source", { id, path }),
   cancelTask: (id: string, task: string) => invoke<void>("search_task_cancel", { id, task }),
   /** 导出和导入是后台任务：task 由前端生成，用 transferApi.cancel(task) 停止。 */
   exportPick: (name: string, format: DocFormat) => invoke<string | null>("search_export_pick", { name, format }),
@@ -282,7 +288,7 @@ export const isDateType = (t: string) => t === "date" || t === "date_nanos";
 export function searchOpsFor(type: string): FilterOp[] {
   if (TEXT.has(type)) return ["match", "matchPhrase", "queryString", "notNull", "isNull"];
   if (KEYWORD.has(type)) return ["eq", "ne", "in", "startsWith", "wildcard", "regexp", "notNull", "isNull"];
-  if (NUMERIC.has(type) || isDateType(type)) return ["eq", "ne", "gt", "ge", "lt", "le", "between", "in", "notNull", "isNull"];
+  if (NUMERIC.has(type) || isDateType(type) || type === "ip") return ["eq", "ne", "gt", "ge", "lt", "le", "between", "in", "notNull", "isNull"];
   if (type === "boolean") return ["eq", "ne", "notNull", "isNull"];
   return ["eq", "ne", "notNull", "isNull", "queryString"];
 }
@@ -378,6 +384,13 @@ export function fieldValue(v: EditValue, type: string, orig: unknown): { value: 
     return { value: b === "true" ? true : b === "false" ? false : s };
   }
   return { value: s };
+}
+
+/** 对象里（包括内层）有没有字段在 next 里被去掉。`_update` 的局部文档是合并，去掉的字段要整个替换才会消失。 */
+export function dropsKeys(orig: unknown, next: unknown): boolean {
+  const plain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  if (!plain(orig) || !plain(next)) return false;
+  return Object.keys(orig).some((k) => !(k in next) || dropsKeys(orig[k], next[k]));
 }
 
 /** 表格的列：元数据列加上 _source 的顶层字段；映射里有的按映射顺序，其余按出现顺序排在后面。 */
@@ -525,7 +538,7 @@ export const searchRequestText = (index: string) => `GET /${enc(index)}/_search\
 /** JSON 文本缩进两格，不是 JSON 时原样返回。 */
 export function prettyJson(text: string): string {
   try {
-    return JSON.stringify(JSON.parse(text), null, 2);
+    return reformatJson(text);
   } catch {
     return text;
   }
@@ -540,7 +553,7 @@ export function formatBody(body: string, ndjson: boolean): string {
     .filter(Boolean)
     .map((l) => {
       try {
-        return JSON.stringify(JSON.parse(l));
+        return reformatJson(l, 0);
       } catch {
         return l;
       }

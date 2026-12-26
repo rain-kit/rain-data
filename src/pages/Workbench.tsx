@@ -169,6 +169,8 @@ export default function Workbench({
   /** 有未提交修改的表数据标签。 */
   const [dirty, setDirty] = useState<Record<string, boolean>>({});
   const [closing, setClosing] = useState<string[] | null>(null);
+  /** 要关闭的连接：它的标签正在执行或有未提交的修改，等待确认。 */
+  const [closingConn, setClosingConn] = useState<string | null>(null);
   /** 信息面板显示的内容：最近在对象树、对象列表里选中的，或切换到的标签里的表、数据库。 */
   const [info, setInfo] = useState<InfoTarget | null>(null);
   /** 下一次切换标签时信息面板保持不变。 */
@@ -180,6 +182,8 @@ export default function Workbench({
   activeRef.current = active;
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   /** 查询标签当前的内容，保存标签时用。 */
   const drafts = useRef<Record<string, string>>({});
   /** 显示过的标签。恢复的标签第一次切换到时才挂载，避免启动时连接全部数据库。 */
@@ -264,7 +268,11 @@ export default function Workbench({
         dirty: dirtyRef.current[key] || undefined,
       };
     });
-    localStorage.setItem(STORE, JSON.stringify({ tabs: list, active: tabsRef.current.findIndex((x) => x.key === activeRef.current) }));
+    try {
+      localStorage.setItem(STORE, JSON.stringify({ tabs: list, active: tabsRef.current.findIndex((x) => x.key === activeRef.current) }));
+    } catch {
+      // 内容太多超出存储上限时保留上一次保存的标签。
+    }
   };
   const persistRef = useRef(persist);
   persistRef.current = persist;
@@ -310,6 +318,15 @@ export default function Workbench({
     else remove(keys);
   };
 
+  useEffect(
+    () =>
+      db.onClosing((id) => {
+        if (!tabsRef.current.some((x) => x.connId === id && (busyRef.current[x.key] || dirtyRef.current[x.key]))) return true;
+        setClosingConn(id);
+        return false;
+      }),
+    [],
+  );
   // 用户关闭连接时关掉它的标签；连接被删除时也一样。
   useEffect(() => db.onClosed((id) => remove(tabsRef.current.filter((x) => x.connId === id).map((x) => x.key))), []);
   useEffect(() => {
@@ -581,7 +598,8 @@ export default function Workbench({
           if (x.type === "routine") return isRoutine(op.obj.kind) && !!x.obj && objId(x.obj) === objId(op.obj);
           return (x.type === "table" || x.type === "design") && isRelation(op.obj.kind) && x.table === op.obj.name;
         case "rename":
-          return x.type === "table" && x.database === database && x.schema === schema && x.table === op.name;
+          // 有未提交的修改时留着，关掉就找不回来了。
+          return x.type === "table" && !dirtyRef.current[x.key] && x.database === database && x.schema === schema && x.table === op.name;
         default:
           return false;
       }
@@ -1016,6 +1034,15 @@ export default function Workbench({
         danger
         onConfirm={() => closing && remove(closing)}
         onClose={() => setClosing(null)}
+      />
+      <Confirm
+        open={!!closingConn}
+        title={t("tab.busyTitle")}
+        message={tabs.some((x) => x.connId === closingConn && busy[x.key]) ? t("tab.busyMessage") : t("tab.dirtyMessage")}
+        confirmText={t("conn.close")}
+        danger
+        onConfirm={() => closingConn && void db.close(closingConn, true)}
+        onClose={() => setClosingConn(null)}
       />
     </div>
     {view === "data" && (

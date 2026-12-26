@@ -17,6 +17,7 @@ import {
   type Bytes,
   type KeyType,
   type NewValue,
+  isScore,
 } from "../lib/kv";
 import { searchPattern, searchText, useKv } from "../lib/kvStore";
 import { useToast } from "../lib/store";
@@ -162,7 +163,7 @@ function NewKeyDialog({
   useEffect(() => setError(""), [key]);
 
   const ttlMs = parseTtl(ttl);
-  const scoreOk = type !== "zset" || (score.trim() !== "" && !Number.isNaN(Number(score)));
+  const scoreOk = type !== "zset" || isScore(score);
   const needField = type === "hash" || type === "stream";
   const ok = key !== "" && ttlMs !== undefined && scoreOk && (!needField || field !== "") && (type !== "stream" || id.trim() !== "");
 

@@ -175,9 +175,14 @@ pub fn convert_table(
     }
     let mut indexes = Vec::new();
     for mut idx in std::mem::take(&mut out.indexes) {
+        // 带 WHERE 的部分索引只能按原来的定义建；去掉条件的唯一索引会拒绝原本允许的行。
+        let partial = from != DbKind::Mysql
+            && idx
+                .sql
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w.eq_ignore_ascii_case("WHERE"));
         if !same {
             let expr = idx.columns.iter().any(|p| !p.expr.trim().is_empty());
-            let partial = from == DbKind::Postgres && idx.sql.to_ascii_uppercase().contains(" WHERE ");
             let json = to == DbKind::Mysql
                 && idx.columns.iter().any(|p| {
                     out.columns.iter().any(|c| c.name == col_name(&p.column) && base_name(&c.data_type) == "json")
@@ -208,7 +213,17 @@ pub fn convert_table(
             idx.attach_to = case.apply(&idx.attach_to);
         }
         // PostgreSQL 建索引时会把定义里的表名和索引名换成目标的，改了名也能按定义建。
-        if !(keep_sql && (to == DbKind::Postgres || (idx.name == original && target_name == t.name))) {
+        if !(keep_sql
+            && (to == DbKind::Postgres || (idx.name == original && target_name == t.name)))
+        {
+            if partial {
+                warnings.push(msg!(
+                    "transfer.warn.index",
+                    "索引 {name} 无法转换，已去掉",
+                    name = &original
+                ));
+                continue;
+            }
             idx.sql.clear();
         }
         indexes.push(idx);

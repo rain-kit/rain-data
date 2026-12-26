@@ -5,6 +5,7 @@ import ObjectIcon from "../components/ObjectIcon";
 import { useObjectActions, type ObjTarget } from "../components/ObjectActions";
 import { Button, ContextMenu, cx, Empty, IconButton, Input, Segmented, type MenuItem } from "../components/ui";
 import { dbApi, errorMessage } from "../lib/api";
+import { useDb } from "../lib/db";
 import { formatBytes, formatNumber, selectSql } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import type { MessageKey } from "../locales/zh-CN";
@@ -46,6 +47,7 @@ const hasValue = (v: unknown) => v !== null && v !== undefined && v !== "";
 export default function ObjectsTab({ conn, database, schema, focus, onOpenTable, onNewQuery, onFocus }: Props) {
   const { t } = useI18n();
   const actions = useObjectActions();
+  const db = useDb();
   const [list, setList] = useState<TableStat[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -64,6 +66,8 @@ export default function ObjectsTab({ conn, database, schema, focus, onOpenTable,
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
+      // 恢复的标签打开时连接可能还没打开。
+      await db.open(conn.id);
       const stats = await dbApi.tableStats(conn.id, database, schema);
       if (seq !== loadSeq.current) return;
       setList(stats);

@@ -254,10 +254,22 @@ pub struct Members<T> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum KvOp {
-    /// 替换整个字符串值，保留过期时间。
-    Set { value: Bytes },
-    HSet { field: Bytes, value: Bytes },
-    HDel { field: Bytes },
+    /// 替换整个字符串值，保留过期时间。expect 是打开时读到的值，不一致时放弃提交。
+    Set {
+        value: Bytes,
+        #[serde(default)]
+        expect: Option<Expect>,
+    },
+    /// 修改已有的字段时带 expect，新增的字段没有。
+    HSet {
+        field: Bytes,
+        value: Bytes,
+        #[serde(default)]
+        expect: Option<Expect>,
+    },
+    HDel {
+        field: Bytes,
+    },
     /// 修改 list 的元素，expect 是打开时读到的值，不一致时放弃提交。
     LSet { index: i64, value: Bytes, expect: Expect },
     LDel { index: i64, expect: Expect },
@@ -551,17 +563,27 @@ fn len_command(ty: &str) -> Option<&'static str> {
 }
 
 /// 对一个键的修改换成在事务里依次执行的命令，每条是参数列表。
-/// list 删除的元素先改成占位值，最后用一条 LREM 一起删掉；追加放在最后，因为 LPUSH 会改变已有元素的下标。
+/// 键的元素全部删掉时键会消失，过期时间也跟着丢失，所以先写入再删除，删除后又写回的元素不再删除。
+/// list 删除的元素先改成占位值，最后用一条 LREM 一起删掉；追加放在修改之后，因为 LPUSH 会改变已有元素的下标。
 /// restore_ttl 是不支持 KEEPTTL 时，写入字符串后要设回的过期时间。
 fn plan(key: &[u8], ops: &[KvOp], keep_ttl: bool, restore_ttl: Option<i64>) -> Vec<Vec<Vec<u8>>> {
     let word = |s: &str| s.as_bytes().to_vec();
     let num = |n: i64| n.to_string().into_bytes();
     let placeholder = format!("__rain_data_deleted_{}__", std::process::id()).into_bytes();
     let mut out: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut removed: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut deleted = false;
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
+        let back = |x: &Bytes| {
+            ops[i + 1..].iter().any(|o| match o {
+                KvOp::HSet { field: m, .. }
+                | KvOp::SAdd { member: m }
+                | KvOp::ZAdd { member: m, .. } => m.0 == x.0,
+                _ => false,
+            })
+        };
         match op {
-            KvOp::Set { value } => {
+            KvOp::Set { value, .. } => {
                 let mut c = vec![word("SET"), key.to_vec(), value.0.clone()];
                 if keep_ttl {
                     c.push(word("KEEPTTL"));
@@ -571,23 +593,41 @@ fn plan(key: &[u8], ops: &[KvOp], keep_ttl: bool, restore_ttl: Option<i64>) -> V
                     out.push(vec![word("PEXPIRE"), key.to_vec(), num(t)]);
                 }
             }
-            KvOp::HSet { field, value } => out.push(vec![word("HSET"), key.to_vec(), field.0.clone(), value.0.clone()]),
-            KvOp::HDel { field } => out.push(vec![word("HDEL"), key.to_vec(), field.0.clone()]),
-            KvOp::LSet { index, value, .. } => out.push(vec![word("LSET"), key.to_vec(), num(*index), value.0.clone()]),
+            KvOp::HSet { field, value, .. } => out.push(vec![
+                word("HSET"),
+                key.to_vec(),
+                field.0.clone(),
+                value.0.clone(),
+            ]),
+            KvOp::HDel { field: m } | KvOp::SRem { member: m } | KvOp::ZRem { member: m }
+                if back(m) => {}
+            KvOp::HDel { field } => removed.push(vec![word("HDEL"), key.to_vec(), field.0.clone()]),
+            KvOp::LSet { index, value, .. } => out.push(vec![
+                word("LSET"),
+                key.to_vec(),
+                num(*index),
+                value.0.clone(),
+            ]),
             KvOp::LDel { index, .. } => {
                 out.push(vec![word("LSET"), key.to_vec(), num(*index), placeholder.clone()]);
                 deleted = true;
             }
             KvOp::SAdd { member } => out.push(vec![word("SADD"), key.to_vec(), member.0.clone()]),
-            KvOp::SRem { member } => out.push(vec![word("SREM"), key.to_vec(), member.0.clone()]),
-            KvOp::ZAdd { member, score } => out.push(vec![word("ZADD"), key.to_vec(), word(score), member.0.clone()]),
-            KvOp::ZRem { member } => out.push(vec![word("ZREM"), key.to_vec(), member.0.clone()]),
+            KvOp::SRem { member } => {
+                removed.push(vec![word("SREM"), key.to_vec(), member.0.clone()])
+            }
+            KvOp::ZAdd { member, score } => out.push(vec![
+                word("ZADD"),
+                key.to_vec(),
+                word(score),
+                member.0.clone(),
+            ]),
+            KvOp::ZRem { member } => {
+                removed.push(vec![word("ZREM"), key.to_vec(), member.0.clone()])
+            }
             KvOp::XDel { id } => out.push(vec![word("XDEL"), key.to_vec(), word(id)]),
             KvOp::Push { .. } | KvOp::XAdd { .. } => {}
         }
-    }
-    if deleted {
-        out.push(vec![word("LREM"), key.to_vec(), num(0), placeholder]);
     }
     for op in ops {
         match op {
@@ -604,6 +644,10 @@ fn plan(key: &[u8], ops: &[KvOp], keep_ttl: bool, restore_ttl: Option<i64>) -> V
             }
             _ => {}
         }
+    }
+    out.append(&mut removed);
+    if deleted {
+        out.push(vec![word("LREM"), key.to_vec(), num(0), placeholder]);
     }
     out
 }
@@ -1406,7 +1450,7 @@ impl KvSession {
     }
 
     /// 在一个事务里提交对一个键的修改。只应在独占的连接上调用（用到 WATCH）。
-    /// list 的元素先按 expect 确认没有变化；删除的元素先改成占位值，再用 LREM 一起删掉。
+    /// 修改的值先按 expect 确认没有变化；删除的元素先改成占位值，再用 LREM 一起删掉。
     pub async fn apply(&self, key: &[u8], ops: &[KvOp], keep_ttl: bool) -> DbResult<Applied> {
         self.query(cmd("WATCH").arg(key)).await?;
         if int(&self.query(cmd("EXISTS").arg(key)).await?) != Some(1) {
@@ -1416,9 +1460,27 @@ impl KvSession {
         let mut checks = redis::pipe();
         let mut expects = Vec::new();
         for op in ops {
-            if let KvOp::LSet { index, expect, .. } | KvOp::LDel { index, expect } = op {
-                checks.cmd("LINDEX").arg(key).arg(*index);
-                expects.push(expect);
+            match op {
+                KvOp::LSet { index, expect, .. } | KvOp::LDel { index, expect } => {
+                    checks.cmd("LINDEX").arg(key).arg(*index);
+                    expects.push(expect);
+                }
+                KvOp::Set {
+                    expect: Some(expect),
+                    ..
+                } => {
+                    checks.cmd("GET").arg(key);
+                    expects.push(expect);
+                }
+                KvOp::HSet {
+                    field,
+                    expect: Some(expect),
+                    ..
+                } => {
+                    checks.cmd("HGET").arg(key).arg(field.as_slice());
+                    expects.push(expect);
+                }
+                _ => {}
             }
         }
         let got = self.pipeline(&checks).await?;

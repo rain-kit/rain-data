@@ -87,8 +87,8 @@ export interface Expect {
 }
 
 export type KvOp =
-  | { op: "set"; value: Bytes }
-  | { op: "hSet"; field: Bytes; value: Bytes }
+  | { op: "set"; value: Bytes; expect?: Expect }
+  | { op: "hSet"; field: Bytes; value: Bytes; expect?: Expect }
   | { op: "hDel"; field: Bytes }
   | { op: "lSet"; index: number; value: Bytes; expect: Expect }
   | { op: "lDel"; index: number; expect: Expect }
@@ -434,9 +434,15 @@ export type WatchEvent =
   | { kind: "monitor"; items: MonitorLine[]; dropped: number }
   | { kind: "closed"; error: ApiErrorBody | null };
 
+/** zset 的分数：数字或 inf、-inf。 */
+export function isScore(text: string): boolean {
+  const s = text.trim();
+  return /^[+-]?inf(inity)?$/i.test(s) || (s !== "" && !Number.isNaN(Number(s)));
+}
+
 // ---------- 字节 ----------
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
 
 export const hexOf = (u: Uint8Array) => Array.from(u, (b) => b.toString(16).padStart(2, "0")).join("");

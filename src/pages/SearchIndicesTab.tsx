@@ -58,6 +58,7 @@ export default function SearchIndicesTab({
 
   const refresh = async (quiet = false) => {
     try {
+      if (!quiet) await db.open(conn.id);
       const [h] = await Promise.all([searchApi.get<Health>(conn.id, "/_cluster/health"), searchStore.loadIndices(conn.id, true)]);
       setHealth(h);
     } catch (e) {

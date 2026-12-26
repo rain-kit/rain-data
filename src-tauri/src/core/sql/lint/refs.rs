@@ -59,6 +59,8 @@ struct Block<'a> {
     no_ambiguity: bool,
     /// SELECT 列表里定义的别名（小写）。
     aliases: HashSet<String>,
+    /// SELECT 列表里没有别名的 `t.col` 的列名（小写），`t.*` 记为 `*`；ORDER BY 优先按它们解析。
+    outputs: HashSet<String>,
     refs: Vec<Ref>,
 }
 
@@ -83,6 +85,21 @@ const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "FULL"
 
 /// 表名前面可以出现的修饰词。
 const TABLE_MODIFIERS: &[&str] = &["LATERAL", "ONLY", "LOW_PRIORITY", "HIGH_PRIORITY", "DELAYED", "IGNORE", "QUICK"];
+
+/// MySQL 里不带括号的函数和 SELECT 的修饰词，不是列。
+const MYSQL_NOT_COLUMNS: &[&str] = &[
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+    "STRAIGHT_JOIN",
+    "HIGH_PRIORITY",
+    "SQL_CACHE",
+    "SQL_NO_CACHE",
+    "SQL_CALC_FOUND_ROWS",
+    "SQL_SMALL_RESULT",
+    "SQL_BIG_RESULT",
+    "SQL_BUFFER_RESULT",
+];
 
 /// 表里不显示在列清单中的隐藏列。
 fn implicit_column(kind: DbKind, name: &str) -> bool {
@@ -222,6 +239,10 @@ impl<'s, 'a> Walker<'s, 'a> {
                             i += 1;
                             continue;
                         }
+                        C::InsertCols if i > 0 && s.is(i - 1, "PARTITION") => {
+                            i = close + 1;
+                            continue;
+                        }
                         C::InsertCols => {
                             for j in i + 1..close {
                                 if s.is_name(j) {
@@ -347,6 +368,11 @@ impl<'s, 'a> Walker<'s, 'a> {
                     }
                 }
                 C::InsertCols if s.is(i, "AS") => i += 2,
+                // `FROM a JOIN b ON …, c`
+                C::On | C::Using if depth == 0 && s.punct(i, ',') => {
+                    c = C::From;
+                    i += 1;
+                }
                 c if c.is_expr() => i = self.expr(id, i, c, false, depth),
                 _ => i += 1,
             }
@@ -370,7 +396,17 @@ impl<'s, 'a> Walker<'s, 'a> {
                     _ => C::Target,
                 }
             }
+            // IS [NOT] DISTINCT FROM
+            "FROM"
+                if c.is_expr()
+                    && i >= 2
+                    && s.is(i - 1, "DISTINCT")
+                    && (s.is(i - 2, "IS") || s.is(i - 2, "NOT")) =>
+            {
+                return None;
+            }
             "FROM" => C::From,
+            "STRAIGHT_JOIN" if c == C::Select => return None,
             "JOIN" | "STRAIGHT_JOIN" if !skipping => C::From,
             "NATURAL" if tables => {
                 self.blocks[id].no_ambiguity = true;
@@ -541,6 +577,17 @@ impl<'s, 'a> Walker<'s, 'a> {
                 j += 2;
             }
             let two = j == i + 2;
+            if clause == C::Select
+                && depth == 0
+                && (j + 1 >= s.toks.len() || s.punct(j + 1, ',') || s.is(j + 1, "FROM"))
+            {
+                let name = if s.is_name(j) {
+                    s.name(j).0.to_lowercase()
+                } else {
+                    "*".into()
+                };
+                self.blocks[id].outputs.insert(name);
+            }
             if two && !self.not_column(i) && !s.punct(j + 1, '(') {
                 let col = s.is_name(i + 2).then_some(i + 2);
                 self.blocks[id].refs.push(Ref::Qualified { q: i, col });
@@ -557,7 +604,17 @@ impl<'s, 'a> Walker<'s, 'a> {
             return i + 1;
         }
         let word = s.toks[i].t == T::Word;
-        if word && keyword_at(s, i) {
+        if word
+            && (keyword_at(s, i)
+                || (self.kind == DbKind::Mysql && MYSQL_NOT_COLUMNS.iter().any(|k| s.is(i, k))))
+        {
+            return i + 1;
+        }
+        // 按名称传的参数：`f(a => 1)`、`f(a := 1)`。
+        if depth > 0
+            && ((s.punct(i + 1, '=') && s.punct(i + 2, '>'))
+                || (s.punct(i + 1, ':') && s.punct(i + 2, '=')))
+        {
             return i + 1;
         }
         self.blocks[id].refs.push(Ref::Bare { tok: i, clause });
@@ -667,6 +724,9 @@ impl<'s, 'a> Walker<'s, 'a> {
         }
         let blk = &self.blocks[id];
         if matches!(clause, C::Group | C::Having | C::Order) && blk.aliases.contains(&lower) {
+            return None;
+        }
+        if clause == C::Order && (blk.outputs.contains(&lower) || blk.outputs.contains("*")) {
             return None;
         }
         let tnorm = names.table(&name, quoted);

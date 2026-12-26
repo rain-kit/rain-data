@@ -309,7 +309,7 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
     const end = (ok: boolean) => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       if (active) {
         justDragged.current = true;
         setTimeout(() => (justDragged.current = false));
@@ -319,10 +319,16 @@ export default function DataManage({ source, kind, onBack }: { source: () => Obj
       setDropAt(null);
     };
     const onUp = () => end(true);
-    const onKey = (ev: KeyboardEvent) => ev.key === "Escape" && end(false);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      // 只取消拖动，不让页面当成返回。
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      end(false);
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
   };
 
   /** 拖动配置：放在另一行上时插到它的上方或下方并进入它的分组，放在分组的其他位置时放到这个分组的末尾。 */

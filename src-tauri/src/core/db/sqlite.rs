@@ -50,7 +50,7 @@ const NUMERIC_AFFINITY: [&str; 5] = ["INT", "REAL", "FLOA", "DOUB", "NUM"];
 
 fn is_numeric(decl: &str) -> bool {
     let up = decl.to_ascii_uppercase();
-    NUMERIC_AFFINITY.iter().any(|k| up.contains(k)) || up == "DECIMAL"
+    NUMERIC_AFFINITY.iter().any(|k| up.contains(k)) || up.starts_with("DECIMAL")
 }
 
 fn cell(v: ValueRef<'_>, bin_limit: usize) -> Cell {

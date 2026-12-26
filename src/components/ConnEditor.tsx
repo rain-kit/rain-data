@@ -307,7 +307,7 @@ function toReq(form: Form, id: string): SaveConnReq {
               : undefined,
         }
       : undefined,
-    ...netToReq(f.net),
+    ...netToReq(f.net, f.kind),
   };
 }
 
@@ -488,7 +488,7 @@ export default function ConnEditor({
           else if (nodes.length + 1 > MAX_SEEDS) e.clusterNodes = t("err.conn.clusterTooMany", { max: MAX_SEEDS });
         }
       }
-      Object.assign(e, validateNet(f.net, t));
+      Object.assign(e, validateNet(f.net, t, f.kind));
       if (!isInt(f.keepalive, 0, MAX_KEEPALIVE)) e.keepalive = t("editor.keepaliveInvalid", { max: MAX_KEEPALIVE });
     }
     if (!isInt(f.connectTimeout, 1, MAX_CONNECT_TIMEOUT)) e.connectTimeout = t("editor.timeoutInvalid", { max: MAX_CONNECT_TIMEOUT });

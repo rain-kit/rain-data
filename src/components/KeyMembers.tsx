@@ -2,7 +2,8 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ArrowDown, ArrowUp, ArrowUpDown, Check, Copy, FileCode2, Loader2, Pencil, Plus, Search, Trash2, Undo2 } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../lib/i18n";
-import { blobBytes, blobLabel, blobTruncated, bytesLabel, isBinary, labelToBytes, showBytes, type Bytes, type KvBlob, type ValueFormat } from "../lib/kv";
+import { reformatJson, keepEol } from "../lib/format";
+import { blobBytes, blobLabel, blobTruncated, bytesLabel, isBinary, labelToBytes, showBytes, type Bytes, type KvBlob, type ValueFormat, isScore } from "../lib/kv";
 import { useToast } from "../lib/store";
 import type { Column } from "../lib/types";
 import KvDecode from "./KvDecode";
@@ -502,13 +503,15 @@ function EditForm({ req, onClose }: { req: EditReq; onClose: () => void }) {
   const [head, setHead] = useState(req.head ?? false);
   const [loading, setLoading] = useState(!!req.value?.full);
   const [decoding, setDecoding] = useState(false);
+  const original = useRef(req.value?.text ?? "");
 
   useEffect(() => {
     const full = req.value?.full;
     if (!full) return;
     full()
       .then((b) => {
-        setValue(bytesLabel(b));
+        original.current = bytesLabel(b);
+        setValue(original.current);
         setBinary(isBinary(b));
       })
       .catch((e) => {
@@ -518,13 +521,13 @@ function EditForm({ req, onClose }: { req: EditReq; onClose: () => void }) {
       .finally(() => setLoading(false));
   }, []);
 
-  const scoreOk = req.score === undefined || (score.trim() !== "" && !Number.isNaN(Number(score.trim())));
+  const scoreOk = req.score === undefined || isScore(score);
   const ok = !loading && scoreOk && (!req.field?.editable || field !== "");
   const submit = () => {
     if (!ok) return;
     req.onOk({
       field: req.field ? textToBytes(field, req.field.binary) : "",
-      value: req.value ? textToBytes(value, binary) : "",
+      value: req.value ? textToBytes(keepEol(original.current, value), binary) : "",
       score: score.trim(),
       head,
     });
@@ -532,7 +535,7 @@ function EditForm({ req, onClose }: { req: EditReq; onClose: () => void }) {
   };
   const formatJson = () => {
     try {
-      setValue(JSON.stringify(JSON.parse(value), null, 2));
+      setValue(reformatJson(value));
     } catch {
       toast.error(t("kv.notJson"));
     }

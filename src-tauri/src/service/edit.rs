@@ -6,11 +6,13 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use super::pool::{DbPool, Tab};
+use super::pool::{DbPool, Tab, TabState};
 use super::query::QueryService;
 use crate::core::db::{Cell, Collect, DbError, DbKind, Session, parse_hex, query_scalar};
 use crate::core::sql::dml::{self, Assign, Change, DmlError, KeyPart, Target, Value};
+use crate::core::sync::type_map::is_bit;
 use crate::error::{self, ApiError, ApiResult};
+use crate::i18n::Param;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +73,15 @@ fn dml_error(e: DmlError) -> ApiError {
     }
 }
 
+/// PostgreSQL 的会话只在一个数据库里：查询标签切换数据库后，之前的结果不能再按表名读写，会改到另一个库的同名表。
+fn check_database(tab: &Tab, st: &TabState, database: &str) -> ApiResult<()> {
+    let known = !database.is_empty() && !st.database.is_empty();
+    if tab.kind.caps().database_per_session && known && database != st.database {
+        return Err(error::EDIT_OTHER_DATABASE.err());
+    }
+    Ok(())
+}
+
 /// SQLite 修改为默认值时要写出默认值表达式，其他数据库直接用 DEFAULT。
 async fn defaults(
     pool: &DbPool,
@@ -90,11 +101,34 @@ async fn defaults(
         .collect())
 }
 
+/// MySQL 的 BIT 列。没有写入文本时不用查。
+async fn bit_columns(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<HashSet<String>> {
+    let text = |list: &[Assign]| list.iter().any(|a| matches!(a.value, Value::Text(_)));
+    let any = req.changes.iter().any(|c| match c {
+        Change::Update { set, .. } => text(set),
+        Change::Insert { values } => text(values),
+        Change::Delete { .. } => false,
+    });
+    if tab.kind != DbKind::Mysql || !any {
+        return Ok(HashSet::new());
+    }
+    let meta = pool
+        .table_meta(&tab.conn_id, &req.database, &req.schema, &req.table)
+        .await?;
+    Ok(meta
+        .columns
+        .into_iter()
+        .filter(|c| is_bit(tab.kind, &c.type_name))
+        .map(|c| c.name)
+        .collect())
+}
+
 fn statements<'a>(
     tab: &Tab,
     req: &'a EditReq,
     backslash_escapes: bool,
     defaults: &HashMap<String, Option<String>>,
+    bits: &HashSet<String>,
     preview: bool,
 ) -> ApiResult<Vec<(String, &'a Change)>> {
     let target = Target {
@@ -104,6 +138,7 @@ fn statements<'a>(
         table: &req.table,
         backslash_escapes,
         defaults,
+        bits,
         preview,
     };
     dml::ordered(&req.changes)
@@ -140,6 +175,7 @@ async fn insert_returning(
     values: &[Assign],
     returning: &[String],
     auto: &HashSet<String>,
+    bits: &HashSet<String>,
 ) -> Result<Option<Vec<Cell>>, DbError> {
     if kind != DbKind::Mysql {
         let cols = returning
@@ -157,6 +193,8 @@ async fn insert_returning(
     let mut out = Vec::with_capacity(returning.len());
     for col in returning {
         let cell = match values.iter().find(|a| &a.column == col).map(|a| &a.value) {
+            // 读出来是二进制，和写入的文本不一样。
+            Some(Value::Text(_)) if bits.contains(col) => return Ok(None),
             Some(Value::Text(v)) => Cell::Text(v.clone()),
             Some(Value::Null) => Cell::Null,
             Some(Value::File(_)) => return Ok(None),
@@ -176,7 +214,8 @@ async fn insert_returning(
 /// 预览要执行的语句。MySQL 按默认的 sql_mode（反斜杠是转义字符）生成。
 pub async fn preview(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<Vec<String>> {
     let defaults = defaults(pool, tab, req).await?;
-    Ok(statements(tab, req, true, &defaults, true)?
+    let bits = bit_columns(pool, tab, req).await?;
+    Ok(statements(tab, req, true, &defaults, &bits, true)?
         .into_iter()
         .map(|(s, _)| s)
         .collect())
@@ -214,6 +253,7 @@ pub async fn read_cell(
     }
     let defaults = HashMap::new();
     let mut st = tab.state.lock().await;
+    check_database(tab, &st, &req.database)?;
     let s = st.session(tab).await?;
     let target = Target {
         kind: tab.kind,
@@ -222,6 +262,7 @@ pub async fn read_cell(
         table: &req.table,
         backslash_escapes: backslash_escapes(tab, &mut **s).await?,
         defaults: &defaults,
+        bits: &HashSet::new(),
         preview: false,
     };
     let sql = target
@@ -259,6 +300,7 @@ pub async fn read_rows(
     let defaults = HashMap::new();
     let columns: Vec<&str> = req.columns.iter().map(String::as_str).collect();
     let mut st = tab.state.lock().await;
+    check_database(tab, &st, &req.database)?;
     let s = st.session(tab).await?;
     let target = Target {
         kind: tab.kind,
@@ -267,6 +309,7 @@ pub async fn read_rows(
         table: &req.table,
         backslash_escapes: backslash_escapes(tab, &mut **s).await?,
         defaults: &defaults,
+        bits: &HashSet::new(),
         preview: false,
     };
     let mut out = Vec::with_capacity(req.keys.len().min(MAX_RELOAD_ROWS));
@@ -316,8 +359,10 @@ pub async fn apply(
     }
     let started = Instant::now();
     let defaults = defaults(pool, tab, req).await?;
+    let bits = bit_columns(pool, tab, req).await?;
     let mut st = tab.state.lock().await;
-    let in_tx = st.tx && st.connected();
+    check_database(tab, &st, &req.database)?;
+    let in_tx = st.tx;
     let (begin, rollback, commit) = if in_tx {
         (
             format!("SAVEPOINT {SAVEPOINT}"),
@@ -333,19 +378,25 @@ pub async fn apply(
     let r = async {
         let s = st.session(tab).await?;
         let backslash = backslash_escapes(tab, &mut **s).await?;
-        let stmts = statements(tab, req, backslash, &defaults, false)?;
+        let stmts = statements(tab, req, backslash, &defaults, &bits, false)?;
         exec(&mut **s, &begin).await?;
         for (i, (sql, change)) in stmts.iter().enumerate() {
             let n = i + 1;
             let r = match change {
-                Change::Insert { values } if !req.returning.is_empty() => {
-                    insert_returning(&mut **s, tab.kind, sql, values, &req.returning, &auto)
-                        .await
-                        .map(|row| {
-                            inserted.push(row);
-                            Some(1)
-                        })
-                }
+                Change::Insert { values } if !req.returning.is_empty() => insert_returning(
+                    &mut **s,
+                    tab.kind,
+                    sql,
+                    values,
+                    &req.returning,
+                    &auto,
+                    &bits,
+                )
+                .await
+                .map(|row| {
+                    inserted.push(row);
+                    Some(1)
+                }),
                 Change::Insert { .. } => exec(&mut **s, sql).await.map(|_| {
                     inserted.push(None);
                     Some(1)
@@ -401,8 +452,18 @@ pub async fn apply(
             // 连接断开或开始、提交事务失败时事务状态不明，丢掉会话，下次重新连接。
             if e.code == error::DB_EXEC_FAILED.0 {
                 st.discard();
+                return Err(e);
             }
-            Err(e)
+            // 死锁等错误会让数据库回滚整个事务，不只是这次的修改。
+            st.sync_tx();
+            Err(if in_tx && !st.tx && e.code == error::EDIT_FAILED.0 {
+                match e.msg.params.get("cause") {
+                    Some(Param::Text(cause)) => error::TX_FAILED.cause(cause),
+                    _ => error::TX_FAILED.err(),
+                }
+            } else {
+                e
+            })
         }
     }
 }

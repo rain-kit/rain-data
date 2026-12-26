@@ -23,6 +23,7 @@ use crate::core::schema::{
     Grant, GrantLevel, IndexDef, IndexPart, LevelInfo, RoleGrant, RoutineDef, RoutineParam, TableDef, TypeSize, UserDef,
     UserInfo, UserItem, ViewDef, strip_parens,
 };
+use crate::core::sql::lint::token::scan;
 use crate::core::sql::{classify, user as user_sql};
 
 pub struct PgSession {
@@ -545,6 +546,25 @@ fn view_sql(qname: &str, def: &str, comment: &str, materialized: bool, indexes: 
     sql
 }
 
+/// prepare 的错误出在语句本身。在事务里再执行一次只会得到“当前事务已中止”，看不到真正的原因，所以要直接返回；
+/// 连接池（如 PgBouncer）不支持预处理语句、一次有几条语句时照常执行，只是没有列类型。
+fn statement_error(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error().is_some_and(|d| match d.code().code() {
+        "26000" | "42P05" | "0A000" => false,
+        "42601" => d.position().is_some(),
+        _ => true,
+    })
+}
+
+/// `COPY ... FROM STDIN` 要在语句之后继续发送数据，直接执行会让连接停在等待数据的状态。
+fn is_copy_stdin(sql: &str) -> bool {
+    if classify::first_keyword(sql, DbKind::Postgres) != "COPY" {
+        return false;
+    }
+    let s = scan(sql, DbKind::Postgres);
+    (1..s.toks.len()).any(|i| s.is(i, "STDIN") && s.is(i - 1, "FROM"))
+}
+
 /// 读取序列定义的列，[`sequence_sql`] 按这个顺序取值。
 const SEQUENCE_COLUMNS: &str =
     "s.seqtypid::regtype::text, s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle";
@@ -601,22 +621,30 @@ impl Session for PgSession {
         // 简单查询协议拿不到列类型。批量请求可能在查询后附带保存点语句，prepare 会使事务进入失败状态。
         let mut types: Vec<(String, bool)> = Vec::new();
         let mut sources: Vec<Option<ColumnSource>> = Vec::new();
-        if sink.wants_column_types()
-            && classify::returns_rows(sql, DbKind::Postgres)
-            && let Ok(stmt) = self.client.prepare(sql).await
-        {
-            types = stmt
-                .columns()
-                .iter()
-                .map(|c| {
-                    let name = c.type_().name().to_string();
-                    let numeric = NUMERIC_TYPES.contains(&name.as_str());
-                    (name, numeric)
-                })
-                .collect();
-            if sink.wants_source() {
-                sources = self.sources(stmt.columns()).await;
+        if sink.wants_column_types() && classify::returns_rows(sql, DbKind::Postgres) {
+            match self.client.prepare(sql).await {
+                Ok(stmt) => {
+                    types = stmt
+                        .columns()
+                        .iter()
+                        .map(|c| {
+                            let name = c.type_().name().to_string();
+                            let numeric = NUMERIC_TYPES.contains(&name.as_str());
+                            (name, numeric)
+                        })
+                        .collect();
+                    if sink.wants_source() {
+                        sources = self.sources(stmt.columns()).await;
+                    }
+                }
+                Err(e) if statement_error(&e) => return Err(convert(e)),
+                Err(_) => {}
             }
+        }
+        if is_copy_stdin(sql) {
+            return Err(DbError::new(
+                "COPY ... FROM STDIN is not supported here; use INSERT statements (pg_dump --inserts) or import the data from a file",
+            ));
         }
         let stream = self.client.simple_query_raw(sql).await.map_err(convert)?;
         pin_mut!(stream);
@@ -1354,15 +1382,20 @@ impl Session for PgSession {
         };
         let definition: String = r.get(0);
         let options: String = r.get(1);
-        let check_option = options
+        let (check, other): (Vec<&str>, Vec<&str>) = options
             .split(',')
-            .find_map(|o| o.strip_prefix("check_option="))
+            .filter(|o| !o.is_empty())
+            .partition(|o| o.starts_with("check_option="));
+        let check_option = check
+            .first()
+            .and_then(|o| o.strip_prefix("check_option="))
             .unwrap_or_default()
             .to_ascii_uppercase();
         Ok(Some(ViewDef {
             name: view.to_string(),
             definition: definition.trim().trim_end_matches(';').trim_end().to_string(),
             check_option,
+            options: other.join(", "),
             ..Default::default()
         }))
     }

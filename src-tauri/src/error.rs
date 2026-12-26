@@ -136,8 +136,18 @@ pub const SESSION_BUSY: Code = Code(400003, "err.sessionBusy", "上一条语句�
 pub const TX_OPEN: Code = Code(400004, "err.txOpen", "事务还没有提交或回滚");
 pub const PREVIEW_NOT_QUERY: Code = Code(400005, "err.previewNotQuery", "只能预览一条查询语句");
 pub const EXPLAIN_ONE: Code = Code(400006, "err.explainOne", "一次只能查看一条语句的执行计划");
-pub const SAVED_QUERY_EXISTS: Code = Code(400007, "err.savedQueryExists", "这个数据库下已经有同名的查询");
-pub const SAVED_QUERY_NOT_FOUND: Code = Code(400008, "err.savedQueryNotFound", "查询不存在，可能已被删除");
+pub const SAVED_QUERY_EXISTS: Code = Code(
+    400007,
+    "err.savedQueryExists",
+    "这个数据库下已经有同名的查询",
+);
+pub const SAVED_QUERY_NOT_FOUND: Code =
+    Code(400008, "err.savedQueryNotFound", "查询不存在，可能已被删除");
+pub const TX_FAILED: Code = Code(
+    400010,
+    "err.txFailed",
+    "事务已被数据库回滚，没有提交的修改没有保存",
+);
 pub const SAVED_QUERY_IO: Code = Code(400009, "err.savedQueryIo", "读写保存的查询失败");
 
 // -------------------- 表数据编辑 500000 -------------------- //
@@ -160,6 +170,11 @@ pub const EDIT_ROW_NOT_FOUND: Code = Code(
     "这一行不存在或已被修改，请刷新后重试",
 );
 pub const EDIT_FILE_TOO_LARGE: Code = Code(500007, "err.editFileTooLarge", "文件太大，不能载入");
+pub const EDIT_OTHER_DATABASE: Code = Code(
+    500009,
+    "err.editOtherDatabase",
+    "这个结果来自另一个数据库，请切换回去或重新执行查询",
+);
 pub const EDIT_VALUE_NULL: Code = Code(500008, "err.editValueNull", "值为 NULL，没有内容可以保存");
 
 // -------------------- 结构设计、DDL 600000 -------------------- //
@@ -253,8 +268,17 @@ pub const KV_SCRIPT_UNKILLABLE: Code = Code(
     "脚本已经写入数据，服务器不允许中途停止，只能等它执行完",
 );
 pub const KV_DECODE_FAILED: Code = Code(900009, "err.kvDecodeFailed", "值解码失败");
-pub const KV_ACL_PERSIST_FAILED: Code =
-    Code(900010, "err.kvAclPersistFailed", "用户已经修改，但写入配置文件失败，服务器重启后会丢失");
+pub const KV_ACL_PERSIST_FAILED: Code = Code(
+    900010,
+    "err.kvAclPersistFailed",
+    "用户已经修改，但写入配置文件失败，服务器重启后会丢失",
+);
+pub const KV_ACL_EXISTS: Code = Code(900011, "err.kvAclExists", "已经有同名的用户");
+pub const KV_ACL_RENAME_DENIED: Code = Code(
+    900012,
+    "err.kvAclRenameDenied",
+    "default 用户和当前登录的用户不能改名",
+);
 
 // -------------------- 搜索引擎 1000000 -------------------- //
 pub const SEARCH_FAILED: Code = Code(1000001, "err.searchFailed", "请求失败");

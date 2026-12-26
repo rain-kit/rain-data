@@ -29,6 +29,29 @@ pub fn builtin_write(args: &[Vec<u8>]) -> bool {
     if danger(args) {
         return n != "KEYS";
     }
+    // 这些命令有的子命令只读，服务器给出的标记区分不了，或者不算写入数据但会改变服务器状态。
+    match n.as_str() {
+        "SLOWLOG" | "LATENCY" => return sub(args) == "RESET",
+        "ACL" => return sub(args) == "SAVE",
+        "MODULE" => return matches!(sub(args).as_str(), "LOAD" | "LOADEX" | "UNLOAD"),
+        "CLUSTER" => {
+            return matches!(
+                sub(args).as_str(),
+                "MEET"
+                    | "ADDSLOTS"
+                    | "ADDSLOTSRANGE"
+                    | "DELSLOTS"
+                    | "DELSLOTSRANGE"
+                    | "SETSLOT"
+                    | "REPLICATE"
+                    | "BUMPEPOCH"
+                    | "SET-CONFIG-EPOCH"
+                    | "SAVECONFIG"
+            );
+        }
+        "PUBLISH" | "SPUBLISH" => return true,
+        _ => {}
+    }
     matches!(
         n.as_str(),
         "SET" | "SETNX" | "SETEX" | "PSETEX" | "MSET" | "MSETNX" | "GETSET" | "GETDEL" | "GETEX"
@@ -104,6 +127,11 @@ mod tests {
         assert!(builtin_write(&a("hset h f v")));
         assert!(builtin_write(&a("eval x 0")));
         assert!(!builtin_write(&a("GET k")));
+        assert!(builtin_write(&a("publish ch m")));
+        assert!(builtin_write(&a("slowlog reset")));
+        assert!(!builtin_write(&a("slowlog get 10")));
+        assert!(builtin_write(&a("cluster setslot 1 node x")));
+        assert!(!builtin_write(&a("cluster nodes")));
         assert!(unsupported(&a("subscribe ch")));
         assert!(unsupported(&a("client reply off")));
         assert!(!unsupported(&a("client list")));

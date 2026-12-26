@@ -38,11 +38,11 @@ export function netFromConn(c: ConnView | null): NetForm {
   };
 }
 
-export function netToReq(n: NetForm): Pick<SaveConnReq, "sshId" | "ssl" | "proxyMode" | "proxy"> {
+export function netToReq(n: NetForm, kind: DbKind): Pick<SaveConnReq, "sshId" | "ssl" | "proxyMode" | "proxy"> {
   const { mode, ...p } = n.proxy;
   return {
     sshId: n.ssh.enabled ? n.ssh.id : "",
-    ssl: { ...n.ssl, caFile: n.ssl.caFile.trim(), certFile: n.ssl.certFile.trim(), keyFile: n.ssl.keyFile.trim() },
+    ssl: { ...n.ssl, caFile: n.ssl.caFile.trim(), certFile: n.ssl.certFile.trim(), keyFile: kind === "mysql" ? "" : n.ssl.keyFile.trim() },
     proxyMode: mode,
     proxy:
       mode === "custom"
@@ -55,14 +55,17 @@ const isPkcs12 = (f: string) => /\.(p12|pfx)$/i.test(f.trim());
 export const isPort = (v: string) => /^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 65535;
 
 /** 错误的键：ssh.id、ssl.*、proxy.*。 */
-export function validateNet(n: NetForm, t: ReturnType<typeof useI18n>["t"]): NetErrors {
+export function validateNet(n: NetForm, t: ReturnType<typeof useI18n>["t"], kind: DbKind): NetErrors {
   const e: NetErrors = {};
   if (n.ssh.enabled && !n.ssh.id) e["ssh.id"] = t("ssh.profileRequired");
   if (n.proxy.mode === "custom") {
     if (!n.proxy.host.trim()) e["proxy.host"] = t("err.conn.proxyRequired");
     if (!isPort(n.proxy.port)) e["proxy.port"] = t("editor.portInvalid");
   }
-  if (n.ssl.mode !== "disable" && !isPkcs12(n.ssl.certFile) && !n.ssl.certFile.trim() !== !n.ssl.keyFile.trim()) {
+  // MySQL 没有单独的私钥一栏，只能用 PKCS#12 证书。
+  if (kind === "mysql") {
+    if (n.ssl.mode !== "disable" && n.ssl.certFile.trim() && !isPkcs12(n.ssl.certFile)) e["ssl.certFile"] = t("ssl.mysqlPkcs12Required");
+  } else if (n.ssl.mode !== "disable" && !isPkcs12(n.ssl.certFile) && !n.ssl.certFile.trim() !== !n.ssl.keyFile.trim()) {
     e[n.ssl.certFile.trim() ? "ssl.keyFile" : "ssl.certFile"] = t("err.conn.sslPairRequired");
   }
   return e;

@@ -123,6 +123,7 @@ fn normalized(v: &ViewDef) -> ViewDef {
         definer: v.definer.trim().to_string(),
         security: v.security.trim().to_ascii_uppercase(),
         check_option: v.check_option.trim().to_ascii_uppercase(),
+        options: v.options.trim().to_string(),
     }
 }
 
@@ -165,6 +166,9 @@ fn create(scope: Scope, v: &ViewDef, name: &str, replace: bool) -> String {
     s.push_str(&format!("VIEW {}", scope.name(name)));
     if !v.columns.is_empty() {
         s.push_str(&format!(" ({})", v.columns));
+    }
+    if scope.kind == DbKind::Postgres && !v.options.is_empty() {
+        s.push_str(&format!(" WITH ({})", v.options));
     }
     s.push_str(&format!(" AS\n{}", v.definition));
     if scope.kind != DbKind::Sqlite && !v.check_option.is_empty() {

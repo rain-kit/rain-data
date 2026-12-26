@@ -107,7 +107,8 @@ const parseList = (s: string) => splitTop(s);
 const formatList = (parts: IndexPart[]) => parts.map((p) => p.column).join(", ");
 const parseListParts = (s: string) => parseList(s).map(columnPart);
 
-const SIZE = /^(.*?)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)(.*)$/s;
+/** 引号里的括号（enum 的值）不算长度。 */
+const SIZE = /^([^'"]*?)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)(.*)$/s;
 /** 长度插在这些后缀前面：`int unsigned` → `int(11) unsigned`、`timestamp with time zone`、`varchar[]`。 */
 const SIZE_BEFORE = /\s+(?:unsigned|signed|zerofill|with(?:out)?\s+time\s+zone)\b|\s*\[/i;
 
@@ -232,6 +233,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
 
   const load = async (name: string) => {
     try {
+      await db.open(conn.id);
       const d = name ? await designApi.load(conn.id, database, schema, name) : null;
       const init = d ?? newTable();
       setOriginal(d);
@@ -247,8 +249,10 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
   };
 
   useEffect(() => {
-    designApi.info(conn.id, database).then(setInfo, () => {});
-    db.loadObjects(conn.id, database, schema, false, true);
+    void db.open(conn.id).then(() => {
+      designApi.info(conn.id, database).then(setInfo, () => {});
+      db.loadObjects(conn.id, database, schema, false, true);
+    });
   }, [conn.id, database, schema]);
   useEffect(() => {
     load(table);
@@ -280,11 +284,15 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
 
   const update = (f: (d: TableDef) => TableDef) => setDef((d) => d && f(d));
   const setTable = (patch: Partial<TableDef>) => update((d) => ({ ...d, ...patch }));
-  const setCol = (i: number, patch: Partial<ColumnDef>) =>
+  const setCol = (i: number, patch: Partial<ColumnDef>) => update((d) => ({ ...d, columns: d.columns.map((c, j) => (j === i ? { ...c, ...patch } : c)) }));
+  /** 开始编辑列名时的表结构。输入过程中名称可能碰巧和别的列相同，引用每次都从它重新算，不会带走别的列的主键和索引。 */
+  const nameStart = useRef<{ row: number; def: TableDef } | null>(null);
+  const setName = (i: number, name: string) =>
     update((d) => {
-      const old = d.columns[i];
-      const next = { ...d, columns: d.columns.map((c, j) => (j === i ? { ...c, ...patch } : c)) };
-      return patch.name !== undefined && patch.name !== old.name ? renameRefs(next, old.name, patch.name) : next;
+      const start = nameStart.current?.row === i ? nameStart.current.def : d;
+      const next = { ...d, columns: d.columns.map((c, j) => (j === i ? { ...c, name } : c)) };
+      const { primaryKey, indexes, foreignKeys } = renameRefs(start, start.columns[i].name, name);
+      return { ...next, primaryKey, indexes, foreignKeys };
     });
   /** 开始编辑类型时的完整类型；输入过程中每次都从它算长度，中途碰到的类型名不影响结果。 */
   const typeStart = useRef<{ row: number; type: string } | null>(null);
@@ -496,6 +504,13 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
     }
   };
 
+  // 保存期间整个区域不能操作，焦点会丢；保存后还回来，快捷键才能继续用。
+  const wasSaving = useRef(false);
+  useEffect(() => {
+    if (wasSaving.current && !saving && document.activeElement === document.body) rootRef.current?.focus();
+    wasSaving.current = saving;
+  }, [saving]);
+
   const saveRef = useRef(requestSave);
   saveRef.current = requestSave;
   /** 复制粘贴的快捷键只在行列表里（或点过行之后）生效，表名和字段属性的输入框照常。 */
@@ -589,7 +604,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
   });
 
   return (
-    <div ref={rootRef} tabIndex={-1} className="flex h-full min-h-0 flex-col outline-none" onKeyDown={onKey} onPaste={onPaste}>
+    <div ref={rootRef} tabIndex={-1} inert={saving} className="flex h-full min-h-0 flex-col outline-none" onKeyDown={onKey} onPaste={onPaste}>
       <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1.5">
         <span className="shrink-0 text-xs text-muted">{t("design.tableName")}</span>
         <div className="w-64 min-w-0">
@@ -679,7 +694,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                     <tr key={i} {...rowProps("columns", i)}>
                       <Td className="text-center text-amber-500">{pk && <Key size={12} className="inline" />}</Td>
                       <Td>
-                        <CellInput value={c.name} autoFocus={!table && i === 0 && !!def.name} onChange={(e) => setCol(i, { name: e.target.value })} />
+                        <CellInput value={c.name} autoFocus={!table && i === 0 && !!def.name} onFocus={() => (nameStart.current = { row: i, def })} onBlur={() => (nameStart.current = null)} onChange={(e) => setName(i, e.target.value)} />
                       </Td>
                       <Td>
                         <LiveInput

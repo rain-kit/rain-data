@@ -262,7 +262,7 @@ pub fn delete_index(method: &str, path: &str) -> Option<String> {
         return None;
     }
     match segments(path).as_slice() {
-        [index] if !index.starts_with('_') => Some(index.to_string()),
+        [index] if !index.starts_with('_') || &index[..] == "_all" => Some(index.to_string()),
         _ => None,
     }
 }
@@ -302,6 +302,8 @@ mod tests {
             "POST /logs/_search\n{\n  \"query\": {\"match_all\": {}}\n}"
         );
         assert_eq!(r[2].delete_index.as_deref(), Some("logs"));
+        assert_eq!(delete_index("DELETE", "/_all").as_deref(), Some("_all"));
+        assert_eq!(delete_index("DELETE", "/_pit"), None);
         assert!(!r[2].read);
         assert_eq!(at(&r, r[1].to + 2).unwrap().line, 3);
         assert!(at(&r, 0).is_none());

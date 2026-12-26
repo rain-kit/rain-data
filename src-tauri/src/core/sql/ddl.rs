@@ -134,6 +134,26 @@ impl Scope<'_> {
         Some(out)
     }
 
+    /// PostgreSQL 复制数据后，新表标识列的序列还从 1 开始，设到最大值之后。
+    pub fn reset_identity(&self, table: &str, columns: &[String]) -> Vec<String> {
+        if self.kind != DbKind::Postgres {
+            return Vec::new();
+        }
+        let t = self.name(table);
+        let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        columns
+            .iter()
+            .map(|c| {
+                format!(
+                    "SELECT setval(pg_get_serial_sequence({}, {}), COALESCE(MAX({}), 0) + 1, false) FROM {t}",
+                    lit(&t),
+                    lit(c),
+                    self.quote(c)
+                )
+            })
+            .collect()
+    }
+
     /// 表维护（MySQL），多张表一起执行。
     pub fn maintain(&self, tables: &[String], op: Maintain) -> String {
         let verb = match op {
@@ -359,6 +379,21 @@ mod tests {
             scope(DbKind::Postgres).copy_table("a", "b", &cols, "").unwrap()[1],
             "INSERT INTO \"public\".\"b\" (\"id\", \"name\") OVERRIDING SYSTEM VALUE \
              SELECT \"id\", \"name\" FROM \"public\".\"a\""
+        );
+    }
+
+    #[test]
+    fn identity_after_copy() {
+        assert_eq!(
+            scope(DbKind::Postgres).reset_identity("b", &["id".into()]),
+            vec![
+                "SELECT setval(pg_get_serial_sequence('\"public\".\"b\"', 'id'), COALESCE(MAX(\"id\"), 0) + 1, false) FROM \"public\".\"b\""
+            ]
+        );
+        assert!(
+            scope(DbKind::Mysql)
+                .reset_identity("b", &["id".into()])
+                .is_empty()
         );
     }
 

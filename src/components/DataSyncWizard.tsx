@@ -1148,7 +1148,8 @@ export function DataSyncWizard({
     progress: running ? roundProgress(planned ? (done.insert + done.update + done.delete) / planned : 0) : null,
     restore: onRestore ?? (() => {}),
   });
-  const canSave = srcReady && dstReady;
+  // 表还没读出来时选中的是空的，这时保存会丢掉配置里原来的选择。
+  const canSave = srcReady && dstReady && !!srcTables && !!dstTables;
 
   return (
     <Dialog

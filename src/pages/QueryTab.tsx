@@ -50,6 +50,8 @@ interface StmtResult {
   end: number;
   sql: string;
   columns: Column[] | null;
+  /** 列来自的表在语句里出现了不止一次，结果不能编辑。 */
+  repeated?: boolean;
   rows: Cell[][];
   affected: number | null;
   rowCount: number;
@@ -404,10 +406,13 @@ export default function QueryTab({
       if (errorCode(e) === ErrorCode.sessionNotFound) {
         session.reset();
         setInTx(false);
+      } else if (errorCode(e) === ErrorCode.txFailed) {
+        setInTx(false);
       }
       throw e;
     }
   }, [inTx, session.call, session.reset]);
+  const txSession = useMemo(() => ({ ...session, call: callQuery }), [session.database, callQuery]);
 
   // 查询结果里未提交的修改：重新执行、切换结果或数据库前要确认放弃。
   const [editPending, setEditPending] = useState(0);
@@ -595,7 +600,7 @@ export default function QueryTab({
             editor.current?.markRunning({ from: e.start, to: e.end });
             break;
           case "columns":
-            if (cur) cur.columns = e.columns;
+            if (cur) Object.assign(cur, { columns: e.columns, repeated: e.repeated });
             if (firstResult) {
               firstResult = false;
               setView(live.current.length - 1);
@@ -1088,9 +1093,10 @@ export default function QueryTab({
           <EditableResult
             key={`${view}:${discardSeq}`}
             conn={conn}
-            session={session}
+            session={txSession}
             database={shown.database ?? database}
             columns={shown.columns}
+            repeated={shown.repeated}
             rows={shown.rows}
             sqlTable={sqlTable}
             manual={manual || inTx}

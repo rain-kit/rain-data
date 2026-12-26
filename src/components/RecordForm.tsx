@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, Eraser, KeyRound } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { cellText } from "../lib/format";
+import { cellText, keepEol } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
 import { useSettings } from "../lib/store";
@@ -102,6 +102,7 @@ export default function RecordForm({ columns, info, rows, index, keyCols, rowMar
                   </div>
                   <Field
                     col={c}
+                    row={index}
                     value={row[c]}
                     mark={cellMark(c)}
                     found={highlight === c}
@@ -228,6 +229,7 @@ function RecordList({
 
 function Field({
   col,
+  row,
   value,
   mark,
   found,
@@ -239,6 +241,7 @@ function Field({
   actions,
 }: {
   col: number;
+  row: number;
   value: Cell;
   mark: CellMark;
   found?: boolean;
@@ -254,14 +257,25 @@ function Field({
   const text = typeof value === "string" ? value : "";
   const [draft, setDraft] = useState(text);
   const [dirty, setDirty] = useState(false);
+  /** 还没写入的内容和它所在行的写入函数；用快捷键换行时输入框不会失去焦点，要写回原来的行。 */
+  const unsaved = useRef<{ row: number; v: string; commit: (v: EditValue) => void } | null>(null);
   useEffect(() => {
+    const u = unsaved.current;
+    unsaved.current = null;
+    if (u && u.row !== row) u.commit({ t: "text", v: u.v });
     setDraft(text);
     setDirty(false);
-  }, [value, mark]);
+  }, [value, mark, row]);
+  const change = (v: string) => {
+    unsaved.current = { row, v: keepEol(text, v), commit: onCommit };
+    setDraft(v);
+    setDirty(true);
+  };
 
   const placeholder = mark === "default" ? defaultText : value === null ? nullText : undefined;
   const commit = () => {
-    if (dirty) onCommit({ t: "text", v: draft });
+    if (dirty) onCommit({ t: "text", v: keepEol(text, draft) });
+    unsaved.current = null;
     setDirty(false);
   };
   const onKey = (e: React.KeyboardEvent) => {
@@ -308,10 +322,7 @@ function Field({
           disabled={!editable}
           value={draft}
           placeholder={placeholder}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            setDirty(true);
-          }}
+          onChange={(e) => change(e.target.value)}
           onBlur={commit}
           onKeyDown={onKey}
           className={cx(cls, "resize-y", !/[^\S\r\n]/.test(draft) && "break-all")}
@@ -323,10 +334,7 @@ function Field({
           disabled={!editable}
           value={draft}
           placeholder={placeholder}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            setDirty(true);
-          }}
+          onChange={(e) => change(e.target.value)}
           onBlur={commit}
           onKeyDown={onKey}
           className={cx(cls, "h-7.5")}

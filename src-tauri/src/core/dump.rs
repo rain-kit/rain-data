@@ -590,7 +590,7 @@ impl Dumper<'_, '_> {
         } + data_tables.len();
 
         self.header().await?;
-        self.write_drops(&[&tables, &views, &routines, &triggers, &events])?;
+        self.write_drops(&[&tables, &routines, &views, &triggers, &events])?;
         self.write_ddls("Tables", &tables)?;
         if !data_tables.is_empty() {
             self.section("Data")?;
@@ -601,8 +601,9 @@ impl Dumper<'_, '_> {
             self.data(t, &cols, false).await?;
             self.p.done += 1;
         }
-        self.write_ddls("Views", &views)?;
+        // 视图可能调用函数，函数要先建好。
         self.write_ddls("Routines", &routines)?;
+        self.write_ddls("Views", &views)?;
         self.write_ddls("Triggers", &triggers)?;
         self.write_ddls("Events", &events)?;
         self.footer().await

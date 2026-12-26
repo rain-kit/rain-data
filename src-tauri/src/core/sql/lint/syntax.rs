@@ -112,19 +112,116 @@ pub(super) fn unknown_start(scan: &Scan, kind: DbKind) -> Option<Diag> {
     Some(Diag::new(t.start, t.end, Severity::Error, m))
 }
 
+/// MySQL 里这些单词后面的字符串是值；其他单词后面的字符串是别名（`SELECT a 'x'`）。
+const BEFORE_STRING: &[&str] = &[
+    "SELECT",
+    "DISTINCT",
+    "ALL",
+    "AS",
+    "AND",
+    "OR",
+    "NOT",
+    "XOR",
+    "WHERE",
+    "HAVING",
+    "ON",
+    "BY",
+    "IN",
+    "IS",
+    "LIKE",
+    "REGEXP",
+    "RLIKE",
+    "BETWEEN",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "CASE",
+    "DIV",
+    "MOD",
+    "BINARY",
+    "INTERVAL",
+    "DATE",
+    "TIME",
+    "TIMESTAMP",
+    "ESCAPE",
+    "SEPARATOR",
+    "COLLATE",
+    "RETURNING",
+    "VALUES",
+    "FROM",
+    "BOTH",
+    "LEADING",
+    "TRAILING",
+];
+
 /// sqlparser 不认识但数据库支持的写法，含有它们的语句不检查。
 fn unsupported(scan: &Scan, kind: DbKind) -> bool {
     if scan.special_comment {
         return true;
     }
     let n = scan.toks.len();
+    let any = |i: usize, words: &[&str]| words.iter().any(|w| scan.is(i, w));
+    let query = any(0, &["SELECT", "WITH"]) || scan.punct(0, '(');
+    // 多表更新 `UPDATE a, b SET …`。
+    if kind == DbKind::Mysql && scan.is(0, "UPDATE") {
+        let mut i = 1;
+        while i < n && !scan.is(i, "SET") {
+            if scan.punct(i, ',') {
+                return true;
+            }
+            i = if scan.punct(i, '(') {
+                scan.matching(i) + 1
+            } else {
+                i + 1
+            };
+        }
+    }
     (0..n).any(|i| match kind {
         DbKind::Mysql => {
+            let alias = i > 0
+                && scan.toks[i].t == T::Str
+                && match scan.toks[i - 1].t {
+                    T::Ident | T::Num => true,
+                    T::Word => !any(i - 1, BEFORE_STRING),
+                    T::Punct => scan.punct(i - 1, ')'),
+                    _ => false,
+                };
+            // 8.0 以前 GROUP BY 可以带升降序。
+            let grouped = || {
+                scan.is(i, "GROUP")
+                    && scan.is(i + 1, "BY")
+                    && (i + 2..n)
+                        .take_while(|&j| !any(j, &["HAVING", "ORDER", "LIMIT", "UNION"]))
+                        .any(|j| any(j, &["ASC", "DESC"]))
+            };
+            let unit = || {
+                let w = scan.text(i).to_ascii_uppercase();
+                ["YEAR_", "DAY_", "HOUR_", "MINUTE_", "SECOND_"]
+                    .iter()
+                    .any(|p| w.starts_with(p))
+                    && ["_MONTH", "_HOUR", "_MINUTE", "_SECOND", "_MICROSECOND"]
+                        .iter()
+                        .any(|s| w.ends_with(s))
+            };
+            if alias
+                || grouped()
+                || unit()
+                || scan.is(i, "STRAIGHT_JOIN")
+                || (query && scan.is(i, "INTO"))
+                || (!query && scan.is(i, "PARTITION"))
+            {
+                return true;
+            }
             (scan.is(i, "MOD") && !scan.punct(i + 1, '('))
                 || (scan.is(i, "LOCK") && scan.is(i + 1, "IN"))
                 || (scan.is(i, "CHAR") && scan.punct(i + 1, '(') && (i + 2..scan.matching(i + 1)).any(|j| scan.is(j, "USING")))
         }
-        DbKind::Postgres => scan.is(i, "SYMMETRIC"),
+        DbKind::Postgres => {
+            scan.is(i, "SYMMETRIC")
+                || (scan.is(i, "FOR") && any(i + 1, &["NO", "KEY"]))
+                || (any(i, &["ISNULL", "NOTNULL"]) && !scan.punct(i + 1, '('))
+        }
+        DbKind::Sqlite => any(i, &["ISNULL", "NOTNULL"]) && !scan.punct(i + 1, '('),
         _ => false,
     })
 }
@@ -243,6 +340,14 @@ mod tests {
             "SELECT a MOD 3 FROM t",
             "SELECT /*+ BKA(t) */ a FROM t",
             "DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id WHERE t2.x = 1",
+            "UPDATE a, b SET a.x = b.x WHERE a.id = b.id",
+            "SELECT a 'name', COUNT(*) 'n' FROM t",
+            "SELECT NOW() + INTERVAL '1 2' DAY_HOUR",
+            "SELECT a FROM t GROUP BY a DESC",
+            "SELECT STRAIGHT_JOIN a FROM t JOIN u ON t.id = u.id",
+            "SELECT a, b FROM t LIMIT 1 INTO @x, @y",
+            "SELECT a FROM t INTO OUTFILE '/tmp/a'",
+            "INSERT INTO t PARTITION (p0) (a) VALUES (1)",
         ] {
             assert_eq!(err(sql, DbKind::Mysql), None, "{sql}");
         }
@@ -250,6 +355,9 @@ mod tests {
             "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = EXCLUDED.a RETURNING *",
             "SELECT DISTINCT ON (a) a::text FROM ONLY t WHERE a ILIKE 'x%' AND b BETWEEN SYMMETRIC 1 AND 2",
             "SELECT * FROM t ORDER BY a FETCH FIRST 5 ROWS WITH TIES",
+            "SELECT * FROM t FOR NO KEY UPDATE",
+            "SELECT * FROM t FOR KEY SHARE",
+            "SELECT * FROM t WHERE a ISNULL",
         ] {
             assert_eq!(err(sql, DbKind::Postgres), None, "{sql}");
         }

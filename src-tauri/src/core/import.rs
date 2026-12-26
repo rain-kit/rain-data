@@ -442,12 +442,21 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
         .collect();
     let int = |s: &str| {
         let d = s.strip_prefix('-').unwrap_or(s);
-        !d.is_empty() && d.len() <= 18 && d.bytes().all(|b| b.is_ascii_digit()) && !(d.len() > 1 && d.starts_with('0'))
+        !d.is_empty()
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && !(d.len() > 1 && d.starts_with('0'))
     };
     let num = |s: &str| super::export::is_number(s) && !(s.len() > 1 && s.starts_with('0') && !s.starts_with("0."));
     let max = vals.iter().map(|s| s.chars().count()).max().unwrap_or(0);
     let ty = if !vals.is_empty() && vals.iter().all(|s| int(s)) {
-        "int"
+        // 超过 64 位的整数不能用浮点数保存，会丢掉末尾几位。
+        if vals.iter().all(|s| s.parse::<i64>().is_ok()) {
+            "int"
+        } else if max <= 65 {
+            "bigint"
+        } else {
+            "text"
+        }
     } else if !vals.is_empty() && vals.iter().all(|s| num(s)) {
         "float"
     } else {
@@ -455,10 +464,12 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
     };
     match (kind, ty) {
         (DbKind::Mysql, "int") => "BIGINT".into(),
+        (DbKind::Mysql, "bigint") => "DECIMAL(65,0)".into(),
         (DbKind::Mysql, "float") => "DOUBLE".into(),
         (DbKind::Mysql, _) if max <= 255 => "VARCHAR(255)".into(),
         (DbKind::Mysql, _) => "TEXT".into(),
         (DbKind::Postgres, "int") => "bigint".into(),
+        (DbKind::Postgres, "bigint") => "numeric".into(),
         (DbKind::Postgres, "float") => "double precision".into(),
         (DbKind::Postgres, _) => "text".into(),
         (DbKind::Sqlite, "int") => "INTEGER".into(),
@@ -495,6 +506,8 @@ pub struct Target<'a> {
     pub backslash_escapes: bool,
     /// 和 columns 对应，是否为二进制列。为空时都按文本写。
     pub binary: &'a [bool],
+    /// 和 columns 对应，是否为 MySQL 的 BIT 列。
+    pub bits: &'a [bool],
 }
 
 impl Target<'_> {
@@ -503,6 +516,11 @@ impl Target<'_> {
         let Some(s) = v else {
             return "NULL".into();
         };
+        if self.bits.get(col).copied().unwrap_or(false)
+            && let Some(lit) = super::sql::dml::bit_literal(s)
+        {
+            return lit;
+        }
         if self.binary.get(col).copied().unwrap_or(false) {
             let hex = s
                 .strip_prefix("0x")
@@ -630,6 +648,7 @@ mod tests {
             mode: Mode::Append,
             backslash_escapes: false,
             binary: &[],
+            bits: &[],
         };
         assert_eq!(
             t.insert(&[&row, &row2]),
@@ -769,6 +788,22 @@ mod tests {
         assert_eq!(infer_type(DbKind::Postgres, &[Some("1"), Some("2.5")]), "double precision");
         assert_eq!(infer_type(DbKind::Sqlite, &[Some("007")]), "TEXT");
         assert_eq!(infer_type(DbKind::Mysql, &[Some("x")]), "VARCHAR(255)");
+        assert_eq!(
+            infer_type(DbKind::Mysql, &[Some("9223372036854775807")]),
+            "BIGINT"
+        );
+        assert_eq!(
+            infer_type(DbKind::Mysql, &[Some("9223372036854775808"), Some("1")]),
+            "DECIMAL(65,0)"
+        );
+        assert_eq!(
+            infer_type(DbKind::Postgres, &[Some("12345678901234567890")]),
+            "numeric"
+        );
+        assert_eq!(
+            infer_type(DbKind::Sqlite, &[Some("12345678901234567890")]),
+            "TEXT"
+        );
         assert_eq!(infer_type(DbKind::Mysql, &[]), "VARCHAR(255)");
     }
 }

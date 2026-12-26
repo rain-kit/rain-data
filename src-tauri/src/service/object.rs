@@ -9,6 +9,7 @@ use tracing::info;
 use super::pool::DbPool;
 use crate::core::db::{Cell, Collect, Column, DbKind, ObjRef, ObjectKind, Session};
 use crate::core::sql::ddl::{self, Maintain, Scope};
+use crate::core::sql::design::SQLITE_REBUILD;
 use crate::core::sql::dml;
 use crate::error::{self, ApiError, ApiResult};
 
@@ -113,16 +114,21 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
         ObjectOp::Empty { name } => vec![scope.empty(name)],
         ObjectOp::Copy { name, to, data } => {
             let to = required(to)?;
-            let columns: Vec<String> = if *data {
-                pool.columns(conn_id, &req.database, &req.schema, name)
+            let mut identity = Vec::new();
+            let mut columns = Vec::new();
+            if *data {
+                for c in pool
+                    .columns(conn_id, &req.database, &req.schema, name)
                     .await?
-                    .into_iter()
-                    .filter(|c| !c.generated)
-                    .map(|c| c.name)
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                {
+                    if c.auto_increment {
+                        identity.push(c.name.clone());
+                    }
+                    if !c.generated {
+                        columns.push(c.name);
+                    }
+                }
+            }
             let source = if kind == DbKind::Sqlite {
                 let table = ObjRef {
                     kind: ObjectKind::Table,
@@ -134,9 +140,11 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
             } else {
                 String::new()
             };
-            scope
+            let mut stmts = scope
                 .copy_table(name, to, &columns, &source)
-                .ok_or_else(unsupported)?
+                .ok_or_else(unsupported)?;
+            stmts.extend(scope.reset_identity(to, &identity));
+            stmts
         }
         ObjectOp::CreateDatabase {
             name,
@@ -251,6 +259,11 @@ async fn exec(s: &mut dyn Session, sql: &str) -> ApiResult<()> {
 /// 依次执行。多条语句时放在一个事务里，失败整体回滚；MySQL 的 DDL 会隐式提交，不用事务。
 async fn exec_all(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> ApiResult<()> {
     let tx = stmts.len() > 1 && kind != DbKind::Mysql;
+    // SQLite 重建表时要删除旧表，外键检查打开时会先删除它的行，引用它的子表的行被级联删除或挡住删除。
+    // 事务里不能修改这个设置，要在开始前关闭；临时会话用完就关，不用恢复。
+    if kind == DbKind::Sqlite && stmts.first().is_some_and(|s| s == SQLITE_REBUILD) {
+        exec(s, "PRAGMA foreign_keys = OFF").await?;
+    }
     if tx {
         exec(s, dml::begin(kind)).await?;
     }

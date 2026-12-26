@@ -1,13 +1,13 @@
 //! MySQL / MariaDB：执行用文本协议，拿到服务器返回的原始文本；元数据查询用预处理语句传参。
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use encoding_rs::Encoding;
-use mysql_async::consts::{ColumnFlags, ColumnType};
+use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{
     ClientIdentity, Conn, DriverError, Opts, OptsBuilder, Params, Row, SslOpts, Value,
@@ -114,6 +114,29 @@ impl Codec {
         }
     }
 
+    /// 编码要执行的语句。字符集里没有的字符会被编码器换成 `&#128512;` 这样的内容写进数据库，所以要报错。
+    fn encode_strict<'a>(self, s: &'a str) -> DbResult<Cow<'a, [u8]>> {
+        let Some(e) = self.0 else {
+            return Ok(Cow::Borrowed(s.as_bytes()));
+        };
+        let (bytes, _, unmappable) = e.encode(s);
+        if !unmappable {
+            return Ok(bytes);
+        }
+        let bad = s
+            .chars()
+            .enumerate()
+            .find(|(_, c)| e.encode(c.encode_utf8(&mut [0; 4])).2);
+        let (position, ch) = bad.unwrap_or_default();
+        Err(DbError {
+            position: Some(position),
+            ..DbError::new(format!(
+                "character '{ch}' cannot be represented in the connection charset ({})",
+                e.name()
+            ))
+        })
+    }
+
     /// 不能按这个编码解码时返回原字节。
     fn decode(self, b: Vec<u8>) -> Result<String, Vec<u8>> {
         match self.0 {
@@ -153,6 +176,8 @@ pub struct MysqlSession {
     dictionary: bool,
     version: (u16, u16, u16),
     mariadb: bool,
+    /// 最近一次执行后服务器报告的事务状态。
+    in_tx: Option<bool>,
 }
 
 struct MysqlCanceller {
@@ -265,6 +290,7 @@ impl MysqlSession {
             dictionary,
             version,
             mariadb: version.0 >= 10,
+            in_tx: None,
         })
     }
 
@@ -362,6 +388,68 @@ const MYSQL8_ROLES: &str = "SELECT FROM_USER, FROM_HOST FROM mysql.role_edges \
      WHERE account_locked = 'Y' AND password_expired = 'Y' AND authentication_string = ''";
 
 impl MysqlSession {
+    async fn run(&mut self, sql: &str, sink: &mut dyn ResultSink) -> DbResult<()> {
+        let codec = self.codec;
+        let encoded = codec.encode_strict(sql)?;
+        let r = self.conn.query_iter(&*encoded).await;
+        let mut result = match r {
+            Ok(r) => r,
+            Err(e) => {
+                let e = convert(e);
+                if e.connection_lost {
+                    self.closed.store(true, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
+        };
+        let fail = |e: mysql_async::Error, closed: &AtomicBool| {
+            let e = convert(e);
+            if e.connection_lost {
+                closed.store(true, Ordering::SeqCst);
+            }
+            e
+        };
+        let bin_limit = sink.binary_limit();
+        while let Some(cols) = result.columns() {
+            if cols.is_empty() {
+                // 不返回行的语句：影响行数在读取下一个结果集之前取。
+                sink.done(Some(result.affected_rows())).await;
+                result.next().await.map_err(|e| fail(e, &self.closed))?;
+            } else {
+                let binary: Vec<bool> = cols.iter().map(is_binary).collect();
+                sink.columns(columns_of(codec, &cols)).await;
+                let mut batch = Vec::new();
+                let mut stopped = false;
+                while let Some(row) = result.next().await.map_err(|e| fail(e, &self.closed))? {
+                    batch.push(cells(codec, row, &binary, bin_limit));
+                    if batch.len() >= BATCH_ROWS && !sink.rows(std::mem::take(&mut batch)).await {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if !stopped && !batch.is_empty() {
+                    stopped = !sink.rows(batch).await;
+                }
+                sink.done(None).await;
+                if stopped {
+                    // 不再需要这个结果集后面的数据，读完丢弃；存储过程可能还有别的结果集。
+                    while result
+                        .next()
+                        .await
+                        .map_err(|e| fail(e, &self.closed))?
+                        .is_some()
+                    {}
+                }
+            }
+            if result.is_empty() {
+                break;
+            }
+        }
+        // 一次发送多条语句时，后面的语句出错只存在待读的结果里，columns() 拿不到，再读一次才返回错误；
+        // 不读的话错误会留到这条连接的下一次请求。
+        result.next().await.map_err(|e| fail(e, &self.closed))?;
+        Ok(())
+    }
 
     fn check<T>(&self, r: Result<T, mysql_async::Error>) -> DbResult<T> {
         r.map_err(|e| {
@@ -788,65 +876,24 @@ impl Session for MysqlSession {
         self.closed.load(Ordering::SeqCst)
     }
 
+    fn in_transaction(&self) -> Option<bool> {
+        self.in_tx
+    }
+
     async fn execute(&mut self, sql: &str, sink: &mut dyn ResultSink) -> DbResult<()> {
-        let codec = self.codec;
-        let encoded = codec.encode(sql);
-        let r = self.conn.query_iter(&*encoded).await;
-        let mut result = match r {
-            Ok(r) => r,
-            Err(e) => {
-                let e = convert(e);
-                if e.connection_lost {
-                    self.closed.store(true, Ordering::SeqCst);
-                }
-                return Err(e);
+        let r = self.run(sql, sink).await;
+        self.in_tx = None;
+        if !self.is_closed() {
+            // 出错的响应不带事务状态，要再问一次：死锁会回滚整个事务，出错的 DDL 已经隐式提交。
+            if self.conn.last_ok_packet().is_none() {
+                let _ = self.ping().await;
             }
-        };
-        let fail = |e: mysql_async::Error, closed: &AtomicBool| {
-            let e = convert(e);
-            if e.connection_lost {
-                closed.store(true, Ordering::SeqCst);
-            }
-            e
-        };
-        let bin_limit = sink.binary_limit();
-        while let Some(cols) = result.columns() {
-            if cols.is_empty() {
-                // 不返回行的语句：影响行数在读取下一个结果集之前取。
-                sink.done(Some(result.affected_rows())).await;
-                result.next().await.map_err(|e| fail(e, &self.closed))?;
-            } else {
-                let binary: Vec<bool> = cols.iter().map(is_binary).collect();
-                sink.columns(columns_of(codec, &cols)).await;
-                let mut batch = Vec::new();
-                let mut stopped = false;
-                while let Some(row) = result.next().await.map_err(|e| fail(e, &self.closed))? {
-                    batch.push(cells(codec, row, &binary, bin_limit));
-                    if batch.len() >= BATCH_ROWS && !sink.rows(std::mem::take(&mut batch)).await {
-                        stopped = true;
-                        break;
-                    }
-                }
-                if !stopped && !batch.is_empty() {
-                    stopped = !sink.rows(batch).await;
-                }
-                sink.done(None).await;
-                if stopped {
-                    // 不再需要后面的数据，读完丢弃，连接才能继续使用。
-                    return result
-                        .drop_result()
-                        .await
-                        .map_err(|e| fail(e, &self.closed));
-                }
-            }
-            if result.is_empty() {
-                break;
-            }
+            self.in_tx = self.conn.last_ok_packet().map(|p| {
+                p.status_flags()
+                    .contains(StatusFlags::SERVER_STATUS_IN_TRANS)
+            });
         }
-        // 一次发送多条语句时，后面的语句出错只存在待读的结果里，columns() 拿不到，再读一次才返回错误；
-        // 不读的话错误会留到这条连接的下一次请求。
-        result.next().await.map_err(|e| fail(e, &self.closed))?;
-        Ok(())
+        r
     }
 
     async fn ping(&mut self) -> DbResult<()> {
@@ -1171,17 +1218,21 @@ impl Session for MysqlSession {
             .rows(
                 "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS \
                  WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND NON_UNIQUE = 0 \
-                 AND INDEX_NAME <> 'PRIMARY' AND COLUMN_NAME IS NOT NULL \
-                 ORDER BY INDEX_NAME, SEQ_IN_INDEX",
+                 AND INDEX_NAME <> 'PRIMARY' ORDER BY INDEX_NAME, SEQ_IN_INDEX",
                 vec![database.into(), table.into()],
             )
             .await?;
-        Ok(super::group_keys(rows.into_iter().map(|r| {
-            let mut it = r.into_iter();
-            (
-                it.next().flatten().unwrap_or_default(),
-                it.next().flatten().unwrap_or_default(),
-            )
+        let rows: Vec<(String, Option<String>)> = rows
+            .into_iter()
+            .map(|r| {
+                let mut it = r.into_iter();
+                (it.next().flatten().unwrap_or_default(), it.next().flatten())
+            })
+            .collect();
+        // 含表达式的索引没有列名，剩下的列单独不唯一，不能用来定位行。
+        let exprs: HashSet<String> = rows.iter().filter(|(_, c)| c.is_none()).map(|(n, _)| n.clone()).collect();
+        Ok(super::group_keys(rows.into_iter().filter_map(|(n, c)| {
+            if exprs.contains(&n) { None } else { Some((n, c?)) }
         })))
     }
 

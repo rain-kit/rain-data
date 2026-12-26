@@ -21,7 +21,7 @@ use super::pool::Tab;
 use crate::core::db::explain::{self, Plan};
 use crate::core::db::{Cell, Collect, Column, DbKind, ResultSink};
 use crate::core::sql::classify::{self, Tx};
-use crate::core::sql::{char_to_utf16, dml, split::split};
+use crate::core::sql::{char_to_utf16, dml, source::repeats_table, split::split};
 use crate::error::{self, ApiError, ApiResult};
 
 /// 前端可以积压的批数。
@@ -41,9 +41,11 @@ pub enum QueryEvent {
         start: usize,
         end: usize,
     },
-    /// 一个结果集开始。
+    /// 一个结果集开始。repeated 表示列来自的表在语句里出现了不止一次（自连接、UNION 等），
+    /// 各列不一定来自同一行，不能编辑。
     Columns {
         columns: Vec<Column>,
+        repeated: bool,
     },
     Rows {
         rows: Vec<Vec<Cell>>,
@@ -113,6 +115,9 @@ pub struct QueryService {
 
 struct ChannelSink {
     ch: Channel<QueryEvent>,
+    kind: DbKind,
+    /// 正在执行的语句。
+    sql: String,
     sem: Arc<Semaphore>,
     stop: Arc<AtomicBool>,
     max_rows: usize,
@@ -139,7 +144,11 @@ impl ResultSink for ChannelSink {
     async fn columns(&mut self, columns: Vec<Column>) {
         self.rows = 0;
         self.truncated = false;
-        self.send(QueryEvent::Columns { columns });
+        let repeated = columns
+            .iter()
+            .find_map(|c| c.source.as_ref())
+            .is_some_and(|s| repeats_table(&self.sql, self.kind, &s.table));
+        self.send(QueryEvent::Columns { columns, repeated });
     }
 
     async fn rows(&mut self, mut rows: Vec<Vec<Cell>>) -> bool {
@@ -147,18 +156,19 @@ impl ResultSink for ChannelSink {
             return false;
         }
         let left = self.max_rows - self.rows;
-        if rows.len() >= left {
+        if rows.len() > left {
             rows.truncate(left);
             self.truncated = true;
+        }
+        if rows.is_empty() {
+            return !self.truncated;
         }
         match self.sem.acquire().await {
             Ok(p) => p.forget(),
             Err(_) => return false,
         }
         self.rows += rows.len();
-        if !rows.is_empty() {
-            self.send(QueryEvent::Rows { rows });
-        }
+        self.send(QueryEvent::Rows { rows });
         !self.truncated && !self.stop.load(Ordering::Relaxed)
     }
 
@@ -333,6 +343,8 @@ impl QueryService {
             let started = Instant::now();
             let mut sink = ChannelSink {
                 ch: ch.clone(),
+                kind: tab.kind,
+                sql: String::new(),
                 sem,
                 stop: stop.clone(),
                 max_rows: max_rows.max(1),
@@ -373,19 +385,7 @@ impl QueryService {
                     });
                     sink.started = Instant::now();
                     failed = true;
-                    let session = if tx {
-                        st.transaction_session()
-                    } else {
-                        st.session(&tab).await
-                    };
-                    let session = match session {
-                        Ok(s) => s,
-                        Err(error) => {
-                            tx = false;
-                            sink.send(QueryEvent::Error { error });
-                            break;
-                        }
-                    };
+                    st.tx = tx;
                     let text = stmt.text(&sql);
                     if tab.read_only() && !classify::is_read_only(text, tab.kind) {
                         let mut error = error::READ_ONLY.err();
@@ -393,6 +393,31 @@ impl QueryService {
                         sink.send(QueryEvent::Error { error });
                         break;
                     }
+                    let commit = matches!(
+                        classify::first_keyword(text, tab.kind).as_str(),
+                        "COMMIT" | "END"
+                    );
+                    if tx
+                        && commit
+                        && let Err(error) = st.check_commit(tab.kind).await
+                    {
+                        tx = false;
+                        sink.send(QueryEvent::Error { error });
+                        break;
+                    }
+                    let session = match st.session(&tab).await {
+                        Ok(s) => s,
+                        Err(error) => {
+                            tx = false;
+                            sink.send(QueryEvent::Error { error });
+                            break;
+                        }
+                    };
+                    // 重新连接可能要等一会儿，期间可能已经点了停止。
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    sink.sql = text.to_string();
                     let effect = classify::tx_effect(text, tab.kind);
                     let begin = manual && !tx && effect.is_none();
                     let r = async {
@@ -418,6 +443,9 @@ impl QueryService {
                             tx = false;
                         } else if let Some(active) = session.in_transaction() {
                             tx = active;
+                        } else if commit && tab.kind.caps().error_aborts_tx {
+                            // 提交失败时事务已经回滚。
+                            tx = false;
                         }
                         if !stop.load(Ordering::Relaxed) {
                             sink.send(QueryEvent::Error { error });
@@ -428,6 +456,9 @@ impl QueryService {
                         Some(Tx::Begin) => tx = true,
                         Some(Tx::End) => tx = false,
                         None => {}
+                    }
+                    if let Some(active) = session.in_transaction() {
+                        tx = active;
                     }
                     failed = false;
                 }
@@ -517,7 +548,7 @@ impl QueryService {
         if self.is_running(&tab.id) {
             return Err(error::SESSION_BUSY.err());
         }
-        tab.state.lock().await.end_tx(commit).await?;
+        tab.state.lock().await.end_tx(tab.kind, commit).await?;
         info!(tab = %tab.id, commit, "事务已结束");
         Ok(())
     }

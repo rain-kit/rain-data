@@ -16,7 +16,7 @@ use super::task::{TaskCtl, Throttle};
 use crate::core::db::{DbKind, Session, query_scalar};
 use crate::core::import::{self, Mode, ReadError, Row, RowSink, SourceOptions, Target};
 use crate::core::sql::dml;
-use crate::core::sync::type_map::is_binary;
+use crate::core::sync::type_map::{is_binary, is_bit};
 use crate::error::{self, ApiError, ApiResult};
 
 /// 一条 INSERT 最多的行数和字节数。
@@ -296,7 +296,7 @@ pub async fn run(
     let table = kind.qualified(&req.database, &req.schema, &req.table);
     let columns: Vec<String> = req.columns.iter().map(|c| c.target.clone()).collect();
     let mut key = Vec::new();
-    let binary: Vec<bool>;
+    let types: Vec<String>;
     let create_sql = if req.create {
         if matches!(req.mode, Mode::Update | Mode::Upsert) {
             return Err(error::IMPORT_NO_KEY.err());
@@ -306,17 +306,23 @@ pub async fn run(
             .iter()
             .map(|c| (c.target.clone(), c.type_name.clone()))
             .collect();
-        binary = defs.iter().map(|(_, t)| is_binary(kind, t)).collect();
+        types = defs.iter().map(|(_, t)| t.clone()).collect();
         Some(import::create_table(kind, &table, &defs).ok_or_else(|| error::PARAM_INVALID.err())?)
     } else {
         let meta = pool
             .table_meta(&req.conn_id, &req.database, &req.schema, &req.table)
             .await?;
-        let types = columns
+        let found = columns
             .iter()
-            .map(|c| meta.columns.iter().find(|m| &m.name == c).map(|m| is_binary(kind, &m.type_name)).ok_or(c))
+            .map(|c| {
+                meta.columns
+                    .iter()
+                    .find(|m| &m.name == c)
+                    .map(|m| m.type_name.clone())
+                    .ok_or(c)
+            })
             .collect::<Result<Vec<_>, _>>();
-        binary = types.map_err(|c| error::PARAM_INVALID.cause(c))?;
+        types = found.map_err(|c| error::PARAM_INVALID.cause(c))?;
         if matches!(req.mode, Mode::Update | Mode::Upsert) {
             if meta.key.is_empty() || !meta.key.iter().all(|k| columns.contains(k)) {
                 return Err(error::IMPORT_NO_KEY.err());
@@ -325,6 +331,9 @@ pub async fn run(
         }
         None
     };
+
+    let binary: Vec<bool> = types.iter().map(|t| is_binary(kind, t)).collect();
+    let bits: Vec<bool> = types.iter().map(|t| is_bit(kind, t)).collect();
 
     let mut session = pool.temp_session(&req.conn_id, &req.database).await?;
     ctl.set_canceller(session.canceller());
@@ -343,6 +352,7 @@ pub async fn run(
             mode: req.mode,
             backslash_escapes,
             binary: &binary,
+            bits: &bits,
         },
         continue_on_error: req.continue_on_error,
         p: ImportProgress::default(),

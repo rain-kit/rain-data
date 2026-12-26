@@ -21,7 +21,8 @@ interface DbCtx {
   states: Record<string, ConnState>;
   /** 打开连接，已打开时直接返回；取消输入密码或失败时返回 null（失败已提示）。 */
   open: (connId: string) => Promise<OpenInfo | null>;
-  close: (connId: string) => Promise<void>;
+  /** 有标签正在执行或有未提交的修改时先由 onClosing 确认；force 时直接关闭。 */
+  close: (connId: string, force?: boolean) => Promise<void>;
   /** 连接被修改或删除后，后端已经关闭了它的会话，这里清掉界面上的状态；标签保留，下次使用时重新连接。 */
   forget: (connId: string) => void;
   /** 重新读取数据库列表，清掉对象缓存。 */
@@ -38,6 +39,8 @@ interface DbCtx {
   loading: Record<string, boolean>;
   /** 用户关闭连接时通知，用来关掉它的标签。 */
   onClosed: (fn: (connId: string) => void) => () => void;
+  /** 用户关闭连接前询问，返回 false 时不关闭，由它确认后再强制关闭。 */
+  onClosing: (fn: (connId: string) => boolean) => () => void;
   /** 最近一次打开这个连接失败的错误；成功或取消后为空。 */
   openError: (connId: string) => unknown;
   prompt: PasswordPrompt | null;
@@ -65,11 +68,14 @@ export function DbProvider({ children }: { children: ReactNode }) {
   const [objects, setObjects] = useState<Record<string, DbObject[]>>({});
   const [comments, setComments] = useState<Record<string, Record<string, string>>>({});
   const [loading, setLoading] = useState<Record<string, boolean>>({});
-  const [prompt, setPrompt] = useState<PasswordPrompt | null>(null);
+  /** 几个连接同时要输入密码时依次询问。 */
+  const [prompts, setPrompts] = useState<PasswordPrompt[]>([]);
+  const prompt = prompts[0] ?? null;
   const pending = useRef(new Map<string, Promise<OpenInfo | null>>());
   /** 打开失败时留给调用方判断原因（例如数据库已被删除）；成功或取消后清掉。 */
   const openErrors = useRef(new Map<string, unknown>());
   const closedListeners = useRef(new Set<(id: string) => void>());
+  const closingListeners = useRef(new Set<(id: string) => boolean>());
 
   /** 同时更新 ref，紧接着调用 open 时能看到最新状态。 */
   const setState = (id: string, s: ConnState | null) => {
@@ -92,16 +98,17 @@ export function DbProvider({ children }: { children: ReactNode }) {
   };
 
   const ask = (conn: ConnView, error?: string) =>
-    new Promise<string | null>((resolve) =>
-      setPrompt({
+    new Promise<string | null>((resolve) => {
+      const p: PasswordPrompt = {
         conn,
         error,
         answer: (pw) => {
-          setPrompt(null);
+          setPrompts((l) => l.filter((x) => x !== p));
           resolve(pw);
         },
-      }),
-    );
+      };
+      setPrompts((l) => [...l, p]);
+    });
 
   const open = useCallback(async (id: string) => {
     const cur = statesRef.current[id];
@@ -152,7 +159,8 @@ export function DbProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const close = useCallback(
-    async (id: string) => {
+    async (id: string, force?: boolean) => {
+      if (!force && ![...closingListeners.current].every((f) => f(id))) return;
       forget(id);
       closedListeners.current.forEach((f) => f(id));
       await dbApi.close(id).catch(toast.error);
@@ -183,8 +191,17 @@ export function DbProvider({ children }: { children: ReactNode }) {
     const info = cur.info;
     await track(id, id, async () => {
       const databases = await dbApi.databases(id);
+      const read = (m: Record<string, unknown>) =>
+        Object.keys(m)
+          .filter((k) => k.startsWith(id + "\u0000"))
+          .map((k) => k.split("\u0000"))
+          .filter(([, d]) => d === "main" || databases.includes(d));
+      const [schemas, objects] = [read(schemasRef.current), read(objectsRef.current)];
       dropCaches(id);
       setState(id, { status: "open", info: { ...info, databases } });
+      // 展开着的数据库重新读取，不然下面是空的。
+      for (const [, d] of schemas) void loadSchemas(id, d, true);
+      for (const [, d, s] of objects) void loadObjects(id, d, s, true, true);
     });
   }, []);
 
@@ -237,6 +254,13 @@ export function DbProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const onClosing = useCallback((fn: (id: string) => boolean) => {
+    closingListeners.current.add(fn);
+    return () => {
+      closingListeners.current.delete(fn);
+    };
+  }, []);
+
   const value = useMemo(
     () => ({
       states,
@@ -252,10 +276,11 @@ export function DbProvider({ children }: { children: ReactNode }) {
       reloadObjects,
       loading,
       onClosed,
+      onClosing,
       openError: (id: string) => openErrors.current.get(id),
       prompt,
     }),
-    [states, open, close, forget, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, prompt],
+    [states, open, close, forget, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, onClosing, prompt],
   );
   return <DbContext.Provider value={value}>{children}</DbContext.Provider>;
 }

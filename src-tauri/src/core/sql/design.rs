@@ -3,11 +3,29 @@
 
 use super::ddl::Scope;
 use super::lexer::{Lexer, Tok};
+use super::lint::token::{T, scan};
 use crate::core::db::DbKind;
 use crate::core::schema::{CheckDef, ColumnDef, ForeignKeyDef, IndexDef, IndexPart, TableDef};
 use crate::i18n::Msg;
 
 type R<T> = Result<T, Msg>;
+
+/// SQLite 重建表的第一条语句，执行时据此关闭外键检查。
+pub const SQLITE_REBUILD: &str = "PRAGMA legacy_alter_table = ON";
+
+/// SQLite 的默认值是表达式时要加括号；读出来的定义（`PRAGMA table_xinfo`）不带括号。
+fn sqlite_default(expr: &str) -> String {
+    let e = expr.trim();
+    let s = scan(e, DbKind::Sqlite);
+    let n = s.toks.len();
+    let signed = n == 2 && (s.punct(0, '-') || s.punct(0, '+')) && s.toks[1].t == T::Num;
+    let wrapped = n > 1 && s.punct(0, '(') && s.matching(0) == n - 1;
+    if n <= 1 || signed || wrapped || s.unclosed.is_some() {
+        e.to_string()
+    } else {
+        format!("({e})")
+    }
+}
 
 /// 检查表定义：名称不能为空或重复，引用的列要存在，外键的列和引用的列一一对应。
 pub fn validate(kind: DbKind, t: &TableDef) -> R<()> {
@@ -150,7 +168,7 @@ impl Gen<'_> {
                     s.push_str(" NOT NULL");
                 }
                 if !generated && !c.default.trim().is_empty() {
-                    s.push_str(&format!(" DEFAULT {}", c.default.trim()));
+                    s.push_str(&format!(" DEFAULT {}", sqlite_default(&c.default)));
                 }
                 if !c.collation.is_empty() {
                     s.push_str(&format!(" COLLATE {}", c.collation));
@@ -265,7 +283,10 @@ impl Gen<'_> {
         if self.index_sql && self.kind() != DbKind::Mysql && !idx.sql.trim().is_empty() {
             self.stored_index(table, idx)
         } else {
-            self.create_index(table, idx)
+            // 设计器里不能编辑的部分（WHERE、INCLUDE、WITH）按原来的定义保留。
+            let extra = index_extra(self.kind(), &idx.sql);
+            let sep = if extra.is_empty() { "" } else { " " };
+            format!("{}{sep}{extra}", self.create_index(table, idx))
         }
     }
 
@@ -589,6 +610,62 @@ fn check_alter(kind: DbKind, old: &TableDef, new: &TableDef) -> R<()> {
     Ok(())
 }
 
+/// 索引定义里列清单后面的部分（INCLUDE、WITH、WHERE 等）的原文，没有时为空。
+fn index_extra(kind: DbKind, sql: &str) -> &str {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let list = match kind {
+        DbKind::Mysql => return "",
+        DbKind::Postgres => sql.split_once(" USING ").map_or("", |(_, t)| t),
+        _ => sql,
+    };
+    let mut lx = Lexer::new(list);
+    let mut depth = 0i32;
+    while let Some((_, end, tok)) = lx.next() {
+        match tok {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return list[end..].trim();
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// 修改过的索引：定义里列清单后面的部分引用了改名的列时换成新名字；引用了已删除的列时没法保留，整段去掉。
+fn remap_extra(kind: DbKind, sql: &str, old: &TableDef, new: &TableDef) -> String {
+    let extra = index_extra(kind, sql);
+    if extra.is_empty() {
+        return sql.to_string();
+    }
+    let head = &sql[..extra.as_ptr() as usize - sql.as_ptr() as usize];
+    let mut out = head.to_string();
+    let mut at = 0;
+    let mut lx = Lexer::new(extra);
+    while let Some((start, end, tok)) = lx.next() {
+        let col = match &tok {
+            Tok::Word(w) => old.columns.iter().find(|c| c.name.eq_ignore_ascii_case(w)),
+            Tok::Quoted(w) if !extra[start..end].contains('\'') => old.columns.iter().find(|c| &c.name == w),
+            _ => None,
+        };
+        let Some(col) = col else { continue };
+        match new.columns.iter().find(|n| n.orig == col.name) {
+            None => return head.trim_end().to_string(),
+            Some(n) if n.name != col.name => {
+                out.push_str(&extra[at..start]);
+                out.push_str(&kind.quote_ident(&n.name));
+                at = end;
+            }
+            Some(_) => {}
+        }
+    }
+    out.push_str(&extra[at..]);
+    out
+}
+
 /// 索引定义里列以外的部分，用来比较：PostgreSQL 是 USING 后面的全部（方法、列和操作符类、INCLUDE、WITH、WHERE），
 /// SQLite 是 WHERE 条件，MySQL 为空。空白统一成一个空格。
 pub fn index_tail(kind: DbKind, sql: &str) -> String {
@@ -698,8 +775,15 @@ pub(crate) fn column_changed(a: &ColumnDef, b: &ColumnDef) -> bool {
 pub fn alter_table(scope: Scope, old: &TableDef, new: &TableDef, sqlite_triggers: &[String]) -> R<Vec<String>> {
     validate(scope.kind, new)?;
     check_alter(scope.kind, old, new)?;
-    let new = normalized(new);
+    let mut new = normalized(new);
     let g = Gen { scope, index_sql: false };
+    let before = renamed(old, &new);
+    for i in 0..new.indexes.len() {
+        let idx = &new.indexes[i];
+        if !before.indexes.iter().any(|o| g.same_index(o, idx)) {
+            new.indexes[i].sql = remap_extra(scope.kind, &idx.sql, old, &new);
+        }
+    }
     Ok(match scope.kind {
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
@@ -1026,8 +1110,14 @@ fn alter_sqlite(g: &Gen, old: &TableDef, new: &TableDef, triggers: &[String]) ->
     if rebuild {
         let tmp = format!("_rd_new_{}", old.name);
         // 改名和删表时不改写视图、触发器里对这张表的引用：重建完成后表名不变，引用依然有效。
-        out.push("PRAGMA legacy_alter_table = ON".to_string());
-        let mut created = g.create(&TableDef { indexes: Vec::new(), ..new.clone() }, &tmp);
+        out.push(SQLITE_REBUILD.to_string());
+        let mut created = g.create(
+            &TableDef {
+                indexes: Vec::new(),
+                ..new.clone()
+            },
+            &tmp,
+        );
         out.push(created.remove(0));
         let copied: Vec<(&ColumnDef, &ColumnDef)> = new
             .columns
@@ -1259,6 +1349,23 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_defaults() {
+        for (from, to) in [
+            ("1", "1"),
+            ("-1.5", "-1.5"),
+            ("'a''b'", "'a''b'"),
+            ("X'00'", "X'00'"),
+            ("CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"),
+            ("(1 + 2)", "(1 + 2)"),
+            ("datetime('now')", "(datetime('now'))"),
+            ("(1) + (2)", "((1) + (2))"),
+            ("1 + 2", "(1 + 2)"),
+        ] {
+            assert_eq!(sqlite_default(from), to);
+        }
+    }
+
+    #[test]
     fn alter_sqlite_rebuilds() {
         let mut old = sample();
         old.columns[0].data_type = "INTEGER".into();
@@ -1382,6 +1489,41 @@ mod tests {
         );
         assert!(index_only("CREATE INDEX a ON ONLY s.t USING btree (x)"));
         assert!(!index_only("CREATE INDEX a ON s.t USING btree (x)"));
+    }
+
+    #[test]
+    fn edited_index_keeps_where_and_include() {
+        let extra = " INCLUDE (seq) WHERE (name <> 'a  b')";
+        let mut old = sample();
+        old.indexes[0].sql =
+            format!("CREATE INDEX idx_name ON public.t USING btree (lower(name), name){extra}");
+        let mut new = old.clone();
+        new.indexes[0].name = "idx_new".into();
+        let sql = alter_table(scope(DbKind::Postgres), &old, &new, &[]).unwrap();
+        assert!(
+            sql.iter()
+                .any(|s| s.starts_with("CREATE INDEX \"idx_new\"") && s.ends_with(extra)),
+            "{sql:?}"
+        );
+        // WHERE 里的列改名时跟着改，字符串不动。
+        let c = new.columns.iter_mut().find(|c| c.name == "name").unwrap();
+        c.name = "title".into();
+        for p in new.indexes[0].columns.iter_mut().filter(|p| p.column == "name") {
+            p.column = "title".into();
+        }
+        old.indexes[0].sql = "CREATE INDEX idx_name ON public.t USING btree (name) WHERE (name <> 'name')".into();
+        new.indexes[0].sql = old.indexes[0].sql.clone();
+        let sql = alter_table(scope(DbKind::Postgres), &old, &new, &[]).unwrap();
+        assert!(sql.iter().any(|s| s.ends_with(" WHERE (\"title\" <> 'name')")), "{sql:?}");
+        assert_eq!(
+            index_extra(
+                DbKind::Sqlite,
+                "CREATE INDEX i ON t (a, (b + 1)) WHERE a > 0;"
+            ),
+            "WHERE a > 0"
+        );
+        assert_eq!(index_extra(DbKind::Sqlite, "CREATE INDEX i ON t (a)"), "");
+        assert_eq!(index_extra(DbKind::Postgres, ""), "");
     }
 
     #[test]

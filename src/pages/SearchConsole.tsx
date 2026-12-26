@@ -308,7 +308,8 @@ export default function SearchConsole({
       return toast.error(e);
     }
     const changes = list
-      .filter((r) => r.body && !r.error)
+      // 请求体里有注释行时保持原样，格式化会把注释去掉。
+      .filter((r) => r.body && !r.error && !/^\s*(#|\/\/)/m.test(v.state.sliceDoc(r.from, r.to)))
       .map((r) => {
         const text = v.state.sliceDoc(r.from, r.to);
         const nl = text.indexOf("\n");

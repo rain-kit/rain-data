@@ -5,6 +5,7 @@ pub mod dml;
 pub(crate) mod lexer;
 pub mod lint;
 pub mod routine;
+pub mod source;
 pub mod split;
 pub mod user;
 pub mod view;

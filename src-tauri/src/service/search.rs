@@ -108,12 +108,23 @@ pub struct DocsReq {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DocSource {
+    pub source: String,
+    pub seq_no: Option<i64>,
+    pub primary_term: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DocsPage {
     pub hits: Vec<Value>,
     pub total: u64,
     /// 总数是精确的；否则表示至少这么多。
     pub exact: bool,
     pub took: u64,
+    /// 查询失败的分片数，大于 0 时结果不完整。
+    pub shards_failed: u64,
+    pub shards_total: u64,
     /// 用 PIT 分页。
     pub pit: bool,
     /// PIT 分页时下一页的 search_after；没有更多时为空。
@@ -510,6 +521,8 @@ impl SearchPool {
                 total,
                 exact,
                 took: v["took"].as_u64().unwrap_or(0),
+                shards_failed: v["_shards"]["failed"].as_u64().unwrap_or(0),
+                shards_total: v["_shards"]["total"].as_u64().unwrap_or(0),
                 pit: false,
                 next: None,
                 window: Some(window),
@@ -599,6 +612,8 @@ impl SearchPool {
                 total,
                 exact,
                 took: v["took"].as_u64().unwrap_or(0),
+                shards_failed: v["_shards"]["failed"].as_u64().unwrap_or(0),
+                shards_total: v["_shards"]["total"].as_u64().unwrap_or(0),
                 pit: true,
                 next,
                 window: None,
@@ -754,6 +769,40 @@ impl SearchPool {
         client.get(path).await.map_err(failed)
     }
 
+    /// 一篇文档的 `_source` 原文和版本。经过 JSON 数字转换会改掉很大的整数，编辑时用原文。
+    pub async fn doc_source(&self, conn_id: &str, path: &str) -> ApiResult<DocSource> {
+        #[derive(Deserialize)]
+        struct Doc {
+            #[serde(rename = "_source")]
+            source: Option<Box<serde_json::value::RawValue>>,
+            #[serde(rename = "_seq_no")]
+            seq_no: Option<i64>,
+            #[serde(rename = "_primary_term")]
+            primary_term: Option<i64>,
+        }
+        let (client, ..) = self.client(conn_id)?;
+        let d: Doc = client.get(path).await.map_err(failed)?;
+        Ok(DocSource {
+            source: d
+                .source
+                .map_or_else(|| "{}".into(), |s| s.get().to_string()),
+            seq_no: d.seq_no,
+            primary_term: d.primary_term,
+        })
+    }
+
+    /// 同 [`Self::exec`]，请求体是 JSON 原文，原样发送。
+    pub async fn exec_text(
+        &self,
+        conn_id: &str,
+        method_name: &str,
+        path: &str,
+        text: String,
+    ) -> ApiResult<Value> {
+        self.send(conn_id, method_name, path, Body::Json(text))
+            .await
+    }
+
     /// 写入请求（文档、索引、别名的修改）。只读连接拒绝；版本冲突时返回 SEARCH_CONFLICT。
     pub async fn exec(
         &self,
@@ -762,15 +811,25 @@ impl SearchPool {
         path: &str,
         body: Option<Value>,
     ) -> ApiResult<Value> {
-        let (client, _, conn) = self.client(conn_id)?;
-        if conn.read_only && !console::is_read(method_name, path) {
-            return Err(error::READ_ONLY.err());
-        }
         let body = match body {
             None => Body::None,
             Some(Value::String(s)) if console::is_ndjson(path) => Body::Ndjson(s),
             Some(v) => Body::json(&v),
         };
+        self.send(conn_id, method_name, path, body).await
+    }
+
+    async fn send(
+        &self,
+        conn_id: &str,
+        method_name: &str,
+        path: &str,
+        body: Body,
+    ) -> ApiResult<Value> {
+        let (client, _, conn) = self.client(conn_id)?;
+        if conn.read_only && !console::is_read(method_name, path) {
+            return Err(error::READ_ONLY.err());
+        }
         let r = client
             .send(method(method_name)?, path, body, None, None, None)
             .await

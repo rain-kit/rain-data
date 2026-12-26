@@ -29,6 +29,9 @@ export interface CopyResult {
 /** 十进制数字（可带小数和指数），与后端 core/export.rs 的 is_number 一致。 */
 const isNumber = (s: string) => /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(s);
 
+/** 能直接写进 JSON 的数字：不能有前导零（MySQL 的 ZEROFILL 列）。 */
+const isJsonNumber = (s: string) => isNumber(s) && !/^-?0\d/.test(s);
+
 /** 字符串字面量，与后端 text_literal 一致；MySQL 按默认的 sql_mode 把反斜杠当转义字符。 */
 function textLiteral(kind: DbKind, s: string): string {
   const body = s.replaceAll("'", "''");
@@ -97,7 +100,7 @@ export function copyAs(format: CopyFormat, src: CopySource, opts: { table?: SqlT
       const items = src.rows.map((row) => {
         const fields = src.cols.map((c, i) => {
           const v = row[c];
-          const value = v === null ? "null" : typeof v === "string" && src.columns[c].numeric && isNumber(v) ? v : JSON.stringify(cellCopyText(v));
+          const value = v === null ? "null" : typeof v === "string" && src.columns[c].numeric && isJsonNumber(v) ? v : JSON.stringify(cellCopyText(v));
           return `${keys[i]}: ${value}`;
         });
         return `  {${fields.join(", ")}}`;

@@ -343,6 +343,17 @@ impl Cursor<'_> {
         if let Some(id) = v["_scroll_id"].as_str() {
             self.scroll = Some(id.to_string());
         }
+        // 部分分片失败时返回的文档不全，不能当成导出成功。
+        let shards = &v["_shards"];
+        if let Some(n) = shards["failed"].as_u64().filter(|&n| n > 0) {
+            let reason = shards["failures"][0]["reason"]["reason"]
+                .as_str()
+                .unwrap_or("unknown");
+            return Err(error::SEARCH_FAILED.cause(format!(
+                "{n} of {} shards failed: {reason}",
+                shards["total"]
+            )));
+        }
         let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
         if self.pit.is_some() {
             self.done = hits.len() < EXPORT_BATCH as usize;

@@ -78,29 +78,31 @@ impl SavedQueries {
         }
     }
 
-    fn load(&self) -> Vec<SavedQuery> {
+    /// 文件读不出来时返回错误，不能当作空列表：下一次保存会覆盖掉原来的查询。
+    fn load(&self) -> ApiResult<Vec<SavedQuery>> {
         let data = match std::fs::read(&self.path) {
             Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!(error = %e, "读取保存的查询失败");
-                }
-                return Vec::new();
+                warn!(error = %e, "读取保存的查询失败");
+                return Err(error::SAVED_QUERY_IO.cause(e));
             }
         };
-        match serde_json::from_slice::<QueryFile>(&data) {
-            Ok(f) => f.queries,
-            Err(e) => {
+        serde_json::from_slice::<QueryFile>(&data)
+            .map(|f| f.queries)
+            .map_err(|e| {
                 warn!(error = %e, "queries.json 格式错误");
-                Vec::new()
-            }
-        }
+                error::SAVED_QUERY_IO.cause(e)
+            })
     }
 
     /// 读出列表交给 `f`，`f` 返回 true 时写回文件。整个过程持有锁。
     fn with<T>(&self, f: impl FnOnce(&mut Vec<SavedQuery>) -> ApiResult<(T, bool)>) -> ApiResult<T> {
         let mut g = self.list.lock().unwrap();
-        let list = g.get_or_insert_with(|| self.load());
+        let list = match &mut *g {
+            Some(list) => list,
+            None => g.insert(self.load()?),
+        };
         let mut next = list.clone();
         let (out, changed) = f(&mut next)?;
         if changed {
@@ -206,6 +208,29 @@ mod tests {
             mode: String::new(),
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn broken_file_is_not_overwritten() {
+        let path = std::env::temp_dir().join(format!("rdata-queries-{}.json", new_id()));
+        std::fs::write(&path, "{ broken").unwrap();
+        let s = SavedQueries::new(path.clone());
+        assert_eq!(
+            s.list("").unwrap_err().code,
+            error::SAVED_QUERY_IO.err().code
+        );
+        let q = SavedQuery {
+            id: String::new(),
+            conn_id: "c".into(),
+            database: "main".into(),
+            name: "q".into(),
+            sql: "SELECT 1".into(),
+            mode: String::new(),
+            updated_at: 0,
+        };
+        assert!(s.save(q).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

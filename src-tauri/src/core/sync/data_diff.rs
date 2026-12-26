@@ -479,12 +479,34 @@ impl RowSql<'_> {
         }
     }
 
+    /// 比较键按字节比较，MySQL、SQLite 的列可能按不区分大小写的规则比较，只用 `=` 会选中别的行。
+    /// 返回按字节比较这一列的写法，不需要时为 None；原来的条件保留，才能用上索引。
+    fn exact(&self, c: &Cell, i: usize) -> Option<String> {
+        let text =
+            matches!(c, Cell::Text(_)) && matches!(self.values.get(i), Some(ValueKind::Other));
+        match self.kind {
+            DbKind::Mysql if text => Some(format!(
+                "CONVERT({} USING utf8mb4) COLLATE utf8mb4_bin",
+                self.ident(i)
+            )),
+            DbKind::Sqlite if text => Some(format!("{} COLLATE BINARY", self.ident(i))),
+            _ => None,
+        }
+    }
+
     /// 定位一行的条件。
     fn cond(&self, key: &[Cell]) -> String {
         (0..self.key)
             .map(|i| match &key[i] {
                 Cell::Null => format!("{} IS NULL", self.ident(i)),
-                c => format!("{} = {}", self.ident(i), self.literal(c, i)),
+                c => {
+                    let v = self.literal(c, i);
+                    let exact = self
+                        .exact(c, i)
+                        .map(|e| format!(" AND {e} = {v}"))
+                        .unwrap_or_default();
+                    format!("{} = {v}{exact}", self.ident(i))
+                }
             })
             .collect::<Vec<_>>()
             .join(" AND ")
@@ -506,8 +528,16 @@ impl RowSql<'_> {
         let cond = if keys.len() == 1 {
             self.cond(keys[0])
         } else if simple {
-            let list = keys.iter().map(|k| self.literal(&k[0], 0)).collect::<Vec<_>>().join(", ");
-            format!("{} IN ({list})", self.ident(0))
+            let list = keys
+                .iter()
+                .map(|k| self.literal(&k[0], 0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let exact = keys
+                .iter()
+                .find_map(|k| self.exact(&k[0], 0))
+                .map(|e| format!(" AND {e} IN ({list})"));
+            format!("{} IN ({list}){}", self.ident(0), exact.unwrap_or_default())
         } else {
             keys.iter().map(|k| format!("({})", self.cond(k))).collect::<Vec<_>>().join("\n   OR ")
         };
@@ -635,6 +665,25 @@ mod tests {
         assert_eq!(w.delete(&[&a]), "DELETE FROM `d`.`t` WHERE `id` = 1");
         assert_eq!(w.update(&b, &a, &[1, 2]), "UPDATE `d`.`t` SET `name` = NULL, `data` = X'FF' WHERE `id` = 1");
         assert_eq!(w.range(Some(&a), Some(&b)), "`id` >= 1 AND `id` < 2");
+        let names = ["name".to_string()];
+        let text = RowSql {
+            columns: &names,
+            values: &[ValueKind::Other],
+            ..w
+        };
+        let (x, y) = ([t("a")], [t("b")]);
+        assert_eq!(
+            text.delete(&[&x, &y]),
+            "DELETE FROM `d`.`t` WHERE `name` IN ('a', 'b') AND CONVERT(`name` USING utf8mb4) COLLATE utf8mb4_bin IN ('a', 'b')"
+        );
+        let text = RowSql {
+            kind: DbKind::Sqlite,
+            ..text
+        };
+        assert_eq!(
+            text.delete(&[&x]),
+            "DELETE FROM `d`.`t` WHERE \"name\" = 'a' AND \"name\" COLLATE BINARY = 'a'"
+        );
         assert_eq!(w.range(None, None), "");
 
         w.key = 2;

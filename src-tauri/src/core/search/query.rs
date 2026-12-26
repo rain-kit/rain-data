@@ -123,6 +123,9 @@ fn typed(ty: &str, v: &str) -> Value {
         if let Ok(n) = v.parse::<i64>() {
             return json!(n);
         }
+        if let Ok(n) = v.parse::<u64>() {
+            return json!(n);
+        }
         if let Ok(n) = v.parse::<f64>()
             && n.is_finite()
         {

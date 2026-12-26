@@ -20,11 +20,13 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Doc {
     pub id: Option<String>,
+    /// 自定义的路由（join 字段、分区索引等），不写时按 ID。
+    pub routing: Option<String>,
     pub source: String,
 }
 
-/// JSON 文件里的一条：对象本身是 _source，`_id` 键作为 ID 并去掉；
-/// 搜索结果的格式（有 `_source` 对象）取 `_id` 和 `_source`。不是对象时报错。
+/// JSON 文件里的一条：对象本身是 _source，`_id`、`_routing` 键作为 ID 和路由并去掉；
+/// 搜索结果的格式（有 `_source` 对象）取 `_id`、`_routing` 和 `_source`。不是对象时报错。
 pub fn doc_of_json(v: &RawValue) -> Result<Doc, String> {
     let text = v.get().trim();
     if !text.starts_with('{') {
@@ -36,18 +38,25 @@ pub fn doc_of_json(v: &RawValue) -> Result<Doc, String> {
         Ok(Value::Number(n)) => Some(n.to_string()),
         _ => None,
     };
-    let id = obj.0.iter().find(|(k, _)| k == "_id").and_then(|(_, v)| id_of(v));
+    let meta = |name: &str| {
+        obj.0
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| id_of(v))
+    };
+    let (id, routing) = (meta("_id"), meta("_routing"));
     if let Some((_, src)) = obj.0.iter().find(|(k, _)| k == "_source")
         && src.get().trim_start().starts_with('{')
     {
         return Ok(Doc {
             id,
+            routing,
             source: src.get().trim().to_string(),
         });
     }
     let mut source = String::with_capacity(text.len());
     source.push('{');
-    for (k, v) in obj.0.iter().filter(|(k, _)| k != "_id") {
+    for (k, v) in obj.0.iter().filter(|(k, _)| k != "_id" && k != "_routing") {
         if source.len() > 1 {
             source.push(',');
         }
@@ -56,19 +65,28 @@ pub fn doc_of_json(v: &RawValue) -> Result<Doc, String> {
         source.push_str(v.get().trim());
     }
     source.push('}');
-    Ok(Doc { id, source })
+    Ok(Doc {
+        id,
+        routing,
+        source,
+    })
 }
 
 /// CSV、Excel 的一行：列名对应字段，空值不写；`_id` 列作为 ID。
 /// infer 时把数字和 true / false 写成 JSON 的数字和布尔，否则都是字符串。
 pub fn doc_of_row(columns: &[String], row: Row, infer: bool) -> Doc {
     let mut id = None;
+    let mut routing = None;
     let mut source = Map::new();
     let mut order = Vec::new();
     for (name, v) in columns.iter().zip(row) {
         let Some(v) = v else { continue };
         if name == "_id" {
             id = (!v.is_empty()).then_some(v);
+            continue;
+        }
+        if name == "_routing" {
+            routing = (!v.is_empty()).then_some(v);
             continue;
         }
         if v.is_empty() {
@@ -87,7 +105,11 @@ pub fn doc_of_row(columns: &[String], row: Row, infer: bool) -> Doc {
         text.push_str(&source[k].to_string());
     }
     text.push('}');
-    Doc { id, source: text }
+    Doc {
+        id,
+        routing,
+        source: text,
+    }
 }
 
 /// 整数（不以 0 开头，最多 15 位，避免超出 JSON 能精确表示的范围）、小数和 true / false 转成对应类型。
@@ -146,14 +168,18 @@ impl Batch {
             Action::Index => "index",
             Action::Create => "create",
         };
-        match &doc.id {
-            Some(id) => self.body.push_str(&format!(
-                "{{\"{name}\":{{\"_id\":{}}}}}\n",
-                Value::String(id.clone())
-            )),
-            None => self.body.push_str(&format!("{{\"{name}\":{{}}}}\n")),
+        let meta: Vec<String> = [("_id", &doc.id), ("routing", &doc.routing)]
+            .into_iter()
+            .filter_map(|(k, v)| Some(format!("\"{k}\":{}", Value::String(v.clone()?))))
+            .collect();
+        self.body
+            .push_str(&format!("{{\"{name}\":{{{}}}}}\n", meta.join(",")));
+        // 每条文档只能占一行。JSON 的字符串里不会有没转义的换行，直接换成空格不影响内容。
+        if doc.source.contains(['\n', '\r']) {
+            self.body.push_str(&doc.source.replace(['\n', '\r'], " "));
+        } else {
+            self.body.push_str(&doc.source);
         }
-        self.body.push_str(&doc.source);
         self.body.push('\n');
         self.docs += 1;
         self.full()
@@ -223,11 +249,14 @@ fn error_text(err: &Value) -> String {
     out
 }
 
-/// 导出时一条搜索结果写成的对象：_source 的字段，with_id 时在最前面加上 `_id`。
+/// 导出时一条搜索结果写成的对象：_source 的字段，with_id 时在最前面加上 `_id`，有自定义路由时再加上 `_routing`。
 pub fn export_object(hit: &Value, with_id: bool) -> Value {
     let mut out = Map::new();
     if with_id && let Some(id) = hit["_id"].as_str() {
         out.insert("_id".into(), Value::String(id.into()));
+        if let Some(r) = hit["_routing"].as_str() {
+            out.insert("_routing".into(), Value::String(r.into()));
+        }
     }
     if let Some(src) = hit["_source"].as_object() {
         for (k, v) in src {
@@ -264,6 +293,20 @@ pub fn export_cell(v: Option<&Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pretty_printed_source_stays_on_one_line() {
+        let v: Box<RawValue> = serde_json::from_str(
+            "{\n  \"_id\": \"1\",\r\n  \"a\": {\n    \"b\": \"x\\ny\"\n  }\n}",
+        )
+        .unwrap();
+        let mut b = Batch::new(Action::Index, 10, 1000);
+        b.push(&doc_of_json(&v).unwrap());
+        let (body, _) = b.take();
+        assert_eq!(body.lines().count(), 2, "{body}");
+        let doc: Value = serde_json::from_str(body.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(doc["a"]["b"], "x\ny");
+    }
     use serde_json::json;
 
     fn raw(s: &str) -> Box<RawValue> {
@@ -280,6 +323,25 @@ mod tests {
         let d = doc_of_json(&raw(r#"{"t": "x"}"#)).unwrap();
         assert_eq!(d.id, None);
         assert!(doc_of_json(&raw("[1]")).is_err());
+    }
+
+    #[test]
+    fn routing_round_trip() {
+        let hit = json!({"_id": "1", "_routing": "r", "_source": {"a": 1}});
+        let line = export_object(&hit, true).to_string();
+        let mut b = Batch::new(Action::Index, 10, 1000);
+        b.push(&doc_of_json(&raw(&line)).unwrap());
+        assert_eq!(
+            b.take().0,
+            "{\"index\":{\"_id\":\"1\",\"routing\":\"r\"}}\n{\"a\":1}\n"
+        );
+        assert_eq!(
+            doc_of_json(&raw(&hit.to_string()))
+                .unwrap()
+                .routing
+                .as_deref(),
+            Some("r")
+        );
     }
 
     #[test]
@@ -300,6 +362,7 @@ mod tests {
         let mut b = Batch::new(Action::Create, 2, 1 << 20);
         let doc = |id: Option<&str>| Doc {
             id: id.map(str::to_string),
+            routing: None,
             source: r#"{"a":1}"#.into(),
         };
         assert!(!b.push(&doc(Some("x\"y"))));

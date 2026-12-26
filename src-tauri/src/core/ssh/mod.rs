@@ -234,7 +234,10 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, SshError> {
         let key = key.public_key();
+        // 其他连接正在等用户确认指纹时要排队，这段时间不算连接超时。
+        self.clock.pause();
         let _guard = self.store.lock().await;
+        self.clock.resume();
         let name = match self.port {
             22 => self.host.clone(),
             port => join_host_port(&self.host, port),

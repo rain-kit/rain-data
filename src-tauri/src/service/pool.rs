@@ -158,10 +158,14 @@ impl Tab {
 }
 
 impl TabState {
-    /// 当前会话，断开时先重连。
+    /// 当前会话，断开时先重连。有没提交的事务时不重连：事务已经丢失，不能在新会话上接着执行。
     pub async fn session(&mut self, tab: &Tab) -> ApiResult<&mut Box<dyn Session>> {
-        if self.session.as_ref().is_none_or(|s| s.is_closed()) {
+        if !self.connected() {
+            let lost = self.tx;
             self.discard();
+            if lost {
+                return Err(error::SESSION_NOT_FOUND.err());
+            }
             self.session = Some(tab.connect(&self.database).await?);
         }
         Ok(self.session.as_mut().unwrap())
@@ -186,15 +190,60 @@ impl TabState {
         self.tx = false;
     }
 
+    /// 按驱动报告的状态更新 tx，驱动不知道时不变。
+    pub(super) fn sync_tx(&mut self) {
+        if let Some(active) = self.session.as_ref().and_then(|s| s.in_transaction()) {
+            self.tx = active;
+        }
+    }
+
+    /// 事务里有语句出错后只能回滚的数据库（PostgreSQL）这时执行 COMMIT 不报错，实际是回滚。
+    /// 提交前先检查，遇到这种情况时回滚并返回错误。
+    pub(super) async fn check_commit(&mut self, kind: DbKind) -> ApiResult<()> {
+        if !kind.caps().error_aborts_tx {
+            return Ok(());
+        }
+        let s = self.transaction_session()?;
+        let Err(e) = s.execute("SELECT 1", &mut Collect::with_limit(1)).await else {
+            return Ok(());
+        };
+        if e.connection_lost
+            || s.execute("ROLLBACK", &mut Collect::with_limit(1))
+                .await
+                .is_err()
+        {
+            self.discard();
+        }
+        self.tx = false;
+        Err(error::TX_FAILED.cause(e.message))
+    }
+
     /// 提交或回滚当前事务。
-    pub async fn end_tx(&mut self, commit: bool) -> ApiResult<()> {
+    pub async fn end_tx(&mut self, kind: DbKind, commit: bool) -> ApiResult<()> {
+        if !self.tx {
+            return Err(error::SESSION_NOT_FOUND.err());
+        }
+        if commit {
+            self.check_commit(kind).await?;
+        }
         let s = self.transaction_session()?;
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
         if let Err(e) = s.execute(sql, &mut Collect::with_limit(1)).await {
             if e.connection_lost {
                 self.discard();
+                return Err(e.into());
             }
-            return Err(e.into());
+            if kind.caps().error_aborts_tx {
+                // PostgreSQL 提交失败（如延迟检查的外键）时事务已经回滚。
+                self.tx = false;
+            } else {
+                self.sync_tx();
+            }
+            return Err(if self.tx {
+                e.into()
+            } else {
+                error::TX_FAILED.cause(e.message)
+            });
         }
         self.tx = false;
         Ok(())

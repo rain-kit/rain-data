@@ -16,7 +16,8 @@ export default function CallDialog({ target, obj, onClose, onRun }: { target: Ob
   const { conn, database, schema } = target;
   const [def, setDef] = useState<RoutineDef | { error: string } | null>(null);
   const [values, setValues] = useState<string[]>([]);
-  const [sql, setSql] = useState<{ sql: string } | { error: string } | null>(null);
+  /** key 是生成它的参数，和当前的参数一致时才能执行。 */
+  const [sql, setSql] = useState<({ sql: string } | { error: string }) & { key: string } | null>(null);
 
   useEffect(() => {
     routineApi.load(conn.id, database, schema, obj).then(
@@ -35,8 +36,8 @@ export default function CallDialog({ target, obj, onClose, onRun }: { target: Ob
     let stale = false;
     const timer = setTimeout(() => {
       routineApi.call(conn.id, { database, schema, kind: obj.kind, name: obj.name, params, values }).then(
-        (s) => !stale && setSql({ sql: s }),
-        (e) => !stale && setSql({ error: errorMessage(e) }),
+        (s) => !stale && setSql({ sql: s, key }),
+        (e) => !stale && setSql({ error: errorMessage(e), key }),
       );
     }, 150);
     return () => {
@@ -45,8 +46,8 @@ export default function CallDialog({ target, obj, onClose, onRun }: { target: Ob
     };
   }, [params, key]);
 
-  const ready = !!sql && "sql" in sql;
-  const run = () => sql && "sql" in sql && onRun(sql.sql);
+  const ready = !!sql && "sql" in sql && sql.key === key;
+  const run = () => ready && onRun(sql.sql);
 
   return (
     <Dialog

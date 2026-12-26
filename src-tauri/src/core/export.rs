@@ -379,6 +379,12 @@ pub(crate) fn is_number(s: &str) -> bool {
         && exp.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
 }
 
+/// 能直接写进 JSON 的数字：不能有前导零（MySQL 的 ZEROFILL 列）。
+fn is_json_number(s: &str) -> bool {
+    let d = s.strip_prefix('-').unwrap_or(s).as_bytes();
+    is_number(s) && !(d.len() > 1 && d[0] == b'0' && d[1].is_ascii_digit())
+}
+
 struct Csv {
     out: TextOut,
     texts: Texts,
@@ -469,7 +475,7 @@ impl Writer for Json {
                 s.push_str(": ");
                 match self.texts.get(i, c) {
                     None => s.push_str("null"),
-                    Some(t) if *numeric && is_number(&t) => s.push_str(&t),
+                    Some(t) if *numeric && is_json_number(&t) => s.push_str(&t),
                     Some(t) => s.push_str(&serde_json::to_string(&t).unwrap_or_default()),
                 }
             }

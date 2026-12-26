@@ -10,8 +10,13 @@ use crate::core::ssh::SshAuth;
 use crate::model::{Connection, SshProfile};
 
 fn text(v: Option<&Value>) -> String {
+    raw(v).trim().to_string()
+}
+
+/// 不去掉首尾空格（密码用）。
+fn raw(v: Option<&Value>) -> String {
     match v {
-        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
     }
@@ -49,7 +54,7 @@ pub fn parse(input: &str) -> Result<Vec<Connection>, String> {
             host: a("host"),
             port: a("port").parse().unwrap_or(0),
             user: a("username"),
-            password: a("auth"),
+            password: raw(item.get("auth")),
             save_password: true,
             read_only: flag("connectionReadOnly"),
             ..Default::default()
@@ -68,7 +73,7 @@ pub fn parse(input: &str) -> Result<Vec<Connection>, String> {
             let master = text(s.get("masterName"));
             c.kv.sentinel.master = if master.is_empty() { "mymaster".into() } else { master };
             c.kv.sentinel.user = std::mem::take(&mut c.user);
-            c.kv.sentinel.password = std::mem::replace(&mut c.password, text(s.get("nodePassword")));
+            c.kv.sentinel.password = std::mem::replace(&mut c.password, raw(s.get("nodePassword")));
         } else if flag("cluster") {
             c.kv.cluster.enabled = true;
         }
@@ -87,10 +92,10 @@ pub fn parse(input: &str) -> Result<Vec<Connection>, String> {
             h.key_file = text(s.get("privatekey"));
             if h.key_file.is_empty() {
                 h.auth = SshAuth::Password;
-                h.password = text(s.get("password"));
+                h.password = raw(s.get("password"));
             } else {
                 h.auth = SshAuth::Key;
-                h.passphrase = text(s.get("passphrase"));
+                h.passphrase = raw(s.get("passphrase"));
             }
         }
         out.push(c);

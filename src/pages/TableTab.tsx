@@ -45,6 +45,7 @@ import {
   editChoice,
   filterSql,
   newCond,
+  newGroup,
   newSort,
   orderSql,
   sameSorts,
@@ -99,7 +100,8 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   const km = useKeymap();
   const { settings } = useSettings();
   const session = useTabSession(conn.id, database);
-  const pageSize = settings?.data.pageSize ?? 500;
+  const wantedSize = settings?.data.pageSize ?? 500;
+  const [pageSize, setPageSize] = useState(wantedSize);
   const [page, setPage] = useState(0);
   const [panelOpen, setPanelOpen] = useState(() => !!filterRequest?.text.trim() || localStorage.getItem(FILTER_OPEN_KEY) !== "0");
   /** 直接编写 WHERE；默认用可视化按列筛选，从外键跳转打开时带了过滤条件就显示 SQL 模式。 */
@@ -263,6 +265,11 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   useEffect(() => {
     onDirty(dirty);
   }, [dirty]);
+
+  // 设置里改了每页行数：有未提交的修改时等提交或撤销后再用新的，不然重新读取会丢掉修改。
+  useEffect(() => {
+    if (!dirty) setPageSize(wantedSize);
+  }, [wantedSize, dirty]);
 
   /** 有未提交的修改时，先确认放弃再执行 fn。 */
   const guard = (fn: () => void) => {
@@ -429,7 +436,9 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     return v.t === "default" ? "default" : r >= n ? undefined : "edited";
   };
 
+  // 提交和重新读取期间不能改：读完后按新数据显示，这时的修改留不住。
   const onEdit = (r: number, c: number, v: EditValue) => {
+    if (refreshing) return;
     if (r >= n) {
       setAdded((a) => a.map((row, i) => (i === r - n ? row.map((x, j) => (j === c ? v : x)) : row)));
       return;
@@ -449,6 +458,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   };
 
   const revertCell = (r: number, c: number) => {
+    if (refreshing) return;
     setEdits((m) => {
       const next = new Map(m);
       const row = new Map(next.get(r));
@@ -506,7 +516,9 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
         setRawFilter(nextFilter);
         setRawDirty(true);
       } else {
-        const nextNodes = [...nodes, ...conds.map((c) => ({ ...newCond(c.column), ...c }) as FilterNode)];
+        // 原来的条件里有 OR 时先加括号，新条件才会作用于全部结果。
+        const cur = nodes.some((x, i) => i > 0 && x.enabled && x.join === "or") ? [{ ...newGroup(), children: nodes } as FilterNode] : nodes;
+        const nextNodes = [...cur, ...conds.map((c) => ({ ...newCond(c.column), ...c }) as FilterNode)];
         nextFilter = filterSql(conn.kind, nextNodes, filterInfo).trim();
         setNodes(nextNodes);
         setRawFilter(nextFilter);
@@ -529,14 +541,17 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     const items: MenuItem[] =
       v === null
         ? []
-        : [
-            add(t("grid.filterEq"), "eq", v),
-            add(t("grid.filterNe"), "ne", v),
-            ...(!ordered && !choices.has(column) ? [add(t("grid.filterContains"), "contains", v)] : []),
-            ...(ordered ? [add(t("grid.filterGt"), "gt", v), add(t("grid.filterLt"), "lt", v)] : []),
-          ];
+        : v === ""
+          ? // 值为空字符串的条件算没填完，用“为空”代替。
+            [add(t("grid.filterEq"), "isEmpty"), add(t("grid.filterNe"), "notEmpty")]
+          : [
+              add(t("grid.filterEq"), "eq", v),
+              add(t("grid.filterNe"), "ne", v),
+              ...(!ordered && !choices.has(column) ? [add(t("grid.filterContains"), "contains", v)] : []),
+              ...(ordered ? [add(t("grid.filterGt"), "gt", v), add(t("grid.filterLt"), "lt", v)] : []),
+            ];
     items.push(add(t("grid.filterNull"), "isNull", undefined, items.length > 0), add(t("grid.filterNotNull"), "notNull"));
-    // 选中同一列的多行时可以按这些值筛选；值里有逗号时没法放进列表，不提供。
+    // 选中同一列的多行时可以按这些值筛选；值为空、首尾有空格或里面有逗号时没法放进列表，不提供。
     const values = [
       ...new Set(
         (grid.current?.selectedRows(c) ?? [])
@@ -545,7 +560,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
           .filter((x): x is string => typeof x === "string"),
       ),
     ];
-    if (values.length > 1 && values.every((x) => !x.includes(",")) && choices.get(column)?.kind !== "set")
+    if (values.length > 1 && values.every((x) => x && x === x.trim() && !x.includes(",")) && choices.get(column)?.kind !== "set")
       items.push(add(t("grid.filterIn"), "in", values.join(", "), true));
     return [{ label: t("grid.filterBy"), icon: <Filter size={14} />, divider: true, items }];
   };
@@ -572,6 +587,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
 
   /** 已有的行标记删除，新增的行直接去掉。 */
   const deleteRows = (rs: number[]) => {
+    if (refreshing) return;
     const drop = new Set(rs.filter((r) => r >= n).map((r) => r - n));
     if (drop.size) setAdded((a) => a.filter((_, i) => !drop.has(i)));
     const mark = rs.filter((r) => r < n);
@@ -584,6 +600,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   };
 
   const restoreRows = (rs: number[]) =>
+    !refreshing &&
     setDeleted((s) => {
       const next = new Set(s);
       for (const r of rs) next.delete(r);
@@ -597,7 +614,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
   };
 
   const addRow = () => {
-    if (!meta) return;
+    if (!meta || refreshing) return;
     setAdded((a) => [...a, columns.map((): EditValue => ({ t: "default" }))]);
     const r = rows.length;
     // 自增列和生成列一般不用填，从第一个其他列开始编辑。
@@ -614,7 +631,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     return { auto: columns.map((c) => auto.has(c.name)), gen: columns.map((c) => gen.has(c.name)) };
   }, [meta, columns]);
   const addRows = (k: number) => {
-    if (!meta || k <= 0) return;
+    if (!meta || refreshing || k <= 0) return;
     setAdded((a) => [...a, ...Array.from({ length: k }, () => columns.map((): EditValue => ({ t: "default" })))]);
   };
 
@@ -632,6 +649,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     ? {
         rowMark,
         cellMark,
+        readOnly: () => refreshing,
         onEdit,
         onDeleteRows: deleteRows,
         loadCell: (r, c) => (unchanged(r, c) ? session.call((id) => tabApi.cell(id, cellReq(r, c), HEX_VIEW_BYTES)) : Promise.resolve(null)),
@@ -725,7 +743,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     form,
     setForm,
     reload: data,
-    replace: editable ? { replaceable: (h) => rowMark(h.r) !== "deleted" && !autoCols.gen[h.c], onEdit } : undefined,
+    replace: editable ? { replaceable: (h) => !refreshing && rowMark(h.r) !== "deleted" && !autoCols.gen[h.c], onEdit } : undefined,
   });
 
   // Ctrl+S 提交。Ctrl+F 打开查找栏，F3 跳到下一个匹配。
@@ -940,6 +958,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
             edited={(r) => edits.has(r)}
             cellMark={(c) => cellMark(form, c)}
             onEdit={editable ? (c, v) => onEdit(form, c, v) : undefined}
+            readOnly={() => refreshing}
             onMove={setForm}
             highlight={find.formHighlight}
             focusCol={formCol}

@@ -107,6 +107,8 @@ struct Runner<'a> {
     savepoint: bool,
     errors: usize,
     affected: u64,
+    /// 语句改变了事务状态（隐式提交、脚本自己开始事务），当前的事务不再属于批量执行。
+    disowned: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -124,7 +126,11 @@ impl<'a> Runner<'a> {
         self.savepoint = false;
     }
 
-    async fn session<'s>(&mut self, st: &'s mut TabState) -> Result<&'s mut Box<dyn Session>, ApiError> {
+    async fn session<'s>(
+        &mut self,
+        st: &'s mut TabState,
+    ) -> Result<&'s mut Box<dyn Session>, ApiError> {
+        st.tx = self.tx;
         if !self.tx {
             return st.session(self.c.tab).await;
         }
@@ -230,13 +236,26 @@ impl<'a> Runner<'a> {
         let r = session.execute(body, &mut counter).await;
         let e = match r {
             Ok(()) => {
+                let active = session.in_transaction().unwrap_or(self.tx);
                 self.affected += counter.affected;
+                if active != self.tx {
+                    self.set_tx(active);
+                    self.disowned = true;
+                }
                 return Step::Ok;
             }
             Err(e) => e,
         };
-        // SQLite 的 INSERT OR ROLLBACK 等可能已撤销整个事务，不能继续自动提交后面的语句。
-        let auto_rollback = self.tx && session.in_transaction() == Some(false);
+        let ended = self.tx && session.in_transaction() == Some(false);
+        // MySQL 的 DDL 先隐式提交再执行，出错时前面的修改已经提交，不是回滚。
+        let committed =
+            ended && !multi && classify::tx_effect(self.text(i), self.c.tab.kind) == Some(Tx::End);
+        if committed {
+            self.set_tx(false);
+            self.disowned = true;
+        }
+        // SQLite 的 INSERT OR ROLLBACK、MySQL 的死锁等可能已撤销整个事务，不能继续自动提交后面的语句。
+        let auto_rollback = ended && !committed;
         if e.connection_lost || auto_rollback {
             if e.connection_lost {
                 st.discard();
@@ -314,6 +333,7 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
         savepoint: false,
         errors: 0,
         affected: 0,
+        disowned: false,
     };
     let mut throttle = Throttle::default();
     // 批量执行自己开始的事务，结束时提交或回滚；手动提交模式下留给用户。
@@ -361,7 +381,11 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
         let j = r.batch_end(i, cap);
         // 不继续时也要隔开：整批被撤销后要重新执行出错位置前面的语句，才知道第一条出错的是哪条。
         let wrap = r.aborts_tx && r.tx && effect.is_none();
-        match r.exec(st, i, j, wrap).await {
+        let step = r.exec(st, i, j, wrap).await;
+        if std::mem::take(&mut r.disowned) {
+            owns_tx = false;
+        }
+        match step {
             Step::Ok => {
                 if let Some(effect) = effect {
                     // 脚本显式开启的新事务不属于批量执行。
@@ -399,7 +423,8 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
     if owns_tx {
         if r.tx {
             let commit = !halted;
-            match st.end_tx(commit).await {
+            st.tx = true;
+            match st.end_tx(r.c.tab.kind, commit).await {
                 Ok(()) => {
                     r.set_tx(false);
                     committed = commit;
@@ -407,7 +432,9 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
                 }
                 Err(error) => {
                     halted = true;
-                    r.set_tx(st.connected());
+                    r.set_tx(st.tx);
+                    // 连接断开时不知道有没有提交成功。
+                    rolled_back = st.connected() && !st.tx;
                     r.c.sink.send(QueryEvent::Error { error });
                 }
             }

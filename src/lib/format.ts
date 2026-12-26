@@ -88,9 +88,31 @@ export function connAddress(c: Connection): string {
 export function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms} ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(2)} s`;
-  const m = Math.floor(ms / 60_000);
-  const s = Math.round((ms % 60_000) / 1000);
-  return `${m} min ${s} s`;
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)} min ${s % 60} s`;
+}
+
+/** 多行文本框会把 CRLF 换成 LF：原来的内容全部用 CRLF 换行时，把编辑后的内容换回去。 */
+export const keepEol = (original: string, edited: string) =>
+  original.includes("\r\n") && !/(^|[^\r])\n/.test(original) && !edited.includes("\r") ? edited.replace(/\n/g, "\r\n") : edited;
+
+/** 重新排版 JSON，indent 为 0 时压缩成一行。只改空白，数字和字符串保持原样；不是 JSON 时抛出错误。 */
+export function reformatJson(text: string, indent = 2): string {
+  JSON.parse(text);
+  const out: string[] = [];
+  let depth = 0;
+  let opened = false;
+  const br = () => indent && out.push("\n" + " ".repeat(indent * depth));
+  for (const [tok] of text.matchAll(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s{}[\],:"]+/g)) {
+    const close = tok === "}" || tok === "]";
+    if (close) depth--;
+    if (opened !== close) br();
+    opened = tok === "{" || tok === "[";
+    if (opened) depth++;
+    out.push(tok === ":" && indent ? ": " : tok);
+    if (tok === ",") br();
+  }
+  return out.join("");
 }
 
 /** 微秒：850 → 850 µs，1500 → 1.50 ms，更长的同 formatDuration。 */

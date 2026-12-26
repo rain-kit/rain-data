@@ -1052,8 +1052,19 @@ impl KvPool {
     pub async fn acl_save(&self, conn_id: &str, original: &str, user: &AclEdit, persist: bool) -> ApiResult<()> {
         self.writable(conn_id)?;
         let args = &self.acl_args(conn_id, user, false)?;
-        self.on_server(conn_id, false, |s| async move { s.acl_setuser(args).await }).await?;
         let original = original.trim();
+        // SETUSER 先清空再重建，名称已被占用时会替换掉那个用户。
+        if original != args[0] {
+            let AclUsers { users, current } = self.acl_users(conn_id).await?;
+            if users.iter().any(|u| u.name == args[0]) {
+                return Err(error::KV_ACL_EXISTS.err());
+            }
+            if !original.is_empty() && (original == "default" || original == current) {
+                return Err(error::KV_ACL_RENAME_DENIED.err());
+            }
+        }
+        self.on_server(conn_id, false, |s| async move { s.acl_setuser(args).await })
+            .await?;
         if !original.is_empty() && original != args[0] {
             self.on_server(conn_id, false, |s| async move { s.acl_deluser(original).await }).await?;
         }

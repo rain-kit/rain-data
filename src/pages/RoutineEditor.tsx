@@ -6,6 +6,7 @@ import { isCallable, NEW_ROUTINE_TITLE, useObjectActions, type RoutineKind } fro
 import SqlEditor, { type SqlEditorHandle } from "../components/SqlEditor";
 import { Button, Confirm, IconButton } from "../components/ui";
 import { errorMessage, routineApi } from "../lib/api";
+import { useDb } from "../lib/db";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, useKeymap } from "../lib/keys";
@@ -38,6 +39,7 @@ export default function RoutineEditor({ conn, database, schema, kind, obj, onDir
   const toast = useToast();
   const km = useKeymap();
   const actions = useObjectActions();
+  const db = useDb();
   const { settings } = useSettings();
   const ro = !!conn.readOnly;
   const target = { conn, database, schema };
@@ -52,7 +54,11 @@ export default function RoutineEditor({ conn, database, schema, kind, obj, onDir
   const [error, setError] = useState<ApiErrorBody | null>(null);
 
   useEffect(() => {
-    (obj ? routineApi.load(conn.id, database, schema, obj).then((d) => d.source) : routineApi.template(conn.id, database, schema, kind)).then(
+    // 恢复的标签打开时连接可能还没打开。
+    const read = () => (obj ? routineApi.load(conn.id, database, schema, obj).then((d) => d.source) : routineApi.template(conn.id, database, schema, kind));
+    db.open(conn.id)
+      .then(read)
+      .then(
       (s) => {
         doc.current = s;
         saved.current = obj ? s : "";

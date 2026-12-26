@@ -20,6 +20,8 @@ interface Props {
   /** 执行语句时的数据库；PostgreSQL 的来源列不带数据库，用它定位表。 */
   database: string;
   columns: Column[];
+  /** 列来自的表在语句里出现了不止一次，各列不一定来自同一行，不能编辑。 */
+  repeated?: boolean;
   rows: Cell[][];
   sqlTable?: SqlTable;
   /** 手动提交模式：修改留在事务里，由用户提交或回滚。 */
@@ -49,7 +51,7 @@ const toCell = (v: EditValue): Cell => (v.t === "text" ? v.v : v.t === "file" ? 
 const HEX_VIEW_BYTES = 64 * 1024;
 
 /** 查询结果：每列都来自同一张表并且带着它的主键时可以直接修改、删除和新增行，修改先暂存，提交时在一个事务里执行。 */
-export default function EditableResult({ conn, session, database, columns, rows: base, sqlTable, manual, busy, onRows, onTx, onPending, onOpenTable, children }: Props) {
+export default function EditableResult({ conn, session, database, columns, repeated, rows: base, sqlTable, manual, busy, onRows, onTx, onPending, onOpenTable, children }: Props) {
   const { t } = useI18n();
   const toast = useToast();
   const km = useKeymap();
@@ -65,15 +67,18 @@ export default function EditableResult({ conn, session, database, columns, rows:
   const [picking, setPicking] = useState<{ r: number; c: number; fk: ForeignKeyDef } | null>(null);
   const grid = useRef<GridHandle>(null);
 
-  /** 结果列来自的表；没有列来自表时为 null，来自多张表时为 "multi"。 */
-  const target = useMemo((): Target | "multi" | null => {
+  /** 结果列来自的表；没有列来自表时为 null，来自多张表时为 "multi"，同一张表用了多次时为 "repeated"。 */
+  const target = useMemo((): Target | "multi" | "repeated" | null => {
     const first = columns.find((c) => c.source)?.source;
     if (!first) return null;
     const same = columns.every((c) => !c.source || (c.source.database === first.database && c.source.schema === first.schema && c.source.table === first.table));
     if (!same) return "multi";
+    if (repeated) return "repeated";
     return { database: conn.kind === "postgres" ? database : first.database, schema: first.schema, table: first.table };
-  }, [columns, conn.kind, database]);
-  const tgt = target && target !== "multi" ? target : null;
+  }, [columns, repeated, conn.kind, database]);
+  const tgt = target && typeof target === "object" ? target : null;
+  // PostgreSQL 的会话只在一个数据库里，切换后不能再按表名读写原来的表。
+  const moved = conn.kind === "postgres" && !!database && !!session.database && session.database !== database;
   const tgtKey = tgt ? `${tgt.database}\u0001${tgt.schema}\u0001${tgt.table}` : "";
 
   // 只读连接上也要读取，外键跳转用。
@@ -102,7 +107,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
     });
   }, [columns]);
   const keyIdx = useMemo(() => (meta ? meta.key.map((k) => editCols.indexOf(k)) : []), [meta, editCols]);
-  const editable = !!tgt && !conn.readOnly && !!meta && meta.key.length > 0 && keyIdx.every((i) => i >= 0);
+  const editable = !!tgt && !moved && !conn.readOnly && !!meta && meta.key.length > 0 && keyIdx.every((i) => i >= 0);
   const tableName = tgt ? qualified(conn.kind, tgt.database, tgt.schema, tgt.table) : "";
   const readOnlyReason = !target
     ? null
@@ -110,7 +115,11 @@ export default function EditableResult({ conn, session, database, columns, rows:
       ? t("table.readOnlyConn")
       : target === "multi"
         ? t("query.editMultiTable")
-        : (metaError ?? (meta && !meta.key.length ? t("table.noKey") : meta && !editable ? t("query.editNoKey", { table: tableName }) : null));
+        : target === "repeated"
+          ? t("query.editRepeatedTable")
+          : moved
+            ? t("query.editOtherDatabase", { database })
+            : (metaError ?? (meta && !meta.key.length ? t("table.noKey") : meta && !editable ? t("query.editNoKey", { table: tableName }) : null));
 
   const n = base.length;
   const dirtyCount = deleted.size + [...edits.keys()].filter((r) => !deleted.has(r)).length + added.length;
@@ -279,7 +288,7 @@ export default function EditableResult({ conn, session, database, columns, rows:
           cellMark,
           onEdit,
           onDeleteRows: deleteRows,
-          readOnly: (c) => !editCols[c],
+          readOnly: (c) => saving || !editCols[c],
           loadCell: (r, c) => (unchanged(r, c) ? session.call((id) => tabApi.cell(id, cellReq(r, c), HEX_VIEW_BYTES)) : Promise.resolve(null)),
           canSaveCell: unchanged,
           saveCell: async (r, c) => {

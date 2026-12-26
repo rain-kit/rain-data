@@ -18,7 +18,7 @@ use crate::error::ApiResult;
 use crate::i18n::pick;
 use crate::service::search::{
     ConsoleCall, ConsoleResult, DocExportProgress, DocExportReq, DocExportResult, DocFormat,
-    DocImportProgress, DocImportReq, DocImportResult, DocsPage, DocsReq,
+    DocImportProgress, DocImportReq, DocImportResult, DocSource, DocsPage, DocsReq,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -108,7 +108,13 @@ pub async fn search_get(s: S<'_>, id: String, path: String) -> ApiResult<Value> 
     s.pool.search().get(&id, &path).await
 }
 
-/// 修改文档、索引、别名等。只读连接拒绝。
+/// 一篇文档的原文和版本，编辑窗口用。
+#[tauri::command]
+pub async fn search_doc_source(s: S<'_>, id: String, path: String) -> ApiResult<DocSource> {
+    s.pool.search().doc_source(&id, &path).await
+}
+
+/// 修改文档、索引、别名等。只读连接拒绝。text 是 JSON 原文，有它时不用 body。
 #[tauri::command]
 pub async fn search_exec(
     s: S<'_>,
@@ -116,7 +122,11 @@ pub async fn search_exec(
     method: String,
     path: String,
     body: Option<Value>,
+    text: Option<String>,
 ) -> ApiResult<Value> {
+    if let Some(text) = text {
+        return s.pool.search().exec_text(&id, &method, &path, text).await;
+    }
     s.pool.search().exec(&id, &method, &path, body).await
 }
 

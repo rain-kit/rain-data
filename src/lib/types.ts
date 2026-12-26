@@ -704,6 +704,8 @@ export interface ViewDef {
   security: string;
   /** CASCADED 或 LOCAL，空表示没有 CHECK OPTION。 */
   checkOption: string;
+  /** PostgreSQL 视图的其他选项，读出后原样带回。 */
+  options?: string;
 }
 
 export interface ViewReq {
@@ -948,7 +950,8 @@ export interface ApiErrorBody extends I18nMsg {
 
 export type QueryEvent =
   | { type: "stmt"; index: number; total: number; start: number; end: number }
-  | { type: "columns"; columns: Column[] }
+  /** repeated：列来自的表在语句里出现了不止一次（自连接、UNION 等），不能编辑。 */
+  | { type: "columns"; columns: Column[]; repeated: boolean }
   | { type: "rows"; rows: Cell[][] }
   | { type: "done"; affected: number | null; rows: number; truncated: boolean; elapsedMs: number }
   | { type: "error"; error: ApiErrorBody }

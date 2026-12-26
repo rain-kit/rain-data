@@ -236,7 +236,8 @@ export function KvProvider({ children }: { children: ReactNode }) {
 
   const renameKey = useCallback((connId: string, dbNo: number, from: Bytes, to: Bytes) => {
     edit(connId, dbNo, (s, ids) => {
-      ids.delete(bytesId(from));
+      // 原来的键还没扫描到时不登记新名字，否则后面扫描到它会被当成已有的跳过。
+      if (!ids.delete(bytesId(from))) return s.keys;
       const dup = ids.has(bytesId(to));
       ids.add(bytesId(to));
       return s.keys.flatMap((e) => (bytesEq(e.key, from) ? [{ ...e, key: to }] : dup && bytesEq(e.key, to) ? [] : [e]));

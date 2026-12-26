@@ -2,7 +2,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy, Loader2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "../lib/api";
-import { formatBytes } from "../lib/format";
+import { formatBytes, reformatJson } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { kvApi, type Bytes, type Codec, type Decoded } from "../lib/kv";
 import { useToast } from "../lib/store";
@@ -46,7 +46,7 @@ export default function KvDecode({ source, load, className }: { source: string; 
     if (!r || last === "hex") return "";
     if (last !== "json" || r.truncated) return r.text;
     try {
-      return JSON.stringify(JSON.parse(r.text), null, 2);
+      return reformatJson(r.text);
     } catch {
       return r.text;
     }

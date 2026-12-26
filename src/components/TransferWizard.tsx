@@ -407,6 +407,16 @@ export function TransferWizard({
 
   const opt = (name: string) => tableOpts[name] ?? emptyOpt(name);
   const patchOpt = (name: string, patch: Partial<TransferTableOpt>) => setTableOpts((m) => ({ ...m, [name]: { ...(m[name] ?? emptyOpt(name)), ...patch } }));
+  // 换了源之后，同名的表不一定是同一张，原来填的条件和字段类型不再适用；换到另一种数据库时字段类型也一样。
+  const changeSource = (p: Partial<TransferEndpoint>) => {
+    if ((["connId", "database", "schema"] as const).some((k) => source[k] && p[k] !== undefined && p[k] !== source[k])) setTableOpts({});
+    setSource((s) => ({ ...s, ...p }));
+  };
+  const changeDest = (p: Partial<TransferTarget>) => {
+    if (dest.connId && p.connId !== undefined && conns.find((c) => c.id === p.connId)?.kind !== conns.find((c) => c.id === dest.connId)?.kind)
+      setTableOpts((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { ...v, types: {} }])));
+    setDest((d) => ({ ...d, ...p }));
+  };
   const setType = (table: string, column: string, type: string) => {
     const types = { ...opt(table).types };
     if (type.trim()) types[column] = type;
@@ -565,13 +575,13 @@ export function TransferWizard({
       <div className="grid grid-cols-[1fr_auto_1fr] gap-4">
         <section className="flex flex-col gap-3">
           <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.source")}</div>
-          <EndPicker value={source} conns={conns} peer={dest} onChange={(p) => setSource((s) => ({ ...s, ...p }))} />
+          <EndPicker value={source} conns={conns} peer={dest} onChange={changeSource} />
         </section>
         <ArrowRight size={16} className="mt-9 text-muted" />
         <section className="flex flex-col gap-3">
           <div className="flex h-[30px] items-center text-sm font-medium">{t("transfer.target")}</div>
           {writable.length ? (
-            <EndPicker value={dest} conns={writable} peer={source} follow onChange={(p) => setDest((d) => ({ ...d, ...p }))} />
+            <EndPicker value={dest} conns={writable} peer={source} follow onChange={changeDest} />
           ) : (
             <div className="text-xs text-muted">{t("transfer.noWritable")}</div>
           )}
@@ -929,10 +939,10 @@ export function TransferWizard({
                     label: t("profile.save"),
                     icon: <Save size={14} />,
                     divider: true,
-                    disabled: !srcReady,
+                    disabled: !srcReady || !list,
                     onClick: () => (profile ? saveProfile(profile.name, profile.id) : setNaming("")),
                   },
-                  { label: t("profile.saveAs"), icon: <Save size={14} />, disabled: !srcReady, onClick: () => setNaming(profile?.name ?? "") },
+                  { label: t("profile.saveAs"), icon: <Save size={14} />, disabled: !srcReady || !list, onClick: () => setNaming(profile?.name ?? "") },
                   { label: t("profile.delete"), icon: <Trash2 size={14} />, danger: true, disabled: !profile, onClick: () => setDeleting(true) },
                 ]}
               />

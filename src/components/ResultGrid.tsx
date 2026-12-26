@@ -38,7 +38,7 @@ import {
 import { copyAs, type CopyFormat, type SqlTable } from "../lib/copyAs";
 import { dateKind } from "../lib/filter";
 import { editorFont } from "../lib/fonts";
-import { cellCopyText, cellText, MOD, sqlDateText } from "../lib/format";
+import { cellCopyText, cellText, MOD, reformatJson, sqlDateText, keepEol } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { eventKey, hotkey, isHotkey, useKeymap, withHotkey } from "../lib/keys";
 import { cellStats, setSelStats, TabKeyContext } from "../lib/runStatus";
@@ -319,7 +319,7 @@ function formatJson(s: string): string | null {
   const v = s.trim();
   if (!v.startsWith("{") && !v.startsWith("[")) return null;
   try {
-    return JSON.stringify(JSON.parse(v), null, 2);
+    return reformatJson(v);
   } catch {
     return null;
   }
@@ -455,6 +455,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const [choosing, setChoosing] = useState(false);
   const [viewing, setViewing] = useState<{ r: number; c: number } | null>(null);
   const [draft, setDraft] = useState("");
+  /** 值编辑器里改过内容；NULL 没改时保存不写成空字符串。 */
+  const touched = useRef(false);
   /** 正在就地编辑的单元格；open 表示枚举、SET 列的选项列表打开着。 */
   const [editing, setEditing] = useState<{ r: number; c: number; text: string; dirty: boolean; open?: boolean } | null>(null);
   /** 十六进制查看时从数据库读出的更多内容。 */
@@ -641,7 +643,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       toast.error(e);
       return;
     }
-    if (!text) return;
+    // 复制的 NULL 在剪贴板里是空的，仍然可以粘贴。
+    if (!text && lastCopy?.text !== "") return;
     let block: (EditValue | null)[][];
     if (lastCopy && lastCopy.text === text) block = lastCopy.cells;
     else {
@@ -700,6 +703,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const openViewer = (r: number, c: number) => {
     const v = rows[r][c];
     setDraft(typeof v === "string" ? v : "");
+    touched.current = false;
     setViewing({ r, c });
     setFullBin(null);
     const bin = asBinary(v, columns[c]);
@@ -1212,8 +1216,9 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const viewOptions = viewChoice && viewChoice.kind !== "set" ? viewChoice.options : null;
   const saveDraft = () => {
     // 下拉框没改时不写入，免得 NULL 变成空字符串；选中多个单元格时，选了值就写入，其他单元格的值可能不同。
-    const write = !viewOptions || (multi ? !(viewValue === null && draft === "") : draft !== (viewValue ?? ""));
-    if (write) writeCells(viewing!.r, viewing!.c, { t: "text", v: draft });
+    const untouchedNull = viewValue === null && draft === "" && !touched.current;
+    const write = !viewOptions || multi ? !untouchedNull : draft !== (viewValue ?? "");
+    if (write) writeCells(viewing!.r, viewing!.c, { t: "text", v: typeof viewValue === "string" ? keepEol(viewValue, draft) : draft });
     closeViewer();
   };
   const setViewNull = () => {
@@ -1414,7 +1419,10 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
             spellCheck={false}
             value={draft}
             placeholder={viewValue === null ? nullText : undefined}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              touched.current = true;
+              setDraft(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();

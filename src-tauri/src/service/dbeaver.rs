@@ -80,10 +80,14 @@ struct File {
     connections: Option<Entries>,
 }
 
-/// 字符串、数字和布尔值都转成文本。
 fn text(v: Option<&Value>) -> String {
+    raw(v).trim().to_string()
+}
+
+/// 字符串、数字和布尔值都转成文本，不去掉首尾空格（密码用）。
+fn raw(v: Option<&Value>) -> String {
     match v {
-        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
         Some(Value::Bool(b)) => b.to_string(),
         _ => String::new(),
@@ -162,7 +166,10 @@ pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>,
         }
         let main = cred("#connection");
         c.user = first([text(main.and_then(|m| m.get("user"))), cf("user")]);
-        c.password = first([text(main.and_then(|m| m.get("password"))), cf("password")]);
+        c.password = first([
+            raw(main.and_then(|m| m.get("password"))),
+            raw(cfg.get("password")),
+        ]);
         c.save_password = flag(obj.get("save-password")) || !c.password.is_empty();
         if kind == DbKind::Redis && c.database.parse::<u32>().is_err() {
             c.database.clear();
@@ -189,8 +196,15 @@ pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>,
             let props = h.get("properties").unwrap_or(&Value::Null);
             let p = |k: &str| text(props.get(k));
             let hc = cred(&format!("network/{hid}"));
-            let user = first([text(hc.and_then(|m| m.get("user"))), text(h.get("user")), p("user")]);
-            let password = first([text(hc.and_then(|m| m.get("password"))), text(h.get("password"))]);
+            let user = first([
+                text(hc.and_then(|m| m.get("user"))),
+                text(h.get("user")),
+                p("user"),
+            ]);
+            let password = first([
+                raw(hc.and_then(|m| m.get("password"))),
+                raw(h.get("password")),
+            ]);
             match hid.as_str() {
                 "ssh_tunnel" => {
                     let s = c.ssh.insert(SshProfile::default());

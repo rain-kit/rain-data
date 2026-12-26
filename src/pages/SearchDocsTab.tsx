@@ -59,6 +59,8 @@ import {
   type DocsPage,
   type SearchHit,
   type SortKey,
+  dropsKeys,
+  prettyJson,
 } from "../lib/search";
 import { useSettings, useToast } from "../lib/store";
 import type { Cell, Column, ConnView, EditValue } from "../lib/types";
@@ -193,6 +195,7 @@ export default function SearchDocsTab({
       setEdits(new Map());
       setDetail((d) => (d ? (p.hits.find((h) => h._id === d._id && h._index === d._index) ?? null) : null));
       for (const w of p.warnings ?? []) toast.info(w);
+      if (p.shardsFailed) toast.error(t("search.docs.shardsFailed", { failed: p.shardsFailed, total: p.shardsTotal }));
       status("done");
       return true;
     } catch (e) {
@@ -215,8 +218,11 @@ export default function SearchDocsTab({
   };
 
   useEffect(() => {
-    searchStore.loadMapping(conn.id, index).catch(() => {});
-    first();
+    // 恢复的标签打开时连接可能还没打开。
+    void db.open(conn.id).then(() => {
+      searchStore.loadMapping(conn.id, index).catch(() => {});
+      void first();
+    });
     return () => {
       searchApi.docsClose(conn.id, browse).catch(() => {});
       onStatus(null);
@@ -395,7 +401,7 @@ export default function SearchDocsTab({
           conn.id,
           "POST",
           `/${enc(hit._index)}/_update/${encodeURIComponent(hit._id)}?${q}`,
-          { doc },
+          Object.entries(doc).some(([k, v]) => dropsKeys(hit._source?.[k], v)) ? { script: { source: "ctx._source.putAll(params.doc)", params: { doc } } } : { doc },
         );
         const patched: SearchHit = {
           ...hit,
@@ -481,10 +487,12 @@ export default function SearchDocsTab({
 
   const exactCount = async () => {
     if (!page) return;
+    const my = seq.current;
     setCounting(true);
     try {
       const total = await searchApi.count(conn.id, index, applied.query, applied.filter);
-      setPage((p) => (p ? { ...p, total, exact: true } : p));
+      // 期间换了条件或刷新过时，这个总数已经不对了。
+      if (my === seq.current) setPage((p) => (p ? { ...p, total, exact: true } : p));
     } catch (e) {
       toast.error(e);
     } finally {
@@ -515,7 +523,8 @@ export default function SearchDocsTab({
     </Button>
   );
 
-  const reload = () => guard(() => void load(cur, false));
+  // 重新打开 PIT 才能看到最新的数据。
+  const reload = () => guard(() => void load(cur, true));
   const selectedHits = () => {
     if (view === "form") return hits[formAt] ? [hits[formAt]] : [];
     const rows = grid.current?.rangeRows() ?? [];
@@ -533,19 +542,21 @@ export default function SearchDocsTab({
   const longHint = longCell && view === "grid" && hits.length > 0 && !longHintClosed;
   const edit = (hit?: SearchHit) => guard(() => void openEdit(hit));
   const openEdit = async (hit?: SearchHit) => {
-    // 只取了部分字段时先读出完整的文档，避免保存时丢掉其他字段。
-    if (hit && source.length) {
+    // 读出文档的原文：只取了部分字段时避免保存后丢掉其他字段，很大的整数也不会变。
+    let text: string | undefined;
+    if (hit) {
       try {
         const q = hit._routing ? `?routing=${encodeURIComponent(hit._routing)}` : "";
-        const full = await searchApi.get<SearchHit>(conn.id, `/${enc(hit._index)}/_doc/${encodeURIComponent(hit._id)}${q}`);
-        hit = { ...hit, _source: full._source, _seq_no: full._seq_no, _primary_term: full._primary_term };
+        const full = await searchApi.docSource(conn.id, `/${enc(hit._index)}/_doc/${encodeURIComponent(hit._id)}${q}`);
+        text = prettyJson(full.source);
+        hit = { ...hit, _seq_no: full.seqNo ?? undefined, _primary_term: full.primaryTerm ?? undefined };
       } catch (e) {
         return toast.error(e);
       }
     }
-    setTask({ type: "editDoc", conn, index, hit, onSaved: () => void load(cur, false) });
+    setTask({ type: "editDoc", conn, index, hit, text, onSaved: () => void load(cur, true) });
   };
-  const remove = (list: SearchHit[]) => list.length && guard(() => setTask({ type: "deleteDocs", conn, hits: list, onDone: () => void load(cur, false) }));
+  const remove = (list: SearchHit[]) => list.length && guard(() => setTask({ type: "deleteDocs", conn, hits: list, onDone: () => void load(cur, true) }));
 
   const cellMenu = (r: number): MenuItem[] => {
     const hit = hits[r];
@@ -554,7 +565,7 @@ export default function SearchDocsTab({
       { label: t("search.doc.view"), icon: <PanelRight size={14} />, divider: true, onClick: () => setDetail(hit) },
       { label: t("search.doc.copyJson"), icon: <Copy size={14} />, onClick: () => writeText(JSON.stringify(hit._source ?? {}, null, 2)).catch(toast.error) },
       { label: t("search.doc.copyId"), onClick: () => writeText(hit._id).catch(toast.error) },
-      { label: t("common.edit"), icon: <Pencil size={14} />, divider: true, disabled: ro, onClick: () => edit(hit) },
+      { label: t("common.edit"), icon: <Pencil size={14} />, divider: true, disabled: !editable, onClick: () => edit(hit) },
       { label: t("common.delete"), icon: <Trash2 size={14} />, danger: true, disabled: ro, onClick: () => remove(selectedHits().length > 1 ? selectedHits() : [hit]) },
     ];
   };

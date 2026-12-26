@@ -132,6 +132,7 @@ pub fn run() {
             commands::search::search_cancel,
             commands::search::search_save_response,
             commands::search::search_get,
+            commands::search::search_doc_source,
             commands::search::search_exec,
             commands::search::search_task_cancel,
             commands::search::search_export_pick,

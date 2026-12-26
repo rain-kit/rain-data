@@ -4,7 +4,7 @@
 mod refs;
 mod structure;
 mod syntax;
-mod token;
+pub(crate) mod token;
 mod version;
 
 use std::collections::hash_map::DefaultHasher;
@@ -539,7 +539,27 @@ mod tests {
         assert!(r("select * from customer join payment using (customer_id) where customer_id = 1").is_empty());
         assert!(r("select x.a from (select 1 a) x join customer c on c.customer_id = x.a").is_empty());
         assert!(r("select customer_id from customer union select customer_id from payment order by customer_id").is_empty());
-        assert!(r("select CONVERT(first_name USING utf8mb4), CAST(customer_id AS CHAR) from customer").is_empty());
+        for ok in [
+            "select customer_id from customer where first_name is not distinct from last_name",
+            "select c.customer_id, p.amount from customer c join payment p on c.customer_id = p.customer_id order by customer_id",
+            "select c.first_name from customer c join payment p on c.customer_id = p.customer_id, customer d where d.customer_id = 1",
+            "select straight_join first_name from customer",
+            "select first_name from customer where utc_timestamp > '2020-01-01'",
+            "insert into payment partition (p0) (amount) values (1)",
+            "update customer c, payment p set p.amount = 1 where c.customer_id = p.customer_id",
+        ] {
+            assert!(r(ok).is_empty(), "{ok}: {:?}", r(ok));
+        }
+        assert_eq!(
+            r(
+                "select c.first_name from customer c join payment p on c.customer_id = p.customer_id order by customer_id"
+            ),
+            one("customer_id", "lint.ambiguousColumn")
+        );
+        assert!(
+            r("select CONVERT(first_name USING utf8mb4), CAST(customer_id AS CHAR) from customer")
+                .is_empty()
+        );
     }
 
     #[test]

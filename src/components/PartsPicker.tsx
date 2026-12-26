@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, ChevronDown, Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { IndexPart } from "../lib/types";
@@ -52,6 +52,16 @@ function PartsEditor({ parts, columns, order, format, parse, placeholder, emptyT
     onChange(next);
   };
   const commitText = () => text !== formatted && onChange(parse(text));
+  // 点击外面关闭时输入框来不及失去焦点，关闭前写入；按 Esc 关闭时不写入。
+  const pending = useRef(commitText);
+  pending.current = commitText;
+  const cancelled = useRef(false);
+  useEffect(
+    () => () => {
+      if (!cancelled.current) pending.current();
+    },
+    [],
+  );
 
   return (
     <div className="flex flex-col gap-1.5 p-1.5 text-xs" onMouseDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.stopPropagation()}>
@@ -113,7 +123,10 @@ function PartsEditor({ parts, columns, order, format, parse, placeholder, emptyT
           placeholder={placeholder}
           onChange={(e) => setText(e.target.value)}
           onBlur={commitText}
-          onKeyDown={(e) => e.key === "Enter" && commitText()}
+          onKeyDown={(e) => {
+            cancelled.current = e.key === "Escape";
+            if (e.key === "Enter") commitText();
+          }}
         />
       </div>
     </div>

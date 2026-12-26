@@ -1,12 +1,12 @@
 //! 表数据编辑：把界面上暂存的修改生成 UPDATE / INSERT / DELETE 语句。
 //! 值都写成字符串字面量，由数据库按列类型转换（PostgreSQL 的未定类型字面量、MySQL 和 SQLite 的隐式转换）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use serde::Deserialize;
 
-use crate::core::db::{DbKind, hex_upper};
+use crate::core::db::{DbKind, hex_upper, parse_hex};
 
 /// 从文件载入的二进制值最大字节数。
 pub const MAX_FILE_BYTES: u64 = 64 << 20;
@@ -79,6 +79,8 @@ pub struct Target<'a> {
     pub backslash_escapes: bool,
     /// 列的默认值表达式。SQLite 不支持 `SET 列 = DEFAULT`，修改为默认值时直接写表达式。
     pub defaults: &'a HashMap<String, Option<String>>,
+    /// MySQL 的 BIT 列，写入的数字不加引号；加了引号会按字符编码存进去。
+    pub bits: &'a HashSet<String>,
     /// 只用于预览：文件内容只写出开头部分。
     pub preview: bool,
 }
@@ -99,6 +101,9 @@ impl Target<'_> {
     fn assigned(&self, a: &Assign) -> Result<String, DmlError> {
         Ok(match &a.value {
             Value::Null => "NULL".into(),
+            Value::Text(s) if self.bits.contains(&a.column) => {
+                bit_literal(s).unwrap_or_else(|| self.text(s))
+            }
             Value::Text(s) => self.text(s),
             Value::Default if self.kind == DbKind::Sqlite => self
                 .defaults
@@ -224,6 +229,25 @@ pub fn text_literal(kind: DbKind, s: &str, backslash_escapes: bool) -> String {
     out
 }
 
+/// 写入 MySQL BIT 列的值：十进制数字、`0x…` 或 `b'101'`，其他写法返回 None。
+pub fn bit_literal(s: &str) -> Option<String> {
+    let t = s.trim();
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(t.to_string());
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return parse_hex(hex)
+            .filter(|b| !b.is_empty())
+            .map(|_| bin_literal(DbKind::Mysql, &hex.to_ascii_uppercase()));
+    }
+    let bits = t
+        .strip_prefix(['b', 'B'])?
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?;
+    (!bits.is_empty() && bits.bytes().all(|b| matches!(b, b'0' | b'1')))
+        .then(|| format!("b'{bits}'"))
+}
+
 /// 十六进制表示的二进制字面量。
 pub fn bin_literal(kind: DbKind, hex: &str) -> String {
     match kind {
@@ -272,7 +296,20 @@ mod tests {
             table: "users",
             backslash_escapes: true,
             defaults,
+            bits: NO_BITS.get_or_init(HashSet::new),
             preview: false,
+        }
+    }
+
+    static NO_BITS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+
+    #[test]
+    fn bit_values() {
+        assert_eq!(bit_literal(" 5 ").as_deref(), Some("5"));
+        assert_eq!(bit_literal("0x0a").as_deref(), Some("X'0A'"));
+        assert_eq!(bit_literal("b'101'").as_deref(), Some("b'101'"));
+        for s in ["", "x", "0x", "0xg1", "b'12'", "b''", "1; DROP"] {
+            assert_eq!(bit_literal(s), None, "{s}");
         }
     }
 

@@ -65,12 +65,17 @@ export default function ViewEditor({ conn, database, schema, view, onDirty, onSa
   const [height, setHeight, commitHeight] = useStoredSize(PANEL);
   const sid = useRef<string | null>(null);
 
-  const load = async (name: string) => {
+  const defRef = useRef(def);
+  defRef.current = def;
+  /** saved 是刚保存的定义：保存期间又改过时保留新的内容。 */
+  const load = async (name: string, saved?: ViewDef) => {
     try {
+      await db.open(conn.id);
       const d = name ? await viewApi.load(conn.id, database, schema, name) : null;
       const init = d ?? newView();
       setOriginal(d);
       setInitial(init);
+      if (saved && defRef.current !== saved) return;
       setDef(init);
       setVersion((v) => v + 1);
       setLoadError(null);
@@ -80,8 +85,7 @@ export default function ViewEditor({ conn, database, schema, view, onDirty, onSa
   };
 
   useEffect(() => {
-    load(view);
-    db.loadObjects(conn.id, database, schema, false, true);
+    void load(view).then(() => db.loadObjects(conn.id, database, schema, false, true));
   }, [conn.id, database, schema]);
 
   const defKey = JSON.stringify(def);
@@ -158,7 +162,7 @@ export default function ViewEditor({ conn, database, schema, view, onDirty, onSa
       const name = def.name.trim();
       onSaved(name);
       actions.notify({ conn, database, schema }, original && original.name !== name ? { type: "rename", name: original.name, to: name } : null);
-      await load(name);
+      await load(name, def);
     } catch (e) {
       toast.error(e);
     } finally {
