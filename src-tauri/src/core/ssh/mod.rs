@@ -14,6 +14,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use russh::client::{self, DisconnectReason, Handle};
+use russh::kex;
 use russh::keys::PublicKeyOrCertificate;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -34,6 +35,13 @@ pub const KEEPALIVE: Duration = Duration::from_secs(30);
 const KEEPALIVE_MAX: usize = 3;
 /// 跳板机最多几级。
 pub const MAX_JUMPS: usize = 5;
+/// russh 默认不提供的密钥交换算法，排在最后，有些服务器只支持这几种。
+const FALLBACK_KEX: [kex::Name; 4] = [
+    kex::DH_G16_SHA512,
+    kex::DH_G18_SHA512,
+    kex::DH_G17_SHA512,
+    kex::DH_G15_SHA512,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -444,12 +452,11 @@ where
         clock: clock.clone(),
     };
 
-    let mut config = client::Config {
-        keepalive_interval: opts.keepalive,
-        keepalive_max: KEEPALIVE_MAX,
-        nodelay: true,
-        ..Default::default()
-    };
+    let mut config = client::Config::default();
+    config.keepalive_interval = opts.keepalive;
+    config.keepalive_max = KEEPALIVE_MAX;
+    config.nodelay = true;
+    config.preferred.kex.to_mut().extend(FALLBACK_KEX);
     let algos = opts.host_keys.known_algorithms(&t.host, t.port());
     if !algos.is_empty() {
         config.preferred.key = Cow::Owned(algos);

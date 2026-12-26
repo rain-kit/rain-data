@@ -283,4 +283,7 @@ services:
   # SSH 隧道主机：经它访问 mysql、postgres、redis，以及 Cluster、Sentinel 的内网地址。
   ssh: *sshd
   # 跳板机：经它登录 ssh。
-  jump: *sshd
+  # 只提供 russh 默认不支持的密钥交换算法，确认这类服务器也能连接。
+  jump:
+    <<: *sshd
+    command: ["/usr/sbin/sshd", "-D", "-e", "-o", "KexAlgorithms=diffie-hellman-group16-sha512"]

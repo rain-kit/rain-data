@@ -314,7 +314,7 @@ pub fn load(data_dir: &Path) -> Result<AppConfig, String> {
     let mut cfg = match std::fs::read_to_string(&path) {
         Ok(text) if text.trim().is_empty() => AppConfig::default(),
         Ok(text) => {
-            serde_yaml::from_str(&text).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?
+            yaml_serde::from_str(&text).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let cfg = AppConfig::default();
@@ -329,7 +329,7 @@ pub fn load(data_dir: &Path) -> Result<AppConfig, String> {
 }
 
 pub fn save(data_dir: &Path, cfg: &AppConfig) -> std::io::Result<()> {
-    let text = serde_yaml::to_string(cfg).map_err(std::io::Error::other)?;
+    let text = yaml_serde::to_string(cfg).map_err(std::io::Error::other)?;
     write_file_atomic(&config_file(data_dir), text.as_bytes())
 }
 
@@ -356,7 +356,7 @@ mod tests {
     fn missing_fields_use_defaults() {
         let yaml =
             "system:\n    logLevel: debug\nui:\n    theme: dark\neditor:\n    fontSize: 16\n";
-        let cfg: AppConfig = serde_yaml::from_str(yaml).unwrap();
+        let cfg: AppConfig = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(cfg.system.log_level, "debug");
         assert_eq!(cfg.ui.theme, "dark");
         assert_eq!(cfg.ui.language, "system");
@@ -402,11 +402,11 @@ mod tests {
     #[test]
     fn keymap_round_trip_and_validate() {
         let yaml = "keymap:\n    run:\n    - Mod-r\n    - F9\n    quickOpen: []\n";
-        let mut cfg: AppConfig = serde_yaml::from_str(yaml).unwrap();
+        let mut cfg: AppConfig = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(cfg.keymap["run"], vec!["Mod-r", "F9"]);
         assert!(cfg.keymap["quickOpen"].is_empty(), "空列表表示不绑定");
         assert!(cfg.validate().is_ok());
-        let back: AppConfig = serde_yaml::from_str(&serde_yaml::to_string(&cfg).unwrap()).unwrap();
+        let back: AppConfig = yaml_serde::from_str(&yaml_serde::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back, cfg);
 
         cfg.keymap.insert("format".into(), vec![" ".into()]);
@@ -415,9 +415,51 @@ mod tests {
         assert!(cfg.keymap.is_empty(), "无效时整个恢复为默认");
     }
 
+    /// 样本是换用 yaml_serde 之前（serde_yaml 0.9）写出的配置文件。
+    #[test]
+    fn old_file_keeps_format() {
+        let yaml = "\
+system:
+  logLevel: warn
+ui:
+  theme: system
+  language: zh-CN
+editor:
+  fontFamily: JetBrains Mono, '微软雅黑'
+  fontSize: 13
+  restoreTabs: false
+  lint: full
+data:
+  pageSize: 500
+  maxRows: 500000
+  nullText: 'null'
+keymap:
+  comment:
+  - Mod-/
+  - Mod-[
+  - '-'
+  - '`'
+  quickOpen: []
+  run:
+  - Mod-Enter
+  - F9
+proxy:
+  kind: socks5
+  host: 127.0.0.1
+  port: 7890
+  user: 'a: b #c'
+";
+        let cfg: AppConfig = yaml_serde::from_str(yaml).unwrap();
+        assert_eq!(cfg.editor.font_family, "JetBrains Mono, '微软雅黑'");
+        assert_eq!(cfg.data.null_text, "null");
+        assert_eq!(cfg.keymap["comment"], vec!["Mod-/", "Mod-[", "-", "`"]);
+        assert_eq!(cfg.proxy.user, "a: b #c");
+        assert_eq!(yaml_serde::to_string(&cfg).unwrap(), yaml);
+    }
+
     #[test]
     fn proxy_defaults_and_validation() {
-        let cfg: AppConfig = serde_yaml::from_str("ui:\n    theme: dark\n").unwrap();
+        let cfg: AppConfig = yaml_serde::from_str("ui:\n    theme: dark\n").unwrap();
         assert!(!cfg.proxy.enabled(), "旧配置没有代理时没有默认代理");
 
         let mut cfg = AppConfig::default();
