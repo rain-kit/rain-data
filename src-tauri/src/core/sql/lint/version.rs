@@ -32,7 +32,11 @@ pub(crate) struct Ver {
 
 impl Ver {
     const fn new(major: u32, minor: u32, patch: u32) -> Ver {
-        Ver { major, minor, patch: Some(patch) }
+        Ver {
+            major,
+            minor,
+            patch: Some(patch),
+        }
     }
 
     /// 至少是 req；补丁号不知道且大小版本相同时算满足。
@@ -71,14 +75,43 @@ fn parse_ver(s: &str) -> Option<Ver> {
         Some(p) => num(p).0,
         None => Some(0),
     };
-    Some(Ver { major, minor: minor.unwrap_or(0), patch })
+    Some(Ver {
+        major,
+        minor: minor.unwrap_or(0),
+        patch,
+    })
 }
 
 /// 兼容 MySQL 或 PostgreSQL 协议、但版本号和实际语法对不上的产品，不检查版本。
 const OTHER_PRODUCTS: &[&str] = &[
-    "tidb", "oceanbase", "polardb", "doris", "starrocks", "singlestore", "memsql", "vitess", "greatdb", "matrixone",
-    "databend", "clickhouse", "manticore", "sphinx", "proxysql", "redshift", "greenplum", "cockroach", "yugabyte",
-    "opengauss", "gaussdb", "kingbase", "highgo", "vastbase", "materialize", "risingwave", "questdb", "crate",
+    "tidb",
+    "oceanbase",
+    "polardb",
+    "doris",
+    "starrocks",
+    "singlestore",
+    "memsql",
+    "vitess",
+    "greatdb",
+    "matrixone",
+    "databend",
+    "clickhouse",
+    "manticore",
+    "sphinx",
+    "proxysql",
+    "redshift",
+    "greenplum",
+    "cockroach",
+    "yugabyte",
+    "opengauss",
+    "gaussdb",
+    "kingbase",
+    "highgo",
+    "vastbase",
+    "materialize",
+    "risingwave",
+    "questdb",
+    "crate",
 ];
 
 /// 从版本字符串识别产品和版本，认不出时返回 None。
@@ -89,7 +122,10 @@ pub(crate) fn detect(kind: DbKind, version: &str) -> Option<(Product, Ver)> {
     }
     match kind {
         DbKind::Mysql if lower.contains("mariadb") => {
-            let v = version.trim().strip_prefix("5.5.5-").unwrap_or(version.trim());
+            let v = version
+                .trim()
+                .strip_prefix("5.5.5-")
+                .unwrap_or(version.trim());
             Some((Product::MariaDb, parse_ver(v)?))
         }
         DbKind::Mysql => {
@@ -169,7 +205,9 @@ fn requirement(product: Product, f: Feature, stmt: &str) -> Req {
             SetOp => Since(v(8, 0, 31)),
             ValuesRow => Since(v(8, 0, 19)),
             OnDuplicate => Always,
-            Returning | FullOuterJoin | OnConflict | Ilike | DoubleColon | Fetch | WithTies => Never,
+            Returning | FullOuterJoin | OnConflict | Ilike | DoubleColon | Fetch | WithTies => {
+                Never
+            }
         },
         Product::MariaDb => match f {
             Cte => Since(v(10, 2, 1)),
@@ -207,7 +245,14 @@ fn features(scan: &Scan, first: &str) -> Vec<(usize, Feature)> {
                 out.push((i, Feature::WithTies));
             } else if !cte_list(scan, i).0.is_empty() {
                 let recursive = scan.is(i + 1, "RECURSIVE");
-                out.push((i, if recursive { Feature::RecursiveCte } else { Feature::Cte }));
+                out.push((
+                    i,
+                    if recursive {
+                        Feature::RecursiveCte
+                    } else {
+                        Feature::Cte
+                    },
+                ));
             }
         } else if scan.is(i, "OVER") && (scan.punct(i + 1, '(') || scan.is_name(i + 1)) {
             out.push((i, Feature::Window));
@@ -229,7 +274,10 @@ fn features(scan: &Scan, first: &str) -> Vec<(usize, Feature)> {
             out.push((i, Feature::OnDuplicate));
         } else if scan.is(i, "ILIKE") {
             out.push((i, Feature::Ilike));
-        } else if scan.punct(i, ':') && scan.punct(i + 1, ':') && scan.toks[i].end == scan.toks[i + 1].start {
+        } else if scan.punct(i, ':')
+            && scan.punct(i + 1, ':')
+            && scan.toks[i].end == scan.toks[i + 1].start
+        {
             out.push((i, Feature::DoubleColon));
         } else if scan.is(i, "FETCH") && (scan.is(i + 1, "FIRST") || scan.is(i + 1, "NEXT")) {
             out.push((i, Feature::Fetch));
@@ -258,11 +306,20 @@ pub(super) fn check(scan: &Scan, first: &str, product: Product, ver: Ver) -> Vec
                 product = p.name(),
                 feature = f.label()
             ),
-            Req::Never => msg!("lint.unsupported", "{product} 不支持 {feature}", product = p.name(), feature = f.label()),
+            Req::Never => msg!(
+                "lint.unsupported",
+                "{product} 不支持 {feature}",
+                product = p.name(),
+                feature = f.label()
+            ),
         };
         seen.push(f);
         let t = scan.toks[i];
-        let end = if scan.toks[i].t == T::Punct { scan.toks[i + 1].end } else { t.end };
+        let end = if scan.toks[i].t == T::Punct {
+            scan.toks[i + 1].end
+        } else {
+            t.end
+        };
         out.push(Diag::new(t.start, end, Severity::Error, m));
     }
     out
@@ -277,55 +334,176 @@ mod tests {
         let (p, v) = detect(kind, version).expect("认得出的版本");
         let s = scan(sql, kind);
         let first = crate::core::sql::classify::first_keyword(sql, kind);
-        check(&s, &first, p, v).iter().map(|d| d.message.text().to_string()).collect()
+        check(&s, &first, p, v)
+            .iter()
+            .map(|d| d.message.text().to_string())
+            .collect()
     }
 
     #[test]
     fn detects_products() {
-        assert_eq!(detect(DbKind::Mysql, "8.0.32").map(|x| x.0), Some(Product::MySql));
-        assert_eq!(detect(DbKind::Mysql, "5.7.44-log MySQL Community Server (GPL)").map(|x| x.1), Some(Ver::new(5, 7, 44)));
+        assert_eq!(
+            detect(DbKind::Mysql, "8.0.32").map(|x| x.0),
+            Some(Product::MySql)
+        );
+        assert_eq!(
+            detect(DbKind::Mysql, "5.7.44-log MySQL Community Server (GPL)").map(|x| x.1),
+            Some(Ver::new(5, 7, 44))
+        );
         let aurora = detect(DbKind::Mysql, "8.0.mysql_aurora.3.05.2 Source distribution").unwrap();
-        assert_eq!(aurora.1, Ver { major: 8, minor: 0, patch: None });
-        assert_eq!(detect(DbKind::Mysql, "5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204 mariadb.org binary distribution").map(|x| x.1), Some(Ver::new(10, 11, 6)));
-        assert_eq!(detect(DbKind::Mysql, "10.6.16-MariaDB").map(|x| x.0), Some(Product::MariaDb));
+        assert_eq!(
+            aurora.1,
+            Ver {
+                major: 8,
+                minor: 0,
+                patch: None
+            }
+        );
+        assert_eq!(
+            detect(
+                DbKind::Mysql,
+                "5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204 mariadb.org binary distribution"
+            )
+            .map(|x| x.1),
+            Some(Ver::new(10, 11, 6))
+        );
+        assert_eq!(
+            detect(DbKind::Mysql, "10.6.16-MariaDB").map(|x| x.0),
+            Some(Product::MariaDb)
+        );
         assert!(detect(DbKind::Mysql, "8.0.11-TiDB-v7.5.0 TiDB Server").is_none());
         assert!(detect(DbKind::Mysql, "5.7.99 Doris version doris-2.1.0").is_none());
-        let pg = detect(DbKind::Postgres, "PostgreSQL 16.4 (Debian 16.4-1.pgdg120+2) on x86_64-pc-linux-gnu").unwrap();
+        let pg = detect(
+            DbKind::Postgres,
+            "PostgreSQL 16.4 (Debian 16.4-1.pgdg120+2) on x86_64-pc-linux-gnu",
+        )
+        .unwrap();
         assert_eq!(pg, (Product::Postgres, Ver::new(16, 4, 0)));
-        assert_eq!(detect(DbKind::Postgres, "PostgreSQL 9.6.24 on x86_64").map(|x| x.1), Some(Ver::new(9, 6, 24)));
-        assert_eq!(detect(DbKind::Postgres, "PostgreSQL 17beta1 on x86_64").map(|x| x.1.major), Some(17));
-        assert!(detect(DbKind::Postgres, "PostgreSQL 8.0.2 on i686-pc-linux-gnu, Redshift 1.0.7").is_none());
+        assert_eq!(
+            detect(DbKind::Postgres, "PostgreSQL 9.6.24 on x86_64").map(|x| x.1),
+            Some(Ver::new(9, 6, 24))
+        );
+        assert_eq!(
+            detect(DbKind::Postgres, "PostgreSQL 17beta1 on x86_64").map(|x| x.1.major),
+            Some(17)
+        );
+        assert!(
+            detect(
+                DbKind::Postgres,
+                "PostgreSQL 8.0.2 on i686-pc-linux-gnu, Redshift 1.0.7"
+            )
+            .is_none()
+        );
         assert!(detect(DbKind::Postgres, "CockroachDB CCL v23.1").is_none());
     }
 
     #[test]
     fn mysql_rules() {
         let cte = "WITH x AS (SELECT 1) SELECT * FROM x";
-        assert_eq!(run(cte, DbKind::Mysql, "5.7.44"), ["MySQL 5.7.44 不支持 WITH 公用表表达式，需要 8.0.0 或更高版本"]);
+        assert_eq!(
+            run(cte, DbKind::Mysql, "5.7.44"),
+            ["MySQL 5.7.44 不支持 WITH 公用表表达式，需要 8.0.0 或更高版本"]
+        );
         assert!(run(cte, DbKind::Mysql, "8.0.11").is_empty());
-        assert!(run("SELECT a, COUNT(*) FROM t GROUP BY a WITH ROLLUP", DbKind::Mysql, "5.7.44").is_empty());
-        assert_eq!(run("SELECT * FROM t, LATERAL (SELECT 1) x", DbKind::Mysql, "8.0.13").len(), 1);
-        assert!(run("SELECT * FROM t, LATERAL (SELECT 1) x", DbKind::Mysql, "8.0.mysql_aurora.3.05").is_empty());
-        assert_eq!(run("DELETE FROM t RETURNING id", DbKind::Mysql, "8.4.0"), ["MySQL 不支持 RETURNING"]);
-        assert!(run("SELECT ROW_NUMBER() OVER (ORDER BY a) FROM t", DbKind::Mysql, "8.0.0").is_empty());
-        assert_eq!(run("SELECT ROW_NUMBER() OVER w, RANK() OVER w FROM t WINDOW w AS (ORDER BY a)", DbKind::Mysql, "5.7.1").len(), 1);
+        assert!(
+            run(
+                "SELECT a, COUNT(*) FROM t GROUP BY a WITH ROLLUP",
+                DbKind::Mysql,
+                "5.7.44"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            run(
+                "SELECT * FROM t, LATERAL (SELECT 1) x",
+                DbKind::Mysql,
+                "8.0.13"
+            )
+            .len(),
+            1
+        );
+        assert!(
+            run(
+                "SELECT * FROM t, LATERAL (SELECT 1) x",
+                DbKind::Mysql,
+                "8.0.mysql_aurora.3.05"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            run("DELETE FROM t RETURNING id", DbKind::Mysql, "8.4.0"),
+            ["MySQL 不支持 RETURNING"]
+        );
+        assert!(
+            run(
+                "SELECT ROW_NUMBER() OVER (ORDER BY a) FROM t",
+                DbKind::Mysql,
+                "8.0.0"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            run(
+                "SELECT ROW_NUMBER() OVER w, RANK() OVER w FROM t WINDOW w AS (ORDER BY a)",
+                DbKind::Mysql,
+                "5.7.1"
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
     fn mariadb_rules() {
         let v = "10.4.32-MariaDB";
         assert!(run("DELETE FROM t RETURNING id", DbKind::Mysql, v).is_empty());
-        assert_eq!(run("INSERT INTO t VALUES (1) RETURNING id", DbKind::Mysql, v).len(), 1);
-        assert!(run("INSERT INTO t VALUES (1) RETURNING id", DbKind::Mysql, "10.5.0-MariaDB").is_empty());
-        assert_eq!(run("SELECT a FROM t INTERSECT SELECT a FROM u", DbKind::Mysql, "10.2.44-MariaDB").len(), 1);
+        assert_eq!(
+            run("INSERT INTO t VALUES (1) RETURNING id", DbKind::Mysql, v).len(),
+            1
+        );
+        assert!(
+            run(
+                "INSERT INTO t VALUES (1) RETURNING id",
+                DbKind::Mysql,
+                "10.5.0-MariaDB"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            run(
+                "SELECT a FROM t INTERSECT SELECT a FROM u",
+                DbKind::Mysql,
+                "10.2.44-MariaDB"
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
     fn postgres_rules() {
         let ties = "SELECT * FROM t ORDER BY a FETCH FIRST 5 ROWS WITH TIES";
-        assert_eq!(run(ties, DbKind::Postgres, "PostgreSQL 12.19"), ["PostgreSQL 12 不支持 FETCH ... WITH TIES，需要 13 或更高版本"]);
+        assert_eq!(
+            run(ties, DbKind::Postgres, "PostgreSQL 12.19"),
+            ["PostgreSQL 12 不支持 FETCH ... WITH TIES，需要 13 或更高版本"]
+        );
         assert!(run(ties, DbKind::Postgres, "PostgreSQL 13.0").is_empty());
-        assert_eq!(run("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", DbKind::Postgres, "PostgreSQL 9.4.26").len(), 1);
-        assert!(run("SELECT a::text FROM t WHERE a ILIKE 'x'", DbKind::Postgres, "PostgreSQL 9.4.26").is_empty());
+        assert_eq!(
+            run(
+                "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+                DbKind::Postgres,
+                "PostgreSQL 9.4.26"
+            )
+            .len(),
+            1
+        );
+        assert!(
+            run(
+                "SELECT a::text FROM t WHERE a ILIKE 'x'",
+                DbKind::Postgres,
+                "PostgreSQL 9.4.26"
+            )
+            .is_empty()
+        );
     }
 }

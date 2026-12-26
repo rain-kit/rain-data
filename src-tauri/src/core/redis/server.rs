@@ -82,7 +82,10 @@ impl AclLevel {
             .and_then(|v| v.split('.').nth(1))
             .and_then(|m| m.parse::<u32>().ok())
             .unwrap_or(0);
-        AclLevel { channels: major > 6 || (major == 6 && minor >= 2), selectors: major >= 7 }
+        AclLevel {
+            channels: major > 6 || (major == 6 && minor >= 2),
+            selectors: major >= 7,
+        }
     }
 }
 
@@ -91,10 +94,17 @@ fn acl_invalid(rule: &str) -> Msg {
 }
 
 /// 一类规则：每项不能有空白，要以 prefixes 里的某个开头，或者就是 words 里的某个词。
-fn acl_rules(out: &mut Vec<String>, list: &[String], prefixes: &[&str], words: &[&str]) -> Result<(), Msg> {
+fn acl_rules(
+    out: &mut Vec<String>,
+    list: &[String],
+    prefixes: &[&str],
+    words: &[&str],
+) -> Result<(), Msg> {
     for r in list.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
         let lower = r.to_ascii_lowercase();
-        if r.contains(char::is_whitespace) || !(prefixes.iter().any(|p| r.starts_with(p)) || words.contains(&lower.as_str())) {
+        if r.contains(char::is_whitespace)
+            || !(prefixes.iter().any(|p| r.starts_with(p)) || words.contains(&lower.as_str()))
+        {
             return Err(acl_invalid(r));
         }
         out.push(r.to_string());
@@ -109,7 +119,11 @@ pub fn acl_setuser_args(e: &AclEdit, level: AclLevel, mask: bool) -> Result<Vec<
     if name.is_empty() || name.contains(char::is_whitespace) {
         return Err(msg!("err.kv.aclName", "用户名不能为空，也不能有空格"));
     }
-    let mut a: Vec<String> = vec![name.into(), if e.enabled { "on" } else { "off" }.into(), "resetpass".into()];
+    let mut a: Vec<String> = vec![
+        name.into(),
+        if e.enabled { "on" } else { "off" }.into(),
+        "resetpass".into(),
+    ];
     if e.nopass {
         a.push("nopass".into());
     } else {
@@ -120,20 +134,43 @@ pub fn acl_setuser_args(e: &AclEdit, level: AclLevel, mask: bool) -> Result<Vec<
             a.push(format!("#{}", h.to_ascii_lowercase()));
         }
         for p in e.passwords.iter().filter(|p| !p.is_empty()) {
-            a.push(if mask { ">******".into() } else { format!(">{p}") });
+            a.push(if mask {
+                ">******".into()
+            } else {
+                format!(">{p}")
+            });
         }
     }
     a.push("resetkeys".into());
     acl_rules(&mut a, &e.keys, &["~", "%"], &["allkeys", "resetkeys"])?;
     if level.channels {
         a.push("resetchannels".into());
-        acl_rules(&mut a, &e.channels, &["&"], &["allchannels", "resetchannels"])?;
-    } else if e.channels.iter().any(|c| !c.trim().is_empty() && c.trim() != "resetchannels") {
+        acl_rules(
+            &mut a,
+            &e.channels,
+            &["&"],
+            &["allchannels", "resetchannels"],
+        )?;
+    } else if e
+        .channels
+        .iter()
+        .any(|c| !c.trim().is_empty() && c.trim() != "resetchannels")
+    {
         return Err(msg!("err.kv.aclChannels", "Redis 6.2 起才能限制频道"));
     }
     a.push("-@all".into());
-    acl_rules(&mut a, &e.commands, &["+", "-"], &["allcommands", "nocommands"])?;
-    let selectors: Vec<&str> = e.selectors.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    acl_rules(
+        &mut a,
+        &e.commands,
+        &["+", "-"],
+        &["allcommands", "nocommands"],
+    )?;
+    let selectors: Vec<&str> = e
+        .selectors
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     if level.selectors {
         a.push("clearselectors".into());
         for s in selectors {
@@ -145,7 +182,12 @@ pub fn acl_setuser_args(e: &AclEdit, level: AclLevel, mask: bool) -> Result<Vec<
     } else if !selectors.is_empty() {
         return Err(msg!("err.kv.aclSelectors", "Redis 7.0 起才有选择器"));
     }
-    acl_rules(&mut a, &e.flags, &[], &["sanitize-payload", "skip-sanitize-payload"])?;
+    acl_rules(
+        &mut a,
+        &e.flags,
+        &[],
+        &["sanitize-payload", "skip-sanitize-payload"],
+    )?;
     Ok(a)
 }
 
@@ -204,7 +246,9 @@ pub fn parse_acl_user(line: &str) -> Option<AclUser> {
             _ if t.starts_with('~') || t.starts_with('%') => u.keys.push(s),
             _ if t.starts_with('&') => u.channels.push(s),
             _ if t.starts_with('+') || t.starts_with('-') => u.commands.push(s),
-            _ if t.starts_with('(') => u.selectors.push(t.trim_start_matches('(').trim_end_matches(')').to_string()),
+            _ if t.starts_with('(') => u
+                .selectors
+                .push(t.trim_start_matches('(').trim_end_matches(')').to_string()),
             _ => u.flags.push(s),
         }
     }
@@ -240,7 +284,11 @@ pub struct Metrics {
 
 impl Metrics {
     fn merge(&mut self, o: Metrics) {
-        self.uptime = if self.uptime == 0 { o.uptime } else { self.uptime.min(o.uptime) };
+        self.uptime = if self.uptime == 0 {
+            o.uptime
+        } else {
+            self.uptime.min(o.uptime)
+        };
         self.used_memory += o.used_memory;
         self.used_memory_rss += o.used_memory_rss;
         self.maxmemory += o.maxmemory;
@@ -287,7 +335,10 @@ pub fn parse_metrics(s: &str) -> Metrics {
             "used_cpu_sys" | "used_cpu_user" => m.cpu += v.parse::<f64>().unwrap_or(0.0),
             _ => {
                 if let Some(db) = k.strip_prefix("db").and_then(|d| d.parse::<u32>().ok())
-                    && let Some(keys) = v.split(',').find_map(|p| p.strip_prefix("keys=")).and_then(|n| n.parse().ok())
+                    && let Some(keys) = v
+                        .split(',')
+                        .find_map(|p| p.strip_prefix("keys="))
+                        .and_then(|n| n.parse().ok())
                 {
                     m.keys.push((db, keys));
                 }
@@ -364,7 +415,8 @@ pub fn parse_cluster_nodes(s: &str) -> Grid {
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
-            let mut row: Vec<Option<String>> = f.iter().take(8).map(|x| Some(x.to_string())).collect();
+            let mut row: Vec<Option<String>> =
+                f.iter().take(8).map(|x| Some(x.to_string())).collect();
             row.resize(8, None);
             if let Some(Some(m)) = row.get_mut(3)
                 && m == "-"
@@ -420,7 +472,8 @@ impl KvSession {
     }
 
     pub async fn config_set(&self, name: &str, value: &str) -> DbResult<()> {
-        self.query(cmd("CONFIG").arg("SET").arg(name).arg(value)).await?;
+        self.query(cmd("CONFIG").arg("SET").arg(name).arg(value))
+            .await?;
         Ok(())
     }
 
@@ -459,12 +512,22 @@ impl KvSession {
 
     /// 发布消息，返回收到的客户端数（Cluster 下是连接的节点上的）。
     pub async fn publish(&self, channel: &[u8], message: &[u8]) -> DbResult<u64> {
-        Ok(int(&self.query(cmd("PUBLISH").arg(channel).arg(message)).await?).unwrap_or(0).max(0) as u64)
+        Ok(
+            int(&self.query(cmd("PUBLISH").arg(channel).arg(message)).await?)
+                .unwrap_or(0)
+                .max(0) as u64,
+        )
     }
 
     /// 有订阅者的频道（`PUBSUB CHANNELS`）和各自的订阅数（`PUBSUB NUMSUB`），按名称排序，最多 limit 个。
     pub async fn channels(&self, pattern: &str, limit: usize) -> DbResult<Vec<(Bytes, u64)>> {
-        let v = self.query(cmd("PUBSUB").arg("CHANNELS").arg(if pattern.is_empty() { "*" } else { pattern })).await?;
+        let v = self
+            .query(cmd("PUBSUB").arg("CHANNELS").arg(if pattern.is_empty() {
+                "*"
+            } else {
+                pattern
+            }))
+            .await?;
         let mut names: Vec<Vec<u8>> = items(v).into_iter().filter_map(bytes).collect();
         names.sort();
         names.truncate(limit);
@@ -480,7 +543,10 @@ impl KvSession {
         let mut out = Vec::new();
         let mut it = counts.into_iter();
         while let (Some(n), Some(k)) = (it.next(), it.next()) {
-            out.push((Bytes(bytes(n).unwrap_or_default()), int(&k).unwrap_or(0).max(0) as u64));
+            out.push((
+                Bytes(bytes(n).unwrap_or_default()),
+                int(&k).unwrap_or(0).max(0) as u64,
+            ));
         }
         Ok(out)
     }
@@ -502,7 +568,11 @@ impl KvSession {
     /// `ACL LIST` 的用户（按名称排序）和当前登录的用户（`ACL WHOAMI`）。
     pub async fn acl_users(&self) -> DbResult<(Vec<AclUser>, String)> {
         let v = self.query(cmd("ACL").arg("LIST")).await?;
-        let mut users: Vec<AclUser> = items(v).into_iter().filter_map(text).filter_map(|l| parse_acl_user(&l)).collect();
+        let mut users: Vec<AclUser> = items(v)
+            .into_iter()
+            .filter_map(text)
+            .filter_map(|l| parse_acl_user(&l))
+            .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
         let me = text(self.query(cmd("ACL").arg("WHOAMI")).await?).unwrap_or_default();
         Ok((users, me))
@@ -527,8 +597,16 @@ impl KvSession {
     /// 把当前的用户写进配置：设置了 aclfile 时用 `ACL SAVE`，否则用 `CONFIG REWRITE` 写进 redis.conf。
     pub async fn acl_persist(&self) -> DbResult<()> {
         let v = self.query(cmd("CONFIG").arg("GET").arg("aclfile")).await?;
-        let aclfile = named(v).into_iter().find(|(k, _)| k == "aclfile").and_then(|(_, v)| text(v)).unwrap_or_default();
-        let c = if aclfile.is_empty() { cmd("CONFIG").arg("REWRITE").clone() } else { cmd("ACL").arg("SAVE").clone() };
+        let aclfile = named(v)
+            .into_iter()
+            .find(|(k, _)| k == "aclfile")
+            .and_then(|(_, v)| text(v))
+            .unwrap_or_default();
+        let c = if aclfile.is_empty() {
+            cmd("CONFIG").arg("REWRITE").clone()
+        } else {
+            cmd("ACL").arg("SAVE").clone()
+        };
         self.on_masters(&c).await?;
         Ok(())
     }
@@ -540,15 +618,25 @@ mod tests {
 
     #[test]
     fn info_sections() {
-        let v = parse_info_sections("# Server\r\nredis_version:7.2.4\r\n\r\n# Keyspace\r\ndb0:keys=1,expires=0\r\n");
+        let v = parse_info_sections(
+            "# Server\r\nredis_version:7.2.4\r\n\r\n# Keyspace\r\ndb0:keys=1,expires=0\r\n",
+        );
         assert_eq!(v.len(), 2);
-        assert_eq!((v[0].group.as_str(), v[0].name.as_str(), v[0].value.as_str()), ("Server", "redis_version", "7.2.4"));
-        assert_eq!((v[1].group.as_str(), v[1].value.as_str()), ("Keyspace", "keys=1,expires=0"));
+        assert_eq!(
+            (v[0].group.as_str(), v[0].name.as_str(), v[0].value.as_str()),
+            ("Server", "redis_version", "7.2.4")
+        );
+        assert_eq!(
+            (v[1].group.as_str(), v[1].value.as_str()),
+            ("Keyspace", "keys=1,expires=0")
+        );
     }
 
     #[test]
     fn client_list() {
-        let g = parse_client_list("id=3 addr=127.0.0.1:1 name= cmd=client|list\nid=5 addr=127.0.0.1:2 name=app lib-name=x cmd=get\n");
+        let g = parse_client_list(
+            "id=3 addr=127.0.0.1:1 name= cmd=client|list\nid=5 addr=127.0.0.1:2 name=app lib-name=x cmd=get\n",
+        );
         assert_eq!(g.columns, ["id", "addr", "name", "cmd", "lib-name"]);
         assert_eq!(g.rows[0][4], None);
         assert_eq!(g.rows[0][2].as_deref(), Some(""));
@@ -561,7 +649,17 @@ mod tests {
                  # Stats\r\ninstantaneous_ops_per_sec:7\r\nkeyspace_hits:9\r\nkeyspace_misses:1\r\n\
                  # CPU\r\nused_cpu_sys:1.5\r\nused_cpu_user:0.25\r\n# Keyspace\r\ndb2:keys=5,expires=0,avg_ttl=0\r\ndb0:keys=10,expires=1\r\n";
         let mut m = parse_metrics(s);
-        assert_eq!((m.uptime, m.clients, m.used_memory, m.ops_per_sec, m.hits, m.misses), (100, 3, 1024, 7, 9, 1));
+        assert_eq!(
+            (
+                m.uptime,
+                m.clients,
+                m.used_memory,
+                m.ops_per_sec,
+                m.hits,
+                m.misses
+            ),
+            (100, 3, 1024, 7, 9, 1)
+        );
         assert!((m.cpu - 1.75).abs() < 1e-9);
         assert_eq!(m.keys, [(0, 10), (2, 5)]);
         m.merge(parse_metrics("uptime_in_seconds:50\r\nconnected_clients:2\r\ndb0:keys=1,expires=0\r\ndb1:keys=4,expires=0\r\n"));
@@ -579,7 +677,10 @@ mod tests {
         assert_eq!(u.commands, ["+@all"]);
         assert_eq!(u.flags, ["sanitize-payload"]);
 
-        let u = parse_acl_user("user app off #5e88 #a1b2 %R~cache:* resetchannels -@all +get (~tmp:* +set)").unwrap();
+        let u = parse_acl_user(
+            "user app off #5e88 #a1b2 %R~cache:* resetchannels -@all +get (~tmp:* +set)",
+        )
+        .unwrap();
         assert!(!u.enabled && !u.nopass);
         assert_eq!(u.passwords, 2);
         assert_eq!(u.keys, ["%R~cache:*"]);
@@ -607,30 +708,80 @@ mod tests {
             ..AclEdit::default()
         };
         let new = AclLevel::of(7, "Redis 7.2.4");
-        assert!(AclLevel::of(6, "Redis 6.2.14").channels && !AclLevel::of(6, "Redis 6.2.14").selectors);
+        assert!(
+            AclLevel::of(6, "Redis 6.2.14").channels && !AclLevel::of(6, "Redis 6.2.14").selectors
+        );
         assert_eq!(
             acl_setuser_args(&e, new, false).unwrap(),
             s(&[
-                "app", "on", "resetpass", &format!("#{hash}"), ">p w", "resetkeys", "~app:*", "%R~cache:*", "resetchannels", "&news",
-                "-@all", "+@read", "-keys", "clearselectors", "(~tmp:* +set)", "sanitize-payload",
+                "app",
+                "on",
+                "resetpass",
+                &format!("#{hash}"),
+                ">p w",
+                "resetkeys",
+                "~app:*",
+                "%R~cache:*",
+                "resetchannels",
+                "&news",
+                "-@all",
+                "+@read",
+                "-keys",
+                "clearselectors",
+                "(~tmp:* +set)",
+                "sanitize-payload",
             ])
         );
-        assert!(acl_setuser_args(&e, new, true).unwrap().contains(&">******".to_string()));
-        let nopass = AclEdit { nopass: true, enabled: false, ..e.clone() };
-        assert_eq!(acl_setuser_args(&nopass, new, false).unwrap()[1..4], s(&["off", "resetpass", "nopass"]));
+        assert!(
+            acl_setuser_args(&e, new, true)
+                .unwrap()
+                .contains(&">******".to_string())
+        );
+        let nopass = AclEdit {
+            nopass: true,
+            enabled: false,
+            ..e.clone()
+        };
+        assert_eq!(
+            acl_setuser_args(&nopass, new, false).unwrap()[1..4],
+            s(&["off", "resetpass", "nopass"])
+        );
 
         let old = AclLevel::of(6, "Redis 6.0.9");
         assert!(acl_setuser_args(&e, old, false).is_err());
-        let plain = AclEdit { channels: vec![], selectors: vec![], ..e.clone() };
+        let plain = AclEdit {
+            channels: vec![],
+            selectors: vec![],
+            ..e.clone()
+        };
         let a = acl_setuser_args(&plain, old, false).unwrap();
-        assert!(!a.iter().any(|x| x == "resetchannels" || x == "clearselectors"), "{a:?}");
+        assert!(
+            !a.iter()
+                .any(|x| x == "resetchannels" || x == "clearselectors"),
+            "{a:?}"
+        );
 
         for bad in [
-            AclEdit { keys: s(&["app:*"]), ..plain.clone() },
-            AclEdit { commands: s(&["+get >x"]), ..plain.clone() },
-            AclEdit { hashes: s(&["zz"]), ..plain.clone() },
-            AclEdit { name: "a b".into(), ..plain.clone() },
-            AclEdit { selectors: s(&["~a) (+get"]), ..e.clone() },
+            AclEdit {
+                keys: s(&["app:*"]),
+                ..plain.clone()
+            },
+            AclEdit {
+                commands: s(&["+get >x"]),
+                ..plain.clone()
+            },
+            AclEdit {
+                hashes: s(&["zz"]),
+                ..plain.clone()
+            },
+            AclEdit {
+                name: "a b".into(),
+                ..plain.clone()
+            },
+            AclEdit {
+                selectors: s(&["~a) (+get"]),
+                ..e.clone()
+            },
         ] {
             assert!(acl_setuser_args(&bad, new, false).is_err(), "{bad:?}");
         }

@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
+    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem,
+    ViewDef,
 };
 pub use crate::core::sql::lint::LintInfo;
 
@@ -832,7 +833,11 @@ pub trait Session: Send {
     /// 数据库（或模式）下的全部对象：表、视图、例程、触发器等，各类按名称排序。
     async fn objects(&mut self, database: &str, schema: &str) -> DbResult<Vec<DbObject>>;
     /// objects 为了快没有带上的表注释（表名、注释），只返回有注释的表；objects 已经带上时返回空列表。
-    async fn table_comments(&mut self, _database: &str, _schema: &str) -> DbResult<Vec<(String, String)>> {
+    async fn table_comments(
+        &mut self,
+        _database: &str,
+        _schema: &str,
+    ) -> DbResult<Vec<(String, String)>> {
         Ok(Vec::new())
     }
     /// 快速打开用的表、视图和物化视图，最多 [`MAX_RELATIONS`] 个，按名称排序：MySQL、SQLite 是全部数据库，
@@ -920,7 +925,12 @@ pub trait Session: Send {
         Ok(DatabaseOptions::default())
     }
     /// 视图编辑器用的视图定义，视图不存在时返回 None。
-    async fn view_def(&mut self, database: &str, schema: &str, view: &str) -> DbResult<Option<ViewDef>>;
+    async fn view_def(
+        &mut self,
+        database: &str,
+        schema: &str,
+        view: &str,
+    ) -> DbResult<Option<ViewDef>>;
     /// 函数或存储过程的源码和参数，不存在、没有权限查看或数据库没有例程时返回 None。
     async fn routine_def(
         &mut self,
@@ -951,11 +961,21 @@ pub trait Session: Send {
         Err(DbError::new("unsupported"))
     }
     /// 一个账户的属性和授权，不存在时返回 None。PostgreSQL 的表授权只读 database 这个库里的。
-    async fn user_def(&mut self, _name: &str, _host: &str, _database: &str) -> DbResult<Option<UserDef>> {
+    async fn user_def(
+        &mut self,
+        _name: &str,
+        _host: &str,
+        _database: &str,
+    ) -> DbResult<Option<UserDef>> {
         Err(DbError::new("unsupported"))
     }
     /// 重新建出这个账户的语句（建账户、设置属性、授权），能读到时带上密码的摘要；不存在时返回 None。
-    async fn user_script(&mut self, _name: &str, _host: &str, _database: &str) -> DbResult<Option<Vec<String>>> {
+    async fn user_script(
+        &mut self,
+        _name: &str,
+        _host: &str,
+        _database: &str,
+    ) -> DbResult<Option<Vec<String>>> {
         Err(DbError::new("unsupported"))
     }
     async fn close(self: Box<Self>);
@@ -1079,7 +1099,10 @@ pub fn init_statements(opts: &ConnectOptions) -> Vec<String> {
 }
 
 /// 执行 [`init_statements`]，出错时返回出错的语句和错误。
-pub async fn init_session(s: &mut dyn Session, opts: &ConnectOptions) -> Result<(), (String, DbError)> {
+pub async fn init_session(
+    s: &mut dyn Session,
+    opts: &ConnectOptions,
+) -> Result<(), (String, DbError)> {
     for sql in init_statements(opts) {
         if let Err(e) = s.execute(&sql, &mut Collect::with_limit(1)).await {
             return Err((sql, e));

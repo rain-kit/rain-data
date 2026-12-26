@@ -39,7 +39,11 @@ pub fn validate(kind: DbKind, t: &TableDef) -> R<()> {
     for (i, c) in t.columns.iter().enumerate() {
         let name = c.name.trim();
         if name.is_empty() {
-            return Err(msg!("err.design.columnNameEmpty", "第 {n} 列没有名称", n = i + 1));
+            return Err(msg!(
+                "err.design.columnNameEmpty",
+                "第 {n} 列没有名称",
+                n = i + 1
+            ));
         }
         if seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
             return Err(msg!("err.design.columnDuplicate", "列名 {name} 重复", name));
@@ -53,32 +57,68 @@ pub fn validate(kind: DbKind, t: &TableDef) -> R<()> {
     let known = |n: &String| seen.iter().any(|s| s == n);
     let unknown = |list: &[String]| list.iter().find(|n| !known(n)).cloned();
     if let Some(name) = unknown(&t.primary_key) {
-        return Err(msg!("err.design.unknownColumn", "引用了不存在的列 {name}", name));
+        return Err(msg!(
+            "err.design.unknownColumn",
+            "引用了不存在的列 {name}",
+            name
+        ));
     }
     for (i, idx) in t.indexes.iter().enumerate() {
         // SQLite 没有命名的 UNIQUE 约束没有名称。
         if idx.name.trim().is_empty() && !idx.constraint {
-            return Err(msg!("err.design.indexNameEmpty", "第 {n} 个索引没有名称", n = i + 1));
+            return Err(msg!(
+                "err.design.indexNameEmpty",
+                "第 {n} 个索引没有名称",
+                n = i + 1
+            ));
         }
         if idx.columns.is_empty() {
-            return Err(msg!("err.design.indexNoColumns", "索引 {name} 没有选择列", name = &idx.name));
+            return Err(msg!(
+                "err.design.indexNoColumns",
+                "索引 {name} 没有选择列",
+                name = &idx.name
+            ));
         }
-        let cols: Vec<String> = idx.columns.iter().filter(|p| p.expr.is_empty()).map(|p| p.column.clone()).collect();
+        let cols: Vec<String> = idx
+            .columns
+            .iter()
+            .filter(|p| p.expr.is_empty())
+            .map(|p| p.column.clone())
+            .collect();
         if let Some(name) = unknown(&cols) {
-            return Err(msg!("err.design.unknownColumn", "引用了不存在的列 {name}", name));
+            return Err(msg!(
+                "err.design.unknownColumn",
+                "引用了不存在的列 {name}",
+                name
+            ));
         }
     }
     for (i, fk) in t.foreign_keys.iter().enumerate() {
-        if fk.columns.is_empty() || fk.ref_table.trim().is_empty() || fk.columns.len() != fk.ref_columns.len() {
-            return Err(msg!("err.design.fkIncomplete", "第 {n} 个外键要选择列和引用的表，并且列和引用的列一一对应", n = i + 1));
+        if fk.columns.is_empty()
+            || fk.ref_table.trim().is_empty()
+            || fk.columns.len() != fk.ref_columns.len()
+        {
+            return Err(msg!(
+                "err.design.fkIncomplete",
+                "第 {n} 个外键要选择列和引用的表，并且列和引用的列一一对应",
+                n = i + 1
+            ));
         }
         if let Some(name) = unknown(&fk.columns) {
-            return Err(msg!("err.design.unknownColumn", "引用了不存在的列 {name}", name));
+            return Err(msg!(
+                "err.design.unknownColumn",
+                "引用了不存在的列 {name}",
+                name
+            ));
         }
     }
     for (i, ck) in t.checks.iter().enumerate() {
         if ck.expr.trim().is_empty() {
-            return Err(msg!("err.design.checkEmpty", "第 {n} 个检查约束没有条件", n = i + 1));
+            return Err(msg!(
+                "err.design.checkEmpty",
+                "第 {n} 个检查约束没有条件",
+                n = i + 1
+            ));
         }
     }
     Ok(())
@@ -86,7 +126,11 @@ pub fn validate(kind: DbKind, t: &TableDef) -> R<()> {
 
 /// 字符串字面量。MySQL 默认把反斜杠当转义符，也要重复一次。
 fn literal(kind: DbKind, s: &str) -> String {
-    let s = if kind == DbKind::Mysql { s.replace('\\', "\\\\") } else { s.to_string() };
+    let s = if kind == DbKind::Mysql {
+        s.replace('\\', "\\\\")
+    } else {
+        s.to_string()
+    };
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -106,7 +150,11 @@ impl Gen<'_> {
     }
 
     fn list(&self, names: &[String]) -> String {
-        names.iter().map(|n| self.q(n)).collect::<Vec<_>>().join(", ")
+        names
+            .iter()
+            .map(|n| self.q(n))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// 列定义。inline_pk 时（SQLite 的自增主键）写成 `PRIMARY KEY AUTOINCREMENT`。
@@ -118,7 +166,13 @@ impl Gen<'_> {
             s.push_str(ty);
         }
         let generated = !c.generated.trim().is_empty();
-        let gen_clause = || format!(" GENERATED ALWAYS AS ({}) {}", c.generated.trim(), if c.stored { "STORED" } else { "VIRTUAL" });
+        let gen_clause = || {
+            format!(
+                " GENERATED ALWAYS AS ({}) {}",
+                c.generated.trim(),
+                if c.stored { "STORED" } else { "VIRTUAL" }
+            )
+        };
         match self.kind() {
             DbKind::Mysql => {
                 if !c.charset.is_empty() {
@@ -198,22 +252,39 @@ impl Gen<'_> {
     }
 
     fn parts(&self, idx: &IndexDef) -> String {
-        idx.columns.iter().map(|p| self.part(p)).collect::<Vec<_>>().join(", ")
+        idx.columns
+            .iter()
+            .map(|p| self.part(p))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn named(&self, name: &str) -> String {
-        if name.trim().is_empty() { String::new() } else { format!("CONSTRAINT {} ", self.q(name.trim())) }
+        if name.trim().is_empty() {
+            String::new()
+        } else {
+            format!("CONSTRAINT {} ", self.q(name.trim()))
+        }
     }
 
     fn primary_key(&self, t: &TableDef) -> String {
-        let name = if self.kind() == DbKind::Mysql { String::new() } else { self.named(&t.primary_key_name) };
+        let name = if self.kind() == DbKind::Mysql {
+            String::new()
+        } else {
+            self.named(&t.primary_key_name)
+        };
         format!("{name}PRIMARY KEY ({})", self.list(&t.primary_key))
     }
 
     fn foreign_key(&self, fk: &ForeignKeyDef) -> String {
         let table = match (self.kind(), fk.ref_schema.trim()) {
-            (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) | (_, "") => {
-                if self.kind() == DbKind::Sqlite { self.q(&fk.ref_table) } else { self.scope.name(&fk.ref_table) }
+            (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _)
+            | (_, "") => {
+                if self.kind() == DbKind::Sqlite {
+                    self.q(&fk.ref_table)
+                } else {
+                    self.scope.name(&fk.ref_table)
+                }
             }
             (DbKind::Mysql, s) => self.kind().qualified(s, "", &fk.ref_table),
             (DbKind::Postgres, s) => self.kind().qualified("", s, &fk.ref_table),
@@ -257,7 +328,9 @@ impl Gen<'_> {
     fn create_index(&self, table: &str, idx: &IndexDef) -> String {
         let unique = if idx.unique { "UNIQUE " } else { "" };
         let (name, on) = match self.kind() {
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => (self.scope.name(&idx.name), self.q(table)),
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+                (self.scope.name(&idx.name), self.q(table))
+            }
             _ => (self.q(&idx.name), self.scope.name(table)),
         };
         let using = if !idx.method.is_empty() && self.kind() == DbKind::Postgres {
@@ -265,15 +338,20 @@ impl Gen<'_> {
         } else {
             String::new()
         };
-        format!("CREATE {unique}INDEX {name} ON {on}{using} ({})", self.parts(idx))
+        format!(
+            "CREATE {unique}INDEX {name} ON {on}{using} ({})",
+            self.parts(idx)
+        )
     }
 
     /// 按读取时的定义建索引；PostgreSQL 的定义换成这个范围里的表名和索引名。
     fn stored_index(&self, table: &str, idx: &IndexDef) -> String {
         let sql = idx.sql.trim().trim_end_matches(';').trim_end();
         match self.kind() {
-            DbKind::Postgres => pg_index_sql(sql, idx.unique, &self.q(&idx.name), &self.scope.name(table))
-                .unwrap_or_else(|| sql.to_string()),
+            DbKind::Postgres => {
+                pg_index_sql(sql, idx.unique, &self.q(&idx.name), &self.scope.name(table))
+                    .unwrap_or_else(|| sql.to_string())
+            }
             _ => sql.to_string(),
         }
     }
@@ -293,13 +371,21 @@ impl Gen<'_> {
     /// PostgreSQL 分区上的索引建好后挂到父表的索引下面。
     fn attach_index(&self, idx: &IndexDef) -> Option<String> {
         (self.kind() == DbKind::Postgres && !idx.attach_to.is_empty()).then(|| {
-            format!("ALTER INDEX {} ATTACH PARTITION {}", self.scope.name(&idx.attach_to), self.scope.name(&idx.name))
+            format!(
+                "ALTER INDEX {} ATTACH PARTITION {}",
+                self.scope.name(&idx.attach_to),
+                self.scope.name(&idx.name)
+            )
         })
     }
 
     /// 分区或继承的父表：同一模式的按范围加前缀，其他模式的已经带引号写全。
     fn parent(&self, name: &str) -> String {
-        if name.starts_with('"') { name.to_string() } else { self.scope.name(name) }
+        if name.starts_with('"') {
+            name.to_string()
+        } else {
+            self.scope.name(name)
+        }
     }
 
     /// 索引在修改前后是否相同（不看是否约束）。
@@ -319,7 +405,9 @@ impl Gen<'_> {
     fn body(&self, t: &TableDef) -> Vec<String> {
         let inline_pk = self.kind() == DbKind::Sqlite
             && t.primary_key.len() == 1
-            && t.columns.iter().any(|c| c.name == t.primary_key[0] && c.auto_increment);
+            && t.columns
+                .iter()
+                .any(|c| c.name == t.primary_key[0] && c.auto_increment);
         let pg = self.kind() == DbKind::Postgres;
         let skip_inherited = pg && t.has_parent();
         let mut lines: Vec<String> = t
@@ -336,7 +424,11 @@ impl Gen<'_> {
                 DbKind::Mysql => lines.push(self.mysql_index(idx)),
                 _ if idx.constraint && idx.columns.iter().all(|p| p.expr.is_empty() && !p.desc) => {
                     let cols: Vec<String> = idx.columns.iter().map(|p| p.column.clone()).collect();
-                    lines.push(format!("{}UNIQUE ({})", self.named(&idx.name), self.list(&cols)));
+                    lines.push(format!(
+                        "{}UNIQUE ({})",
+                        self.named(&idx.name),
+                        self.list(&cols)
+                    ));
                 }
                 _ => {}
             }
@@ -413,14 +505,25 @@ impl Gen<'_> {
         let table = self.scope.name(name);
         let pg = self.kind() == DbKind::Postgres;
         let lines = self.body(t);
-        let head = if pg && t.unlogged { "CREATE UNLOGGED TABLE" } else { "CREATE TABLE" };
+        let head = if pg && t.unlogged {
+            "CREATE UNLOGGED TABLE"
+        } else {
+            "CREATE TABLE"
+        };
         let mut sql = if pg && !t.partition_of.is_empty() {
-            let body = if lines.is_empty() { String::new() } else { format!(" (\n  {}\n)", lines.join(",\n  ")) };
+            let body = if lines.is_empty() {
+                String::new()
+            } else {
+                format!(" (\n  {}\n)", lines.join(",\n  "))
+            };
             let bound = match t.partition_bound.trim() {
                 "" => "DEFAULT",
                 b => b,
             };
-            format!("{head} {table} PARTITION OF {}{body}\n{bound}", self.parent(&t.partition_of))
+            format!(
+                "{head} {table} PARTITION OF {}{body}\n{bound}",
+                self.parent(&t.partition_of)
+            )
         } else {
             format!("{head} {table} (\n  {}\n)", lines.join(",\n  "))
         };
@@ -440,7 +543,10 @@ impl Gen<'_> {
         }
         if self.kind() == DbKind::Postgres {
             if !t.comment.is_empty() {
-                out.push(format!("COMMENT ON TABLE {table} IS {}", literal(DbKind::Postgres, &t.comment)));
+                out.push(format!(
+                    "COMMENT ON TABLE {table} IS {}",
+                    literal(DbKind::Postgres, &t.comment)
+                ));
             }
             for c in t.columns.iter().filter(|c| !c.comment.is_empty()) {
                 out.push(self.pg_column_comment(&table, &c.name, &c.comment));
@@ -450,7 +556,11 @@ impl Gen<'_> {
     }
 
     fn pg_column_comment(&self, table: &str, column: &str, comment: &str) -> String {
-        let value = if comment.is_empty() { "NULL".into() } else { literal(DbKind::Postgres, comment) };
+        let value = if comment.is_empty() {
+            "NULL".into()
+        } else {
+            literal(DbKind::Postgres, comment)
+        };
         format!("COMMENT ON COLUMN {table}.{} IS {value}", self.q(column))
     }
 }
@@ -459,46 +569,86 @@ impl Gen<'_> {
 pub fn create_table(scope: Scope, t: &TableDef) -> R<Vec<String>> {
     validate(scope.kind, t)?;
     let t = normalized(t);
-    Ok(Gen { scope, index_sql: false }.create(&t, &t.name))
+    Ok(Gen {
+        scope,
+        index_sql: false,
+    }
+    .create(&t, &t.name))
 }
 
 /// 结构同步用的建表语句：外键写在表里，索引带着读取时的定义时按它创建。
 pub fn create_table_synced(scope: Scope, t: &TableDef) -> R<Vec<String>> {
     validate(scope.kind, t)?;
     let t = normalized(t);
-    Ok(Gen { scope, index_sql: true }.create(&t, &t.name))
+    Ok(Gen {
+        scope,
+        index_sql: true,
+    }
+    .create(&t, &t.name))
 }
 
 /// 结构同步用的修改表语句：索引比较和新建都带上读取时的定义（部分索引的条件、操作符类等）。
 /// 调用方要保证 new 里索引的 sql 对目标表成立。
-pub fn alter_table_synced(scope: Scope, old: &TableDef, new: &TableDef, sqlite_triggers: &[String]) -> R<Vec<String>> {
+pub fn alter_table_synced(
+    scope: Scope,
+    old: &TableDef,
+    new: &TableDef,
+    sqlite_triggers: &[String],
+) -> R<Vec<String>> {
     validate(scope.kind, new)?;
     check_alter(scope.kind, old, new)?;
     let new = normalized(new);
-    let g = Gen { scope, index_sql: true };
+    let g = Gen {
+        scope,
+        index_sql: true,
+    };
     Ok(match scope.kind {
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => alter_sqlite(&g, old, &new, sqlite_triggers),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            alter_sqlite(&g, old, &new, sqlite_triggers)
+        }
     })
 }
 
 /// 给已有的表加外键（MySQL、PostgreSQL）。
 pub fn add_foreign_key(scope: Scope, table: &str, fk: &ForeignKeyDef) -> String {
-    let g = Gen { scope, index_sql: false };
-    format!("ALTER TABLE {} ADD {}", scope.name(table), g.foreign_key(fk))
+    let g = Gen {
+        scope,
+        index_sql: false,
+    };
+    format!(
+        "ALTER TABLE {} ADD {}",
+        scope.name(table),
+        g.foreign_key(fk)
+    )
 }
 
 /// 删除外键（MySQL、PostgreSQL）。
 pub fn drop_foreign_key(scope: Scope, table: &str, fk: &ForeignKeyDef) -> String {
-    let what = if scope.kind == DbKind::Mysql { "FOREIGN KEY" } else { "CONSTRAINT" };
-    format!("ALTER TABLE {} DROP {what} {}", scope.name(table), scope.kind.quote_ident(&fk.name))
+    let what = if scope.kind == DbKind::Mysql {
+        "FOREIGN KEY"
+    } else {
+        "CONSTRAINT"
+    };
+    format!(
+        "ALTER TABLE {} DROP {what} {}",
+        scope.name(table),
+        scope.kind.quote_ident(&fk.name)
+    )
 }
 
 /// 用于结构同步明细显示的列定义片段（不含列名；PostgreSQL 额外附带列注释）。
 pub fn column_spec(kind: DbKind, c: &ColumnDef, inline_pk: bool) -> String {
-    let scope = Scope { kind, database: "", schema: "" };
-    let g = Gen { scope, index_sql: true };
+    let scope = Scope {
+        kind,
+        database: "",
+        schema: "",
+    };
+    let g = Gen {
+        scope,
+        index_sql: true,
+    };
     let full = g.column(c, inline_pk);
     let q = g.q(c.name.trim());
     let mut s = full.strip_prefix(&q).unwrap_or(&full).trim().to_string();
@@ -506,7 +656,10 @@ pub fn column_spec(kind: DbKind, c: &ColumnDef, inline_pk: bool) -> String {
         if !s.is_empty() {
             s.push(' ');
         }
-        s.push_str(&format!("COMMENT {}", literal(DbKind::Postgres, &c.comment)));
+        s.push_str(&format!(
+            "COMMENT {}",
+            literal(DbKind::Postgres, &c.comment)
+        ));
     }
     s
 }
@@ -521,8 +674,15 @@ pub fn pk_spec(_kind: DbKind, t: &TableDef) -> String {
 
 /// 用于结构同步明细显示的索引定义片段（不含表名与索引名）。
 pub fn index_spec(kind: DbKind, _table: &str, idx: &IndexDef) -> String {
-    let scope = Scope { kind, database: "", schema: "" };
-    let g = Gen { scope, index_sql: true };
+    let scope = Scope {
+        kind,
+        database: "",
+        schema: "",
+    };
+    let g = Gen {
+        scope,
+        index_sql: true,
+    };
     let prefix = if !idx.kind.is_empty() {
         format!("{} ", idx.kind.to_ascii_uppercase())
     } else if idx.unique {
@@ -552,7 +712,12 @@ pub fn fk_spec(_kind: DbKind, fk: &ForeignKeyDef) -> String {
     } else {
         format!("{}.{}", fk.ref_schema, fk.ref_table)
     };
-    let mut s = format!("({}) → {} ({})", fk.columns.join(", "), ref_tbl, fk.ref_columns.join(", "));
+    let mut s = format!(
+        "({}) → {} ({})",
+        fk.columns.join(", "),
+        ref_tbl,
+        fk.ref_columns.join(", ")
+    );
     if !fk.on_delete.is_empty() {
         s.push_str(&format!(" ON DELETE {}", fk.on_delete));
     }
@@ -581,7 +746,11 @@ fn identity(c: &ColumnDef) -> &'static str {
 /// 保留 ON ONLY 和 USING 后面的全部。不是 `CREATE ... INDEX ... USING ...` 的写法时返回 None。
 pub fn pg_index_sql(sql: &str, unique: bool, name: &str, on: &str) -> Option<String> {
     let (head, tail) = sql.split_once(" USING ")?;
-    let only = if head.contains(" ON ONLY ") { "ONLY " } else { "" };
+    let only = if head.contains(" ON ONLY ") {
+        "ONLY "
+    } else {
+        ""
+    };
     Some(format!(
         "CREATE {}INDEX {name} ON {only}{on} USING {}",
         if unique { "UNIQUE " } else { "" },
@@ -591,7 +760,8 @@ pub fn pg_index_sql(sql: &str, unique: bool, name: &str, on: &str) -> Option<Str
 
 /// 索引定义是否 ON ONLY（PostgreSQL 分区表上只建在父表、不自动建到分区的索引）。
 pub fn index_only(sql: &str) -> bool {
-    sql.split_once(" USING ").is_some_and(|(head, _)| head.contains(" ON ONLY "))
+    sql.split_once(" USING ")
+        .is_some_and(|(head, _)| head.contains(" ON ONLY "))
 }
 
 pub(crate) fn same_text(a: &str, b: &str) -> bool {
@@ -648,7 +818,9 @@ fn remap_extra(kind: DbKind, sql: &str, old: &TableDef, new: &TableDef) -> Strin
     while let Some((start, end, tok)) = lx.next() {
         let col = match &tok {
             Tok::Word(w) => old.columns.iter().find(|c| c.name.eq_ignore_ascii_case(w)),
-            Tok::Quoted(w) if !extra[start..end].contains('\'') => old.columns.iter().find(|c| &c.name == w),
+            Tok::Quoted(w) if !extra[start..end].contains('\'') => {
+                old.columns.iter().find(|c| &c.name == w)
+            }
             _ => None,
         };
         let Some(col) = col else { continue };
@@ -708,15 +880,31 @@ pub struct TableDdl {
 pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
     validate(scope.kind, t)?;
     let t = normalized(t);
-    let g = Gen { scope, index_sql: false };
+    let g = Gen {
+        scope,
+        index_sql: false,
+    };
     let kind = scope.kind;
     let table = scope.name(&t.name);
-    let auto_key = if kind == DbKind::Mysql { mysql_auto_key(&t) } else { None };
+    let auto_key = if kind == DbKind::Mysql {
+        mysql_auto_key(&t)
+    } else {
+        None
+    };
     let inline = |n: usize, i: &IndexDef| {
-        auto_key == Some(n) || (kind != DbKind::Mysql && i.constraint && i.columns.iter().all(|p| p.expr.is_empty() && !p.desc))
+        auto_key == Some(n)
+            || (kind != DbKind::Mysql
+                && i.constraint
+                && i.columns.iter().all(|p| p.expr.is_empty() && !p.desc))
     };
     let mut bare = t.clone();
-    bare.indexes = t.indexes.iter().enumerate().filter(|(n, i)| inline(*n, i)).map(|(_, i)| i.clone()).collect();
+    bare.indexes = t
+        .indexes
+        .iter()
+        .enumerate()
+        .filter(|(n, i)| inline(*n, i))
+        .map(|(_, i)| i.clone())
+        .collect();
     if kind != DbKind::Sqlite {
         bare.foreign_keys.clear();
     }
@@ -728,7 +916,9 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
         .filter(|(n, i)| !inline(*n, i))
         .flat_map(|(_, i)| {
             let create = match kind {
-                _ if !i.sql.trim().is_empty() && kind != DbKind::Mysql => g.stored_index(&t.name, i),
+                _ if !i.sql.trim().is_empty() && kind != DbKind::Mysql => {
+                    g.stored_index(&t.name, i)
+                }
                 DbKind::Mysql => format!("ALTER TABLE {table} ADD {}", g.mysql_index(i)),
                 _ => g.create_index(&t.name, i),
             };
@@ -738,9 +928,16 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
     let foreign_keys = if kind == DbKind::Sqlite {
         Vec::new()
     } else {
-        t.foreign_keys.iter().map(|f| format!("ALTER TABLE {table} ADD {}", g.foreign_key(f))).collect()
+        t.foreign_keys
+            .iter()
+            .map(|f| format!("ALTER TABLE {table} ADD {}", g.foreign_key(f)))
+            .collect()
     };
-    Ok(TableDdl { create, indexes, foreign_keys })
+    Ok(TableDdl {
+        create,
+        indexes,
+        foreign_keys,
+    })
 }
 
 /// MySQL 的自增列必须是某个键的第一列。它不是主键的第一列时，返回以它开头的索引（优先唯一索引），
@@ -750,8 +947,15 @@ fn mysql_auto_key(t: &TableDef) -> Option<usize> {
     if t.primary_key.first() == Some(&col.name) {
         return None;
     }
-    let leads = |i: &IndexDef| i.columns.first().is_some_and(|p| p.expr.is_empty() && p.column == col.name);
-    t.indexes.iter().position(|i| i.unique && leads(i)).or_else(|| t.indexes.iter().position(leads))
+    let leads = |i: &IndexDef| {
+        i.columns
+            .first()
+            .is_some_and(|p| p.expr.is_empty() && p.column == col.name)
+    };
+    t.indexes
+        .iter()
+        .position(|i| i.unique && leads(i))
+        .or_else(|| t.indexes.iter().position(leads))
 }
 
 /// 去掉名称两端的空白，方便比较。
@@ -766,17 +970,28 @@ fn normalized(t: &TableDef) -> TableDef {
 
 /// 列在修改前后是否不同（不看 orig）。
 pub(crate) fn column_changed(a: &ColumnDef, b: &ColumnDef) -> bool {
-    let strip = |c: &ColumnDef| ColumnDef { orig: String::new(), ..c.clone() };
+    let strip = |c: &ColumnDef| ColumnDef {
+        orig: String::new(),
+        ..c.clone()
+    };
     strip(a) != strip(b)
 }
 
 /// 修改表的语句；没有修改时返回空列表。
 /// sqlite_triggers 是表上触发器的定义，SQLite 重建表时要重新创建。
-pub fn alter_table(scope: Scope, old: &TableDef, new: &TableDef, sqlite_triggers: &[String]) -> R<Vec<String>> {
+pub fn alter_table(
+    scope: Scope,
+    old: &TableDef,
+    new: &TableDef,
+    sqlite_triggers: &[String],
+) -> R<Vec<String>> {
     validate(scope.kind, new)?;
     check_alter(scope.kind, old, new)?;
     let mut new = normalized(new);
-    let g = Gen { scope, index_sql: false };
+    let g = Gen {
+        scope,
+        index_sql: false,
+    };
     let before = renamed(old, &new);
     for i in 0..new.indexes.len() {
         let idx = &new.indexes[i];
@@ -787,16 +1002,25 @@ pub fn alter_table(scope: Scope, old: &TableDef, new: &TableDef, sqlite_triggers
     Ok(match scope.kind {
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => alter_sqlite(&g, old, &new, sqlite_triggers),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            alter_sqlite(&g, old, &new, sqlite_triggers)
+        }
     })
 }
 
 fn dropped_columns<'a>(old: &'a TableDef, new: &TableDef) -> Vec<&'a ColumnDef> {
-    old.columns.iter().filter(|c| !new.columns.iter().any(|n| n.orig == c.name)).collect()
+    old.columns
+        .iter()
+        .filter(|c| !new.columns.iter().any(|n| n.orig == c.name))
+        .collect()
 }
 
 fn existing<'a>(old: &'a TableDef, c: &ColumnDef) -> Option<&'a ColumnDef> {
-    if c.orig.is_empty() { None } else { old.columns.iter().find(|o| o.name == c.orig) }
+    if c.orig.is_empty() {
+        None
+    } else {
+        old.columns.iter().find(|o| o.name == c.orig)
+    }
 }
 
 /// 把旧定义里主键、索引、外键引用的列名换成改名后的名字。
@@ -833,16 +1057,31 @@ fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
         out.push(g.scope.rename_table(&old.name, &new.name));
     }
     let table = g.scope.name(&new.name);
-    let fk_drop: Vec<&ForeignKeyDef> = old.foreign_keys.iter().filter(|f| !new.foreign_keys.contains(f)).collect();
-    let fk_add: Vec<&ForeignKeyDef> = new.foreign_keys.iter().filter(|f| !old.foreign_keys.contains(f)).collect();
+    let fk_drop: Vec<&ForeignKeyDef> = old
+        .foreign_keys
+        .iter()
+        .filter(|f| !new.foreign_keys.contains(f))
+        .collect();
+    let fk_add: Vec<&ForeignKeyDef> = new
+        .foreign_keys
+        .iter()
+        .filter(|f| !old.foreign_keys.contains(f))
+        .collect();
     // 外键要先删，否则删除它用到的索引会失败。
     if !fk_drop.is_empty() {
-        let clauses: Vec<String> = fk_drop.iter().map(|f| format!("DROP FOREIGN KEY {}", g.q(&f.name))).collect();
+        let clauses: Vec<String> = fk_drop
+            .iter()
+            .map(|f| format!("DROP FOREIGN KEY {}", g.q(&f.name)))
+            .collect();
         out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
     }
 
     let mut clauses = Vec::new();
-    for idx in old.indexes.iter().filter(|i| !new.indexes.iter().any(|n| g.same_index(n, i))) {
+    for idx in old
+        .indexes
+        .iter()
+        .filter(|i| !new.indexes.iter().any(|n| g.same_index(n, i)))
+    {
         clauses.push(format!("DROP INDEX {}", g.q(&idx.name)));
     }
     let pk_changed = old.primary_key != new.primary_key;
@@ -863,7 +1102,11 @@ fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
         .map(|c| c.name.clone())
         .collect();
     for (i, c) in new.columns.iter().enumerate() {
-        let place = if i == 0 { " FIRST".to_string() } else { format!(" AFTER {}", g.q(&new.columns[i - 1].name)) };
+        let place = if i == 0 {
+            " FIRST".to_string()
+        } else {
+            format!(" AFTER {}", g.q(&new.columns[i - 1].name))
+        };
         match existing(old, c) {
             None => {
                 clauses.push(format!("ADD COLUMN {}{place}", g.column(c, false)));
@@ -872,7 +1115,11 @@ fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
             Some(o) => {
                 let moved = order.get(i) != Some(&o.name);
                 if moved || column_changed(o, c) {
-                    clauses.push(format!("CHANGE COLUMN {} {}{place}", g.q(&o.name), g.column(c, false)));
+                    clauses.push(format!(
+                        "CHANGE COLUMN {} {}{place}",
+                        g.q(&o.name),
+                        g.column(c, false)
+                    ));
                     order.retain(|x| x != &o.name);
                     order.insert(i, o.name.clone());
                 }
@@ -882,7 +1129,11 @@ fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
     if pk_changed && !new.primary_key.is_empty() {
         clauses.push(format!("ADD {}", g.primary_key(new)));
     }
-    for idx in new.indexes.iter().filter(|n| !old.indexes.iter().any(|i| g.same_index(n, i))) {
+    for idx in new
+        .indexes
+        .iter()
+        .filter(|n| !old.indexes.iter().any(|i| g.same_index(n, i)))
+    {
         clauses.push(format!("ADD {}", g.mysql_index(idx)));
     }
     for ck in new.checks.iter().filter(|c| !old.checks.contains(c)) {
@@ -897,17 +1148,30 @@ fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
     if new.collation != old.collation && !new.collation.is_empty() {
         clauses.push(format!("COLLATE={}", new.collation));
     }
-    if let Some(n) = new.auto_increment.filter(|_| new.auto_increment != old.auto_increment) {
+    if let Some(n) = new
+        .auto_increment
+        .filter(|_| new.auto_increment != old.auto_increment)
+    {
         clauses.push(format!("AUTO_INCREMENT={n}"));
     }
     if new.comment != old.comment {
         clauses.push(format!("COMMENT={}", literal(DbKind::Mysql, &new.comment)));
     }
     if !new.row_format.eq_ignore_ascii_case(&old.row_format) {
-        clauses.push(format!("ROW_FORMAT={}", if new.row_format.is_empty() { "DEFAULT" } else { &new.row_format }));
+        clauses.push(format!(
+            "ROW_FORMAT={}",
+            if new.row_format.is_empty() {
+                "DEFAULT"
+            } else {
+                &new.row_format
+            }
+        ));
     }
     if positive_key_block(new.key_block_size) != positive_key_block(old.key_block_size) {
-        clauses.push(format!("KEY_BLOCK_SIZE={}", positive_key_block(new.key_block_size).unwrap_or(0)));
+        clauses.push(format!(
+            "KEY_BLOCK_SIZE={}",
+            positive_key_block(new.key_block_size).unwrap_or(0)
+        ));
     }
     if !clauses.is_empty() {
         out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
@@ -920,7 +1184,10 @@ fn alter_mysql(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
         });
     }
     if !fk_add.is_empty() {
-        let clauses: Vec<String> = fk_add.iter().map(|f| format!("ADD {}", g.foreign_key(f))).collect();
+        let clauses: Vec<String> = fk_add
+            .iter()
+            .map(|f| format!("ADD {}", g.foreign_key(f)))
+            .collect();
         out.push(format!("ALTER TABLE {table}\n  {}", clauses.join(",\n  ")));
     }
     out
@@ -940,33 +1207,52 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
     let repartition = old.partition_of != new.partition_of
         || (!new.partition_of.is_empty() && !same_text(&old.partition_bound, &new.partition_bound));
     if repartition && !old.partition_of.is_empty() {
-        out.push(format!("ALTER TABLE {} DETACH PARTITION {table}", g.parent(&old.partition_of)));
+        out.push(format!(
+            "ALTER TABLE {} DETACH PARTITION {table}",
+            g.parent(&old.partition_of)
+        ));
     }
     for p in old.inherits.iter().filter(|p| !new.inherits.contains(p)) {
         out.push(alter(format!("NO INHERIT {}", g.parent(p))));
     }
-    for f in old.foreign_keys.iter().filter(|f| !new.foreign_keys.contains(f)) {
+    for f in old
+        .foreign_keys
+        .iter()
+        .filter(|f| !new.foreign_keys.contains(f))
+    {
         out.push(drop_constraint(&f.name));
     }
     for ck in old.checks.iter().filter(|c| !new.checks.contains(c)) {
         out.push(drop_constraint(&ck.name));
     }
-    for x in old.exclusions.iter().filter(|x| !new.exclusions.contains(x)) {
+    for x in old
+        .exclusions
+        .iter()
+        .filter(|x| !new.exclusions.contains(x))
+    {
         out.push(drop_constraint(&x.name));
     }
-    for idx in old.indexes.iter().filter(|i| !new.indexes.iter().any(|n| g.same_index(n, i))) {
+    for idx in old
+        .indexes
+        .iter()
+        .filter(|i| !new.indexes.iter().any(|n| g.same_index(n, i)))
+    {
         out.push(if idx.constraint {
             drop_constraint(&idx.name)
         } else {
             format!("DROP INDEX {}", g.scope.name(&idx.name))
         });
     }
-    let pk_changed = old.primary_key != new.primary_key || old.primary_key_name != new.primary_key_name;
+    let pk_changed =
+        old.primary_key != new.primary_key || old.primary_key_name != new.primary_key_name;
     if pk_changed && !old.primary_key.is_empty() {
         out.push(drop_constraint(&old.primary_key_name));
     }
     // 继承来的列随父表增删、改类型，分区和子表上不能单独改。
-    for c in dropped_columns(old, new).into_iter().filter(|c| !c.inherited) {
+    for c in dropped_columns(old, new)
+        .into_iter()
+        .filter(|c| !c.inherited)
+    {
         out.push(alter(format!("DROP COLUMN {}", g.q(&c.name))));
     }
 
@@ -991,8 +1277,15 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
         }
         let mut clauses = Vec::new();
         if (o.data_type != c.data_type || o.collation != c.collation) && !inherited {
-            let collate = if c.collation.is_empty() { String::new() } else { format!(" COLLATE {}", g.q(&c.collation)) };
-            clauses.push(format!("ALTER COLUMN {col} TYPE {}{collate} USING {col}::{}", c.data_type, c.data_type));
+            let collate = if c.collation.is_empty() {
+                String::new()
+            } else {
+                format!(" COLLATE {}", g.q(&c.collation))
+            };
+            clauses.push(format!(
+                "ALTER COLUMN {col} TYPE {}{collate} USING {col}::{}",
+                c.data_type, c.data_type
+            ));
         }
         if o.auto_increment && !c.auto_increment {
             clauses.push(format!("ALTER COLUMN {col} DROP IDENTITY IF EXISTS"));
@@ -1008,13 +1301,23 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
             });
         }
         if o.not_null != c.not_null || (c.auto_increment && !o.auto_increment && !c.not_null) {
-            clauses.push(format!("ALTER COLUMN {col} {} NOT NULL", if c.not_null || c.auto_increment { "SET" } else { "DROP" }));
+            clauses.push(format!(
+                "ALTER COLUMN {col} {} NOT NULL",
+                if c.not_null || c.auto_increment {
+                    "SET"
+                } else {
+                    "DROP"
+                }
+            ));
         }
         if c.auto_increment && !o.auto_increment {
             if !o.default.is_empty() {
                 clauses.push(format!("ALTER COLUMN {col} DROP DEFAULT"));
             }
-            clauses.push(format!("ALTER COLUMN {col} ADD GENERATED {} AS IDENTITY", identity(c)));
+            clauses.push(format!(
+                "ALTER COLUMN {col} ADD GENERATED {} AS IDENTITY",
+                identity(c)
+            ));
         }
         if !clauses.is_empty() {
             out.push(alter(clauses.join(",\n  ")));
@@ -1032,10 +1335,18 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
     if pk_changed && !new.primary_key.is_empty() {
         out.push(alter(format!("ADD {}", g.primary_key(new))));
     }
-    for idx in new.indexes.iter().filter(|n| !old.indexes.iter().any(|i| g.same_index(n, i))) {
+    for idx in new
+        .indexes
+        .iter()
+        .filter(|n| !old.indexes.iter().any(|i| g.same_index(n, i)))
+    {
         if idx.constraint && idx.columns.iter().all(|p| p.expr.is_empty() && !p.desc) {
             let cols: Vec<String> = idx.columns.iter().map(|p| p.column.clone()).collect();
-            out.push(alter(format!("ADD {}UNIQUE ({})", g.named(&idx.name), g.list(&cols))));
+            out.push(alter(format!(
+                "ADD {}UNIQUE ({})",
+                g.named(&idx.name),
+                g.list(&cols)
+            )));
         } else {
             out.push(g.new_index(&new.name, idx));
             out.extend(g.attach_index(idx));
@@ -1044,30 +1355,58 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
     for ck in new.checks.iter().filter(|c| !old.checks.contains(c)) {
         out.push(alter(format!("ADD {}", g.check(ck))));
     }
-    for x in new.exclusions.iter().filter(|x| !old.exclusions.contains(x)) {
+    for x in new
+        .exclusions
+        .iter()
+        .filter(|x| !old.exclusions.contains(x))
+    {
         out.push(alter(format!("ADD {}", g.exclusion(x))));
     }
-    for f in new.foreign_keys.iter().filter(|f| !old.foreign_keys.contains(f)) {
+    for f in new
+        .foreign_keys
+        .iter()
+        .filter(|f| !old.foreign_keys.contains(f))
+    {
         out.push(alter(format!("ADD {}", g.foreign_key(f))));
     }
     if old.comment != new.comment {
-        let value = if new.comment.is_empty() { "NULL".into() } else { literal(DbKind::Postgres, &new.comment) };
+        let value = if new.comment.is_empty() {
+            "NULL".into()
+        } else {
+            literal(DbKind::Postgres, &new.comment)
+        };
         out.push(format!("COMMENT ON TABLE {table} IS {value}"));
     }
     if old.unlogged != new.unlogged {
-        out.push(alter(format!("SET {}", if new.unlogged { "UNLOGGED" } else { "LOGGED" })));
+        out.push(alter(format!(
+            "SET {}",
+            if new.unlogged { "UNLOGGED" } else { "LOGGED" }
+        )));
     }
     if old.tablespace != new.tablespace {
-        let ts = if new.tablespace.is_empty() { "pg_default".to_string() } else { g.q(&new.tablespace) };
+        let ts = if new.tablespace.is_empty() {
+            "pg_default".to_string()
+        } else {
+            g.q(&new.tablespace)
+        };
         out.push(alter(format!("SET TABLESPACE {ts}")));
     }
     let key = |o: &str| o.split_once('=').map_or(o, |(k, _)| k).trim().to_string();
-    let reset: Vec<String> =
-        old.storage.iter().map(|o| key(o)).filter(|k| !new.storage.iter().any(|n| key(n) == *k)).collect();
+    let reset: Vec<String> = old
+        .storage
+        .iter()
+        .map(|o| key(o))
+        .filter(|k| !new.storage.iter().any(|n| key(n) == *k))
+        .collect();
     if !reset.is_empty() {
         out.push(alter(format!("RESET ({})", reset.join(", "))));
     }
-    let set: Vec<&str> = new.storage.iter().filter(|n| !old.storage.contains(n)).map(String::as_str).collect();
+    let set: Vec<&str> = new
+        .storage
+        .iter()
+        .filter(|n| !old.storage.contains(n))
+        .map(String::as_str)
+        .collect();
     if !set.is_empty() {
         out.push(alter(format!("SET ({})", set.join(", "))));
     }
@@ -1079,7 +1418,10 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
             "" => "DEFAULT",
             b => b,
         };
-        out.push(format!("ALTER TABLE {} ATTACH PARTITION {table} {bound}", g.parent(&new.partition_of)));
+        out.push(format!(
+            "ALTER TABLE {} ATTACH PARTITION {table} {bound}",
+            g.parent(&new.partition_of)
+        ));
     }
     out
 }
@@ -1088,7 +1430,12 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
 pub(crate) fn sqlite_options(s: &str) -> Vec<String> {
     let mut v: Vec<String> = s
         .split(',')
-        .map(|o| o.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase())
+        .map(|o| {
+            o.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_uppercase()
+        })
         .filter(|o| !o.is_empty())
         .collect();
     v.sort();
@@ -1097,8 +1444,18 @@ pub(crate) fn sqlite_options(s: &str) -> Vec<String> {
 
 fn alter_sqlite(g: &Gen, old: &TableDef, new: &TableDef, triggers: &[String]) -> Vec<String> {
     let columns_same = old.columns.len() == new.columns.len()
-        && old.columns.iter().zip(&new.columns).all(|(o, n)| n.orig == o.name && !column_changed(o, n));
-    let constraint_indexes = |t: &TableDef| t.indexes.iter().filter(|i| i.constraint).cloned().collect::<Vec<_>>();
+        && old
+            .columns
+            .iter()
+            .zip(&new.columns)
+            .all(|(o, n)| n.orig == o.name && !column_changed(o, n));
+    let constraint_indexes = |t: &TableDef| {
+        t.indexes
+            .iter()
+            .filter(|i| i.constraint)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let rebuild = !columns_same
         || old.primary_key != new.primary_key
         || old.foreign_keys != new.foreign_keys
@@ -1137,18 +1494,35 @@ fn alter_sqlite(g: &Gen, old: &TableDef, new: &TableDef, triggers: &[String]) ->
             ));
         }
         out.push(format!("DROP TABLE {}", g.scope.name(&old.name)));
-        out.push(format!("ALTER TABLE {} RENAME TO {}", g.scope.name(&tmp), g.q(&old.name)));
+        out.push(format!(
+            "ALTER TABLE {} RENAME TO {}",
+            g.scope.name(&tmp),
+            g.q(&old.name)
+        ));
         for idx in g.standalone_indexes(new) {
-            let unchanged = old.indexes.iter().find(|i| g.same_index(i, idx)).map(|i| i.sql.as_str()).filter(|s| !s.is_empty());
+            let unchanged = old
+                .indexes
+                .iter()
+                .find(|i| g.same_index(i, idx))
+                .map(|i| i.sql.as_str())
+                .filter(|s| !s.is_empty());
             out.push(unchanged.map_or_else(|| g.new_index(&old.name, idx), str::to_string));
         }
         out.extend(triggers.iter().cloned());
         out.push("PRAGMA legacy_alter_table = OFF".to_string());
     } else {
-        for idx in old.indexes.iter().filter(|i| !new.indexes.iter().any(|n| g.same_index(n, i))) {
+        for idx in old
+            .indexes
+            .iter()
+            .filter(|i| !new.indexes.iter().any(|n| g.same_index(n, i)))
+        {
             out.push(format!("DROP INDEX {}", g.scope.name(&idx.name)));
         }
-        for idx in new.indexes.iter().filter(|n| !old.indexes.iter().any(|i| g.same_index(n, i))) {
+        for idx in new
+            .indexes
+            .iter()
+            .filter(|n| !old.indexes.iter().any(|i| g.same_index(n, i)))
+        {
             out.push(g.new_index(&old.name, idx));
         }
     }
@@ -1165,7 +1539,11 @@ mod tests {
     fn scope(kind: DbKind) -> Scope<'static> {
         Scope {
             kind,
-            database: if kind == DbKind::Sqlite { "main" } else { "shop" },
+            database: if kind == DbKind::Sqlite {
+                "main"
+            } else {
+                "shop"
+            },
             schema: "public",
         }
     }
@@ -1183,13 +1561,24 @@ mod tests {
         TableDef {
             name: "t".into(),
             columns: vec![
-                ColumnDef { not_null: true, auto_increment: true, ..col("id", "int") },
-                ColumnDef { default: "'a'".into(), comment: "名称".into(), ..col("name", "varchar(20)") },
+                ColumnDef {
+                    not_null: true,
+                    auto_increment: true,
+                    ..col("id", "int")
+                },
+                ColumnDef {
+                    default: "'a'".into(),
+                    comment: "名称".into(),
+                    ..col("name", "varchar(20)")
+                },
             ],
             primary_key: vec!["id".into()],
             indexes: vec![IndexDef {
                 name: "idx_name".into(),
-                columns: vec![IndexPart { column: "name".into(), ..Default::default() }],
+                columns: vec![IndexPart {
+                    column: "name".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
             }],
             ..Default::default()
@@ -1201,13 +1590,22 @@ mod tests {
         let mut t = sample();
         assert!(validate(DbKind::Mysql, &t).is_ok());
         t.columns[1].name = "ID".into();
-        assert_eq!(validate(DbKind::Mysql, &t).unwrap_err().i18n, "err.design.columnDuplicate");
+        assert_eq!(
+            validate(DbKind::Mysql, &t).unwrap_err().i18n,
+            "err.design.columnDuplicate"
+        );
         t.columns[1].name = "name".into();
         t.columns[1].data_type = " ".into();
-        assert_eq!(validate(DbKind::Mysql, &t).unwrap_err().i18n, "err.design.typeEmpty");
+        assert_eq!(
+            validate(DbKind::Mysql, &t).unwrap_err().i18n,
+            "err.design.typeEmpty"
+        );
         assert!(validate(DbKind::Sqlite, &t).is_ok());
         t.indexes[0].columns[0].column = "nope".into();
-        assert_eq!(validate(DbKind::Sqlite, &t).unwrap_err().i18n, "err.design.unknownColumn");
+        assert_eq!(
+            validate(DbKind::Sqlite, &t).unwrap_err().i18n,
+            "err.design.unknownColumn"
+        );
     }
 
     #[test]
@@ -1227,12 +1625,28 @@ mod tests {
 
     #[test]
     fn create_parts_keeps_mysql_auto_key() {
-        let part = |name: &str| IndexPart { column: name.into(), ..Default::default() };
+        let part = |name: &str| IndexPart {
+            column: name.into(),
+            ..Default::default()
+        };
         let mut t = sample();
         t.columns[0].auto_increment = false;
-        t.columns.push(ColumnDef { not_null: true, auto_increment: true, ..col("seq", "bigint") });
-        t.indexes.push(IndexDef { name: "idx_seq".into(), columns: vec![part("seq")], ..Default::default() });
-        t.indexes.push(IndexDef { name: "uk_seq".into(), columns: vec![part("seq"), part("name")], unique: true, ..Default::default() });
+        t.columns.push(ColumnDef {
+            not_null: true,
+            auto_increment: true,
+            ..col("seq", "bigint")
+        });
+        t.indexes.push(IndexDef {
+            name: "idx_seq".into(),
+            columns: vec![part("seq")],
+            ..Default::default()
+        });
+        t.indexes.push(IndexDef {
+            name: "uk_seq".into(),
+            columns: vec![part("seq"), part("name")],
+            unique: true,
+            ..Default::default()
+        });
         let ddl = create_table_parts(scope(DbKind::Mysql), &t).unwrap();
         assert_eq!(
             ddl.create,
@@ -1244,13 +1658,22 @@ mod tests {
         );
         assert_eq!(
             ddl.indexes,
-            vec!["ALTER TABLE `shop`.`t` ADD INDEX `idx_name` (`name`)", "ALTER TABLE `shop`.`t` ADD INDEX `idx_seq` (`seq`)"]
+            vec![
+                "ALTER TABLE `shop`.`t` ADD INDEX `idx_name` (`name`)",
+                "ALTER TABLE `shop`.`t` ADD INDEX `idx_seq` (`seq`)"
+            ]
         );
         // 没有唯一索引时用普通索引；自增列是主键的第一列时索引都放到后面。
         t.indexes.pop();
-        assert!(create_table_parts(scope(DbKind::Mysql), &t).unwrap().create[0].contains("INDEX `idx_seq` (`seq`)"));
+        assert!(
+            create_table_parts(scope(DbKind::Mysql), &t).unwrap().create[0]
+                .contains("INDEX `idx_seq` (`seq`)")
+        );
         t.primary_key = vec!["seq".into()];
-        assert!(create_table_parts(scope(DbKind::Mysql), &t).unwrap().create[0].ends_with("PRIMARY KEY (`seq`)\n)"));
+        assert!(
+            create_table_parts(scope(DbKind::Mysql), &t).unwrap().create[0]
+                .ends_with("PRIMARY KEY (`seq`)\n)")
+        );
     }
 
     #[test]
@@ -1284,7 +1707,10 @@ mod tests {
         // 改名并挪到最前面，新加一列，删除索引。
         new.columns[1].name = "title".into();
         new.columns.swap(0, 1);
-        new.columns.push(ColumnDef { not_null: true, ..col("age", "int") });
+        new.columns.push(ColumnDef {
+            not_null: true,
+            ..col("age", "int")
+        });
         new.columns[2].orig.clear();
         new.indexes.clear();
         let sql = alter_table(scope(DbKind::Mysql), &old, &new, &[]).unwrap();
@@ -1296,7 +1722,11 @@ mod tests {
                  ADD COLUMN `age` int NOT NULL AFTER `id`"
             ]
         );
-        assert!(alter_table(scope(DbKind::Mysql), &old, &old, &[]).unwrap().is_empty());
+        assert!(
+            alter_table(scope(DbKind::Mysql), &old, &old, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1313,7 +1743,9 @@ mod tests {
         });
         assert_eq!(
             alter_table(scope(DbKind::Mysql), &old, &new, &[]).unwrap(),
-            vec!["ALTER TABLE `shop`.`t`\n  ADD CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `shop`.`u` (`id`) ON DELETE CASCADE"]
+            vec![
+                "ALTER TABLE `shop`.`t`\n  ADD CONSTRAINT `fk` FOREIGN KEY (`id`) REFERENCES `shop`.`u` (`id`) ON DELETE CASCADE"
+            ]
         );
         assert_eq!(
             alter_table(scope(DbKind::Mysql), &new, &old, &[]).unwrap(),
@@ -1334,7 +1766,10 @@ mod tests {
         new.columns[1].comment.clear();
         // 索引跟着列改名，不用重建。
         new.indexes[0].columns[0].column = "title".into();
-        new.checks.push(CheckDef { name: "ck".into(), expr: "id > 0".into() });
+        new.checks.push(CheckDef {
+            name: "ck".into(),
+            expr: "id > 0".into(),
+        });
         assert_eq!(
             alter_table(scope(DbKind::Postgres), &old, &new, &[]).unwrap(),
             vec![
@@ -1372,7 +1807,10 @@ mod tests {
         old.indexes[0].sql = "CREATE INDEX idx_name ON t (name) WHERE name <> ''".into();
         let mut new = old.clone();
         new.columns.remove(1);
-        new.columns.push(ColumnDef { orig: String::new(), ..col("age", "INT") });
+        new.columns.push(ColumnDef {
+            orig: String::new(),
+            ..col("age", "INT")
+        });
         new.indexes[0].columns[0].column = "age".into();
         let triggers = vec!["CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END".to_string()];
         assert_eq!(
@@ -1394,7 +1832,11 @@ mod tests {
         new.indexes.push(IndexDef {
             name: "idx_id".into(),
             unique: true,
-            columns: vec![IndexPart { column: "id".into(), desc: true, ..Default::default() }],
+            columns: vec![IndexPart {
+                column: "id".into(),
+                desc: true,
+                ..Default::default()
+            }],
             ..Default::default()
         });
         assert_eq!(
@@ -1407,9 +1849,16 @@ mod tests {
         // 表选项变化要重建。
         let mut new = old.clone();
         new.options = "strict".into();
-        assert_eq!(alter_table(scope(DbKind::Sqlite), &old, &new, &[]).unwrap()[0], "PRAGMA legacy_alter_table = ON");
+        assert_eq!(
+            alter_table(scope(DbKind::Sqlite), &old, &new, &[]).unwrap()[0],
+            "PRAGMA legacy_alter_table = ON"
+        );
         old.options = "STRICT".into();
-        assert!(alter_table(scope(DbKind::Sqlite), &old, &new, &[]).unwrap().is_empty());
+        assert!(
+            alter_table(scope(DbKind::Sqlite), &old, &new, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1420,9 +1869,20 @@ mod tests {
         parent.storage = vec!["fillfactor=70".into()];
         parent.indexes[0].sql = "CREATE INDEX idx_name ON ONLY public.t USING btree (name)".into();
         let sql = create_table_synced(scope(DbKind::Postgres), &parent).unwrap();
-        assert!(sql[0].starts_with("CREATE UNLOGGED TABLE \"public\".\"t\" ("), "{}", sql[0]);
-        assert!(sql[0].ends_with(")\nPARTITION BY RANGE (id)\nWITH (fillfactor=70)"), "{}", sql[0]);
-        assert_eq!(sql[1], "CREATE INDEX \"idx_name\" ON ONLY \"public\".\"t\" USING btree (name)");
+        assert!(
+            sql[0].starts_with("CREATE UNLOGGED TABLE \"public\".\"t\" ("),
+            "{}",
+            sql[0]
+        );
+        assert!(
+            sql[0].ends_with(")\nPARTITION BY RANGE (id)\nWITH (fillfactor=70)"),
+            "{}",
+            sql[0]
+        );
+        assert_eq!(
+            sql[1],
+            "CREATE INDEX \"idx_name\" ON ONLY \"public\".\"t\" USING btree (name)"
+        );
 
         let mut part = sample();
         part.name = "t_1".into();
@@ -1434,13 +1894,24 @@ mod tests {
         part.indexes[0].sql = "CREATE INDEX t_1_name_idx ON public.t_1 USING btree (name)".into();
         part.indexes[0].attach_to = "idx_name".into();
         let sql = create_table_synced(scope(DbKind::Postgres), &part).unwrap();
-        assert_eq!(sql[0], "CREATE TABLE \"public\".\"t_1\" PARTITION OF \"public\".\"t\"\nFOR VALUES FROM (1) TO (10)");
-        assert_eq!(sql[2], "ALTER INDEX \"public\".\"idx_name\" ATTACH PARTITION \"public\".\"t_1_name_idx\"");
+        assert_eq!(
+            sql[0],
+            "CREATE TABLE \"public\".\"t_1\" PARTITION OF \"public\".\"t\"\nFOR VALUES FROM (1) TO (10)"
+        );
+        assert_eq!(
+            sql[2],
+            "ALTER INDEX \"public\".\"idx_name\" ATTACH PARTITION \"public\".\"t_1_name_idx\""
+        );
 
         // 分区方式改不了；换分区范围先分离再挂上。
         let mut other = parent.clone();
         other.partition_by = "LIST (id)".into();
-        assert_eq!(alter_table(scope(DbKind::Postgres), &parent, &other, &[]).unwrap_err().i18n, "err.design.partitionKey");
+        assert_eq!(
+            alter_table(scope(DbKind::Postgres), &parent, &other, &[])
+                .unwrap_err()
+                .i18n,
+            "err.design.partitionKey"
+        );
         let mut moved = part.clone();
         moved.partition_bound = "FOR VALUES FROM (10) TO (20)".into();
         assert_eq!(
@@ -1459,8 +1930,11 @@ mod tests {
         new.row_format = "COMPRESSED".into();
         new.key_block_size = Some(8);
         new.partition_by = "HASH (`id`)\nPARTITIONS 4".into();
-        assert!(create_table(scope(DbKind::Mysql), &new).unwrap()[0]
-            .ends_with(") ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8\nPARTITION BY HASH (`id`)\nPARTITIONS 4"));
+        assert!(
+            create_table(scope(DbKind::Mysql), &new).unwrap()[0].ends_with(
+                ") ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=8\nPARTITION BY HASH (`id`)\nPARTITIONS 4"
+            )
+        );
         assert_eq!(
             alter_table(scope(DbKind::Mysql), &old, &new, &[]).unwrap(),
             vec![
@@ -1470,7 +1944,10 @@ mod tests {
         );
         assert_eq!(
             alter_table(scope(DbKind::Mysql), &new, &old, &[]).unwrap(),
-            vec!["ALTER TABLE `shop`.`t`\n  ROW_FORMAT=DEFAULT,\n  KEY_BLOCK_SIZE=0", "ALTER TABLE `shop`.`t` REMOVE PARTITIONING"]
+            vec![
+                "ALTER TABLE `shop`.`t`\n  ROW_FORMAT=DEFAULT,\n  KEY_BLOCK_SIZE=0",
+                "ALTER TABLE `shop`.`t` REMOVE PARTITIONING"
+            ]
         );
         // 大小写不同、KEY_BLOCK_SIZE=0 和没写，都不是修改。
         let mut dynamic = old.clone();
@@ -1478,13 +1955,23 @@ mod tests {
         dynamic.key_block_size = Some(0);
         let mut upper = old.clone();
         upper.row_format = "DYNAMIC".into();
-        assert!(alter_table(scope(DbKind::Mysql), &dynamic, &upper, &[]).unwrap().is_empty());
+        assert!(
+            alter_table(scope(DbKind::Mysql), &dynamic, &upper, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn pg_index_rewrite() {
         assert_eq!(
-            pg_index_sql("CREATE UNIQUE INDEX a ON ONLY s.t USING btree (x) WHERE (x > 0);", true, "\"b\"", "\"u\".\"t2\"").unwrap(),
+            pg_index_sql(
+                "CREATE UNIQUE INDEX a ON ONLY s.t USING btree (x) WHERE (x > 0);",
+                true,
+                "\"b\"",
+                "\"u\".\"t2\""
+            )
+            .unwrap(),
             "CREATE UNIQUE INDEX \"b\" ON ONLY \"u\".\"t2\" USING btree (x) WHERE (x > 0)"
         );
         assert!(index_only("CREATE INDEX a ON ONLY s.t USING btree (x)"));
@@ -1508,13 +1995,22 @@ mod tests {
         // WHERE 里的列改名时跟着改，字符串不动。
         let c = new.columns.iter_mut().find(|c| c.name == "name").unwrap();
         c.name = "title".into();
-        for p in new.indexes[0].columns.iter_mut().filter(|p| p.column == "name") {
+        for p in new.indexes[0]
+            .columns
+            .iter_mut()
+            .filter(|p| p.column == "name")
+        {
             p.column = "title".into();
         }
-        old.indexes[0].sql = "CREATE INDEX idx_name ON public.t USING btree (name) WHERE (name <> 'name')".into();
+        old.indexes[0].sql =
+            "CREATE INDEX idx_name ON public.t USING btree (name) WHERE (name <> 'name')".into();
         new.indexes[0].sql = old.indexes[0].sql.clone();
         let sql = alter_table(scope(DbKind::Postgres), &old, &new, &[]).unwrap();
-        assert!(sql.iter().any(|s| s.ends_with(" WHERE (\"title\" <> 'name')")), "{sql:?}");
+        assert!(
+            sql.iter()
+                .any(|s| s.ends_with(" WHERE (\"title\" <> 'name')")),
+            "{sql:?}"
+        );
         assert_eq!(
             index_extra(
                 DbKind::Sqlite,
@@ -1529,10 +2025,19 @@ mod tests {
     #[test]
     fn index_tails() {
         assert_eq!(
-            index_tail(DbKind::Postgres, "CREATE INDEX i ON public.t USING btree (lower(name) text_pattern_ops) WHERE (a > 0)"),
+            index_tail(
+                DbKind::Postgres,
+                "CREATE INDEX i ON public.t USING btree (lower(name) text_pattern_ops) WHERE (a > 0)"
+            ),
             "btree (lower(name) text_pattern_ops) WHERE (a > 0)"
         );
-        assert_eq!(index_tail(DbKind::Sqlite, "CREATE INDEX i ON t (coalesce(a, 'where'))  WHERE  a  IS NOT NULL;"), "a IS NOT NULL");
+        assert_eq!(
+            index_tail(
+                DbKind::Sqlite,
+                "CREATE INDEX i ON t (coalesce(a, 'where'))  WHERE  a  IS NOT NULL;"
+            ),
+            "a IS NOT NULL"
+        );
         assert_eq!(index_tail(DbKind::Sqlite, "CREATE INDEX i ON t (a)"), "");
         assert_eq!(index_tail(DbKind::Mysql, "anything"), "");
     }
@@ -1540,11 +2045,18 @@ mod tests {
     #[test]
     fn synced_keeps_index_definitions() {
         let mut old = sample();
-        old.indexes[0].sql = "CREATE INDEX \"idx_name\" ON \"public\".\"t\" USING btree (name)".into();
+        old.indexes[0].sql =
+            "CREATE INDEX \"idx_name\" ON \"public\".\"t\" USING btree (name)".into();
         let mut new = old.clone();
-        new.indexes[0].sql = "CREATE INDEX \"idx_name\" ON \"public\".\"t\" USING btree (name) WHERE (name <> '')".into();
+        new.indexes[0].sql =
+            "CREATE INDEX \"idx_name\" ON \"public\".\"t\" USING btree (name) WHERE (name <> '')"
+                .into();
         // 表设计器不看定义；结构同步按定义重建。
-        assert!(alter_table(scope(DbKind::Postgres), &old, &new, &[]).unwrap().is_empty());
+        assert!(
+            alter_table(scope(DbKind::Postgres), &old, &new, &[])
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             alter_table_synced(scope(DbKind::Postgres), &old, &new, &[]).unwrap(),
             vec![
@@ -1556,11 +2068,20 @@ mod tests {
             create_table_synced(scope(DbKind::Postgres), &new).unwrap()[1],
             "CREATE INDEX \"idx_name\" ON \"public\".\"t\" USING btree (name) WHERE (name <> '')"
         );
-        let fk = ForeignKeyDef { name: "fk".into(), columns: vec!["id".into()], ref_table: "u".into(), ref_columns: vec!["id".into()], ..Default::default() };
+        let fk = ForeignKeyDef {
+            name: "fk".into(),
+            columns: vec!["id".into()],
+            ref_table: "u".into(),
+            ref_columns: vec!["id".into()],
+            ..Default::default()
+        };
         assert_eq!(
             add_foreign_key(scope(DbKind::Postgres), "t", &fk),
             "ALTER TABLE \"public\".\"t\" ADD CONSTRAINT \"fk\" FOREIGN KEY (\"id\") REFERENCES \"public\".\"u\" (\"id\")"
         );
-        assert_eq!(drop_foreign_key(scope(DbKind::Mysql), "t", &fk), "ALTER TABLE `shop`.`t` DROP FOREIGN KEY `fk`");
+        assert_eq!(
+            drop_foreign_key(scope(DbKind::Mysql), "t", &fk),
+            "ALTER TABLE `shop`.`t` DROP FOREIGN KEY `fk`"
+        );
     }
 }

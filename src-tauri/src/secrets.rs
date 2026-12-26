@@ -83,7 +83,12 @@ impl Secrets {
 
     /// 按 used（用到的种类和值）更新 id 下的密码：有值时保存，留空时保持原值，种类在 clear 里时删除；
     /// 不在 used 里的种类删除。
-    pub fn replace(&self, id: &str, used: &[(String, String)], clear: &[&str]) -> Result<(), String> {
+    pub fn replace(
+        &self,
+        id: &str,
+        used: &[(String, String)],
+        clear: &[&str],
+    ) -> Result<(), String> {
         let mut writes: Vec<(String, &str)> = Vec::new();
         for (kind, value) in used {
             if !value.is_empty() {

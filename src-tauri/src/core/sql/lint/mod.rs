@@ -52,7 +52,13 @@ type Diag = Diagnostic;
 
 impl Diagnostic {
     fn new(from: usize, to: usize, severity: Severity, message: Msg) -> Self {
-        Diagnostic { from, to, severity, message, cause: None }
+        Diagnostic {
+            from,
+            to,
+            severity,
+            message,
+            cause: None,
+        }
     }
 }
 
@@ -95,7 +101,10 @@ pub struct Names {
 
 impl Names {
     pub fn new(kind: DbKind, case_sensitive: bool) -> Self {
-        Names { kind, case_sensitive }
+        Names {
+            kind,
+            case_sensitive,
+        }
     }
 
     /// 语句里写的表名、库名或别名：PostgreSQL 没加引号的转成小写，MySQL 按 lower_case_table_names，SQLite 不区分大小写。
@@ -123,16 +132,28 @@ impl Names {
 
     /// 语句里写的库名或模式名。
     fn scope(&self, name: &str, quoted: bool) -> String {
-        if self.fold_schema(name) { name.to_lowercase() } else { self.table(name, quoted) }
+        if self.fold_schema(name) {
+            name.to_lowercase()
+        } else {
+            self.table(name, quoted)
+        }
     }
 
     fn stored_scope(&self, name: &str) -> String {
-        if self.fold_schema(name) { name.to_lowercase() } else { self.stored_table(name) }
+        if self.fold_schema(name) {
+            name.to_lowercase()
+        } else {
+            self.stored_table(name)
+        }
     }
 
     /// 服务器上的（库或模式，表名）。
     fn stored_relation(&self, schema: &str, table: &str) -> (String, String) {
-        let table = if self.fold_schema(schema) { table.to_lowercase() } else { self.stored_table(table) };
+        let table = if self.fold_schema(schema) {
+            table.to_lowercase()
+        } else {
+            self.stored_table(table)
+        };
         (self.stored_scope(schema), table)
     }
 
@@ -170,10 +191,19 @@ impl LintIndex {
         LintIndex {
             names,
             product: version::detect(kind, &info.version),
-            scopes: info.scopes.iter().map(|s| names.stored_scope(s)).chain(search.iter().cloned()).collect(),
+            scopes: info
+                .scopes
+                .iter()
+                .map(|s| names.stored_scope(s))
+                .chain(search.iter().cloned())
+                .collect(),
             search,
             all_scopes: info.all_scopes,
-            tables: info.relations.iter().map(|(s, t)| names.stored_relation(s, t)).collect(),
+            tables: info
+                .relations
+                .iter()
+                .map(|(s, t)| names.stored_relation(s, t))
+                .collect(),
         }
     }
 }
@@ -202,11 +232,19 @@ pub fn columns_map(
     other: &[(String, String, Vec<String>)],
 ) -> ColumnsMap {
     let names = index.map_or(Names::new(kind, false), |x| x.names);
-    let cols = |list: &[String]| list.iter().map(|c| names.stored_column(c)).collect::<HashSet<_>>();
+    let cols = |list: &[String]| {
+        list.iter()
+            .map(|c| names.stored_column(c))
+            .collect::<HashSet<_>>()
+    };
     columns
         .iter()
         .map(|(t, c)| (names.stored_relation(columns_schema, t), cols(c)))
-        .chain(other.iter().map(|(s, t, c)| (names.stored_relation(s, t), cols(c))))
+        .chain(
+            other
+                .iter()
+                .map(|(s, t, c)| (names.stored_relation(s, t), cols(c))),
+        )
         .collect()
 }
 
@@ -246,7 +284,10 @@ impl Script {
     fn update(&mut self, scan: &Scan, first: &str) {
         match first {
             "USE" | "ATTACH" | "DETACH" => self.scope_changed = true,
-            "SET" if (0..scan.toks.len().min(4)).any(|i| scan.is(i, "search_path") || scan.is(i, "SCHEMA")) => {
+            "SET"
+                if (0..scan.toks.len().min(4))
+                    .any(|i| scan.is(i, "search_path") || scan.is(i, "SCHEMA")) =>
+            {
                 self.scope_changed = true
             }
             "CREATE" => {
@@ -339,7 +380,12 @@ pub struct SyntaxCache {
 impl SyntaxCache {
     const CAP: usize = 20_000;
 
-    fn get_or(&mut self, kind: DbKind, text: &str, f: impl FnOnce() -> Result<(), Diagnostic>) -> Result<(), Diagnostic> {
+    fn get_or(
+        &mut self,
+        kind: DbKind,
+        text: &str,
+        f: impl FnOnce() -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
         let mut h = DefaultHasher::new();
         text.hash(&mut h);
         let key = (kind, h.finish());
@@ -356,7 +402,12 @@ impl SyntaxCache {
 }
 
 /// 检查一段 SQL。
-pub fn lint(sql: &str, kind: DbKind, ctx: &LintContext, cache: &mut SyntaxCache) -> Vec<Diagnostic> {
+pub fn lint(
+    sql: &str,
+    kind: DbKind,
+    ctx: &LintContext,
+    cache: &mut SyntaxCache,
+) -> Vec<Diagnostic> {
     if !kind.is_sql() {
         return Vec::new();
     }
@@ -413,7 +464,9 @@ fn delimiter_not_restored(sql: &str, stmts: &[super::split::Stmt]) -> Option<Dia
     for line in sql.split_inclusive('\n') {
         let trimmed = line.trim_start();
         let at = pos + (line.len() - trimmed.len());
-        let is_cmd = trimmed.len() > 9 && trimmed.as_bytes()[..9].eq_ignore_ascii_case(b"DELIMITER") && trimmed.as_bytes()[9].is_ascii_whitespace();
+        let is_cmd = trimmed.len() > 9
+            && trimmed.as_bytes()[..9].eq_ignore_ascii_case(b"DELIMITER")
+            && trimmed.as_bytes()[9].is_ascii_whitespace();
         if is_cmd && !stmts.iter().any(|s| s.start <= at && at < s.end) {
             last = Some(at);
         }
@@ -425,7 +478,10 @@ fn delimiter_not_restored(sql: &str, stmts: &[super::split::Stmt]) -> Option<Dia
         from,
         from + 9,
         Severity::Warning,
-        msg!("lint.delimiterNotRestored", "DELIMITER 改过分隔符，到结尾也没有改回分号"),
+        msg!(
+            "lint.delimiterNotRestored",
+            "DELIMITER 改过分隔符，到结尾也没有改回分号"
+        ),
     ))
 }
 
@@ -433,7 +489,14 @@ fn delimiter_not_restored(sql: &str, stmts: &[super::split::Stmt]) -> Option<Dia
 mod tests {
     use super::*;
 
-    fn run_with(sql: &str, kind: DbKind, mode: LintMode, info: Option<&LintInfo>, columns: &[(&str, &[&str])], schema: &str) -> Vec<(String, &'static str, Severity)> {
+    fn run_with(
+        sql: &str,
+        kind: DbKind,
+        mode: LintMode,
+        info: Option<&LintInfo>,
+        columns: &[(&str, &[&str])],
+        schema: &str,
+    ) -> Vec<(String, &'static str, Severity)> {
         run_other(sql, kind, mode, info, columns, schema, &[])
     }
 
@@ -448,14 +511,26 @@ mod tests {
     ) -> Vec<(String, &'static str, Severity)> {
         let index = info.map(|i| LintIndex::new(kind, i));
         let strings = |c: &[&str]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let raw: HashMap<String, Vec<String>> = columns.iter().map(|(t, c)| (t.to_string(), strings(c))).collect();
-        let other: Vec<(String, String, Vec<String>)> = other.iter().map(|(s, t, c)| (s.to_string(), t.to_string(), strings(c))).collect();
+        let raw: HashMap<String, Vec<String>> = columns
+            .iter()
+            .map(|(t, c)| (t.to_string(), strings(c)))
+            .collect();
+        let other: Vec<(String, String, Vec<String>)> = other
+            .iter()
+            .map(|(s, t, c)| (s.to_string(), t.to_string(), strings(c)))
+            .collect();
         let cols = columns_map(kind, index.as_ref(), &raw, schema, &other);
         let ctx = LintContext::new(kind, mode, index.as_ref(), &cols, schema, false);
         let units: Vec<u16> = sql.encode_utf16().collect();
         lint(sql, kind, &ctx, &mut SyntaxCache::default())
             .into_iter()
-            .map(|d| (String::from_utf16_lossy(&units[d.from..d.to]), d.message.i18n, d.severity))
+            .map(|d| {
+                (
+                    String::from_utf16_lossy(&units[d.from..d.to]),
+                    d.message.i18n,
+                    d.severity,
+                )
+            })
             .collect()
     }
 
@@ -472,7 +547,10 @@ mod tests {
             version: "8.0.36".into(),
             case_sensitive: false,
             search: vec!["sakila".into()],
-            relations: vec![("sakila".into(), "customer".into()), ("sakila".into(), "payment".into())],
+            relations: vec![
+                ("sakila".into(), "customer".into()),
+                ("sakila".into(), "payment".into()),
+            ],
             ..LintInfo::default()
         }
     }
@@ -483,7 +561,8 @@ mod tests {
         info.scopes = vec!["sakila".into(), "shop".into(), "information_schema".into()];
         info.all_scopes = true;
         info.relations.push(("shop".into(), "orders".into()));
-        info.relations.push(("information_schema".into(), "TABLES".into()));
+        info.relations
+            .push(("information_schema".into(), "TABLES".into()));
         info
     }
 
@@ -495,7 +574,14 @@ mod tests {
         let sql = "SELECT customer_id,\n       first_name,\n       last_name,\n       SUM(amount) AS total_spend\n\
                    FROM customer c\nLEFT JOIN payment AS p ON customer_id = customer_id\n\
                    GROUP BY customer_id, first_name, cust.last_name\nORDER BY total_spend DESCENDING\nLIMIT 1;";
-        let r = run_with(sql, DbKind::Mysql, LintMode::Full, Some(&sakila()), &[CUSTOMER, PAYMENT], "sakila");
+        let r = run_with(
+            sql,
+            DbKind::Mysql,
+            LintMode::Full,
+            Some(&sakila()),
+            &[CUSTOMER, PAYMENT],
+            "sakila",
+        );
         assert_eq!(
             keys(&r),
             [
@@ -513,31 +599,95 @@ mod tests {
         let fixed = "SELECT c.customer_id, c.first_name, c.last_name, SUM(p.amount) AS total_spend\n\
                      FROM customer c LEFT JOIN payment AS p ON p.customer_id = c.customer_id\n\
                      GROUP BY c.customer_id, c.first_name, c.last_name ORDER BY total_spend DESC LIMIT 1;";
-        assert!(run_with(fixed, DbKind::Mysql, LintMode::Full, Some(&sakila()), &[CUSTOMER, PAYMENT], "sakila").is_empty());
+        assert!(
+            run_with(
+                fixed,
+                DbKind::Mysql,
+                LintMode::Full,
+                Some(&sakila()),
+                &[CUSTOMER, PAYMENT],
+                "sakila"
+            )
+            .is_empty()
+        );
         // 只检查语法时不报引用问题。
-        assert_eq!(keys(&run_with(sql, DbKind::Mysql, LintMode::Syntax, Some(&sakila()), &[CUSTOMER, PAYMENT], "sakila")), [("DESCENDING", "lint.unexpected")]);
+        assert_eq!(
+            keys(&run_with(
+                sql,
+                DbKind::Mysql,
+                LintMode::Syntax,
+                Some(&sakila()),
+                &[CUSTOMER, PAYMENT],
+                "sakila"
+            )),
+            [("DESCENDING", "lint.unexpected")]
+        );
     }
 
     #[test]
     fn tables_and_columns() {
         let info = sakila();
-        let r = |sql: &str| keys(&run_with(sql, DbKind::Mysql, LintMode::Full, Some(&info), &[CUSTOMER, PAYMENT], "sakila")).iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let r = |sql: &str| {
+            keys(&run_with(
+                sql,
+                DbKind::Mysql,
+                LintMode::Full,
+                Some(&info),
+                &[CUSTOMER, PAYMENT],
+                "sakila",
+            ))
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect::<Vec<_>>()
+        };
         let one = |t: &str, k: &str| vec![(t.to_string(), k.to_string())];
-        assert_eq!(r("select * from custmer"), one("custmer", "lint.unknownTable"));
-        assert_eq!(r("select c.frist_name from customer c"), one("frist_name", "lint.unknownColumn"));
-        assert_eq!(r("select frist_name from customer"), one("frist_name", "lint.unknownColumnBare"));
-        assert_eq!(r("insert into payment (amount, amout) values (1, 2)"), one("amout", "lint.unknownColumn"));
-        assert_eq!(r("update customer set frist_name = 'a' where customer_id = 1"), one("frist_name", "lint.unknownColumnBare"));
-        assert!(r("select * from other_db.whatever, dual").is_empty(), "其他库的表不检查");
-        assert!(r("create table x (a int); select * from x").is_empty(), "前面刚建的表");
+        assert_eq!(
+            r("select * from custmer"),
+            one("custmer", "lint.unknownTable")
+        );
+        assert_eq!(
+            r("select c.frist_name from customer c"),
+            one("frist_name", "lint.unknownColumn")
+        );
+        assert_eq!(
+            r("select frist_name from customer"),
+            one("frist_name", "lint.unknownColumnBare")
+        );
+        assert_eq!(
+            r("insert into payment (amount, amout) values (1, 2)"),
+            one("amout", "lint.unknownColumn")
+        );
+        assert_eq!(
+            r("update customer set frist_name = 'a' where customer_id = 1"),
+            one("frist_name", "lint.unknownColumnBare")
+        );
+        assert!(
+            r("select * from other_db.whatever, dual").is_empty(),
+            "其他库的表不检查"
+        );
+        assert!(
+            r("create table x (a int); select * from x").is_empty(),
+            "前面刚建的表"
+        );
         assert!(r("use other; select * from y").is_empty(), "切换过数据库");
         assert!(r("with x as (select 1 a) select a from x").is_empty());
         assert!(r("select CUSTOMER_ID from Customer where first_name in (select first_name from customer)").is_empty());
         assert!(r("select customer_id from customer c where exists (select 1 from payment p where p.customer_id = c.customer_id)").is_empty());
-        assert!(r("select amount from payment where customer_id in (select customer_id from customer)").is_empty());
-        assert!(r("select first_name fn, count(*) n from customer group by fn order by n desc").is_empty());
-        assert!(r("select * from customer join payment using (customer_id) where customer_id = 1").is_empty());
-        assert!(r("select x.a from (select 1 a) x join customer c on c.customer_id = x.a").is_empty());
+        assert!(
+            r("select amount from payment where customer_id in (select customer_id from customer)")
+                .is_empty()
+        );
+        assert!(
+            r("select first_name fn, count(*) n from customer group by fn order by n desc")
+                .is_empty()
+        );
+        assert!(
+            r("select * from customer join payment using (customer_id) where customer_id = 1")
+                .is_empty()
+        );
+        assert!(
+            r("select x.a from (select 1 a) x join customer c on c.customer_id = x.a").is_empty()
+        );
         assert!(r("select customer_id from customer union select customer_id from payment order by customer_id").is_empty());
         for ok in [
             "select customer_id from customer where first_name is not distinct from last_name",
@@ -566,21 +716,53 @@ mod tests {
     fn other_databases() {
         const ORDERS: (&str, &str, &[&str]) = ("shop", "orders", &["id", "total"]);
         let r = |sql: &str, info: &LintInfo| {
-            keys(&run_other(sql, DbKind::Mysql, LintMode::Full, Some(info), &[CUSTOMER, PAYMENT], "sakila", &[ORDERS]))
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect::<Vec<_>>()
+            keys(&run_other(
+                sql,
+                DbKind::Mysql,
+                LintMode::Full,
+                Some(info),
+                &[CUSTOMER, PAYMENT],
+                "sakila",
+                &[ORDERS],
+            ))
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect::<Vec<_>>()
         };
         let one = |t: &str, k: &str| vec![(t.to_string(), k.to_string())];
         let info = server();
         assert!(r("select o.id, o.total, c.first_name from shop.orders o join sakila.customer c on c.customer_id = o.id", &info).is_empty());
-        assert_eq!(r("select * from shop.order", &info), one("order", "lint.unknownTable"));
-        assert_eq!(r("select * from shp.orders", &info), one("shp", "lint.unknownDatabase"));
-        assert_eq!(r("select o.totl from shop.orders o", &info), one("totl", "lint.unknownColumn"));
-        assert_eq!(r("select totl from shop.orders", &info), one("totl", "lint.unknownColumnBare"));
-        assert_eq!(r("insert into shop.orders (id, totl) values (1, 2)", &info), one("totl", "lint.unknownColumn"));
-        assert!(r("select * from information_schema.tables, INFORMATION_SCHEMA.TABLES", &info).is_empty());
-        assert!(r("create database shp; select * from shp.t", &info).is_empty(), "前面刚建的库");
+        assert_eq!(
+            r("select * from shop.order", &info),
+            one("order", "lint.unknownTable")
+        );
+        assert_eq!(
+            r("select * from shp.orders", &info),
+            one("shp", "lint.unknownDatabase")
+        );
+        assert_eq!(
+            r("select o.totl from shop.orders o", &info),
+            one("totl", "lint.unknownColumn")
+        );
+        assert_eq!(
+            r("select totl from shop.orders", &info),
+            one("totl", "lint.unknownColumnBare")
+        );
+        assert_eq!(
+            r("insert into shop.orders (id, totl) values (1, 2)", &info),
+            one("totl", "lint.unknownColumn")
+        );
+        assert!(
+            r(
+                "select * from information_schema.tables, INFORMATION_SCHEMA.TABLES",
+                &info
+            )
+            .is_empty()
+        );
+        assert!(
+            r("create database shp; select * from shp.t", &info).is_empty(),
+            "前面刚建的库"
+        );
         // 不知道全部数据库时，其他前缀不检查。
         assert!(r("select * from shp.orders", &sakila()).is_empty());
 
@@ -588,20 +770,39 @@ mod tests {
         let mut none = server();
         none.search.clear();
         assert!(r("select * from whatever", &none).is_empty());
-        assert_eq!(r("select * from sakila.custmer", &none), one("custmer", "lint.unknownTable"));
+        assert_eq!(
+            r("select * from sakila.custmer", &none),
+            one("custmer", "lint.unknownTable")
+        );
 
         // 区分大小写时 information_schema 也不区分。
         let mut cs = server();
         cs.case_sensitive = true;
-        assert!(r("select * from information_schema.tables; select * from INFORMATION_SCHEMA.TABLES", &cs).is_empty());
-        assert_eq!(r("select * from Shop.orders", &cs), one("Shop", "lint.unknownDatabase"));
+        assert!(
+            r(
+                "select * from information_schema.tables; select * from INFORMATION_SCHEMA.TABLES",
+                &cs
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            r("select * from Shop.orders", &cs),
+            one("Shop", "lint.unknownDatabase")
+        );
     }
 
     #[test]
     fn case_sensitive_mysql() {
         let mut info = sakila();
         info.case_sensitive = true;
-        let r = run_with("select * from Customer; select * from customer", DbKind::Mysql, LintMode::Full, Some(&info), &[], "sakila");
+        let r = run_with(
+            "select * from Customer; select * from customer",
+            DbKind::Mysql,
+            LintMode::Full,
+            Some(&info),
+            &[],
+            "sakila",
+        );
         assert_eq!(keys(&r), [("Customer", "lint.unknownTable")]);
     }
 
@@ -620,16 +821,40 @@ mod tests {
             scopes: vec!["audit".into()],
             all_scopes: true,
         };
-        let r = |sql: &str| run_with(sql, DbKind::Postgres, LintMode::Full, Some(&info), &[("users", &["id", "Title"])], "public");
+        let r = |sql: &str| {
+            run_with(
+                sql,
+                DbKind::Postgres,
+                LintMode::Full,
+                Some(&info),
+                &[("users", &["id", "Title"])],
+                "public",
+            )
+        };
         assert!(r("select * from users u join orders o on o.user_id = u.id, pg_class").is_empty());
         assert!(r("select * from app.orders, audit.log, pg_temp.t, pg_temp_3.t").is_empty());
-        assert_eq!(keys(&r("select * from app.users")), [("users", "lint.unknownTable")]);
-        assert_eq!(keys(&r("select * from audit.logs")), [("logs", "lint.unknownTable")]);
-        assert_eq!(keys(&r("select * from other.t")), [("other", "lint.unknownSchema")]);
+        assert_eq!(
+            keys(&r("select * from app.users")),
+            [("users", "lint.unknownTable")]
+        );
+        assert_eq!(
+            keys(&r("select * from audit.logs")),
+            [("logs", "lint.unknownTable")]
+        );
+        assert_eq!(
+            keys(&r("select * from other.t")),
+            [("other", "lint.unknownSchema")]
+        );
         assert!(r("create schema other; select * from other.t").is_empty());
-        assert_eq!(keys(&r("select * from \"Users\"")), [("\"Users\"", "lint.unknownTable")]);
+        assert_eq!(
+            keys(&r("select * from \"Users\"")),
+            [("\"Users\"", "lint.unknownTable")]
+        );
         assert!(r("select \"Title\" from users").is_empty());
-        assert_eq!(keys(&r("select title from users")), [("title", "lint.unknownColumnBare")]);
+        assert_eq!(
+            keys(&r("select title from users")),
+            [("title", "lint.unknownColumnBare")]
+        );
         assert!(r("select ctid, u from users u").is_empty());
     }
 
@@ -639,26 +864,66 @@ mod tests {
             version: "3.46.0".into(),
             case_sensitive: false,
             search: vec!["temp".into(), "main".into(), "aux".into()],
-            relations: vec![("main".into(), "t".into()), ("aux".into(), "logs".into()), ("main".into(), "sqlite_master".into())],
+            relations: vec![
+                ("main".into(), "t".into()),
+                ("aux".into(), "logs".into()),
+                ("main".into(), "sqlite_master".into()),
+            ],
             ..LintInfo::default()
         };
-        let r = |sql: &str| run_with(sql, DbKind::Sqlite, LintMode::Full, Some(&info), &[("t", &["a", "b"])], "main");
-        assert!(r("select rowid, a, \"zzz\" from t join logs; select * from aux.logs, sqlite_master").is_empty());
+        let r = |sql: &str| {
+            run_with(
+                sql,
+                DbKind::Sqlite,
+                LintMode::Full,
+                Some(&info),
+                &[("t", &["a", "b"])],
+                "main",
+            )
+        };
+        assert!(
+            r("select rowid, a, \"zzz\" from t join logs; select * from aux.logs, sqlite_master")
+                .is_empty()
+        );
         assert!(r("select * from json_each('[1]') j, pragma_table_info('t')").is_empty());
-        assert_eq!(keys(&r("select c from t")), [("c", "lint.unknownColumnBare")]);
+        assert_eq!(
+            keys(&r("select c from t")),
+            [("c", "lint.unknownColumnBare")]
+        );
     }
 
     #[test]
     fn structure_and_scripts() {
-        assert_eq!(keys(&run("select 'abc", DbKind::Mysql)), [("'", "lint.unclosedString")]);
-        assert_eq!(keys(&run("select 1; select (1", DbKind::Postgres)), [("(", "lint.unclosedParen")]);
+        assert_eq!(
+            keys(&run("select 'abc", DbKind::Mysql)),
+            [("'", "lint.unclosedString")]
+        );
+        assert_eq!(
+            keys(&run("select 1; select (1", DbKind::Postgres)),
+            [("(", "lint.unclosedParen")]
+        );
         let sql = "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END //\n";
-        assert_eq!(keys(&run(sql, DbKind::Mysql)), [("DELIMITER", "lint.delimiterNotRestored")]);
-        assert_eq!(keys(&run("select 1;\nseL * FROM AA;", DbKind::Mysql)), [("seL", "lint.unknownStatementHint")]);
-        assert_eq!(keys(&run("SELECT 1;\n42 SELECT 1;", DbKind::Postgres)), [("42", "lint.badStart")]);
+        assert_eq!(
+            keys(&run(sql, DbKind::Mysql)),
+            [("DELIMITER", "lint.delimiterNotRestored")]
+        );
+        assert_eq!(
+            keys(&run("select 1;\nseL * FROM AA;", DbKind::Mysql)),
+            [("seL", "lint.unknownStatementHint")]
+        );
+        assert_eq!(
+            keys(&run("SELECT 1;\n42 SELECT 1;", DbKind::Postgres)),
+            [("42", "lint.badStart")]
+        );
         assert!(run(&format!("{sql}DELIMITER ;\nCALL p();"), DbKind::Mysql).is_empty());
         // 不检查的语句类型写错也不报。
-        assert!(run("CREATE TABLE t (a int,, b int); SHOW TABLESS; SET x = ;", DbKind::Mysql).is_empty());
+        assert!(
+            run(
+                "CREATE TABLE t (a int,, b int); SHOW TABLESS; SET x = ;",
+                DbKind::Mysql
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -673,7 +938,14 @@ mod tests {
         assert!(run(sql, DbKind::Mysql).is_empty(), "不知道版本时不检查");
         let mut info = sakila();
         info.version = "5.7.44-log".into();
-        let r = run_with(sql, DbKind::Mysql, LintMode::Syntax, Some(&info), &[], "sakila");
+        let r = run_with(
+            sql,
+            DbKind::Mysql,
+            LintMode::Syntax,
+            Some(&info),
+            &[],
+            "sakila",
+        );
         assert_eq!(keys(&r), [("with", "lint.versionTooLow")]);
     }
 }

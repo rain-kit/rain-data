@@ -57,7 +57,11 @@ impl SshService {
     /// path 是 ssh.json，密钥列表 keys.json 放在同一个目录。
     pub fn new(path: PathBuf, secrets: Arc<Secrets>, events: Arc<dyn EventSink>) -> Self {
         SshService {
-            keys: KeyService::new(path.with_file_name("keys.json"), secrets.clone(), events.clone()),
+            keys: KeyService::new(
+                path.with_file_name("keys.json"),
+                secrets.clone(),
+                events.clone(),
+            ),
             path,
             lock: Mutex::new(()),
             secrets,
@@ -100,7 +104,8 @@ impl SshService {
                 p
             })
             .collect();
-        let data = serde_json::to_vec_pretty(&SshFile { profiles }).map_err(|e| error::SSH_FILE_IO.cause(e))?;
+        let data = serde_json::to_vec_pretty(&SshFile { profiles })
+            .map_err(|e| error::SSH_FILE_IO.cause(e))?;
         write_file_atomic(&self.path, &data).map_err(|e| error::SSH_FILE_IO.cause(e))?;
         Ok(out)
     }
@@ -111,7 +116,8 @@ impl SshService {
     }
 
     fn changed(&self) {
-        self.events.emit(events::SSH_CHANGED, serde_json::Value::Null);
+        self.events
+            .emit(events::SSH_CHANGED, serde_json::Value::Null);
     }
 
     fn view(&self, mut p: SshProfile) -> SshView {
@@ -172,7 +178,14 @@ impl SshService {
     pub fn delete_key(&self, id: &str) -> ApiResult<()> {
         let users = self.key_users(id)?;
         if !users.is_empty() {
-            let (count, names) = (users.len(), users.iter().map(|u| u.1.as_str()).collect::<Vec<_>>().join(", "));
+            let (count, names) = (
+                users.len(),
+                users
+                    .iter()
+                    .map(|u| u.1.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
             return Err(error::KEY_IN_USE.msg(msg!(
                 "err.key.inUse",
                 "还有 {count} 个 SSH 配置在使用这个密钥：{names}",
@@ -202,7 +215,10 @@ impl SshService {
                 p.id = new_id();
                 p.created_at = Some(Local::now());
             } else {
-                let old = list.iter().find(|x| x.id == p.id).ok_or(error::SSH_NOT_FOUND)?;
+                let old = list
+                    .iter()
+                    .find(|x| x.id == p.id)
+                    .ok_or(error::SSH_NOT_FOUND)?;
                 p.created_at = old.created_at;
             }
             self.store_secrets(&mut p)?;
@@ -233,7 +249,10 @@ impl SshService {
     /// 删除配置和它的密码。是否还有连接在用由调用方检查。
     pub(super) fn delete(&self, id: &str) -> ApiResult<()> {
         let p = self.modify(|list| {
-            let idx = list.iter().position(|p| p.id == id).ok_or(error::SSH_NOT_FOUND)?;
+            let idx = list
+                .iter()
+                .position(|p| p.id == id)
+                .ok_or(error::SSH_NOT_FOUND)?;
             Ok(list.remove(idx))
         })?;
         if let Err(e) = self.secrets.delete_all(&p.secret_id()) {
@@ -355,7 +374,10 @@ mod tests {
         assert!(v.profile.server.password.is_empty());
         assert_eq!(v.saved_secrets, ["ssh.password"]);
         let raw = std::fs::read_to_string(dir.join("ssh.json")).unwrap();
-        assert!(!raw.contains("sshpw") && !raw.contains("PRIVATE KEY"), "密码和私钥不能写入 ssh.json");
+        assert!(
+            !raw.contains("sshpw") && !raw.contains("PRIVATE KEY"),
+            "密码和私钥不能写入 ssh.json"
+        );
 
         // 密码留空保持原值；私钥和私钥密码从密钥管理填入；改成 Agent 后不再保存密码。
         let mut p = v.profile.clone();
@@ -382,7 +404,10 @@ mod tests {
 
         s.delete(&v.profile.id).unwrap();
         assert!(s.list().unwrap().is_empty());
-        assert_eq!(s.resolve(&v.profile.id).unwrap_err().code, error::SSH_NOT_FOUND.0);
+        assert_eq!(
+            s.resolve(&v.profile.id).unwrap_err().code,
+            error::SSH_NOT_FOUND.0
+        );
         s.delete_key(&key).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -394,16 +419,29 @@ mod tests {
         let mut other = profile("sshpw", &key);
         other.name = "from file".into();
         assert_eq!(s.import(other.clone()).unwrap(), id, "登录目标相同时复用");
-        assert_eq!(s.resolve(&id).unwrap().server.password, "sshpw", "补上没保存的密码");
+        assert_eq!(
+            s.resolve(&id).unwrap().server.password,
+            "sshpw",
+            "补上没保存的密码"
+        );
         other.server.password = "changed".into();
         s.import(other.clone()).unwrap();
-        assert_eq!(s.resolve(&id).unwrap().server.password, "sshpw", "已保存的密码不覆盖");
+        assert_eq!(
+            s.resolve(&id).unwrap().server.password,
+            "sshpw",
+            "已保存的密码不覆盖"
+        );
 
         other.server.user = "root".into();
         let new = s.import(other).unwrap();
         assert_ne!(new, id);
         assert_eq!(s.list().unwrap().len(), 2);
-        assert_eq!(s.export(Some(std::slice::from_ref(&new))).unwrap()[0].server.password, "changed");
+        assert_eq!(
+            s.export(Some(std::slice::from_ref(&new))).unwrap()[0]
+                .server
+                .password,
+            "changed"
+        );
         assert_eq!(s.export(None).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -425,11 +463,21 @@ mod tests {
         let k = s.keys().get(&p.jumps[0].key_id).unwrap();
         assert_eq!(k.name, "id_other");
         assert_ne!(k.id, key);
-        assert_eq!(s.import(from(&file.display().to_string())).unwrap(), id, "同一个私钥文件只导入一次");
+        assert_eq!(
+            s.import(from(&file.display().to_string())).unwrap(),
+            id,
+            "同一个私钥文件只导入一次"
+        );
         assert_eq!(s.keys().list().unwrap().len(), 2);
 
-        let id = s.import(from(&dir.join("missing").display().to_string())).unwrap();
-        assert_eq!(s.get(&id).unwrap().jumps[0].auth, SshAuth::Agent, "读不了的私钥文件改用 ssh-agent");
+        let id = s
+            .import(from(&dir.join("missing").display().to_string()))
+            .unwrap();
+        assert_eq!(
+            s.get(&id).unwrap().jumps[0].auth,
+            SshAuth::Agent,
+            "读不了的私钥文件改用 ssh-agent"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

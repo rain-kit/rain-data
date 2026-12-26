@@ -630,7 +630,9 @@ impl QueryService {
             if e.connection_lost {
                 st.discard();
             }
-            let position = e.position.map(|p| base + stmt.start16 + char_to_utf16(text, p));
+            let position = e
+                .position
+                .map(|p| base + stmt.start16 + char_to_utf16(text, p));
             let mut err = ApiError::from(e);
             err.position = position;
             err

@@ -36,7 +36,10 @@ enum C {
 
 impl C {
     fn is_expr(self) -> bool {
-        matches!(self, C::Select | C::On | C::Where | C::Group | C::Having | C::Order | C::Set)
+        matches!(
+            self,
+            C::Select | C::On | C::Where | C::Group | C::Having | C::Order | C::Set
+        )
     }
 }
 
@@ -75,16 +78,33 @@ enum Ref {
 
 /// 后面跟着表达式的关键字：它们后面的名称是列引用，其他单词后面的名称是别名。
 const EXPR_START: &[&str] = &[
-    "SELECT", "WHERE", "AND", "OR", "NOT", "ON", "BY", "HAVING", "WHEN", "THEN", "ELSE", "CASE", "IN", "IS", "LIKE",
-    "ILIKE", "BETWEEN", "DISTINCT", "ALL", "ANY", "SOME", "EXISTS", "SET", "XOR", "REGEXP", "RLIKE", "GLOB", "MATCH",
-    "DIV", "MOD", "FROM", "FOR",
+    "SELECT", "WHERE", "AND", "OR", "NOT", "ON", "BY", "HAVING", "WHEN", "THEN", "ELSE", "CASE",
+    "IN", "IS", "LIKE", "ILIKE", "BETWEEN", "DISTINCT", "ALL", "ANY", "SOME", "EXISTS", "SET",
+    "XOR", "REGEXP", "RLIKE", "GLOB", "MATCH", "DIV", "MOD", "FROM", "FOR",
 ];
 
 /// 表名后面不是别名的单词（子句关键字由 `clause` 先处理）。
-const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "FULL", "WITH", "ORDINALITY"];
+const JOIN_WORDS: &[&str] = &[
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "OUTER",
+    "CROSS",
+    "FULL",
+    "WITH",
+    "ORDINALITY",
+];
 
 /// 表名前面可以出现的修饰词。
-const TABLE_MODIFIERS: &[&str] = &["LATERAL", "ONLY", "LOW_PRIORITY", "HIGH_PRIORITY", "DELAYED", "IGNORE", "QUICK"];
+const TABLE_MODIFIERS: &[&str] = &[
+    "LATERAL",
+    "ONLY",
+    "LOW_PRIORITY",
+    "HIGH_PRIORITY",
+    "DELAYED",
+    "IGNORE",
+    "QUICK",
+];
 
 /// MySQL 里不带括号的函数和 SELECT 的修饰词，不是列。
 const MYSQL_NOT_COLUMNS: &[&str] = &[
@@ -105,7 +125,10 @@ const MYSQL_NOT_COLUMNS: &[&str] = &[
 fn implicit_column(kind: DbKind, name: &str) -> bool {
     match kind {
         DbKind::Sqlite => matches!(name, "rowid" | "oid" | "_rowid_"),
-        DbKind::Postgres => matches!(name, "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" | "oid"),
+        DbKind::Postgres => matches!(
+            name,
+            "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" | "oid"
+        ),
         _ => false,
     }
 }
@@ -188,10 +211,19 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     /// 分析一块查询，返回里面的子查询（起止位置和所属的块）。
-    fn block(&mut self, start: usize, end: usize, parent: Option<usize>, after_setop: bool) -> Vec<(usize, usize, Option<usize>)> {
+    fn block(
+        &mut self,
+        start: usize,
+        end: usize,
+        parent: Option<usize>,
+        after_setop: bool,
+    ) -> Vec<(usize, usize, Option<usize>)> {
         let s = self.scan;
         let id = self.blocks.len();
-        self.blocks.push(Block { parent, ..Default::default() });
+        self.blocks.push(Block {
+            parent,
+            ..Default::default()
+        });
         let top = parent.is_none() && start == 0;
         let mut children = Vec::new();
         let mut c = C::None;
@@ -296,7 +328,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                         continue;
                     }
                 }
-                if let Some(next) = self.clause(i, &w, c, top && i == start, &mut stmt, after_setop, id) {
+                if let Some(next) =
+                    self.clause(i, &w, c, top && i == start, &mut stmt, after_setop, id)
+                {
                     if next == C::Group || next == C::Order {
                         i += 1;
                     }
@@ -329,7 +363,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                         self.set_alias(id, i + 1);
                         named = false;
                         i += 2;
-                    } else if ["USE", "FORCE", "IGNORE"].iter().any(|k| s.is(i, k)) && (s.is(i + 1, "INDEX") || s.is(i + 1, "KEY")) {
+                    } else if ["USE", "FORCE", "IGNORE"].iter().any(|k| s.is(i, k))
+                        && (s.is(i + 1, "INDEX") || s.is(i + 1, "KEY"))
+                    {
                         named = false;
                         while i < end && !s.punct(i, '(') {
                             i += 1;
@@ -382,7 +418,16 @@ impl<'s, 'a> Walker<'s, 'a> {
 
     /// 遇到子句关键字时的新状态，不是子句关键字时返回 None。
     #[allow(clippy::too_many_arguments)]
-    fn clause(&mut self, i: usize, w: &str, c: C, first: bool, stmt: &mut String, after_setop: bool, id: usize) -> Option<C> {
+    fn clause(
+        &mut self,
+        i: usize,
+        w: &str,
+        c: C,
+        first: bool,
+        stmt: &mut String,
+        after_setop: bool,
+        id: usize,
+    ) -> Option<C> {
         let s = self.scan;
         let skipping = c == C::Skip;
         let tables = matches!(c, C::From | C::Factor);
@@ -456,7 +501,11 @@ impl<'s, 'a> Walker<'s, 'a> {
     }
 
     fn add_derived(&mut self, id: usize) {
-        self.blocks[id].tables.push(Table { quals: Vec::new(), label: String::new(), cols: None });
+        self.blocks[id].tables.push(Table {
+            quals: Vec::new(),
+            label: String::new(),
+            cols: None,
+        });
     }
 
     fn set_alias(&mut self, id: usize, tok: usize) {
@@ -474,7 +523,11 @@ impl<'s, 'a> Walker<'s, 'a> {
         let (name, quoted) = s.name(*parts.last().unwrap_or(&0));
         let norm = self.ctx.names.table(&name, quoted);
         let cols = if func { None } else { self.lookup(parts) };
-        self.blocks[id].tables.push(Table { quals: vec![norm], label: name, cols });
+        self.blocks[id].tables.push(Table {
+            quals: vec![norm],
+            label: name,
+            cols,
+        });
     }
 
     fn insert_target(&mut self, parts: &[usize]) {
@@ -513,16 +566,30 @@ impl<'s, 'a> Walker<'s, 'a> {
                 self.unknown_scope(index, parts[0], raw);
                 return None;
             }
-            Some((sc, _)) => index.tables.contains(&(sc.clone(), norm.clone())).then(|| sc.clone()),
-            None if ctx.loose || self.script.scope_changed || index.search.is_empty() => return None,
-            None => index.search.iter().find(|sc| index.tables.contains(&((*sc).clone(), norm.clone()))).cloned(),
+            Some((sc, _)) => index
+                .tables
+                .contains(&(sc.clone(), norm.clone()))
+                .then(|| sc.clone()),
+            None if ctx.loose || self.script.scope_changed || index.search.is_empty() => {
+                return None;
+            }
+            None => index
+                .search
+                .iter()
+                .find(|sc| index.tables.contains(&((*sc).clone(), norm.clone())))
+                .cloned(),
         };
         match found {
             Some(sc) => ctx.columns.get(&(sc, norm)),
             None if self.script.scope_changed => None,
             None => {
                 let t = s.toks[last];
-                self.out.push(Diag::new(t.start, t.end, Severity::Warning, msg!("lint.unknownTable", "表 {table} 不存在", table = name)));
+                self.out.push(Diag::new(
+                    t.start,
+                    t.end,
+                    Severity::Warning,
+                    msg!("lint.unknownTable", "表 {table} 不存在", table = name),
+                ));
                 None
             }
         }
@@ -532,23 +599,38 @@ impl<'s, 'a> Walker<'s, 'a> {
     fn unknown_scope(&mut self, index: &LintIndex, tok: usize, name: &str) {
         let lower = name.to_lowercase();
         // PostgreSQL 的临时模式（pg_temp、pg_temp_N）不在列表里。
-        let temp = self.kind == DbKind::Postgres && (lower.starts_with("pg_temp") || lower.starts_with("pg_toast_temp"));
-        if !index.all_scopes || self.ctx.loose || self.script.scope_changed || self.script.created_scopes.contains(&lower) || temp {
+        let temp = self.kind == DbKind::Postgres
+            && (lower.starts_with("pg_temp") || lower.starts_with("pg_toast_temp"));
+        if !index.all_scopes
+            || self.ctx.loose
+            || self.script.scope_changed
+            || self.script.created_scopes.contains(&lower)
+            || temp
+        {
             return;
         }
         let t = self.scan.toks[tok];
         let message = if self.kind == DbKind::Postgres {
             msg!("lint.unknownSchema", "模式 {schema} 不存在", schema = name)
         } else {
-            msg!("lint.unknownDatabase", "数据库 {database} 不存在", database = name)
+            msg!(
+                "lint.unknownDatabase",
+                "数据库 {database} 不存在",
+                database = name
+            )
         };
-        self.out.push(Diag::new(t.start, t.end, Severity::Warning, message));
+        self.out
+            .push(Diag::new(t.start, t.end, Severity::Warning, message));
     }
 
     /// 前一个记号说明当前名称不是列引用（类型转换、别名定义、排序规则等）。
     fn not_column(&self, i: usize) -> bool {
         let s = self.scan;
-        i > 0 && (s.punct(i - 1, '.') || s.punct(i - 1, ':') || s.is(i - 1, "AS") || s.is(i - 1, "COLLATE"))
+        i > 0
+            && (s.punct(i - 1, '.')
+                || s.punct(i - 1, ':')
+                || s.is(i - 1, "AS")
+                || s.is(i - 1, "COLLATE"))
     }
 
     /// 名称在别名的位置上：前面是一个完整的表达式（值、名称或右括号）。
@@ -594,7 +676,10 @@ impl<'s, 'a> Walker<'s, 'a> {
             }
             return j + 1;
         }
-        if quals_only || s.punct(i + 1, '(') || (i > 0 && (s.punct(i - 1, '.') || s.punct(i - 1, ':'))) {
+        if quals_only
+            || s.punct(i + 1, '(')
+            || (i > 0 && (s.punct(i - 1, '.') || s.punct(i - 1, ':')))
+        {
             return i + 1;
         }
         if i > 0 && (s.is(i - 1, "AS") || self.alias_position(i)) {
@@ -625,7 +710,12 @@ impl<'s, 'a> Walker<'s, 'a> {
     fn find_qual(&self, id: usize, q: &str) -> Option<&Table<'a>> {
         let mut cur = Some(id);
         while let Some(b) = cur {
-            if let Some(t) = self.blocks[b].tables.iter().rev().find(|t| t.quals.iter().any(|x| x == q)) {
+            if let Some(t) = self.blocks[b]
+                .tables
+                .iter()
+                .rev()
+                .find(|t| t.quals.iter().any(|x| x == q))
+            {
                 return Some(t);
             }
             cur = self.blocks[b].parent;
@@ -668,20 +758,35 @@ impl<'s, 'a> Walker<'s, 'a> {
                                 if let (Some(col), Some(cols)) = (col, t.cols) {
                                     let (cn, cq) = s.name(col);
                                     let cnorm = names.column(&cn, cq);
-                                    if !cols.contains(&cnorm) && !implicit_column(self.kind, &cnorm) {
+                                    if !cols.contains(&cnorm) && !implicit_column(self.kind, &cnorm)
+                                    {
                                         let tk = s.toks[col];
                                         out.push(Diag::new(
                                             tk.start,
                                             tk.end,
                                             Severity::Warning,
-                                            msg!("lint.unknownColumn", "表 {table} 没有列 {column}", table = t.label, column = cn),
+                                            msg!(
+                                                "lint.unknownColumn",
+                                                "表 {table} 没有列 {column}",
+                                                table = t.label,
+                                                column = cn
+                                            ),
                                         ));
                                     }
                                 }
                             }
                             None => {
                                 let tk = s.toks[q];
-                                out.push(Diag::new(tk.start, tk.end, Severity::Warning, msg!("lint.undefinedAlias", "没有定义表或别名 {name}", name = qn)));
+                                out.push(Diag::new(
+                                    tk.start,
+                                    tk.end,
+                                    Severity::Warning,
+                                    msg!(
+                                        "lint.undefinedAlias",
+                                        "没有定义表或别名 {name}",
+                                        name = qn
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -694,7 +799,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                         }
                     }
                     Ref::InsertCol { tok } => {
-                        let Some(cols) = self.target_cols else { continue };
+                        let Some(cols) = self.target_cols else {
+                            continue;
+                        };
                         let (cn, cq) = s.name(tok);
                         if !cols.contains(&names.column(&cn, cq)) {
                             let tk = s.toks[tok];
@@ -702,7 +809,12 @@ impl<'s, 'a> Walker<'s, 'a> {
                                 tk.start,
                                 tk.end,
                                 Severity::Warning,
-                                msg!("lint.unknownColumn", "表 {table} 没有列 {column}", table = self.target_label, column = cn),
+                                msg!(
+                                    "lint.unknownColumn",
+                                    "表 {table} 没有列 {column}",
+                                    table = self.target_label,
+                                    column = cn
+                                ),
                             ));
                         }
                     }
@@ -730,19 +842,37 @@ impl<'s, 'a> Walker<'s, 'a> {
             return None;
         }
         let tnorm = names.table(&name, quoted);
-        if chain.iter().any(|&b| self.blocks[b].tables.iter().any(|t| t.quals.contains(&tnorm))) {
+        if chain.iter().any(|&b| {
+            self.blocks[b]
+                .tables
+                .iter()
+                .any(|t| t.quals.contains(&tnorm))
+        }) {
             return None;
         }
         let tk = s.toks[tok];
         if self.complete(id) {
-            let hits: Vec<&Table> = blk.tables.iter().filter(|t| t.cols.is_some_and(|c| c.contains(&norm))).collect();
+            let hits: Vec<&Table> = blk
+                .tables
+                .iter()
+                .filter(|t| t.cols.is_some_and(|c| c.contains(&norm)))
+                .collect();
             if hits.len() >= 2 && !blk.no_ambiguity {
-                let tables = hits.iter().map(|t| t.label.as_str()).collect::<Vec<_>>().join(", ");
+                let tables = hits
+                    .iter()
+                    .map(|t| t.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Some(Diag::new(
                     tk.start,
                     tk.end,
                     Severity::Warning,
-                    msg!("lint.ambiguousColumn", "列 {column} 有歧义，{tables} 里都有", column = name, tables),
+                    msg!(
+                        "lint.ambiguousColumn",
+                        "列 {column} 有歧义，{tables} 里都有",
+                        column = name,
+                        tables
+                    ),
                 ));
             }
             if !hits.is_empty() {
@@ -762,9 +892,17 @@ impl<'s, 'a> Walker<'s, 'a> {
             }
         }
         // SQLite 里找不到列时，双引号的名称会当成字符串。
-        if !any_table || (quoted && self.kind == DbKind::Sqlite) || (blk.aliases.contains(&lower) && clause != C::Select) {
+        if !any_table
+            || (quoted && self.kind == DbKind::Sqlite)
+            || (blk.aliases.contains(&lower) && clause != C::Select)
+        {
             return None;
         }
-        Some(Diag::new(tk.start, tk.end, Severity::Warning, msg!("lint.unknownColumnBare", "找不到列 {column}", column = name)))
+        Some(Diag::new(
+            tk.start,
+            tk.end,
+            Severity::Warning,
+            msg!("lint.unknownColumnBare", "找不到列 {column}", column = name),
+        ))
     }
 }

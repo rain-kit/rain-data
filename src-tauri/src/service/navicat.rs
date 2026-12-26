@@ -93,7 +93,11 @@ pub fn decrypt(hex: &str, new_format: bool) -> String {
         return String::new();
     }
     // 解错时得到的多半不是 UTF-8 或带控制字符。
-    let text = |b: Vec<u8>| String::from_utf8(b).ok().filter(|s| !s.chars().any(char::is_control));
+    let text = |b: Vec<u8>| {
+        String::from_utf8(b)
+            .ok()
+            .filter(|s| !s.chars().any(char::is_control))
+    };
     let v12 = || decrypt12(&data).and_then(text);
     let v11 = || text(decrypt11(&data));
     let r = if new_format {
@@ -171,7 +175,10 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
             }
         }
         if yes("KeepAlive") {
-            c.keepalive = a("KeepAliveInterval").parse().unwrap_or(240).min(MAX_KEEPALIVE);
+            c.keepalive = a("KeepAliveInterval")
+                .parse()
+                .unwrap_or(240)
+                .min(MAX_KEEPALIVE);
         }
         if yes("SSL") {
             c.ssl.ca_file = a("SSL_CACert");
@@ -183,7 +190,9 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
                 "VERIFY-CA" | "VERIFY_CA" => SslMode::VerifyCa,
                 "VERIFY-FULL" | "VERIFY_FULL" => SslMode::VerifyFull,
                 "REQUIRE" => SslMode::Require,
-                _ if !c.ssl.ca_file.is_empty() && !yes("SSL_WeakCertValidation") => SslMode::VerifyCa,
+                _ if !c.ssl.ca_file.is_empty() && !yes("SSL_WeakCertValidation") => {
+                    SslMode::VerifyCa
+                }
                 _ => SslMode::Require,
             };
         }
@@ -235,10 +244,19 @@ mod tests {
 
     #[test]
     fn known_vectors() {
-        assert_eq!(decrypt("0EA71F51DD37BFB60CCBA219BE3A", false), "This is a test");
-        assert_eq!(decrypt("B75D320B6211468D63EB3B67C9E85933", true), "This is a test");
+        assert_eq!(
+            decrypt("0EA71F51DD37BFB60CCBA219BE3A", false),
+            "This is a test"
+        );
+        assert_eq!(
+            decrypt("B75D320B6211468D63EB3B67C9E85933", true),
+            "This is a test"
+        );
         // 文件版本标错时换另一种方式再试。
-        assert_eq!(decrypt("B75D320B6211468D63EB3B67C9E85933", false), "This is a test");
+        assert_eq!(
+            decrypt("B75D320B6211468D63EB3B67C9E85933", false),
+            "This is a test"
+        );
         let hex = crate::core::db::hex_upper(&encrypt12("密码 123".as_bytes()));
         assert_eq!(decrypt(&hex, true), "密码 123");
         assert_eq!(decrypt("", true), "");
@@ -292,9 +310,19 @@ mod tests {
         let list = parse(xml).unwrap();
         assert_eq!(list.len(), 3);
         assert!(list.iter().all(|c| c.kind == DbKind::Redis));
-        assert_eq!((list[0].user.as_str(), list[0].password.as_str()), ("", "This is a test"));
+        assert_eq!(
+            (list[0].user.as_str(), list[0].password.as_str()),
+            ("", "This is a test")
+        );
         assert_eq!((list[0].port, list[0].database.as_str()), (16379, "3"));
-        assert_eq!((list[1].user.as_str(), list[1].port, list[1].database.as_str()), ("app", 6379, ""));
+        assert_eq!(
+            (
+                list[1].user.as_str(),
+                list[1].port,
+                list[1].database.as_str()
+            ),
+            ("app", 6379, "")
+        );
         assert!(list[1].kv.cluster.enabled && !list[0].kv.cluster.enabled);
         assert_eq!((list[2].user.as_str(), list[2].password.as_str()), ("", ""));
     }

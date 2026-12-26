@@ -10,9 +10,11 @@ use crate::core::schema::RoutineParam;
 /// 源码拆成要执行的语句。PostgreSQL 按语句拆（可以带 COMMENT ON）；
 /// MySQL 的例程体里有分号，没有写 DELIMITER 时整段作为一条语句。
 pub fn source_statements(kind: DbKind, src: &str) -> Vec<Stmt> {
-    let has_delimiter = src
-        .lines()
-        .any(|l| l.trim_start().get(..10).is_some_and(|w| w.eq_ignore_ascii_case("DELIMITER ")));
+    let has_delimiter = src.lines().any(|l| {
+        l.trim_start()
+            .get(..10)
+            .is_some_and(|w| w.eq_ignore_ascii_case("DELIMITER "))
+    });
     if kind != DbKind::Mysql || has_delimiter {
         return split(src, kind);
     }
@@ -93,12 +95,18 @@ pub fn template(scope: Scope, kind: ObjectKind) -> Option<String> {
         _ => return None,
     }
     let function = kind == ObjectKind::Function;
-    let name = if function { "new_function" } else { "new_procedure" };
+    let name = if function {
+        "new_function"
+    } else {
+        "new_procedure"
+    };
     Some(match scope.kind {
         DbKind::Mysql => {
             let name = scope.kind.quote_ident(name);
             if function {
-                format!("CREATE FUNCTION {name}(p1 INT)\nRETURNS INT\nDETERMINISTIC\nBEGIN\n  RETURN p1;\nEND")
+                format!(
+                    "CREATE FUNCTION {name}(p1 INT)\nRETURNS INT\nDETERMINISTIC\nBEGIN\n  RETURN p1;\nEND"
+                )
             } else {
                 format!("CREATE PROCEDURE {name}(IN p1 INT)\nBEGIN\n  SELECT p1;\nEND")
             }
@@ -129,11 +137,21 @@ fn mode(p: &RoutineParam) -> String {
 /// 调用语句。values 是各参数的 SQL 表达式，与 params 一一对应，空的表示 NULL。
 /// MySQL 存储过程的 OUT / INOUT 参数用会话变量传递，调用后再查出来；
 /// PostgreSQL 的参数按声明的类型转换，避免重载时选错函数。
-pub fn call(scope: Scope, kind: ObjectKind, name: &str, params: &[RoutineParam], values: &[String]) -> Option<String> {
+pub fn call(
+    scope: Scope,
+    kind: ObjectKind,
+    name: &str,
+    params: &[RoutineParam],
+    values: &[String],
+) -> Option<String> {
     let qname = scope.name(name);
     let value = |i: usize| {
         let v = values.get(i).map_or("", |v| v.trim());
-        if v.is_empty() { "NULL".to_string() } else { v.to_string() }
+        if v.is_empty() {
+            "NULL".to_string()
+        } else {
+            v.to_string()
+        }
     };
     let mut args = Vec::new();
     Some(match (scope.kind, kind) {
@@ -150,7 +168,11 @@ pub fn call(scope: Scope, kind: ObjectKind, name: &str, params: &[RoutineParam],
                     continue;
                 }
                 let var = format!("@{}", scope.kind.quote_ident(&p.name));
-                let init = if m == "OUT" { "NULL".to_string() } else { value(i) };
+                let init = if m == "OUT" {
+                    "NULL".to_string()
+                } else {
+                    value(i)
+                };
                 sets.push(format!("{var} = {init}"));
                 outs.push(format!("{var} AS {}", scope.kind.quote_ident(&p.name)));
                 args.push(var);
@@ -176,8 +198,16 @@ pub fn call(scope: Scope, kind: ObjectKind, name: &str, params: &[RoutineParam],
                     "OUT" => format!("NULL::{ty}"),
                     _ => {
                         let v = value(i);
-                        let cast = if v == "NULL" { format!("NULL::{ty}") } else { format!("({v})::{ty}") };
-                        if m == "VARIADIC" { format!("VARIADIC {cast}") } else { cast }
+                        let cast = if v == "NULL" {
+                            format!("NULL::{ty}")
+                        } else {
+                            format!("({v})::{ty}")
+                        };
+                        if m == "VARIADIC" {
+                            format!("VARIADIC {cast}")
+                        } else {
+                            cast
+                        }
                     }
                 };
                 args.push(arg);
@@ -197,11 +227,19 @@ mod tests {
     use super::*;
 
     fn scope(kind: DbKind) -> Scope<'static> {
-        Scope { kind, database: "shop", schema: "public" }
+        Scope {
+            kind,
+            database: "shop",
+            schema: "public",
+        }
     }
 
     fn param(name: &str, mode: &str, ty: &str) -> RoutineParam {
-        RoutineParam { name: name.into(), mode: mode.into(), data_type: ty.into() }
+        RoutineParam {
+            name: name.into(),
+            mode: mode.into(),
+            data_type: ty.into(),
+        }
     }
 
     #[test]
@@ -211,15 +249,21 @@ mod tests {
             Some((ObjectKind::Procedure, "p a".into()))
         );
         assert_eq!(
-            parse_name("CREATE OR REPLACE FUNCTION public.f(a integer) RETURNS int AS $$ SELECT 1 $$"),
+            parse_name(
+                "CREATE OR REPLACE FUNCTION public.f(a integer) RETURNS int AS $$ SELECT 1 $$"
+            ),
             Some((ObjectKind::Function, "f".into()))
         );
         assert_eq!(
-            parse_name("create definer = current_user() function if not exists g() returns int return 1"),
+            parse_name(
+                "create definer = current_user() function if not exists g() returns int return 1"
+            ),
             Some((ObjectKind::Function, "g".into()))
         );
         assert_eq!(
-            parse_name("CREATE DEFINER=`root`@`%` EVENT IF NOT EXISTS shop.`e` ON SCHEDULE EVERY 1 DAY DO SELECT 1"),
+            parse_name(
+                "CREATE DEFINER=`root`@`%` EVENT IF NOT EXISTS shop.`e` ON SCHEDULE EVERY 1 DAY DO SELECT 1"
+            ),
             Some((ObjectKind::Event, "e".into()))
         );
         assert_eq!(parse_name("CREATE TABLE t (a int)"), None);
@@ -235,7 +279,10 @@ mod tests {
         let src = "  CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT 2;\nEND;\n";
         let s = source_statements(DbKind::Mysql, src);
         assert_eq!(s.len(), 1);
-        assert_eq!(s[0].text(src), "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT 2;\nEND");
+        assert_eq!(
+            s[0].text(src),
+            "CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\n  SELECT 2;\nEND"
+        );
         assert_eq!(s[0].start16, 2);
         let src = "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$\nDELIMITER ;";
         assert_eq!(source_statements(DbKind::Mysql, src).len(), 1);
@@ -246,31 +293,74 @@ mod tests {
 
     #[test]
     fn calls() {
-        let params = [param("a", "IN", "int"), param("b", "OUT", "int"), param("c", "INOUT", "varchar(10)")];
+        let params = [
+            param("a", "IN", "int"),
+            param("b", "OUT", "int"),
+            param("c", "INOUT", "varchar(10)"),
+        ];
         let values = ["1".to_string(), String::new(), "'x'".to_string()];
         assert_eq!(
-            call(scope(DbKind::Mysql), ObjectKind::Procedure, "p", &params, &values).unwrap(),
+            call(
+                scope(DbKind::Mysql),
+                ObjectKind::Procedure,
+                "p",
+                &params,
+                &values
+            )
+            .unwrap(),
             "SET @`b` = NULL, @`c` = 'x';\nCALL `shop`.`p`(1, @`b`, @`c`);\nSELECT @`b` AS `b`, @`c` AS `c`;"
         );
         assert_eq!(
-            call(scope(DbKind::Mysql), ObjectKind::Function, "f", &params[..1], &[String::new()]).unwrap(),
+            call(
+                scope(DbKind::Mysql),
+                ObjectKind::Function,
+                "f",
+                &params[..1],
+                &[String::new()]
+            )
+            .unwrap(),
             "SELECT `shop`.`f`(NULL);"
         );
-        let params = [param("a", "", "integer"), param("b", "OUT", "text"), param("v", "VARIADIC", "integer[]")];
+        let params = [
+            param("a", "", "integer"),
+            param("b", "OUT", "text"),
+            param("v", "VARIADIC", "integer[]"),
+        ];
         let values = ["2".to_string(), String::new(), "ARRAY[1,2]".to_string()];
         assert_eq!(
-            call(scope(DbKind::Postgres), ObjectKind::Function, "f", &params, &values).unwrap(),
+            call(
+                scope(DbKind::Postgres),
+                ObjectKind::Function,
+                "f",
+                &params,
+                &values
+            )
+            .unwrap(),
             "SELECT * FROM \"public\".\"f\"((2)::integer, VARIADIC (ARRAY[1,2])::integer[]);"
         );
         assert_eq!(
-            call(scope(DbKind::Postgres), ObjectKind::Procedure, "p", &params[..2], &values).unwrap(),
+            call(
+                scope(DbKind::Postgres),
+                ObjectKind::Procedure,
+                "p",
+                &params[..2],
+                &values
+            )
+            .unwrap(),
             "CALL \"public\".\"p\"((2)::integer, NULL::text);"
         );
         assert!(call(scope(DbKind::Sqlite), ObjectKind::Function, "f", &[], &[]).is_none());
-        assert!(template(scope(DbKind::Mysql), ObjectKind::Function).unwrap().starts_with("CREATE FUNCTION `new_function`"));
+        assert!(
+            template(scope(DbKind::Mysql), ObjectKind::Function)
+                .unwrap()
+                .starts_with("CREATE FUNCTION `new_function`")
+        );
         assert!(template(scope(DbKind::Sqlite), ObjectKind::Procedure).is_none());
         let ev = template(scope(DbKind::Mysql), ObjectKind::Event).unwrap();
-        assert_eq!(parse_name(&ev), Some((ObjectKind::Event, "new_event".into())));
+        assert_eq!(
+            parse_name(&ev),
+            Some((ObjectKind::Event, "new_event".into()))
+        );
         assert!(template(scope(DbKind::Postgres), ObjectKind::Event).is_none());
         assert!(template(scope(DbKind::Mysql), ObjectKind::View).is_none());
     }

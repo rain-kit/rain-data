@@ -206,7 +206,11 @@ struct AndList {
 impl AndList {
     fn into_bool(self) -> Value {
         let mut b = serde_json::Map::new();
-        for (k, list) in [("must", self.must), ("filter", self.filter), ("must_not", self.must_not)] {
+        for (k, list) in [
+            ("must", self.must),
+            ("filter", self.filter),
+            ("must_not", self.must_not),
+        ] {
             if !list.is_empty() {
                 b.insert(k.into(), Value::Array(list));
             }

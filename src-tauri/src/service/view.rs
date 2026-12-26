@@ -26,7 +26,13 @@ pub struct ViewReq {
     pub view: ViewDef,
 }
 
-pub async fn load(pool: &DbPool, conn_id: &str, database: &str, schema: &str, name: &str) -> ApiResult<ViewDef> {
+pub async fn load(
+    pool: &DbPool,
+    conn_id: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+) -> ApiResult<ViewDef> {
     pool.view_def(conn_id, database, schema, name)
         .await?
         .ok_or_else(|| error::DDL_NOT_FOUND.err())

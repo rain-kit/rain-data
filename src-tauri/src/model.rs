@@ -188,7 +188,8 @@ fn normalize_db_groups(groups: &mut Vec<DbGroup>) {
         if g.name.is_empty() || !names.insert(g.name.clone()) {
             return false;
         }
-        g.databases.retain(|d| !d.is_empty() && seen.insert(d.clone()));
+        g.databases
+            .retain(|d| !d.is_empty() && seen.insert(d.clone()));
         true
     });
 }
@@ -338,7 +339,8 @@ impl KvConfig {
     }
 
     pub fn command_timeout(&self) -> Option<std::time::Duration> {
-        (self.command_timeout > 0).then(|| std::time::Duration::from_secs(self.command_timeout.into()))
+        (self.command_timeout > 0)
+            .then(|| std::time::Duration::from_secs(self.command_timeout.into()))
     }
 }
 
@@ -390,8 +392,16 @@ impl SshProfile {
         }
         if self.name.is_empty() {
             let h = &self.server;
-            let addr = if h.port() == 22 { h.host.clone() } else { h.addr() };
-            self.name = if h.user.is_empty() { addr } else { format!("{}@{addr}", h.user) };
+            let addr = if h.port() == 22 {
+                h.host.clone()
+            } else {
+                h.addr()
+            };
+            self.name = if h.user.is_empty() {
+                addr
+            } else {
+                format!("{}@{addr}", h.user)
+            };
         }
     }
 
@@ -403,7 +413,12 @@ impl SshProfile {
         validate_host(&self.server)?;
         for (i, j) in self.jumps.iter().enumerate() {
             validate_host(j).map_err(|reason| {
-                msg!("err.conn.jumpInvalid", "跳板机 {n}：{reason}", n = i + 1, reason)
+                msg!(
+                    "err.conn.jumpInvalid",
+                    "跳板机 {n}：{reason}",
+                    n = i + 1,
+                    reason
+                )
             })?;
         }
         Ok(())
@@ -456,7 +471,11 @@ impl SshProfile {
         };
         key(&self.server) == key(&other.server)
             && self.jumps.len() == other.jumps.len()
-            && self.jumps.iter().zip(&other.jumps).all(|(a, b)| key(a) == key(b))
+            && self
+                .jumps
+                .iter()
+                .zip(&other.jumps)
+                .all(|(a, b)| key(a) == key(b))
     }
 }
 
@@ -806,9 +825,17 @@ impl Connection {
         let s = &self.kv.sentinel;
         if s.nodes.len() + 1 > MAX_SENTINELS {
             let max = MAX_SENTINELS;
-            return Err(msg!("err.conn.sentinelTooMany", "最多填写 {max} 个 Sentinel", max));
+            return Err(msg!(
+                "err.conn.sentinelTooMany",
+                "最多填写 {max} 个 Sentinel",
+                max
+            ));
         }
-        if let Some(value) = s.nodes.iter().find(|n| parse_addr(n, SENTINEL_PORT).is_none()) {
+        if let Some(value) = s
+            .nodes
+            .iter()
+            .find(|n| parse_addr(n, SENTINEL_PORT).is_none())
+        {
             return Err(msg!(
                 "err.conn.sentinelAddrInvalid",
                 "Sentinel 地址应写成 主机:端口：{value}",
@@ -818,7 +845,11 @@ impl Connection {
         let c = &self.kv.cluster;
         if c.nodes.len() + 1 > MAX_SEEDS {
             let max = MAX_SEEDS;
-            return Err(msg!("err.conn.clusterTooMany", "最多填写 {max} 个种子节点", max));
+            return Err(msg!(
+                "err.conn.clusterTooMany",
+                "最多填写 {max} 个种子节点",
+                max
+            ));
         }
         if let Some(value) = c.nodes.iter().find(|n| parse_addr(n, REDIS_PORT).is_none()) {
             return Err(msg!(
@@ -884,7 +915,11 @@ impl Connection {
         }
         if !self.charset.is_empty() && !self.kind.charsets().contains(&self.charset.as_str()) {
             let value = &self.charset;
-            return Err(msg!("err.conn.charsetInvalid", "不支持的字符集：{value}", value));
+            return Err(msg!(
+                "err.conn.charsetInvalid",
+                "不支持的字符集：{value}",
+                value
+            ));
         }
         if !self
             .time_zone
@@ -929,10 +964,16 @@ impl Connection {
             out.push(("ssl.password".to_string(), &mut self.ssl.password));
         }
         if self.kv.sentinel.enabled() {
-            out.push(("sentinel.password".to_string(), &mut self.kv.sentinel.password));
+            out.push((
+                "sentinel.password".to_string(),
+                &mut self.kv.sentinel.password,
+            ));
         }
         if self.search.auth == SearchAuth::Aws && self.search.aws.temporary {
-            out.push(("aws.sessionToken".to_string(), &mut self.search.aws.session_token));
+            out.push((
+                "aws.sessionToken".to_string(),
+                &mut self.search.aws.session_token,
+            ));
         }
         out
     }
@@ -1131,9 +1172,18 @@ pub(crate) mod tests {
             databases: dbs.iter().map(|d| d.to_string()).collect(),
         };
         let mut c = mysql("a", "");
-        c.db_groups = vec![g(" biz ", &["a", "b", "a"]), g("", &["c"]), g("biz", &["d"]), g("log", &["b", "", "e"]), g("empty", &[])];
+        c.db_groups = vec![
+            g(" biz ", &["a", "b", "a"]),
+            g("", &["c"]),
+            g("biz", &["d"]),
+            g("log", &["b", "", "e"]),
+            g("empty", &[]),
+        ];
         c.normalize();
-        assert_eq!(c.db_groups, [g("biz", &["a", "b"]), g("log", &["e"]), g("empty", &[])]);
+        assert_eq!(
+            c.db_groups,
+            [g("biz", &["a", "b"]), g("log", &["e"]), g("empty", &[])]
+        );
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["dbGroups"][2], serde_json::json!({ "name": "empty" }));
 
@@ -1184,7 +1234,10 @@ pub(crate) mod tests {
         assert_eq!(parse_addr(" h:26380 ", 26379), Some(("h".into(), 26380)));
         assert_eq!(parse_addr("[::1]:7000", 26379), Some(("::1".into(), 7000)));
         assert_eq!(parse_addr("[::1]", 26379), Some(("::1".into(), 26379)));
-        assert_eq!(parse_addr("fe80::1", 26379), Some(("fe80::1".into(), 26379)));
+        assert_eq!(
+            parse_addr("fe80::1", 26379),
+            Some(("fe80::1".into(), 26379))
+        );
         for bad in ["", "h:0", "h:x", ":1", "[::1]x", "a b:1"] {
             assert_eq!(parse_addr(bad, 26379), None, "{bad}");
         }
@@ -1216,7 +1269,10 @@ pub(crate) mod tests {
         assert_eq!(c.validate().unwrap_err().i18n, "err.conn.scanCountInvalid");
         c.kv.scan_count = DEFAULT_SCAN_COUNT;
         c.kv.command_timeout = MAX_COMMAND_TIMEOUT + 1;
-        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.commandTimeoutInvalid");
+        assert_eq!(
+            c.validate().unwrap_err().i18n,
+            "err.conn.commandTimeoutInvalid"
+        );
         c.kv.command_timeout = DEFAULT_COMMAND_TIMEOUT;
         assert!(c.kv.is_default());
         assert!(serde_json::to_value(&c).unwrap().get("kv").is_none());
@@ -1231,9 +1287,16 @@ pub(crate) mod tests {
         assert_eq!(c.kv.sentinel.master, "mymaster");
         assert_eq!(c.kv.sentinel.nodes, ["s2:26380", "[::1]"]);
         assert!(c.validate().is_ok());
-        assert!(c.secrets_mut().iter().any(|(k, _)| k == "sentinel.password"));
+        assert!(
+            c.secrets_mut()
+                .iter()
+                .any(|(k, _)| k == "sentinel.password")
+        );
         c.kv.sentinel.nodes.push("s3:x".into());
-        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.sentinelAddrInvalid");
+        assert_eq!(
+            c.validate().unwrap_err().i18n,
+            "err.conn.sentinelAddrInvalid"
+        );
         c.kv.sentinel.master = "  ".into();
         c.normalize();
         assert!(c.kv.sentinel.is_off());
@@ -1246,7 +1309,10 @@ pub(crate) mod tests {
         assert_eq!(c.kv.cluster.nodes, ["n2:7001"]);
         assert!(c.validate().is_ok());
         c.kv.cluster.nodes.push("n3:x".into());
-        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.clusterAddrInvalid");
+        assert_eq!(
+            c.validate().unwrap_err().i18n,
+            "err.conn.clusterAddrInvalid"
+        );
         c.kv.cluster.enabled = false;
         c.normalize();
         assert!(c.kv.cluster.is_off());
@@ -1271,7 +1337,14 @@ pub(crate) mod tests {
             ..Default::default()
         };
         c.normalize();
-        assert_eq!((c.charset.as_str(), c.time_zone.as_str(), c.init_sql.as_str()), ("", "UTC", ""));
+        assert_eq!(
+            (
+                c.charset.as_str(),
+                c.time_zone.as_str(),
+                c.init_sql.as_str()
+            ),
+            ("", "UTC", "")
+        );
         assert_eq!(c.keepalive, 30);
         let mut s = Connection {
             kind: DbKind::Sqlite,
@@ -1337,7 +1410,10 @@ pub(crate) mod tests {
 
         let mut c = mysql("a", "");
         c.proxy_mode = ProxyMode::Custom;
-        c.proxy = ProxyConfig { kind: ProxyKind::Http, ..Default::default() };
+        c.proxy = ProxyConfig {
+            kind: ProxyKind::Http,
+            ..Default::default()
+        };
         c.normalize();
         assert_eq!(c.validate().unwrap_err().i18n, "err.conn.proxyRequired");
 
@@ -1370,7 +1446,10 @@ pub(crate) mod tests {
         p.normalize();
         assert_eq!(p.name, "ops@bastion");
         assert_eq!((p.server.port, p.server.key_id.as_str()), (0, ""));
-        assert_eq!((p.jumps[0].key_id.as_str(), p.jumps[0].password.as_str()), ("k1", ""));
+        assert_eq!(
+            (p.jumps[0].key_id.as_str(), p.jumps[0].password.as_str()),
+            ("k1", "")
+        );
         assert!(p.jumps.iter().all(|j| !j.id.is_empty()));
         assert!(p.validate().is_ok());
         assert_eq!(p.key_ids().collect::<Vec<_>>(), ["k1"]);

@@ -135,7 +135,13 @@ impl Runner<'_> {
     }
 
     /// 执行 buf 里完整的语句，返回已经处理完的字节数和这部分的换行数。
-    async fn run_chunk(&mut self, buf: &str, delimiter: &mut String, eof: bool, line: u64) -> (usize, u64) {
+    async fn run_chunk(
+        &mut self,
+        buf: &str,
+        delimiter: &mut String,
+        eof: bool,
+        line: u64,
+    ) -> (usize, u64) {
         let chunk = split_complete(buf, self.kind, delimiter, eof);
         let mut cursor = 0;
         let mut line = line;

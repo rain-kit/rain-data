@@ -53,10 +53,20 @@ pub enum DecodeError {
 
 pub fn decode(data: &[u8], codec: Codec) -> Result<Decoded, DecodeError> {
     match codec {
-        Codec::Gzip => Ok(render(vec!["gzip"], &inflate(MultiGzDecoder::new(data), "gzip")?)),
-        Codec::Zlib => Ok(render(vec!["zlib"], &inflate(ZlibDecoder::new(data), "zlib")?)),
-        Codec::Msgpack => msgpack(data).map(|o| o.finish(vec!["msgpack"], data.len())).map_err(DecodeError::Msgpack),
-        Codec::Protobuf => protobuf(data).map(|o| o.finish(vec!["protobuf"], data.len())).map_err(DecodeError::Protobuf),
+        Codec::Gzip => Ok(render(
+            vec!["gzip"],
+            &inflate(MultiGzDecoder::new(data), "gzip")?,
+        )),
+        Codec::Zlib => Ok(render(
+            vec!["zlib"],
+            &inflate(ZlibDecoder::new(data), "zlib")?,
+        )),
+        Codec::Msgpack => msgpack(data)
+            .map(|o| o.finish(vec!["msgpack"], data.len()))
+            .map_err(DecodeError::Msgpack),
+        Codec::Protobuf => protobuf(data)
+            .map(|o| o.finish(vec!["protobuf"], data.len()))
+            .map_err(DecodeError::Protobuf),
         Codec::Auto => {
             if is_gzip(data) {
                 return decode(data, Codec::Gzip);
@@ -74,7 +84,9 @@ pub fn decode(data: &[u8], codec: Codec) -> Result<Decoded, DecodeError> {
             if let Ok(o) = msgpack(data) {
                 return Ok(o.finish(vec!["msgpack"], data.len()));
             }
-            protobuf(data).map(|o| o.finish(vec!["protobuf"], data.len())).map_err(|_| DecodeError::Unknown)
+            protobuf(data)
+                .map(|o| o.finish(vec!["protobuf"], data.len()))
+                .map_err(|_| DecodeError::Unknown)
         }
     }
 }
@@ -85,7 +97,9 @@ fn is_gzip(data: &[u8]) -> bool {
 
 /// zlib 头：压缩方法是 deflate，前两个字节按大端是 31 的倍数。
 fn is_zlib(data: &[u8]) -> bool {
-    data.len() >= 2 && data[0] & 0x0f == 8 && (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 == 0
+    data.len() >= 2
+        && data[0] & 0x0f == 8
+        && (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 == 0
 }
 
 fn inflate(r: impl Read, name: &'static str) -> Result<Vec<u8>, DecodeError> {
@@ -132,7 +146,10 @@ fn render(mut steps: Vec<&'static str>, data: &[u8]) -> Decoded {
 
 /// UTF-8 文本，除了换行和制表符外没有控制字符。
 fn looks_text(data: &[u8]) -> bool {
-    std::str::from_utf8(data).is_ok_and(|s| !s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    std::str::from_utf8(data).is_ok_and(|s| {
+        !s.chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    })
 }
 
 /// 有长度上限的输出，超过时丢掉后面的内容。
@@ -228,7 +245,11 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Reader { data, pos: 0, end: data.len() }
+        Reader {
+            data,
+            pos: 0,
+            end: data.len(),
+        }
     }
 
     fn done(&self) -> bool {
@@ -250,7 +271,8 @@ impl<'a> Reader<'a> {
 
     /// n 个字节的大端无符号整数（n 不超过 8）。
     fn be(&mut self, n: usize) -> Option<u64> {
-        self.take(n).map(|s| s.iter().fold(0, |a, &b| a << 8 | u64::from(b)))
+        self.take(n)
+            .map(|s| s.iter().fold(0, |a, &b| a << 8 | u64::from(b)))
     }
 
     fn varint(&mut self) -> Option<u64> {
@@ -392,7 +414,8 @@ fn timestamp(ty: i8, d: &[u8]) -> Option<String> {
         12 => (be(&d[4..]) as i64, be(&d[..4]) as u32),
         _ => return None,
     };
-    chrono::DateTime::from_timestamp(secs, nanos).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+    chrono::DateTime::from_timestamp(secs, nanos)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
 // ---------- Protobuf ----------
@@ -482,7 +505,11 @@ fn pb_nested(data: &[u8], start: usize, len: usize, depth: usize) -> Option<Out>
     if depth > MAX_DEPTH {
         return None;
     }
-    let mut r = Reader { data, pos: start, end: start + len };
+    let mut r = Reader {
+        data,
+        pos: start,
+        end: start + len,
+    };
     let mut o = Out::default();
     pb_fields(&mut r, &mut o, depth, None)?;
     Some(o)
@@ -519,7 +546,10 @@ mod tests {
         let d = decode(&zlib(&[0xff, 0x00, 0xfe]), Codec::Zlib).unwrap();
         assert_eq!(d.steps, ["zlib", "hex"]);
         assert_eq!(d.text, "ff00fe");
-        assert!(matches!(decode(b"not gzip", Codec::Gzip), Err(DecodeError::Inflate("gzip", _))));
+        assert!(matches!(
+            decode(b"not gzip", Codec::Gzip),
+            Err(DecodeError::Inflate("gzip", _))
+        ));
     }
 
     #[test]
@@ -532,16 +562,47 @@ mod tests {
 
     #[test]
     fn msgpack_values() {
-        let d = decode(&[0x93, 0xc0, 0xc3, 0xcb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0], Codec::Msgpack).unwrap();
+        let d = decode(
+            &[0x93, 0xc0, 0xc3, 0xcb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0],
+            Codec::Msgpack,
+        )
+        .unwrap();
         assert_eq!(d.text, "[\n  null,\n  true,\n  1.5\n]");
-        assert_eq!(decode(&[0xc4, 0x02, b'a', 0x00], Codec::Msgpack).unwrap().text, r#"b"a\x00""#);
-        assert_eq!(decode(&[0xd3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe], Codec::Msgpack).unwrap().text, "-2");
-        assert_eq!(decode(&[0xd6, 0xff, 0, 0, 0, 0], Codec::Msgpack).unwrap().text, "timestamp(\"1970-01-01T00:00:00Z\")");
-        assert_eq!(decode(&[0xd4, 0x05, 0x41], Codec::Msgpack).unwrap().text, "ext(5, b\"A\")");
+        assert_eq!(
+            decode(&[0xc4, 0x02, b'a', 0x00], Codec::Msgpack)
+                .unwrap()
+                .text,
+            r#"b"a\x00""#
+        );
+        assert_eq!(
+            decode(
+                &[0xd3, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe],
+                Codec::Msgpack
+            )
+            .unwrap()
+            .text,
+            "-2"
+        );
+        assert_eq!(
+            decode(&[0xd6, 0xff, 0, 0, 0, 0], Codec::Msgpack)
+                .unwrap()
+                .text,
+            "timestamp(\"1970-01-01T00:00:00Z\")"
+        );
+        assert_eq!(
+            decode(&[0xd4, 0x05, 0x41], Codec::Msgpack).unwrap().text,
+            "ext(5, b\"A\")"
+        );
         assert_eq!(decode(&[0x80], Codec::Msgpack).unwrap().text, "{}");
         // 数组声明了两个元素只有一个；后面多出字节
-        assert_eq!(decode(&[0x92, 0x01], Codec::Msgpack), Err(DecodeError::Msgpack(2)));
-        assert_eq!(decode(&[0x01, 0x02], Codec::Msgpack), Err(DecodeError::Msgpack(1)));
+        assert_eq!(
+            decode(&[0x92, 0x01], Codec::Msgpack),
+            Err(DecodeError::Msgpack(2))
+        );
+        assert_eq!(
+            decode(&[0x01, 0x02], Codec::Msgpack),
+            Err(DecodeError::Msgpack(1))
+        );
     }
 
     #[test]
@@ -552,21 +613,46 @@ mod tests {
         b.extend_from_slice(&[0x1a, 0x02, 0x08, 0x01, 0x21]);
         b.extend_from_slice(&1.5f64.to_le_bytes());
         let d = decode(&b, Codec::Protobuf).unwrap();
-        assert_eq!(d.text, "1: 150\n2: \"testing\"\n3 {\n  1: 1\n}\n4: 0x3ff8000000000000");
+        assert_eq!(
+            d.text,
+            "1: 150\n2: \"testing\"\n3 {\n  1: 1\n}\n4: 0x3ff8000000000000"
+        );
         let d = decode(&b, Codec::Auto).unwrap();
         assert_eq!(d.steps, ["protobuf"]);
         // 组
-        assert_eq!(decode(&[0x0b, 0x10, 0x05, 0x0c], Codec::Protobuf).unwrap().text, "1 {\n  2: 5\n}");
+        assert_eq!(
+            decode(&[0x0b, 0x10, 0x05, 0x0c], Codec::Protobuf)
+                .unwrap()
+                .text,
+            "1 {\n  2: 5\n}"
+        );
         // 不能解析成消息的二进制
-        assert_eq!(decode(&[0x0a, 0x02, 0xff, 0xff], Codec::Protobuf).unwrap().text, r#"1: "\xff\xff""#);
-        assert_eq!(decode(&[0x08], Codec::Protobuf), Err(DecodeError::Protobuf(1)));
-        assert_eq!(decode(&[0x07], Codec::Protobuf), Err(DecodeError::Protobuf(1)));
+        assert_eq!(
+            decode(&[0x0a, 0x02, 0xff, 0xff], Codec::Protobuf)
+                .unwrap()
+                .text,
+            r#"1: "\xff\xff""#
+        );
+        assert_eq!(
+            decode(&[0x08], Codec::Protobuf),
+            Err(DecodeError::Protobuf(1))
+        );
+        assert_eq!(
+            decode(&[0x07], Codec::Protobuf),
+            Err(DecodeError::Protobuf(1))
+        );
     }
 
     #[test]
     fn auto_unknown() {
-        assert_eq!(decode(b"plain text", Codec::Auto), Err(DecodeError::Unknown));
-        assert_eq!(decode(&[0xc1, 0xc1], Codec::Auto), Err(DecodeError::Unknown));
+        assert_eq!(
+            decode(b"plain text", Codec::Auto),
+            Err(DecodeError::Unknown)
+        );
+        assert_eq!(
+            decode(&[0xc1, 0xc1], Codec::Auto),
+            Err(DecodeError::Unknown)
+        );
     }
 
     #[test]

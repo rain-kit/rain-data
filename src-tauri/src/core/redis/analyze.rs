@@ -39,7 +39,10 @@ struct Top {
 
 impl Top {
     fn new(n: usize) -> Self {
-        Top { n, items: Vec::new() }
+        Top {
+            n,
+            items: Vec::new(),
+        }
     }
 
     fn push(&mut self, score: u64, k: KeySize) {
@@ -180,9 +183,24 @@ mod tests {
         a.add(key("m1", "ReJSON-RL", None, None));
         assert_eq!((a.scanned, a.memory), (5, 950));
         let (types, biggest, longest) = a.finish();
-        assert_eq!(types[0], TypeStats { ty: "hash".into(), keys: 2, memory: 550, len: 33 });
-        assert_eq!(types.iter().map(|t| t.ty.as_str()).collect::<Vec<_>>(), ["hash", "list", "string", "ReJSON-RL"]);
-        let names = |l: &[KeySize]| l.iter().map(|k| String::from_utf8_lossy(&k.key.0).into_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            types[0],
+            TypeStats {
+                ty: "hash".into(),
+                keys: 2,
+                memory: 550,
+                len: 33
+            }
+        );
+        assert_eq!(
+            types.iter().map(|t| t.ty.as_str()).collect::<Vec<_>>(),
+            ["hash", "list", "string", "ReJSON-RL"]
+        );
+        let names = |l: &[KeySize]| {
+            l.iter()
+                .map(|k| String::from_utf8_lossy(&k.key.0).into_owned())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(&biggest), ["h1", "l1"]);
         assert_eq!(names(&longest), ["l1", "h2"]);
     }
@@ -193,7 +211,11 @@ mod tests {
         for i in 0..100u64 {
             t.push((i * 37) % 101, key(&i.to_string(), "set", Some(i), Some(i)));
         }
-        let scores: Vec<u64> = t.finish().iter().map(|k| (k.memory.unwrap() * 37) % 101).collect();
+        let scores: Vec<u64> = t
+            .finish()
+            .iter()
+            .map(|k| (k.memory.unwrap() * 37) % 101)
+            .collect();
         assert_eq!(scores, [100, 99, 98]);
     }
 }

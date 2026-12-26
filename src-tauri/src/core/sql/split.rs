@@ -234,7 +234,8 @@ impl<'a> Splitter<'a> {
             ),
             DbKind::Postgres => matches!(
                 w.as_slice(),
-                ["CREATE", "FUNCTION" | "PROCEDURE", ..] | ["CREATE", "OR", "REPLACE", "FUNCTION" | "PROCEDURE"]
+                ["CREATE", "FUNCTION" | "PROCEDURE", ..]
+                    | ["CREATE", "OR", "REPLACE", "FUNCTION" | "PROCEDURE"]
             ),
             _ => false,
         }
@@ -470,12 +471,25 @@ mod tests {
         let sql = format!("{f};\n{p};\nSELECT 1");
         assert_eq!(texts(&sql, DbKind::Postgres), [f, p, "SELECT 1"]);
         for cut in 1..12 {
-            assert_eq!(streamed(&sql, DbKind::Postgres, cut), [f, p, "SELECT 1"], "cut = {cut}");
+            assert_eq!(
+                streamed(&sql, DbKind::Postgres, cut),
+                [f, p, "SELECT 1"],
+                "cut = {cut}"
+            );
         }
         // 事务的 BEGIN、END 和其他函数照常按分号拆开。
         assert_eq!(
-            texts("BEGIN; SELECT 1; END; CREATE FUNCTION g() RETURNS int RETURN 1; SELECT 2", DbKind::Postgres),
-            ["BEGIN", "SELECT 1", "END", "CREATE FUNCTION g() RETURNS int RETURN 1", "SELECT 2"]
+            texts(
+                "BEGIN; SELECT 1; END; CREATE FUNCTION g() RETURNS int RETURN 1; SELECT 2",
+                DbKind::Postgres
+            ),
+            [
+                "BEGIN",
+                "SELECT 1",
+                "END",
+                "CREATE FUNCTION g() RETURNS int RETURN 1",
+                "SELECT 2"
+            ]
         );
     }
 
@@ -490,7 +504,11 @@ mod tests {
             buf.push_str(&rest[..take]);
             rest = &rest[take..];
             let eof = rest.is_empty();
-            let limit = if eof { buf.len() } else { buf.rfind('\n').map_or(0, |i| i + 1) };
+            let limit = if eof {
+                buf.len()
+            } else {
+                buf.rfind('\n').map_or(0, |i| i + 1)
+            };
             let c = split_complete(&buf[..limit], kind, &delimiter, eof);
             out.extend(c.stmts.iter().map(|&(s, e)| buf[s..e].to_string()));
             delimiter = c.delimiter;
@@ -513,7 +531,12 @@ mod tests {
         let c = split_complete("select 1; sel", DbKind::Postgres, ";", false);
         assert_eq!(c.stmts, [(0, 8)]);
         assert_eq!(c.consumed, 9);
-        let c = split_complete("DELIMITER $$\nselect 1$$\nselect", DbKind::Mysql, ";", false);
+        let c = split_complete(
+            "DELIMITER $$\nselect 1$$\nselect",
+            DbKind::Mysql,
+            ";",
+            false,
+        );
         assert_eq!((c.stmts.len(), c.delimiter.as_str()), (1, "$$"));
     }
 

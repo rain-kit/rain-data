@@ -109,11 +109,19 @@ fn read_sql(path: &Path) -> ApiResult<SqlFile> {
 
 /// 打开文件时的过滤：先列出 exts（为空时不列），再允许任意文件。
 /// macOS 把所有过滤合并成一个扩展名列表，`*` 不算通配符，没有扩展名的文件（如 ~/.ssh/id_rsa）会变灰，所以不设过滤。
-pub fn open_filters(dlg: FileDialogBuilder<Wry>, name: &str, exts: &[&str]) -> FileDialogBuilder<Wry> {
+pub fn open_filters(
+    dlg: FileDialogBuilder<Wry>,
+    name: &str,
+    exts: &[&str],
+) -> FileDialogBuilder<Wry> {
     if cfg!(target_os = "macos") {
         return dlg;
     }
-    let dlg = if exts.is_empty() { dlg } else { dlg.add_filter(name, exts) };
+    let dlg = if exts.is_empty() {
+        dlg
+    } else {
+        dlg.add_filter(name, exts)
+    };
     dlg.add_filter("*", &["*"])
 }
 
@@ -229,19 +237,33 @@ pub async fn data_cell_save(
 /// 选择位置保存文本（导出的消息、日志等），name 是建议的文件名，按它的扩展名过滤。
 /// 返回保存的路径，取消时返回 None。
 #[tauri::command]
-pub async fn text_file_save(app: AppHandle, name: String, content: String) -> ApiResult<Option<String>> {
+pub async fn text_file_save(
+    app: AppHandle,
+    name: String,
+    content: String,
+) -> ApiResult<Option<String>> {
     save_named(&app, &name, content.as_bytes()).await
 }
 
 /// 与 text_file_save 相同，内容是字节（工具页生成的图片等）。
 #[tauri::command]
-pub async fn bytes_file_save(app: AppHandle, name: String, data: Vec<u8>) -> ApiResult<Option<String>> {
+pub async fn bytes_file_save(
+    app: AppHandle,
+    name: String,
+    data: Vec<u8>,
+) -> ApiResult<Option<String>> {
     save_named(&app, &name, &data).await
 }
 
 async fn save_named(app: &AppHandle, name: &str, data: &[u8]) -> ApiResult<Option<String>> {
-    let mut dlg = app.dialog().file().set_title(pick(["保存", "儲存", "Save"]));
-    if let Some((_, ext)) = name.rsplit_once('.').filter(|(b, e)| !b.is_empty() && !e.is_empty()) {
+    let mut dlg = app
+        .dialog()
+        .file()
+        .set_title(pick(["保存", "儲存", "Save"]));
+    if let Some((_, ext)) = name
+        .rsplit_once('.')
+        .filter(|(b, e)| !b.is_empty() && !e.is_empty())
+    {
         dlg = dlg.add_filter(ext.to_uppercase(), &[ext]);
     }
     let Some(path) = pick_save(dlg, name).await else {

@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::db::{
-    Cell, Column, ColumnInfo, DbError, DbKind, ObjRef, ObjectKind, ResultSink, Session, query_scalar,
-    query_strings, terminate,
+    Cell, Column, ColumnInfo, DbError, DbKind, ObjRef, ObjectKind, ResultSink, Session,
+    query_scalar, query_strings, terminate,
 };
 use super::export::is_number;
 use super::schema::TableDef;
@@ -133,11 +133,16 @@ pub fn preamble(kind: DbKind, backslash_escapes: bool, schema: &str) -> String {
                          SET TIME ZONE 'UTC';\n\n"
                 .to_string();
             if schema != "public" && !schema.is_empty() {
-                h.push_str(&format!("CREATE SCHEMA IF NOT EXISTS {};\n\n", kind.quote_ident(schema)));
+                h.push_str(&format!(
+                    "CREATE SCHEMA IF NOT EXISTS {};\n\n",
+                    kind.quote_ident(schema)
+                ));
             }
             h
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n".into(),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            "PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n".into()
+        }
     }
 }
 
@@ -149,12 +154,19 @@ pub fn postamble(kind: DbKind) -> &'static str {
              SET FOREIGN_KEY_CHECKS = @OLD_FOREIGN_KEY_CHECKS;\n"
         }
         DbKind::Postgres => "",
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n",
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n"
+        }
     }
 }
 
 /// 对象存在时删除它。name 把对象名换成带引号（和模式）的完整名称。
-pub fn drop_if_exists(kind: DbKind, o: &ObjRef, name: &dyn Fn(&str) -> String, cascade: bool) -> String {
+pub fn drop_if_exists(
+    kind: DbKind,
+    o: &ObjRef,
+    name: &dyn Fn(&str) -> String,
+    cascade: bool,
+) -> String {
     let pg = kind == DbKind::Postgres;
     let cascade = if cascade && pg { " CASCADE" } else { "" };
     let n = name(&o.name);
@@ -167,7 +179,11 @@ pub fn drop_if_exists(kind: DbKind, o: &ObjRef, name: &dyn Fn(&str) -> String, c
         ObjectKind::Procedure if pg => format!("DROP PROCEDURE IF EXISTS {n}({}){cascade}", o.args),
         ObjectKind::Function => format!("DROP FUNCTION IF EXISTS {n}"),
         ObjectKind::Procedure => format!("DROP PROCEDURE IF EXISTS {n}"),
-        ObjectKind::Trigger if pg => format!("DROP TRIGGER IF EXISTS {} ON {}", kind.quote_ident(&o.name), name(&o.table)),
+        ObjectKind::Trigger if pg => format!(
+            "DROP TRIGGER IF EXISTS {} ON {}",
+            kind.quote_ident(&o.name),
+            name(&o.table)
+        ),
         ObjectKind::Trigger => format!("DROP TRIGGER IF EXISTS {n}"),
         ObjectKind::Event => format!("DROP EVENT IF EXISTS {n}"),
     }
@@ -278,7 +294,10 @@ pub fn sort_views(views: Vec<(ObjRef, String)>) -> Vec<(ObjRef, String)> {
         })
         .collect();
     let mut slots: Vec<Option<(ObjRef, String)>> = views.into_iter().map(Some).collect();
-    topo_order(&deps).into_iter().map(|i| slots[i].take().unwrap()).collect()
+    topo_order(&deps)
+        .into_iter()
+        .map(|i| slots[i].take().unwrap())
+        .collect()
 }
 
 /// 定义里是否作为完整的标识符出现了这个名称（不区分大小写）。
@@ -307,11 +326,20 @@ pub fn mentions(ddl: &str, name: &str) -> bool {
 }
 
 fn join_statements(stmts: &[String]) -> String {
-    stmts.iter().map(|s| terminate(s)).collect::<Vec<_>>().join("\n")
+    stmts
+        .iter()
+        .map(|s| terminate(s))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn table_ref(name: &str) -> ObjRef {
-    ObjRef { kind: ObjectKind::Table, name: name.to_string(), table: String::new(), args: String::new() }
+    ObjRef {
+        kind: ObjectKind::Table,
+        name: name.to_string(),
+        table: String::new(),
+        args: String::new(),
+    }
 }
 
 impl Dumper<'_, '_> {
@@ -345,8 +373,16 @@ impl Dumper<'_, '_> {
 
     /// 生成表结构时用的范围：MySQL、SQLite 不带库名，还原到哪个库都可以；PostgreSQL 带模式名。
     fn scope(&self) -> Scope<'_> {
-        let schema = if self.spec.kind == DbKind::Postgres { self.spec.schema } else { "" };
-        Scope { kind: self.spec.kind, database: "", schema }
+        let schema = if self.spec.kind == DbKind::Postgres {
+            self.spec.schema
+        } else {
+            ""
+        };
+        Scope {
+            kind: self.spec.kind,
+            database: "",
+            schema,
+        }
     }
 
     /// 表的结构模型，按外键和父表排好（被引用的、父表在前）；读不出模型的表放在第二个返回值里。
@@ -359,10 +395,17 @@ impl Dumper<'_, '_> {
             defs.extend(self.s.table_defs(spec.database, spec.schema, chunk).await?);
         }
         let found: HashSet<String> = defs.iter().map(|d| d.name.to_lowercase()).collect();
-        let rest = tables.iter().filter(|o| !found.contains(&o.name.to_lowercase())).cloned().collect();
+        let rest = tables
+            .iter()
+            .filter(|o| !found.contains(&o.name.to_lowercase()))
+            .cloned()
+            .collect();
         let order = table_order(&defs);
         let mut slots: Vec<Option<TableDef>> = defs.into_iter().map(Some).collect();
-        Ok((order.into_iter().filter_map(|i| slots[i].take()).collect(), rest))
+        Ok((
+            order.into_iter().filter_map(|i| slots[i].take()).collect(),
+            rest,
+        ))
     }
 
     async fn objects(&mut self) -> Result<Vec<ObjRef>> {
@@ -386,7 +429,10 @@ impl Dumper<'_, '_> {
     fn drop_sql(&self, o: &ObjRef) -> String {
         let spec = self.spec;
         let cascade = spec.kind == DbKind::Postgres;
-        format!("{};\n", drop_if_exists(spec.kind, o, &|n| file_name(spec, n), cascade))
+        format!(
+            "{};\n",
+            drop_if_exists(spec.kind, o, &|n| file_name(spec, n), cascade)
+        )
     }
 
     async fn header(&mut self) -> Result<()> {
@@ -425,16 +471,22 @@ impl Dumper<'_, '_> {
                 "START TRANSACTION WITH CONSISTENT SNAPSHOT",
             ],
             DbKind::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"],
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &["BEGIN"],
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+                &["BEGIN"]
+            }
         };
         for sql in stmts {
-            self.s.execute(sql, &mut super::db::Collect::default()).await?;
+            self.s
+                .execute(sql, &mut super::db::Collect::default())
+                .await?;
         }
         Ok(())
     }
 
     fn section(&mut self, title: &str) -> Result<()> {
-        self.w(&format!("\n-- ----------------------------\n-- {title}\n-- ----------------------------\n"))
+        self.w(&format!(
+            "\n-- ----------------------------\n-- {title}\n-- ----------------------------\n"
+        ))
     }
 
     /// 表的数据。生成列不能写入，跳过。
@@ -451,12 +503,20 @@ impl Dumper<'_, '_> {
             .join(", ");
         let source = spec.kind.qualified(spec.database, spec.schema, table);
         // ONLY：继承和分区的子表单独转储，父表只取自己的行。
-        let only = if spec.kind == DbKind::Postgres { "ONLY " } else { "" };
+        let only = if spec.kind == DbKind::Postgres {
+            "ONLY "
+        } else {
+            ""
+        };
         let sql = format!("SELECT {list} FROM {only}{source}");
         let head = format!(
             "INSERT INTO {} ({list}){} VALUES",
             file_name(spec, table),
-            if overriding { " OVERRIDING SYSTEM VALUE" } else { "" }
+            if overriding {
+                " OVERRIDING SYSTEM VALUE"
+            } else {
+                ""
+            }
         );
         let mut sink = InsertSink {
             out: &mut *self.out,
@@ -507,7 +567,13 @@ impl Dumper<'_, '_> {
         for chunk in list.chunks(READ_BATCH) {
             self.check()?;
             let ddls = self.s.ddls(spec.database, spec.schema, chunk).await?;
-            out.extend(chunk.iter().cloned().zip(ddls).filter_map(|(o, d)| d.map(|d| (o, d))));
+            out.extend(
+                chunk
+                    .iter()
+                    .cloned()
+                    .zip(ddls)
+                    .filter_map(|(o, d)| d.map(|d| (o, d))),
+            );
         }
         Ok(out)
     }
@@ -548,7 +614,12 @@ impl Dumper<'_, '_> {
         let structure = spec.content.structure();
         let table_objs = Self::by_kind(&objects, &[ObjectKind::Table]);
         // 序列（MariaDB）在前：表的默认值可能用到。
-        let mut tables = if structure { self.ddls(Self::by_kind(&objects, &[ObjectKind::Sequence])).await? } else { Vec::new() };
+        let mut tables = if structure {
+            self.ddls(Self::by_kind(&objects, &[ObjectKind::Sequence]))
+                .await?
+        } else {
+            Vec::new()
+        };
         if !structure {
             tables.extend(table_objs.into_iter().map(|o| (o, String::new())));
         } else if spec.kind == DbKind::Mysql {
@@ -564,12 +635,22 @@ impl Dumper<'_, '_> {
             tables.extend(self.ddls(table_objs).await?);
         }
         let (views, routines, triggers, events) = if structure {
-            let views = sort_views(self.ddls(Self::by_kind(&objects, &[ObjectKind::View])).await?);
+            let views = sort_views(
+                self.ddls(Self::by_kind(&objects, &[ObjectKind::View]))
+                    .await?,
+            );
             let routines = self
-                .ddls(Self::by_kind(&objects, &[ObjectKind::Function, ObjectKind::Procedure]))
+                .ddls(Self::by_kind(
+                    &objects,
+                    &[ObjectKind::Function, ObjectKind::Procedure],
+                ))
                 .await?;
-            let triggers = self.ddls(Self::by_kind(&objects, &[ObjectKind::Trigger])).await?;
-            let events = self.ddls(Self::by_kind(&objects, &[ObjectKind::Event])).await?;
+            let triggers = self
+                .ddls(Self::by_kind(&objects, &[ObjectKind::Trigger]))
+                .await?;
+            let events = self
+                .ddls(Self::by_kind(&objects, &[ObjectKind::Event]))
+                .await?;
             (views, routines, triggers, events)
         } else {
             Default::default()
@@ -621,7 +702,9 @@ impl Dumper<'_, '_> {
         let mut fks: Vec<String> = Vec::new();
         // 有自己数据的表：分区表本身没有数据，外部表的数据不在这个库里。
         let mut data_tables = Vec::new();
-        let (defs, rest) = self.table_models(&Self::by_kind(&objects, &[ObjectKind::Table])).await?;
+        let (defs, rest) = self
+            .table_models(&Self::by_kind(&objects, &[ObjectKind::Table]))
+            .await?;
         let mut fallback = rest;
         for d in &defs {
             match design::create_table_parts(self.scope(), d) {
@@ -661,21 +744,40 @@ impl Dumper<'_, '_> {
                 continue;
             }
             // serial 列用的序列没选中时也要一起转储，否则建表时默认值引用的序列不存在。
-            if !identity && !objects.iter().any(|x| x.kind == ObjectKind::Sequence && x.name == seq) {
-                objects.push(ObjRef { kind: ObjectKind::Sequence, name: seq, table: String::new(), args: String::new() });
+            if !identity
+                && !objects
+                    .iter()
+                    .any(|x| x.kind == ObjectKind::Sequence && x.name == seq)
+            {
+                objects.push(ObjRef {
+                    kind: ObjectKind::Sequence,
+                    name: seq,
+                    table: String::new(),
+                    args: String::new(),
+                });
             }
             serials.push((table, col, identity));
         }
-        let sequences = self.ddls(Self::by_kind(&objects, &[ObjectKind::Sequence])).await?;
+        let sequences = self
+            .ddls(Self::by_kind(&objects, &[ObjectKind::Sequence]))
+            .await?;
         let (routines, views, triggers) = if structure {
             let routines = self
-                .ddls(Self::by_kind(&objects, &[ObjectKind::Function, ObjectKind::Procedure]))
+                .ddls(Self::by_kind(
+                    &objects,
+                    &[ObjectKind::Function, ObjectKind::Procedure],
+                ))
                 .await?;
             let views = sort_views(
-                self.ddls(Self::by_kind(&objects, &[ObjectKind::View, ObjectKind::MaterializedView]))
-                    .await?,
+                self.ddls(Self::by_kind(
+                    &objects,
+                    &[ObjectKind::View, ObjectKind::MaterializedView],
+                ))
+                .await?,
             );
-            let triggers = self.ddls(Self::by_kind(&objects, &[ObjectKind::Trigger])).await?;
+            let triggers = self
+                .ddls(Self::by_kind(&objects, &[ObjectKind::Trigger]))
+                .await?;
             (routines, views, triggers)
         } else {
             Default::default()
@@ -712,13 +814,19 @@ impl Dumper<'_, '_> {
             let mut s = String::new();
             for (o, _) in &sequences {
                 let q = file_name(spec, &o.name);
-                let r = self.rows(&format!("SELECT last_value, is_called FROM {q}")).await?;
+                let r = self
+                    .rows(&format!("SELECT last_value, is_called FROM {q}"))
+                    .await?;
                 if let Some(r) = r.first() {
                     s.push_str(&format!(
                         "SELECT setval({}, {}, {});\n",
                         self.lit(&q),
                         r[0].as_deref().unwrap_or("1"),
-                        if r[1].as_deref() == Some("t") { "true" } else { "false" }
+                        if r[1].as_deref() == Some("t") {
+                            "true"
+                        } else {
+                            "false"
+                        }
                     ));
                 }
             }
@@ -728,16 +836,26 @@ impl Dumper<'_, '_> {
                 }
                 let tq = self.lit(&file_name(spec, t));
                 let cl = self.lit(col);
-                let seq = query_scalar(self.s, &format!("SELECT pg_get_serial_sequence({tq}, {cl})")).await?;
+                let seq = query_scalar(
+                    self.s,
+                    &format!("SELECT pg_get_serial_sequence({tq}, {cl})"),
+                )
+                .await?;
                 if seq.is_empty() {
                     continue;
                 }
-                let r = self.rows(&format!("SELECT last_value, is_called FROM {seq}")).await?;
+                let r = self
+                    .rows(&format!("SELECT last_value, is_called FROM {seq}"))
+                    .await?;
                 if let Some(r) = r.first() {
                     s.push_str(&format!(
                         "SELECT setval(pg_get_serial_sequence({tq}, {cl}), {}, {});\n",
                         r[0].as_deref().unwrap_or("1"),
-                        if r[1].as_deref() == Some("t") { "true" } else { "false" }
+                        if r[1].as_deref() == Some("t") {
+                            "true"
+                        } else {
+                            "false"
+                        }
                     ));
                 }
             }

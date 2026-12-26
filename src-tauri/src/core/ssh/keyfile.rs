@@ -26,13 +26,14 @@ pub fn decode(text: &str, passphrase: &str) -> Result<(PrivateKey, bool), Msg> {
     let parse_failed = |e: Error| msg!("err.ssh.keyParseFailed", "无法解析私钥").with_cause(e);
     match decode_secret_key(text, None) {
         Ok(k) => Ok((k, false)),
-        Err(Error::KeyIsEncrypted) if passphrase.is_empty() => Err(msg!(
-            "err.ssh.keyEncrypted",
-            "私钥已加密，需要填写私钥密码"
-        )),
+        Err(Error::KeyIsEncrypted) if passphrase.is_empty() => {
+            Err(msg!("err.ssh.keyEncrypted", "私钥已加密，需要填写私钥密码"))
+        }
         Err(Error::KeyIsEncrypted) => decode_secret_key(text, Some(passphrase))
             .map(|k| (k, true))
-            .map_err(|e| msg!("err.ssh.keyDecryptFailed", "解密私钥失败（密码错误？）").with_cause(e)),
+            .map_err(|e| {
+                msg!("err.ssh.keyDecryptFailed", "解密私钥失败（密码错误？）").with_cause(e)
+            }),
         // 加密的 ppk 不带密码时报的是一般的解析错误，填了密码就再试一次。
         Err(e) if !passphrase.is_empty() => decode_secret_key(text, Some(passphrase))
             .map(|k| (k, true))
@@ -78,7 +79,10 @@ mod tests {
         let (key, encrypted) = decode(&text, "ignored").unwrap();
         assert!(!encrypted, "没加密的私钥不需要密码");
         let i = info(&key);
-        assert_eq!((i.algorithm.as_str(), i.bits, i.comment.as_str()), ("ssh-ed25519", None, "test@rain-data"));
+        assert_eq!(
+            (i.algorithm.as_str(), i.bits, i.comment.as_str()),
+            ("ssh-ed25519", None, "test@rain-data")
+        );
         assert!(i.fingerprint.starts_with("SHA256:"));
 
         let (text, _) = generate("s3cret").unwrap();

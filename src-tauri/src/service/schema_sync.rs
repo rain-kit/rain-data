@@ -16,8 +16,12 @@ use super::sqlfile::{Discard, snippet};
 use super::task::{TaskCtl, Throttle};
 use crate::core::db::{DbKind, ObjRef, ObjectKind};
 use crate::core::sql::split::split;
-use crate::core::sync::diff::{self, CompareOptions, ObjectDiff, ObjectSelection, PlanOut, Side, Step};
-use crate::core::sync::schema::{SNAPSHOT_FORMAT, SNAPSHOT_VERSION, SchemaDef, Snapshot, read_schema};
+use crate::core::sync::diff::{
+    self, CompareOptions, ObjectDiff, ObjectSelection, PlanOut, Side, Step,
+};
+use crate::core::sync::schema::{
+    SNAPSHOT_FORMAT, SNAPSHOT_VERSION, SchemaDef, Snapshot, read_schema,
+};
 use crate::error::{self, ApiError, ApiResult};
 use crate::util::write_file_atomic;
 
@@ -45,7 +49,12 @@ impl SchemaSyncs {
     }
 
     fn get(&self, id: &str) -> ApiResult<Arc<StoredSchema>> {
-        self.map.lock().unwrap().get(id).cloned().ok_or_else(|| error::DATA_SYNC_EXPIRED.err())
+        self.map
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| error::DATA_SYNC_EXPIRED.err())
     }
 
     pub fn close(&self, id: &str) {
@@ -114,7 +123,10 @@ async fn read_side(
     ctl.set_canceller(s.canceller());
     let r: ApiResult<(SchemaDef, String)> = async {
         if kind == DbKind::Postgres && !end.schema.is_empty() {
-            let sql = format!("SET search_path TO {}, public", kind.quote_ident(&end.schema));
+            let sql = format!(
+                "SET search_path TO {}, public",
+                kind.quote_ident(&end.schema)
+            );
             s.execute(&sql, &mut Discard).await?;
         }
         let version = s.server_version().await.unwrap_or_default();
@@ -123,7 +135,12 @@ async fn read_side(
             .await?
             .into_iter()
             .filter(|o| wanted(o.kind))
-            .map(|o| ObjRef { kind: o.kind, name: o.name, table: o.table, args: o.args })
+            .map(|o| ObjRef {
+                kind: o.kind,
+                name: o.name,
+                table: o.table,
+                args: o.args,
+            })
             .collect();
         if list.is_empty() {
             return Ok((SchemaDef::default(), version));
@@ -131,10 +148,23 @@ async fn read_side(
         let mut throttle = Throttle::default();
         let mut progress = |done: usize, total: usize, object: &str| {
             if done == 0 || done == total || throttle.ready() {
-                let _ = channel.send(ReadProgress { side, done, total, object: object.to_string() });
+                let _ = channel.send(ReadProgress {
+                    side,
+                    done,
+                    total,
+                    object: object.to_string(),
+                });
             }
         };
-        let def = read_schema(&mut *s, &end.database, &end.schema, &list, &|| ctl.stopped(), &mut progress).await?;
+        let def = read_schema(
+            &mut *s,
+            &end.database,
+            &end.schema,
+            &list,
+            &|| ctl.stopped(),
+            &mut progress,
+        )
+        .await?;
         Ok((def, version))
     }
     .await;
@@ -142,7 +172,12 @@ async fn read_side(
     r
 }
 
-pub async fn compare(pool: &DbPool, ctl: &TaskCtl, req: &CompareReq, channel: Channel<ReadProgress>) -> ApiResult<CompareResult> {
+pub async fn compare(
+    pool: &DbPool,
+    ctl: &TaskCtl,
+    req: &CompareReq,
+    channel: Channel<ReadProgress>,
+) -> ApiResult<CompareResult> {
     compare_inner(None, String::new(), pool, ctl, req, channel).await
 }
 
@@ -200,14 +235,32 @@ async fn compare_inner(
     let target = if ctl.stopped() {
         SchemaDef::default()
     } else {
-        read_side(pool, ctl, kind, &req.target, &target_wanted, "target", &channel).await?.0
+        read_side(
+            pool,
+            ctl,
+            kind,
+            &req.target,
+            &target_wanted,
+            "target",
+            &channel,
+        )
+        .await?
+        .0
     };
     let cancelled = ctl.stopped();
     let diffs = if cancelled {
         Vec::new()
     } else {
-        let s = Side { def: &source, database: &sdb, schema: &sschema };
-        let t = Side { def: &target, database: &req.target.database, schema: &req.target.schema };
+        let s = Side {
+            def: &source,
+            database: &sdb,
+            schema: &sschema,
+        };
+        let t = Side {
+            def: &target,
+            database: &req.target.database,
+            schema: &req.target.schema,
+        };
         let out = diff::compare(kind, &s, &t, &req.options, kinds);
         if let Some(st) = store.filter(|_| !id.is_empty()) {
             st.put(
@@ -229,15 +282,36 @@ async fn compare_inner(
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
     info!(objects = diffs.len(), elapsed_ms, cancelled, "结构比较结束");
-    Ok(CompareResult { id, kind, diffs, elapsed_ms, cancelled })
+    Ok(CompareResult {
+        id,
+        kind,
+        diffs,
+        elapsed_ms,
+        cancelled,
+    })
 }
 
 /// 按勾选的对象和表内细项生成同步计划与脚本。
 pub fn plan(store: &SchemaSyncs, id: &str, selections: &[ObjectSelection]) -> ApiResult<PlanOut> {
     let st = store.get(id)?;
-    let s = Side { def: &st.source, database: &st.sdb, schema: &st.sschema };
-    let t = Side { def: &st.target, database: &st.tdb, schema: &st.tschema };
-    Ok(diff::plan(st.kind, &s, &t, &st.options, &st.kinds, selections))
+    let s = Side {
+        def: &st.source,
+        database: &st.sdb,
+        schema: &st.sschema,
+    };
+    let t = Side {
+        def: &st.target,
+        database: &st.tdb,
+        schema: &st.tschema,
+    };
+    Ok(diff::plan(
+        st.kind,
+        &s,
+        &t,
+        &st.options,
+        &st.kinds,
+        selections,
+    ))
 }
 
 /// 把选中对象的部署语句拼成脚本。
@@ -287,7 +361,8 @@ impl SnapshotInfo {
 
 fn load_snapshot(path: &Path) -> ApiResult<Snapshot> {
     let text = std::fs::read_to_string(path).map_err(|e| error::FILE_IO.cause(e))?;
-    let snap: Snapshot = serde_json::from_str(&text).map_err(|e| error::SNAPSHOT_INVALID.cause(e))?;
+    let snap: Snapshot =
+        serde_json::from_str(&text).map_err(|e| error::SNAPSHOT_INVALID.cause(e))?;
     if snap.format != SNAPSHOT_FORMAT || snap.version > SNAPSHOT_VERSION {
         return Err(error::SNAPSHOT_INVALID.err());
     }
@@ -299,13 +374,21 @@ pub fn snapshot_info(path: &str) -> ApiResult<SnapshotInfo> {
 }
 
 /// 读取全部对象的结构，保存为快照文件。
-pub async fn snapshot_save(pool: &DbPool, ctl: &TaskCtl, req: &SnapshotReq, channel: Channel<ReadProgress>) -> ApiResult<Option<SnapshotInfo>> {
+pub async fn snapshot_save(
+    pool: &DbPool,
+    ctl: &TaskCtl,
+    req: &SnapshotReq,
+    channel: Channel<ReadProgress>,
+) -> ApiResult<Option<SnapshotInfo>> {
     let kind = pool.conn(&req.source.conn_id)?.kind;
-    let (def, server_version) = read_side(pool, ctl, kind, &req.source, &|_| true, "source", &channel).await?;
+    let (def, server_version) =
+        read_side(pool, ctl, kind, &req.source, &|_| true, "source", &channel).await?;
     if ctl.stopped() {
         return Ok(None);
     }
-    let created_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
     let snap = Snapshot {
         format: SNAPSHOT_FORMAT.to_string(),
         version: SNAPSHOT_VERSION,
@@ -360,7 +443,12 @@ pub struct RunResult {
 }
 
 /// 在目标的临时会话上逐条执行脚本，每条语句的结果经 channel 推送。
-pub async fn run(pool: &DbPool, ctl: &TaskCtl, req: &RunReq, channel: Channel<RunEvent>) -> ApiResult<RunResult> {
+pub async fn run(
+    pool: &DbPool,
+    ctl: &TaskCtl,
+    req: &RunReq,
+    channel: Channel<RunEvent>,
+) -> ApiResult<RunResult> {
     let started = Instant::now();
     let conn = pool.conn(&req.target.conn_id)?;
     if conn.read_only {
@@ -369,21 +457,29 @@ pub async fn run(pool: &DbPool, ctl: &TaskCtl, req: &RunReq, channel: Channel<Ru
     let script = &req.script;
     let stmts = split(script, conn.kind);
     let _ = channel.send(RunEvent::Plan { total: stmts.len() });
-    let mut s = pool.temp_session(&req.target.conn_id, &req.target.database).await?;
+    let mut s = pool
+        .temp_session(&req.target.conn_id, &req.target.database)
+        .await?;
     ctl.set_canceller(s.canceller());
     let (mut done, mut errors, mut line, mut cursor) = (0, 0, 1u64, 0);
     for (index, st) in stmts.iter().enumerate() {
         if ctl.stopped() {
             break;
         }
-        line += script[cursor..st.start].bytes().filter(|&b| b == b'\n').count() as u64;
+        line += script[cursor..st.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count() as u64;
         cursor = st.start;
         let sql = st.text(script);
         let t = Instant::now();
         let r = s.execute(sql, &mut Discard).await;
         done += 1;
         let lost = r.as_ref().err().is_some_and(|e| e.connection_lost);
-        let error = r.err().map(|e| ApiError { position: None, ..ApiError::from(e) });
+        let error = r.err().map(|e| ApiError {
+            position: None,
+            ..ApiError::from(e)
+        });
         let failed = error.is_some();
         let _ = channel.send(RunEvent::Stmt {
             index,
@@ -403,5 +499,10 @@ pub async fn run(pool: &DbPool, ctl: &TaskCtl, req: &RunReq, channel: Channel<Ru
     let cancelled = ctl.stopped();
     let elapsed_ms = started.elapsed().as_millis() as u64;
     info!(conn = %conn.name, statements = done, errors, elapsed_ms, cancelled, "结构同步脚本执行结束");
-    Ok(RunResult { statements: done, errors, elapsed_ms, cancelled })
+    Ok(RunResult {
+        statements: done,
+        errors,
+        elapsed_ms,
+        cancelled,
+    })
 }

@@ -109,7 +109,11 @@ pub fn convert_table(
         }
         if !same {
             if !c.generated.trim().is_empty() {
-                warnings.push(msg!("transfer.warn.generated", "生成列 {column} 改为普通列，复制计算好的值", column = &c.name));
+                warnings.push(msg!(
+                    "transfer.warn.generated",
+                    "生成列 {column} 改为普通列，复制计算好的值",
+                    column = &c.name
+                ));
                 c.generated.clear();
                 c.stored = false;
             }
@@ -128,7 +132,11 @@ pub fn convert_table(
                 }
             }
             if !c.on_update.trim().is_empty() {
-                warnings.push(msg!("transfer.warn.onUpdate", "列 {column} 的 ON UPDATE 已去掉", column = &c.name));
+                warnings.push(msg!(
+                    "transfer.warn.onUpdate",
+                    "列 {column} 的 ON UPDATE 已去掉",
+                    column = &c.name
+                ));
                 c.on_update.clear();
             }
             c.charset.clear();
@@ -136,7 +144,10 @@ pub fn convert_table(
         }
         if c.auto_increment {
             match to {
-                DbKind::Postgres if family(to, &c.data_type) != Family::Integer || base_name(&c.data_type) == "numeric" => {
+                DbKind::Postgres
+                    if family(to, &c.data_type) != Family::Integer
+                        || base_name(&c.data_type) == "numeric" =>
+                {
                     c.data_type = "bigint".into();
                     exact = false;
                 }
@@ -163,7 +174,11 @@ pub fn convert_table(
     out.primary_key = t.primary_key.iter().map(map_col).collect();
     // SQLite 允许主键列为 NULL，其他数据库的主键列必须 NOT NULL。
     if to != DbKind::Sqlite {
-        for c in out.columns.iter_mut().filter(|c| out.primary_key.contains(&c.name)) {
+        for c in out
+            .columns
+            .iter_mut()
+            .filter(|c| out.primary_key.contains(&c.name))
+        {
             c.not_null = true;
         }
     }
@@ -185,10 +200,16 @@ pub fn convert_table(
             let expr = idx.columns.iter().any(|p| !p.expr.trim().is_empty());
             let json = to == DbKind::Mysql
                 && idx.columns.iter().any(|p| {
-                    out.columns.iter().any(|c| c.name == col_name(&p.column) && base_name(&c.data_type) == "json")
+                    out.columns
+                        .iter()
+                        .any(|c| c.name == col_name(&p.column) && base_name(&c.data_type) == "json")
                 });
             if !idx.kind.is_empty() || expr || partial || json {
-                warnings.push(msg!("transfer.warn.index", "索引 {name} 无法转换，已去掉", name = &idx.name));
+                warnings.push(msg!(
+                    "transfer.warn.index",
+                    "索引 {name} 无法转换，已去掉",
+                    name = &idx.name
+                ));
                 continue;
             }
             idx.method.clear();
@@ -202,7 +223,11 @@ pub fn convert_table(
         let original = idx.name.clone();
         if idx.name.trim().is_empty() && !(to == DbKind::Sqlite && idx.constraint) {
             let cols: Vec<&str> = idx.columns.iter().map(|p| p.column.as_str()).collect();
-            idx.name = format!("{target_name}_{}_{}", cols.join("_"), if idx.unique { "key" } else { "idx" });
+            idx.name = format!(
+                "{target_name}_{}_{}",
+                cols.join("_"),
+                if idx.unique { "key" } else { "idx" }
+            );
         } else {
             idx.name = case.apply(&idx.name);
         }
@@ -236,13 +261,29 @@ pub fn convert_table(
             .primary_key
             .iter()
             .cloned()
-            .chain(out.indexes.iter().flat_map(|i| i.columns.iter().map(|p| p.column.clone())))
-            .chain(out.foreign_keys.iter().flat_map(|f| f.columns.iter().map(map_col)))
+            .chain(
+                out.indexes
+                    .iter()
+                    .flat_map(|i| i.columns.iter().map(|p| p.column.clone())),
+            )
+            .chain(
+                out.foreign_keys
+                    .iter()
+                    .flat_map(|f| f.columns.iter().map(map_col)),
+            )
             .collect();
         for (c, m) in out.columns.iter_mut().zip(maps.iter_mut()) {
-            if keyed.contains(&c.name) && mysql_unindexable(&c.data_type) && !overrides.contains_key(&m.name) {
+            if keyed.contains(&c.name)
+                && mysql_unindexable(&c.data_type)
+                && !overrides.contains_key(&m.name)
+            {
                 let b = base_name(&c.data_type);
-                c.data_type = if b.ends_with("blob") { "varbinary(255)" } else { "varchar(255)" }.into();
+                c.data_type = if b.ends_with("blob") {
+                    "varbinary(255)"
+                } else {
+                    "varchar(255)"
+                }
+                .into();
                 m.target_type = c.data_type.clone();
                 m.exact = false;
             }
@@ -254,7 +295,10 @@ pub fn convert_table(
         let mut seen = false;
         for c in out.columns.iter_mut().filter(|c| c.auto_increment) {
             let keyed = out.primary_key.first() == Some(&c.name)
-                || out.indexes.iter().any(|i| i.columns.first().is_some_and(|p| p.column == c.name));
+                || out
+                    .indexes
+                    .iter()
+                    .any(|i| i.columns.first().is_some_and(|p| p.column == c.name));
             if seen || !keyed {
                 c.auto_increment = false;
             }
@@ -275,7 +319,11 @@ pub fn convert_table(
     let mut fks = Vec::new();
     for mut fk in std::mem::take(&mut out.foreign_keys) {
         if !same && !fk.ref_schema.is_empty() {
-            warnings.push(msg!("transfer.warn.foreignKey", "外键 {name} 引用其他数据库的表，已去掉", name = &fk.name));
+            warnings.push(msg!(
+                "transfer.warn.foreignKey",
+                "外键 {name} 引用其他数据库的表，已去掉",
+                name = &fk.name
+            ));
             continue;
         }
         fk.columns = fk.columns.iter().map(map_col).collect();
@@ -286,7 +334,11 @@ pub fn convert_table(
         if to == DbKind::Mysql {
             for rule in [&mut fk.on_update, &mut fk.on_delete] {
                 if rule.eq_ignore_ascii_case("SET DEFAULT") {
-                    warnings.push(msg!("transfer.warn.fkRule", "外键 {name} 的 SET DEFAULT 规则 MySQL 不支持，已去掉", name = &fk.name));
+                    warnings.push(msg!(
+                        "transfer.warn.fkRule",
+                        "外键 {name} 的 SET DEFAULT 规则 MySQL 不支持，已去掉",
+                        name = &fk.name
+                    ));
                     rule.clear();
                 }
             }
@@ -302,13 +354,24 @@ pub fn convert_table(
     // 检查约束的表达式是数据库的方言，不同类型之间不转换。
     if !same {
         for ck in out.checks.drain(..) {
-            warnings.push(msg!("transfer.warn.check", "检查约束 {name} 已去掉", name = &ck.name));
+            warnings.push(msg!(
+                "transfer.warn.check",
+                "检查约束 {name} 已去掉",
+                name = &ck.name
+            ));
         }
         for x in out.exclusions.drain(..) {
-            warnings.push(msg!("transfer.warn.check", "检查约束 {name} 已去掉", name = &x.name));
+            warnings.push(msg!(
+                "transfer.warn.check",
+                "检查约束 {name} 已去掉",
+                name = &x.name
+            ));
         }
         if !t.partition_by.is_empty() || t.has_parent() {
-            warnings.push(msg!("transfer.warn.partition", "表的分区和继承关系无法转换，已建成普通表"));
+            warnings.push(msg!(
+                "transfer.warn.partition",
+                "表的分区和继承关系无法转换，已建成普通表"
+            ));
         }
         out.engine.clear();
         out.charset.clear();
@@ -334,7 +397,13 @@ pub fn convert_table(
             out.checks.iter_mut().for_each(|c| c.name.clear());
             out.exclusions.iter_mut().for_each(|c| c.name.clear());
         }
-        let parent = |p: &String| if p.starts_with('"') { p.clone() } else { tables(p) };
+        let parent = |p: &String| {
+            if p.starts_with('"') {
+                p.clone()
+            } else {
+                tables(p)
+            }
+        };
         if !out.partition_of.is_empty() {
             out.partition_of = parent(&out.partition_of);
         }
@@ -376,7 +445,12 @@ enum Now {
 }
 
 /// 转换默认值，无法转换时返回 None，没有默认值时返回空字符串。
-pub fn convert_default(from: DbKind, to: DbKind, default: &str, target_type: &str) -> Option<String> {
+pub fn convert_default(
+    from: DbKind,
+    to: DbKind,
+    default: &str,
+    target_type: &str,
+) -> Option<String> {
     render_default(to, parse_default(from, default)?, target_type)
 }
 
@@ -404,7 +478,9 @@ fn parse_default(from: DbKind, s: &str) -> Option<Lit> {
         return Some(Lit::Num(num.to_string()));
     }
     if from == DbKind::Mysql && upper.starts_with("B'") && t.ends_with('\'') && t.len() >= 3 {
-        return u64::from_str_radix(&t[2..t.len() - 1], 2).ok().map(|n| Lit::Num(n.to_string()));
+        return u64::from_str_radix(&t[2..t.len() - 1], 2)
+            .ok()
+            .map(|n| Lit::Num(n.to_string()));
     }
     if let Some(s) = unquote(from, t) {
         // PostgreSQL 的 'now'::timestamp 在建表时求值，这里按当前时间处理。
@@ -418,12 +494,21 @@ fn parse_default(from: DbKind, s: &str) -> Option<Lit> {
         None => (upper.as_str(), ""),
     };
     let args_ok = rest.is_empty()
-        || (rest.starts_with('(') && rest.ends_with(')') && rest[1..rest.len() - 1].trim().bytes().all(|b| b.is_ascii_digit()));
+        || (rest.starts_with('(')
+            && rest.ends_with(')')
+            && rest[1..rest.len() - 1]
+                .trim()
+                .bytes()
+                .all(|b| b.is_ascii_digit()));
     if !args_ok {
         return None;
     }
     let now = match name {
-        "CURRENT_TIMESTAMP" | "NOW" | "LOCALTIMESTAMP" | "TRANSACTION_TIMESTAMP" | "STATEMENT_TIMESTAMP" => Now::Timestamp,
+        "CURRENT_TIMESTAMP"
+        | "NOW"
+        | "LOCALTIMESTAMP"
+        | "TRANSACTION_TIMESTAMP"
+        | "STATEMENT_TIMESTAMP" => Now::Timestamp,
         "LOCALTIME" if from == DbKind::Mysql => Now::Timestamp,
         "CURRENT_DATE" | "CURDATE" => Now::Date,
         "CURRENT_TIME" | "CURTIME" | "LOCALTIME" => Now::Time,
@@ -445,7 +530,13 @@ fn strip_cast(s: &str) -> &str {
         }
     }
     match last {
-        Some(i) if s[i + 2..].bytes().all(|c| c.is_ascii_alphanumeric() || b" _\"()[],.".contains(&c)) => s[..i].trim(),
+        Some(i)
+            if s[i + 2..]
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b" _\"()[],.".contains(&c)) =>
+        {
+            s[..i].trim()
+        }
         _ => s,
     }
 }
@@ -492,7 +583,11 @@ fn render_default(to: DbKind, lit: Lit, ty: &str) -> Option<String> {
     // MySQL 的 TEXT、BLOB、JSON 列只能用表达式作默认值。
     let quote = |s: &str| {
         let l = text_literal(to, s, true);
-        if to == DbKind::Mysql && mysql_unindexable(ty) { format!("({l})") } else { l }
+        if to == DbKind::Mysql && mysql_unindexable(ty) {
+            format!("({l})")
+        } else {
+            l
+        }
     };
     Some(match lit {
         Lit::Null => String::new(),
@@ -565,30 +660,96 @@ mod tests {
     }
 
     fn run(from: DbKind, to: DbKind, t: &TableDef, o: &ConvertOptions) -> Converted {
-        convert_table(from, to, t, &o.name_case.apply(&t.name), o, &HashMap::new(), &|n| o.name_case.apply(n), &mut HashSet::new())
+        convert_table(
+            from,
+            to,
+            t,
+            &o.name_case.apply(&t.name),
+            o,
+            &HashMap::new(),
+            &|n| o.name_case.apply(n),
+            &mut HashSet::new(),
+        )
     }
 
     #[test]
     fn defaults() {
-        assert_eq!(convert_default(Postgres, Mysql, "'abc'::character varying", "varchar(10)").as_deref(), Some("'abc'"));
-        assert_eq!(convert_default(Postgres, Mysql, "'a\\b'::text", "longtext").as_deref(), Some("('a\\\\b')"));
-        assert_eq!(convert_default(Postgres, Mysql, "(-1)", "int").as_deref(), Some("-1"));
-        assert_eq!(convert_default(Postgres, Mysql, "true", "tinyint(1)").as_deref(), Some("1"));
-        assert_eq!(convert_default(Postgres, Mysql, "now()", "datetime(3)").as_deref(), Some("CURRENT_TIMESTAMP(3)"));
-        assert_eq!(convert_default(Postgres, Mysql, "CURRENT_DATE", "date").as_deref(), Some("(CURRENT_DATE)"));
-        assert_eq!(convert_default(Postgres, Mysql, "NULL::character varying", "varchar(10)").as_deref(), Some(""));
-        assert_eq!(convert_default(Postgres, Mysql, "gen_random_uuid()", "char(36)"), None);
-        assert_eq!(convert_default(Postgres, Mysql, "now() + '1 day'::interval", "datetime"), None);
-        assert_eq!(convert_default(Mysql, Postgres, "'it''s'", "text").as_deref(), Some("'it''s'"));
-        assert_eq!(convert_default(Mysql, Postgres, "'a\\\\b'", "text").as_deref(), Some("'a\\b'"));
-        assert_eq!(convert_default(Mysql, Postgres, "1", "boolean").as_deref(), Some("true"));
-        assert_eq!(convert_default(Mysql, Postgres, "b'1'", "boolean").as_deref(), Some("true"));
-        assert_eq!(convert_default(Mysql, Postgres, "CURRENT_TIMESTAMP(6)", "timestamp(6)").as_deref(), Some("CURRENT_TIMESTAMP"));
-        assert_eq!(convert_default(Mysql, Postgres, "(_utf8mb4'x')", "text").as_deref(), Some("'x'"));
-        assert_eq!(convert_default(Mysql, Sqlite, "'0.00'", "NUMERIC(10,2)").as_deref(), Some("0.00"));
-        assert_eq!(convert_default(Sqlite, Postgres, "'abc'", "text").as_deref(), Some("'abc'"));
-        assert_eq!(convert_default(Sqlite, Postgres, "CURRENT_TIMESTAMP", "timestamp").as_deref(), Some("CURRENT_TIMESTAMP"));
-        assert_eq!(convert_default(Sqlite, Mysql, "datetime('now')", "datetime"), None);
+        assert_eq!(
+            convert_default(Postgres, Mysql, "'abc'::character varying", "varchar(10)").as_deref(),
+            Some("'abc'")
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "'a\\b'::text", "longtext").as_deref(),
+            Some("('a\\\\b')")
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "(-1)", "int").as_deref(),
+            Some("-1")
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "true", "tinyint(1)").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "now()", "datetime(3)").as_deref(),
+            Some("CURRENT_TIMESTAMP(3)")
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "CURRENT_DATE", "date").as_deref(),
+            Some("(CURRENT_DATE)")
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "NULL::character varying", "varchar(10)").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "gen_random_uuid()", "char(36)"),
+            None
+        );
+        assert_eq!(
+            convert_default(Postgres, Mysql, "now() + '1 day'::interval", "datetime"),
+            None
+        );
+        assert_eq!(
+            convert_default(Mysql, Postgres, "'it''s'", "text").as_deref(),
+            Some("'it''s'")
+        );
+        assert_eq!(
+            convert_default(Mysql, Postgres, "'a\\\\b'", "text").as_deref(),
+            Some("'a\\b'")
+        );
+        assert_eq!(
+            convert_default(Mysql, Postgres, "1", "boolean").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            convert_default(Mysql, Postgres, "b'1'", "boolean").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            convert_default(Mysql, Postgres, "CURRENT_TIMESTAMP(6)", "timestamp(6)").as_deref(),
+            Some("CURRENT_TIMESTAMP")
+        );
+        assert_eq!(
+            convert_default(Mysql, Postgres, "(_utf8mb4'x')", "text").as_deref(),
+            Some("'x'")
+        );
+        assert_eq!(
+            convert_default(Mysql, Sqlite, "'0.00'", "NUMERIC(10,2)").as_deref(),
+            Some("0.00")
+        );
+        assert_eq!(
+            convert_default(Sqlite, Postgres, "'abc'", "text").as_deref(),
+            Some("'abc'")
+        );
+        assert_eq!(
+            convert_default(Sqlite, Postgres, "CURRENT_TIMESTAMP", "timestamp").as_deref(),
+            Some("CURRENT_TIMESTAMP")
+        );
+        assert_eq!(
+            convert_default(Sqlite, Mysql, "datetime('now')", "datetime"),
+            None
+        );
         assert_eq!(convert_default(Sqlite, Mysql, "'x'", "int"), None);
     }
 
@@ -663,7 +824,16 @@ mod tests {
         let t = &c.table;
         assert_eq!(t.name, "orders");
         let types: Vec<&str> = t.columns.iter().map(|c| c.data_type.as_str()).collect();
-        assert_eq!(types, ["bigint", "character varying(4)", "text", "bigint", "integer"]);
+        assert_eq!(
+            types,
+            [
+                "bigint",
+                "character varying(4)",
+                "text",
+                "bigint",
+                "integer"
+            ]
+        );
         assert!(t.columns[0].auto_increment);
         assert_eq!(t.columns[1].default, "'new'");
         assert!(t.columns[1].charset.is_empty());
@@ -756,8 +926,26 @@ mod tests {
     fn same_kind_keeps_definitions() {
         let mut used = HashSet::from(["idx_note".to_string()]);
         let s = sample();
-        let c = convert_table(Mysql, Mysql, &s, "Orders", &opts(), &HashMap::new(), &|n| n.to_string(), &mut used);
-        assert_eq!(c.table.columns, s.columns.iter().map(|c| ColumnDef { orig: String::new(), ..c.clone() }).collect::<Vec<_>>());
+        let c = convert_table(
+            Mysql,
+            Mysql,
+            &s,
+            "Orders",
+            &opts(),
+            &HashMap::new(),
+            &|n| n.to_string(),
+            &mut used,
+        );
+        assert_eq!(
+            c.table.columns,
+            s.columns
+                .iter()
+                .map(|c| ColumnDef {
+                    orig: String::new(),
+                    ..c.clone()
+                })
+                .collect::<Vec<_>>()
+        );
         assert_eq!(c.table.indexes.len(), 2);
         // MySQL 的索引名在表内唯一，外键名在库内唯一。
         assert_eq!(c.table.indexes[0].name, "idx_note");
@@ -783,13 +971,37 @@ mod tests {
             ..opts()
         };
         let mut used = HashSet::new();
-        let c = convert_table(Postgres, Postgres, &pg, "t", &keep, &HashMap::new(), &|n| n.to_string(), &mut used);
+        let c = convert_table(
+            Postgres,
+            Postgres,
+            &pg,
+            "t",
+            &keep,
+            &HashMap::new(),
+            &|n| n.to_string(),
+            &mut used,
+        );
         assert!(!c.table.indexes[0].sql.is_empty());
-        let c = convert_table(Postgres, Postgres, &pg, "t", &keep, &HashMap::new(), &|n| n.to_string(), &mut used);
+        let c = convert_table(
+            Postgres,
+            Postgres,
+            &pg,
+            "t",
+            &keep,
+            &HashMap::new(),
+            &|n| n.to_string(),
+            &mut used,
+        );
         assert_eq!(c.table.indexes[0].name, "t_a_idx_2");
         // 改名后仍保留定义，建索引时换成新的索引名和表名。
         assert_eq!(
-            crate::core::sql::design::pg_index_sql(&c.table.indexes[0].sql, false, "\"t_a_idx_2\"", "\"public\".\"t2\"").unwrap(),
+            crate::core::sql::design::pg_index_sql(
+                &c.table.indexes[0].sql,
+                false,
+                "\"t_a_idx_2\"",
+                "\"public\".\"t2\""
+            )
+            .unwrap(),
             "CREATE INDEX \"t_a_idx_2\" ON \"public\".\"t2\" USING btree (a) WHERE (a > 0)"
         );
     }
@@ -798,7 +1010,16 @@ mod tests {
     fn type_overrides() {
         let overrides = HashMap::from([("Note".to_string(), "varchar(500)".to_string())]);
         let s = sample();
-        let c = convert_table(Mysql, Postgres, &s, "Orders", &opts(), &overrides, &|n| n.to_string(), &mut HashSet::new());
+        let c = convert_table(
+            Mysql,
+            Postgres,
+            &s,
+            "Orders",
+            &opts(),
+            &overrides,
+            &|n| n.to_string(),
+            &mut HashSet::new(),
+        );
         assert_eq!(c.table.columns[2].data_type, "varchar(500)");
         assert!(c.columns[2].exact);
     }

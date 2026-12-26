@@ -71,7 +71,11 @@ pub fn parse(input: &str) -> Result<Vec<Connection>, String> {
         if let Some(s) = item.get("sentinelOptions").filter(|s| s.is_object()) {
             // 主机和端口是 Sentinel 的，填写的用户名和密码用来登录 Sentinel，nodePassword 是 Redis 节点的密码。
             let master = text(s.get("masterName"));
-            c.kv.sentinel.master = if master.is_empty() { "mymaster".into() } else { master };
+            c.kv.sentinel.master = if master.is_empty() {
+                "mymaster".into()
+            } else {
+                master
+            };
             c.kv.sentinel.user = std::mem::take(&mut c.user);
             c.kv.sentinel.password = std::mem::replace(&mut c.password, raw(s.get("nodePassword")));
         } else if flag("cluster") {
@@ -84,7 +88,10 @@ pub fn parse(input: &str) -> Result<Vec<Connection>, String> {
             c.ssl.cert_file = text(s.get("cert"));
             c.ssl.key_file = text(s.get("key"));
         }
-        if let Some(s) = item.get("sshOptions").filter(|s| !text(s.get("host")).is_empty()) {
+        if let Some(s) = item
+            .get("sshOptions")
+            .filter(|s| !text(s.get("host")).is_empty())
+        {
             let h = &mut c.ssh.insert(SshProfile::default()).server;
             h.host = text(s.get("host"));
             h.port = text(s.get("port")).parse().unwrap_or(0);
@@ -120,22 +127,45 @@ mod tests {
   "x"
 ]"#;
         let encoded = B64.encode(json);
-        for input in [json.to_string(), encoded.clone(), format!("{}\n{}\n", &encoded[..10], &encoded[10..])] {
+        for input in [
+            json.to_string(),
+            encoded.clone(),
+            format!("{}\n{}\n", &encoded[..10], &encoded[10..]),
+        ] {
             let list = parse(&input).unwrap();
             assert_eq!(list.len(), 3);
             assert!(list.iter().all(|c| c.kind == DbKind::Redis));
             let a = &list[0];
-            assert_eq!((a.host.as_str(), a.port, a.password.as_str()), ("r1", 6380, "pw"));
+            assert_eq!(
+                (a.host.as_str(), a.port, a.password.as_str()),
+                ("r1", 6380, "pw")
+            );
             assert_eq!((a.database.as_str(), a.kv.separator.as_str()), ("2", ""));
             assert!(a.read_only && !a.kv.cluster.enabled);
             let b = &list[1];
-            assert_eq!((b.kv.sentinel.master.as_str(), b.kv.sentinel.user.as_str()), ("main", "sentinel"));
-            assert_eq!((b.kv.sentinel.password.as_str(), b.password.as_str(), b.user.as_str()), ("spw", "npw", ""));
-            assert_eq!((b.port, b.ssl.mode, b.ssl.ca_file.as_str()), (26379, SslMode::Require, "/ca.pem"));
+            assert_eq!(
+                (b.kv.sentinel.master.as_str(), b.kv.sentinel.user.as_str()),
+                ("main", "sentinel")
+            );
+            assert_eq!(
+                (
+                    b.kv.sentinel.password.as_str(),
+                    b.password.as_str(),
+                    b.user.as_str()
+                ),
+                ("spw", "npw", "")
+            );
+            assert_eq!(
+                (b.port, b.ssl.mode, b.ssl.ca_file.as_str()),
+                (26379, SslMode::Require, "/ca.pem")
+            );
             let c = &list[2];
             let ssh = c.ssh.as_ref().unwrap();
             assert!(c.kv.cluster.enabled);
-            assert_eq!((ssh.server.auth, ssh.server.passphrase.as_str()), (SshAuth::Key, "kp"));
+            assert_eq!(
+                (ssh.server.auth, ssh.server.passphrase.as_str()),
+                (SshAuth::Key, "kp")
+            );
             assert_eq!(c.kv.separator, ":");
         }
         let obj = r#"{"b": {"host": "h2", "order": 1}, "a": {"host": "h1", "order": 0}}"#;

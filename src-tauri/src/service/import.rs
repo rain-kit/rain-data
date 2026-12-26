@@ -112,7 +112,11 @@ fn read_error(e: ReadError) -> ApiError {
 }
 
 /// 读取文件开头的行，供选择列和字段映射。
-pub async fn preview(path: String, source: SourceOptions, kind: DbKind) -> ApiResult<PreviewResult> {
+pub async fn preview(
+    path: String,
+    source: SourceOptions,
+    kind: DbKind,
+) -> ApiResult<PreviewResult> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = PathBuf::from(path);
         let sheets = if source.format == import::Format::Excel {
@@ -212,7 +216,8 @@ impl Importer<'_> {
             Ok(()) => self.exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}")).await,
             Err(e) => {
                 if !e.connection_lost {
-                    self.exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}")).await?;
+                    self.exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
+                        .await?;
                 }
                 Err(e)
             }
@@ -254,7 +259,10 @@ impl Importer<'_> {
         let r = async {
             self.exec(&format!("SAVEPOINT {SAVEPOINT}")).await?;
             match self.exec(&sql).await {
-                Ok(()) => self.exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}")).await.map(|_| true),
+                Ok(()) => self
+                    .exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}"))
+                    .await
+                    .map(|_| true),
                 Err(e) if e.connection_lost => Err(e),
                 Err(_) => self
                     .exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
@@ -385,7 +393,8 @@ pub async fn run(
     };
     let path = PathBuf::from(&req.path);
     let source = req.source.clone();
-    let reader = tauri::async_runtime::spawn_blocking(move || import::read(&path, &source, &mut sender));
+    let reader =
+        tauri::async_runtime::spawn_blocking(move || import::read(&path, &source, &mut sender));
 
     let mut throttle = Throttle::default();
     let mut batch: Vec<(u64, Row)> = Vec::new();
@@ -397,7 +406,12 @@ pub async fn run(
         im.p.read += 1;
         im.p.done = item.done;
         im.p.total = item.total;
-        bytes += item.values.iter().flatten().map(|s| s.len() + 4).sum::<usize>();
+        bytes += item
+            .values
+            .iter()
+            .flatten()
+            .map(|s| s.len() + 4)
+            .sum::<usize>();
         batch.push((item.row, item.values));
         if batch.len() >= BATCH_ROWS || bytes >= BATCH_BYTES {
             im.flush(&mut batch).await;
@@ -444,7 +458,11 @@ pub async fn run(
     );
     Ok(ImportResult {
         read: im.p.read,
-        imported: if rolled_back || cancelled { 0 } else { im.p.imported },
+        imported: if rolled_back || cancelled {
+            0
+        } else {
+            im.p.imported
+        },
         errors: im.p.errors,
         elapsed_ms,
         cancelled,

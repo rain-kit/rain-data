@@ -69,7 +69,9 @@ pub struct ConnService {
 pub async fn open_session(opts: &ConnectOptions) -> ApiResult<Box<dyn Session>> {
     let opts = dial(opts).await?;
     let connect = async {
-        let mut s = db::connect(&opts).await.map_err(|e| connect_error(&opts, e))?;
+        let mut s = db::connect(&opts)
+            .await
+            .map_err(|e| connect_error(&opts, e))?;
         db::init_session(s.as_mut(), &opts)
             .await
             .map_err(|(sql, e)| error::CONN_INIT_FAILED.cause(format!("{sql}\n{}", e.message)))?;
@@ -173,7 +175,11 @@ pub fn kv_db(c: &Connection) -> u32 {
 
 /// 建立 Redis 连接并进入 db 号数据库。经 Sentinel 连接时先查到当前的主节点；
 /// Cluster 时依次尝试种子节点，用第一个连上的作为入口。
-pub async fn open_kv(opts: &ConnectOptions, db: u32, timeout: Option<Duration>) -> ApiResult<KvSession> {
+pub async fn open_kv(
+    opts: &ConnectOptions,
+    db: u32,
+    timeout: Option<Duration>,
+) -> ApiResult<KvSession> {
     if let Some(seeds) = &opts.cluster {
         return open_cluster(opts, seeds, timeout).await;
     }
@@ -212,7 +218,11 @@ where
 }
 
 /// 连接一个 Redis 节点。
-async fn connect_kv(opts: &ConnectOptions, db: u32, timeout: Option<Duration>) -> ApiResult<KvSession> {
+async fn connect_kv(
+    opts: &ConnectOptions,
+    db: u32,
+    timeout: Option<Duration>,
+) -> ApiResult<KvSession> {
     let opts = dial(opts).await?;
     let connect = async {
         KvSession::connect(&opts, db, timeout)
@@ -235,7 +245,11 @@ fn retarget(opts: &ConnectOptions, host: &str, port: u16) -> ConnectOptions {
     o
 }
 
-async fn open_cluster(opts: &ConnectOptions, seeds: &[(String, u16)], timeout: Option<Duration>) -> ApiResult<KvSession> {
+async fn open_cluster(
+    opts: &ConnectOptions,
+    seeds: &[(String, u16)],
+    timeout: Option<Duration>,
+) -> ApiResult<KvSession> {
     let base = retarget(opts, &opts.host, opts.port);
     let connector: Connector = {
         let base = base.clone();
@@ -390,7 +404,14 @@ impl ConnService {
     pub fn delete_ssh(&self, id: &str) -> ApiResult<()> {
         let users = self.ssh_users(id)?;
         if !users.is_empty() {
-            let (count, names) = (users.len(), users.iter().map(|u| u.1.as_str()).collect::<Vec<_>>().join(", "));
+            let (count, names) = (
+                users.len(),
+                users
+                    .iter()
+                    .map(|u| u.1.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
             return Err(error::SSH_IN_USE.msg(msg!(
                 "err.ssh.inUse",
                 "还有 {count} 个连接在使用这个 SSH 配置：{names}",
@@ -491,7 +512,12 @@ impl ConnService {
                 let first = (c.host.clone(), c.port());
                 Arc::new(
                     std::iter::once(first)
-                        .chain(c.kv.cluster.nodes.iter().filter_map(|n| parse_addr(n, REDIS_PORT)))
+                        .chain(
+                            c.kv.cluster
+                                .nodes
+                                .iter()
+                                .filter_map(|n| parse_addr(n, REDIS_PORT)),
+                        )
                         .collect(),
                 )
             }),
@@ -675,12 +701,15 @@ impl ConnService {
         let mut valid = Vec::new();
         for mut c in conns {
             c.normalize();
-            let r = c.validate().map_err(|e| error::CONN_INVALID.msg(e)).and_then(|()| {
-                if let Some(p) = c.ssh.take() {
-                    c.ssh_id = self.ssh.import(p)?;
-                }
-                self.check_ssh(&c)
-            });
+            let r = c
+                .validate()
+                .map_err(|e| error::CONN_INVALID.msg(e))
+                .and_then(|()| {
+                    if let Some(p) = c.ssh.take() {
+                        c.ssh_id = self.ssh.import(p)?;
+                    }
+                    self.check_ssh(&c)
+                });
             match r {
                 Ok(()) => valid.push(c),
                 Err(error) => failed.push(ImportConnFailure {
@@ -708,10 +737,17 @@ impl ConnService {
 
     /// 导入本应用导出的文件：先保存文件里的密钥（同一个私钥复用已有的）和 SSH 配置（登录目标相同的复用已有的），
     /// 把引用的密钥 ID 和 SSH 配置 ID 换成本机的，再导入连接。
-    pub fn import_with_ssh(&self, mut conns: Vec<Connection>, ssh: SshBundle) -> ApiResult<ImportConnResult> {
+    pub fn import_with_ssh(
+        &self,
+        mut conns: Vec<Connection>,
+        ssh: SshBundle,
+    ) -> ApiResult<ImportConnResult> {
         let mut key_ids = HashMap::new();
         for k in ssh.keys {
-            let (saved, _) = self.ssh.keys().add(&k.key.name, &k.private_key, &k.passphrase)?;
+            let (saved, _) = self
+                .ssh
+                .keys()
+                .add(&k.key.name, &k.private_key, &k.passphrase)?;
             key_ids.insert(k.key.id, saved.id);
         }
         let mut ids = HashMap::new();
@@ -740,7 +776,11 @@ impl ConnService {
                 keys: self.ssh.keys().export(None)?,
             });
         }
-        let ids: Vec<String> = conns.iter().filter(|c| !c.ssh_id.is_empty()).map(|c| c.ssh_id.clone()).collect();
+        let ids: Vec<String> = conns
+            .iter()
+            .filter(|c| !c.ssh_id.is_empty())
+            .map(|c| c.ssh_id.clone())
+            .collect();
         let profiles = self.ssh.export(Some(&ids))?;
         let key_ids: Vec<&str> = profiles.iter().flat_map(|p| p.key_ids()).collect();
         let keys = self.ssh.keys().export(Some(&key_ids))?;
@@ -780,7 +820,10 @@ impl ConnService {
     /// 保存对象树里数据库的分组，不影响已打开的会话。
     pub fn set_db_groups(&self, id: &str, groups: Vec<DbGroup>) -> ApiResult<()> {
         self.store.modify(|list| {
-            let c = list.iter_mut().find(|c| c.id == id).ok_or(StoreError::NotFound)?;
+            let c = list
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or(StoreError::NotFound)?;
             c.db_groups = groups;
             c.normalize();
             Ok::<_, StoreError>(())
@@ -898,17 +941,30 @@ mod tests {
         let ssh = s.ssh().save(bastion("u", "sshpw")).unwrap().profile.id;
         let mut c = mysql("", "");
         c.ssh_id = "missing".into();
-        assert_eq!(s.save(req(c.clone())).unwrap_err().code, error::SSH_NOT_FOUND.0);
+        assert_eq!(
+            s.save(req(c.clone())).unwrap_err().code,
+            error::SSH_NOT_FOUND.0
+        );
         c.ssh_id = ssh.clone();
         let a = s.save(req(c.clone())).unwrap().conn.id;
         c.name = "b".into();
         let b = s.save(req(c)).unwrap().conn.id;
-        assert!(s.get(&a).unwrap().saved_secrets.iter().all(|k| !k.starts_with("ssh.")), "SSH 密码不按连接保存");
+        assert!(
+            s.get(&a)
+                .unwrap()
+                .saved_secrets
+                .iter()
+                .all(|k| !k.starts_with("ssh.")),
+            "SSH 密码不按连接保存"
+        );
         assert!(s.connect_options(&a, None).unwrap().1.dialer.is_some());
         assert_eq!(s.ssh_users(&ssh).unwrap().len(), 2);
 
         let err = s.delete_ssh(&ssh).unwrap_err();
-        assert_eq!((err.code, err.msg.i18n), (error::SSH_IN_USE.0, "err.ssh.inUse"));
+        assert_eq!(
+            (err.code, err.msg.i18n),
+            (error::SSH_IN_USE.0, "err.ssh.inUse")
+        );
         let mut plain = s.get(&b).unwrap().conn;
         plain.ssh_id.clear();
         s.save(req(plain)).unwrap();
@@ -930,14 +986,26 @@ mod tests {
         };
         let mut bad = with("bad", "u");
         bad.ssh.as_mut().unwrap().server.host.clear();
-        let r = s.import(vec![with("a", "u"), with("b", "u"), with("c", "root"), bad]).unwrap();
+        let r = s
+            .import(vec![with("a", "u"), with("b", "u"), with("c", "root"), bad])
+            .unwrap();
         assert_eq!((r.imported, r.failed.len()), (3, 1));
         assert_eq!(r.failed[0].error.code, error::CONN_INVALID.0);
         let list = s.list().unwrap();
-        assert_eq!(list[0].conn.ssh_id, list[1].conn.ssh_id, "相同的 SSH 设置共用一个配置");
+        assert_eq!(
+            list[0].conn.ssh_id, list[1].conn.ssh_id,
+            "相同的 SSH 设置共用一个配置"
+        );
         assert_ne!(list[0].conn.ssh_id, list[2].conn.ssh_id);
         assert_eq!(s.ssh().list().unwrap().len(), 2);
-        assert_eq!(s.ssh().resolve(&list[0].conn.ssh_id).unwrap().server.password, "sshpw");
+        assert_eq!(
+            s.ssh()
+                .resolve(&list[0].conn.ssh_id)
+                .unwrap()
+                .server
+                .password,
+            "sshpw"
+        );
 
         // 本应用导出的文件：连接按文件里的 ID 引用 SSH 配置，导入时换成本机的。
         let mut from_file = bastion("u", "");
@@ -1029,7 +1097,10 @@ mod tests {
             user: String::new(),
         });
         assert!(s.connect_options(&id, None).unwrap().1.dialer.is_some());
-        assert!(s.connect_options(&plain, None).unwrap().1.dialer.is_none(), "不用代理的连接不受影响");
+        assert!(
+            s.connect_options(&plain, None).unwrap().1.dialer.is_none(),
+            "不用代理的连接不受影响"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1055,7 +1126,10 @@ mod tests {
 
         s.set_db_groups(&id, vec![]).unwrap();
         assert!(s.get(&id).unwrap().conn.db_groups.is_empty());
-        assert_eq!(s.set_db_groups("zzz", vec![]).unwrap_err().code, error::CONN_NOT_FOUND.0);
+        assert_eq!(
+            s.set_db_groups("zzz", vec![]).unwrap_err().code,
+            error::CONN_NOT_FOUND.0
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

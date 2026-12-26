@@ -44,10 +44,11 @@ pub struct KeyFileContent {
 /// 选择私钥文件并读出内容，导入前在界面上显示；默认打开 ~/.ssh，取消时返回 None。
 #[tauri::command]
 pub async fn key_read_file(app: AppHandle) -> ApiResult<Option<KeyFileContent>> {
-    let mut dlg = app
-        .dialog()
-        .file()
-        .set_title(pick(["选择私钥文件", "選擇私鑰檔案", "Choose a private key file"]));
+    let mut dlg = app.dialog().file().set_title(pick([
+        "选择私钥文件",
+        "選擇私鑰檔案",
+        "Choose a private key file",
+    ]));
     if let Some(home) = dirs::home_dir() {
         let ssh = home.join(".ssh");
         dlg = dlg.set_directory(if ssh.is_dir() { ssh } else { home });
@@ -56,6 +57,9 @@ pub async fn key_read_file(app: AppHandle) -> ApiResult<Option<KeyFileContent>> 
         return Ok(None);
     };
     let content = read_key_file(&path)?;
-    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     Ok(Some(KeyFileContent { name, content }))
 }

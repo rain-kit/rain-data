@@ -10,12 +10,14 @@ pub mod server;
 pub mod split;
 pub mod watch;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncConnectionConfig, Cmd, Pipeline, RedisConnectionInfo, RedisError, ServerError, Value};
+use redis::{
+    AsyncConnectionConfig, Cmd, Pipeline, RedisConnectionInfo, RedisError, ServerError, Value,
+};
 use serde::de::Error as _;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -271,15 +273,39 @@ pub enum KvOp {
         field: Bytes,
     },
     /// 修改 list 的元素，expect 是打开时读到的值，不一致时放弃提交。
-    LSet { index: i64, value: Bytes, expect: Expect },
-    LDel { index: i64, expect: Expect },
-    Push { value: Bytes, head: bool },
-    SAdd { member: Bytes },
-    SRem { member: Bytes },
-    ZAdd { member: Bytes, score: String },
-    ZRem { member: Bytes },
-    XAdd { id: String, fields: Vec<(Bytes, Bytes)> },
-    XDel { id: String },
+    LSet {
+        index: i64,
+        value: Bytes,
+        expect: Expect,
+    },
+    LDel {
+        index: i64,
+        expect: Expect,
+    },
+    Push {
+        value: Bytes,
+        head: bool,
+    },
+    SAdd {
+        member: Bytes,
+    },
+    SRem {
+        member: Bytes,
+    },
+    ZAdd {
+        member: Bytes,
+        score: String,
+    },
+    ZRem {
+        member: Bytes,
+    },
+    XAdd {
+        id: String,
+        fields: Vec<(Bytes, Bytes)>,
+    },
+    XDel {
+        id: String,
+    },
 }
 
 /// 值的开头部分和完整长度，用来确认 list 的元素没有变化。
@@ -299,12 +325,27 @@ impl Expect {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum NewValue {
-    String { value: Bytes },
-    Hash { field: Bytes, value: Bytes },
-    List { value: Bytes },
-    Set { member: Bytes },
-    Zset { member: Bytes, score: String },
-    Stream { id: String, fields: Vec<(Bytes, Bytes)> },
+    String {
+        value: Bytes,
+    },
+    Hash {
+        field: Bytes,
+        value: Bytes,
+    },
+    List {
+        value: Bytes,
+    },
+    Set {
+        member: Bytes,
+    },
+    Zset {
+        member: Bytes,
+        score: String,
+    },
+    Stream {
+        id: String,
+        fields: Vec<(Bytes, Bytes)>,
+    },
 }
 
 /// 事务提交的结果。
@@ -327,18 +368,48 @@ pub enum Applied {
 pub enum Resp {
     Nil,
     /// 整数按文本传，避免超过 JS 的安全整数。
-    Int { value: String },
-    Bulk { value: Blob },
-    Status { value: String },
-    Error { value: String },
-    Array { items: Vec<Resp>, total: usize },
-    Set { items: Vec<Resp>, total: usize },
-    Map { entries: Vec<(Resp, Resp)>, total: usize },
-    Double { value: String },
-    Bool { value: bool },
-    Verbatim { format: String, value: String },
-    BigNumber { value: String },
-    Push { kind: String, items: Vec<Resp>, total: usize },
+    Int {
+        value: String,
+    },
+    Bulk {
+        value: Blob,
+    },
+    Status {
+        value: String,
+    },
+    Error {
+        value: String,
+    },
+    Array {
+        items: Vec<Resp>,
+        total: usize,
+    },
+    Set {
+        items: Vec<Resp>,
+        total: usize,
+    },
+    Map {
+        entries: Vec<(Resp, Resp)>,
+        total: usize,
+    },
+    Double {
+        value: String,
+    },
+    Bool {
+        value: bool,
+    },
+    Verbatim {
+        format: String,
+        value: String,
+    },
+    BigNumber {
+        value: String,
+    },
+    Push {
+        kind: String,
+        items: Vec<Resp>,
+        total: usize,
+    },
 }
 
 struct Budget {
@@ -371,7 +442,9 @@ impl Resp {
     fn convert(v: Value, b: &mut Budget) -> Resp {
         match v {
             Value::Nil => Resp::Nil,
-            Value::Int(n) => Resp::Int { value: n.to_string() },
+            Value::Int(n) => Resp::Int {
+                value: n.to_string(),
+            },
             Value::BulkString(d) => {
                 let limit = b.bytes.min(STRING_PREVIEW);
                 let blob = Blob::new(d, limit);
@@ -380,7 +453,9 @@ impl Resp {
             }
             Value::SimpleString(s) => Resp::Status { value: s },
             Value::Okay => Resp::Status { value: "OK".into() },
-            Value::ServerError(e) => Resp::Error { value: server_error(&e) },
+            Value::ServerError(e) => Resp::Error {
+                value: server_error(&e),
+            },
             Value::Array(a) => {
                 let (items, total) = Resp::list(a, b);
                 Resp::Array { items, total }
@@ -402,7 +477,9 @@ impl Resp {
                 Resp::Map { entries, total }
             }
             Value::Attribute { data, .. } => Resp::convert(*data, b),
-            Value::Double(d) => Resp::Double { value: d.to_string() },
+            Value::Double(d) => Resp::Double {
+                value: d.to_string(),
+            },
             Value::Boolean(x) => Resp::Bool { value: x },
             Value::VerbatimString { format, text } => Resp::Verbatim {
                 format: format.to_string(),
@@ -609,7 +686,12 @@ fn plan(key: &[u8], ops: &[KvOp], keep_ttl: bool, restore_ttl: Option<i64>) -> V
                 value.0.clone(),
             ]),
             KvOp::LDel { index, .. } => {
-                out.push(vec![word("LSET"), key.to_vec(), num(*index), placeholder.clone()]);
+                out.push(vec![
+                    word("LSET"),
+                    key.to_vec(),
+                    num(*index),
+                    placeholder.clone(),
+                ]);
                 deleted = true;
             }
             KvOp::SAdd { member } => out.push(vec![word("SADD"), key.to_vec(), member.0.clone()]),
@@ -632,10 +714,18 @@ fn plan(key: &[u8], ops: &[KvOp], keep_ttl: bool, restore_ttl: Option<i64>) -> V
     for op in ops {
         match op {
             KvOp::Push { value, head } => {
-                out.push(vec![word(if *head { "LPUSH" } else { "RPUSH" }), key.to_vec(), value.0.clone()]);
+                out.push(vec![
+                    word(if *head { "LPUSH" } else { "RPUSH" }),
+                    key.to_vec(),
+                    value.0.clone(),
+                ]);
             }
             KvOp::XAdd { id, fields } => {
-                let mut c = vec![word("XADD"), key.to_vec(), word(if id.is_empty() { "*" } else { id })];
+                let mut c = vec![
+                    word("XADD"),
+                    key.to_vec(),
+                    word(if id.is_empty() { "*" } else { id }),
+                ];
                 for (f, v) in fields {
                     c.push(f.0.clone());
                     c.push(v.0.clone());
@@ -707,7 +797,11 @@ fn split_cursor(cursor: &str, origin_host: &str) -> Option<(cluster::Addr, Strin
 
 impl KvSession {
     /// 建立连接并进入 db 号数据库。response_timeout 为 None 时命令不超时（命令行里的阻塞命令）。
-    pub async fn connect(o: &ConnectOptions, db: u32, response_timeout: Option<Duration>) -> DbResult<Self> {
+    pub async fn connect(
+        o: &ConnectOptions,
+        db: u32,
+        response_timeout: Option<Duration>,
+    ) -> DbResult<Self> {
         let stream = open_stream(o).await?;
         let info = conn_info(o, db);
         let cfg = AsyncConnectionConfig::new()
@@ -732,7 +826,11 @@ impl KvSession {
 
     /// 把这条连接作为 Cluster 的入口：读取槽位表，之后按键把命令发到对应的节点。
     /// origin 是这个节点在配置里的地址，connect 用来连接其他节点。
-    pub async fn into_cluster(mut self, origin: cluster::Addr, connect: cluster::Connector) -> DbResult<Self> {
+    pub async fn into_cluster(
+        mut self,
+        origin: cluster::Addr,
+        connect: cluster::Connector,
+    ) -> DbResult<Self> {
         self.cluster = Some(cluster::Cluster::new(&self, origin, connect).await?);
         Ok(self)
     }
@@ -772,7 +870,9 @@ impl KvSession {
 
     async fn pipeline_here(&self, p: &Pipeline) -> DbResult<Vec<Value>> {
         let mut conn = self.conn.clone();
-        conn.send_packed_commands(p, 0, p.len()).await.map_err(convert)
+        conn.send_packed_commands(p, 0, p.len())
+            .await
+            .map_err(convert)
     }
 
     /// 在这条连接上发送一条命令，服务器返回的错误留在结果里。
@@ -819,7 +919,9 @@ impl KvSession {
 
     /// 在 Sentinel 上查主节点的地址，不认识这个名称时返回 None。
     pub async fn sentinel_master(&self, name: &str) -> DbResult<Option<(String, u16)>> {
-        let v = self.query(cmd("SENTINEL").arg("GET-MASTER-ADDR-BY-NAME").arg(name)).await?;
+        let v = self
+            .query(cmd("SENTINEL").arg("GET-MASTER-ADDR-BY-NAME").arg(name))
+            .await?;
         let mut it = items(v).into_iter();
         let host = it.next().and_then(text);
         let port = it.next().and_then(|p| text(p)?.parse().ok());
@@ -832,7 +934,9 @@ impl KvSession {
 
     /// 从另一条连接中断 id 号客户端的阻塞命令，返回是否中断了。
     pub async fn unblock(&self, id: i64) -> DbResult<bool> {
-        let v = self.query(cmd("CLIENT").arg("UNBLOCK").arg(id).arg("ERROR")).await?;
+        let v = self
+            .query(cmd("CLIENT").arg("UNBLOCK").arg(id).arg("ERROR"))
+            .await?;
         Ok(int(&v) == Some(1))
     }
 
@@ -855,7 +959,11 @@ impl KvSession {
             Some(v) => format!("Valkey {v}"),
             None => format!("Redis {redis_version}"),
         };
-        let major = redis_version.split('.').next().and_then(|m| m.parse().ok()).unwrap_or(0);
+        let major = redis_version
+            .split('.')
+            .next()
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(0);
         Ok(ServerInfo {
             version,
             mode: get("redis_mode").unwrap_or_else(|| "standalone".into()),
@@ -897,7 +1005,11 @@ impl KvSession {
                 let Some(db) = k.strip_prefix("db").and_then(|d| d.parse().ok()) else {
                     continue;
                 };
-                let Some(keys) = v.split(',').find_map(|p| p.strip_prefix("keys=")).and_then(|n| n.parse::<u64>().ok()) else {
+                let Some(keys) = v
+                    .split(',')
+                    .find_map(|p| p.strip_prefix("keys="))
+                    .and_then(|n| n.parse::<u64>().ok())
+                else {
                     continue;
                 };
                 match out.iter_mut().find(|(d, _)| *d == db) {
@@ -916,10 +1028,19 @@ impl KvSession {
     }
 
     /// 一次 SCAN，返回下一个游标和这一批键名。Cluster 下依次扫描每个主节点。
-    async fn scan_step(&self, cursor: &str, pattern: &str, ty: Option<&str>, server_type: bool, count: u32) -> DbResult<(String, Vec<Value>)> {
+    async fn scan_step(
+        &self,
+        cursor: &str,
+        pattern: &str,
+        ty: Option<&str>,
+        server_type: bool,
+        count: u32,
+    ) -> DbResult<(String, Vec<Value>)> {
         let build = |cursor: &str| {
             let mut c = cmd("SCAN");
-            c.arg(cursor).arg("MATCH").arg(if pattern.is_empty() { "*" } else { pattern });
+            c.arg(cursor)
+                .arg("MATCH")
+                .arg(if pattern.is_empty() { "*" } else { pattern });
             c.arg("COUNT").arg(count.max(1));
             if let (Some(t), true) = (ty, server_type) {
                 c.arg("TYPE").arg(t);
@@ -930,7 +1051,8 @@ impl KvSession {
             return Ok(scan_reply(self.query_here(&build(cursor)).await?));
         };
         let masters = cl.masters();
-        let (addr, at) = split_cursor(cursor, cl.origin_host()).unwrap_or_else(|| (masters[0].clone(), "0".into()));
+        let (addr, at) = split_cursor(cursor, cl.origin_host())
+            .unwrap_or_else(|| (masters[0].clone(), "0".into()));
         let (next, list) = scan_reply(cl.node(self, &addr).await?.query_here(&build(&at)).await?);
         let next = if next != "0" {
             format!("{}/{next}", cluster::format_addr(&addr))
@@ -958,7 +1080,9 @@ impl KvSession {
         let mut cursor = cursor.to_string();
         let mut keys = Vec::new();
         loop {
-            let (next, list) = self.scan_step(&cursor, pattern, ty, server_type, count).await?;
+            let (next, list) = self
+                .scan_step(&cursor, pattern, ty, server_type, count)
+                .await?;
             cursor = next;
             let names: Vec<Vec<u8>> = list.into_iter().filter_map(bytes).collect();
             let mut p = redis::pipe();
@@ -971,9 +1095,15 @@ impl KvSession {
                 if t == "none" || ty.is_some_and(|w| w != t) {
                     continue;
                 }
-                keys.push(KeyEntry { key: Bytes(k), ty: t });
+                keys.push(KeyEntry {
+                    key: Bytes(k),
+                    ty: t,
+                });
             }
-            if cursor == "0" || keys.len() >= target || started.elapsed() > Duration::from_millis(300) {
+            if cursor == "0"
+                || keys.len() >= target
+                || started.elapsed() > Duration::from_millis(300)
+            {
                 break;
             }
         }
@@ -989,7 +1119,9 @@ impl KvSession {
         server_type: bool,
         count: u32,
     ) -> DbResult<(String, Vec<Vec<u8>>)> {
-        let (next, list) = self.scan_step(cursor, pattern, ty, server_type, count).await?;
+        let (next, list) = self
+            .scan_step(cursor, pattern, ty, server_type, count)
+            .await?;
         let names: Vec<Vec<u8>> = list.into_iter().filter_map(bytes).collect();
         let Some(t) = ty.filter(|_| !server_type) else {
             return Ok((next, names));
@@ -1040,7 +1172,10 @@ impl KvSession {
     pub async fn string_value(&self, key: &[u8], limit: usize) -> DbResult<Blob> {
         let mut p = redis::pipe();
         p.cmd("STRLEN").arg(key);
-        p.cmd("GETRANGE").arg(key).arg(0).arg(limit.max(1) as i64 - 1);
+        p.cmd("GETRANGE")
+            .arg(key)
+            .arg(0)
+            .arg(limit.max(1) as i64 - 1);
         let mut r = self.pipeline(&p).await?.into_iter();
         let len = check(r.next().unwrap_or(Value::Nil))?;
         let data = check(r.next().unwrap_or(Value::Nil))?;
@@ -1053,9 +1188,18 @@ impl KvSession {
         Ok(bytes(self.query(cmd("GET").arg(key)).await?))
     }
 
-    pub async fn hash_scan(&self, key: &[u8], cursor: &str, pattern: &str, count: u32) -> DbResult<Members<FieldValue>> {
+    pub async fn hash_scan(
+        &self,
+        key: &[u8],
+        cursor: &str,
+        pattern: &str,
+        count: u32,
+    ) -> DbResult<Members<FieldValue>> {
         let mut c = cmd("HSCAN");
-        c.arg(key).arg(cursor).arg("MATCH").arg(if pattern.is_empty() { "*" } else { pattern });
+        c.arg(key)
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(if pattern.is_empty() { "*" } else { pattern });
         c.arg("COUNT").arg(count.max(1));
         let (cursor, list) = scan_reply(self.query(&c).await?);
         Ok(Members {
@@ -1076,7 +1220,9 @@ impl KvSession {
 
     /// list 的 [start, stop] 下标范围（含两端）。
     pub async fn list_range(&self, key: &[u8], start: i64, stop: i64) -> DbResult<Vec<Blob>> {
-        let v = self.query(cmd("LRANGE").arg(key).arg(start).arg(stop)).await?;
+        let v = self
+            .query(cmd("LRANGE").arg(key).arg(start).arg(stop))
+            .await?;
         Ok(items(v)
             .into_iter()
             .map(|x| Blob::new(bytes(x).unwrap_or_default(), MEMBER_PREVIEW))
@@ -1087,9 +1233,18 @@ impl KvSession {
         Ok(bytes(self.query(cmd("LINDEX").arg(key).arg(index)).await?))
     }
 
-    pub async fn set_scan(&self, key: &[u8], cursor: &str, pattern: &str, count: u32) -> DbResult<Members<Bytes>> {
+    pub async fn set_scan(
+        &self,
+        key: &[u8],
+        cursor: &str,
+        pattern: &str,
+        count: u32,
+    ) -> DbResult<Members<Bytes>> {
         let mut c = cmd("SSCAN");
-        c.arg(key).arg(cursor).arg("MATCH").arg(if pattern.is_empty() { "*" } else { pattern });
+        c.arg(key)
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(if pattern.is_empty() { "*" } else { pattern });
         c.arg("COUNT").arg(count.max(1));
         let (cursor, list) = scan_reply(self.query(&c).await?);
         Ok(Members {
@@ -1109,7 +1264,13 @@ impl KvSession {
     }
 
     /// 按分数排序的 [start, stop] 名次范围，rev 时从高到低。
-    pub async fn zset_range(&self, key: &[u8], start: i64, stop: i64, rev: bool) -> DbResult<Vec<ScoredMember>> {
+    pub async fn zset_range(
+        &self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        rev: bool,
+    ) -> DbResult<Vec<ScoredMember>> {
         let mut c = cmd(if rev { "ZREVRANGE" } else { "ZRANGE" });
         c.arg(key).arg(start).arg(stop).arg("WITHSCORES");
         Ok(Self::scored(flat(self.query(&c).await?)))
@@ -1125,7 +1286,11 @@ impl KvSession {
         offset: i64,
         count: i64,
     ) -> DbResult<Vec<ScoredMember>> {
-        let mut c = cmd(if rev { "ZREVRANGEBYSCORE" } else { "ZRANGEBYSCORE" });
+        let mut c = cmd(if rev {
+            "ZREVRANGEBYSCORE"
+        } else {
+            "ZRANGEBYSCORE"
+        });
         c.arg(key);
         if rev {
             c.arg(max).arg(min);
@@ -1136,9 +1301,18 @@ impl KvSession {
         Ok(Self::scored(flat(self.query(&c).await?)))
     }
 
-    pub async fn zset_scan(&self, key: &[u8], cursor: &str, pattern: &str, count: u32) -> DbResult<Members<ScoredMember>> {
+    pub async fn zset_scan(
+        &self,
+        key: &[u8],
+        cursor: &str,
+        pattern: &str,
+        count: u32,
+    ) -> DbResult<Members<ScoredMember>> {
         let mut c = cmd("ZSCAN");
-        c.arg(key).arg(cursor).arg("MATCH").arg(if pattern.is_empty() { "*" } else { pattern });
+        c.arg(key)
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(if pattern.is_empty() { "*" } else { pattern });
         c.arg("COUNT").arg(count.max(1));
         let (cursor, list) = scan_reply(self.query(&c).await?);
         Ok(Members {
@@ -1148,7 +1322,14 @@ impl KvSession {
     }
 
     /// stream 的 ID 范围：正序时从 start 到 end，rev 时从 end 到 start，最多 count 条。
-    pub async fn stream_range(&self, key: &[u8], start: &str, end: &str, rev: bool, count: u32) -> DbResult<Vec<StreamEntry>> {
+    pub async fn stream_range(
+        &self,
+        key: &[u8],
+        start: &str,
+        end: &str,
+        rev: bool,
+        count: u32,
+    ) -> DbResult<Vec<StreamEntry>> {
         let mut c = cmd(if rev { "XREVRANGE" } else { "XRANGE" });
         c.arg(key);
         if rev {
@@ -1195,7 +1376,9 @@ impl KvSession {
 
     /// 消费组里的消费者（`XINFO CONSUMERS`）。
     pub async fn stream_consumers(&self, key: &[u8], group: &str) -> DbResult<Vec<StreamConsumer>> {
-        let v = self.query(cmd("XINFO").arg("CONSUMERS").arg(key).arg(group)).await?;
+        let v = self
+            .query(cmd("XINFO").arg("CONSUMERS").arg(key).arg(group))
+            .await?;
         Ok(items(v)
             .into_iter()
             .map(|c| {
@@ -1210,7 +1393,12 @@ impl KvSession {
     }
 
     /// 消费组里最早的 count 条待确认消息（`XPENDING key group - + count`）。
-    pub async fn stream_pending(&self, key: &[u8], group: &str, count: u32) -> DbResult<Vec<PendingEntry>> {
+    pub async fn stream_pending(
+        &self,
+        key: &[u8],
+        group: &str,
+        count: u32,
+    ) -> DbResult<Vec<PendingEntry>> {
         let mut c = cmd("XPENDING");
         c.arg(key).arg(group).arg("-").arg("+").arg(count.max(1));
         Ok(items(self.query(&c).await?)
@@ -1229,7 +1417,13 @@ impl KvSession {
 
     /// 修剪 stream：minid 为假时只保留最新的 threshold 条（MAXLEN），否则删掉 ID 小于 threshold 的条目（MINID，6.2 以上）。
     /// approx 时加 `~`，按内部节点整块删除，更快但可能多留一些。返回删掉的条目数。
-    pub async fn stream_trim(&self, key: &[u8], minid: bool, threshold: &str, approx: bool) -> DbResult<u64> {
+    pub async fn stream_trim(
+        &self,
+        key: &[u8],
+        minid: bool,
+        threshold: &str,
+        approx: bool,
+    ) -> DbResult<u64> {
         let mut c = cmd("XTRIM");
         c.arg(key).arg(if minid { "MINID" } else { "MAXLEN" });
         if approx {
@@ -1289,7 +1483,13 @@ impl KvSession {
     /// `COPY`（6.2 以上）复制到 db 号数据库（None 时当前库）的 to。服务器不认识 COPY、
     /// 或 Cluster 下两个键不在同一个槽位时返回 None，由调用方改用 DUMP + RESTORE；
     /// 源不存在或目标已存在且不覆盖时返回 Some(false)。
-    pub async fn copy(&self, key: &[u8], to: &[u8], db: Option<u32>, replace: bool) -> DbResult<Option<bool>> {
+    pub async fn copy(
+        &self,
+        key: &[u8],
+        to: &[u8],
+        db: Option<u32>,
+        replace: bool,
+    ) -> DbResult<Option<bool>> {
         let mut c = cmd("COPY");
         c.arg(key).arg(to);
         if let Some(d) = db {
@@ -1303,7 +1503,12 @@ impl KvSession {
         }
         match self.query(&c).await {
             Ok(v) => Ok(Some(int(&v) == Some(1))),
-            Err(e) if !e.connection_lost && e.message.to_ascii_lowercase().contains("unknown command") => Ok(None),
+            Err(e)
+                if !e.connection_lost
+                    && e.message.to_ascii_lowercase().contains("unknown command") =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1322,7 +1527,13 @@ impl KvSession {
     }
 
     /// `RESTORE` DUMP 得到的值，目标已存在且不覆盖时返回 false。
-    pub async fn restore(&self, key: &[u8], ttl_ms: i64, data: &[u8], replace: bool) -> DbResult<bool> {
+    pub async fn restore(
+        &self,
+        key: &[u8],
+        ttl_ms: i64,
+        data: &[u8],
+        replace: bool,
+    ) -> DbResult<bool> {
         let mut c = cmd("RESTORE");
         c.arg(key).arg(ttl_ms.max(0)).arg(data);
         if replace {
@@ -1410,7 +1621,12 @@ impl KvSession {
     }
 
     /// 新建键并写入第一个值。只应在独占的连接上调用（用到 WATCH）。
-    pub async fn create(&self, key: &[u8], value: &NewValue, ttl_ms: Option<i64>) -> DbResult<Applied> {
+    pub async fn create(
+        &self,
+        key: &[u8],
+        value: &NewValue,
+        ttl_ms: Option<i64>,
+    ) -> DbResult<Applied> {
         self.query(cmd("WATCH").arg(key)).await?;
         if int(&self.query(cmd("EXISTS").arg(key)).await?) == Some(1) {
             self.query(&cmd("UNWATCH")).await?;
@@ -1422,7 +1638,10 @@ impl KvSession {
                 p.cmd("SET").arg(key).arg(value.as_slice());
             }
             NewValue::Hash { field, value } => {
-                p.cmd("HSET").arg(key).arg(field.as_slice()).arg(value.as_slice());
+                p.cmd("HSET")
+                    .arg(key)
+                    .arg(field.as_slice())
+                    .arg(value.as_slice());
             }
             NewValue::List { value } => {
                 p.cmd("RPUSH").arg(key).arg(value.as_slice());
@@ -1434,7 +1653,10 @@ impl KvSession {
                 p.cmd("ZADD").arg(key).arg(score).arg(member.as_slice());
             }
             NewValue::Stream { id, fields } => {
-                let c = p.cmd("XADD").arg(key).arg(if id.is_empty() { "*" } else { id });
+                let c = p
+                    .cmd("XADD")
+                    .arg(key)
+                    .arg(if id.is_empty() { "*" } else { id });
                 for (f, v) in fields {
                     c.arg(f.as_slice()).arg(v.as_slice());
                 }
@@ -1514,9 +1736,21 @@ impl KvSession {
     /// 提交 ops 时会执行的命令，每条一行，参数按命令行的写法加引号。不修改数据。
     pub async fn preview(&self, key: &[u8], ops: &[KvOp], keep_ttl: bool) -> DbResult<Vec<String>> {
         let restore_ttl = self.restore_ttl(key, ops, keep_ttl).await?;
-        let line = |args: &[Vec<u8>]| args.iter().map(|a| split::quote(a)).collect::<Vec<_>>().join(" ");
-        let mut out = vec![line(&[b"WATCH".to_vec(), key.to_vec()]), "MULTI".to_string()];
-        out.extend(plan(key, ops, keep_ttl, restore_ttl).iter().map(|c| line(c)));
+        let line = |args: &[Vec<u8>]| {
+            args.iter()
+                .map(|a| split::quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut out = vec![
+            line(&[b"WATCH".to_vec(), key.to_vec()]),
+            "MULTI".to_string(),
+        ];
+        out.extend(
+            plan(key, ops, keep_ttl, restore_ttl)
+                .iter()
+                .map(|c| line(c)),
+        );
         out.push("EXEC".into());
         Ok(out)
     }
@@ -1529,7 +1763,10 @@ impl KvSession {
     }
 
     pub async fn command_flags(&self, name: &str) -> Option<Vec<String>> {
-        let v = self.query(cmd("COMMAND").arg("INFO").arg(name)).await.ok()?;
+        let v = self
+            .query(cmd("COMMAND").arg("INFO").arg(name))
+            .await
+            .ok()?;
         let info = items(v).into_iter().next()?;
         let flags = items(info).into_iter().nth(2)?;
         Some(items(flags).into_iter().filter_map(text).collect())
@@ -1543,7 +1780,10 @@ mod tests {
     #[test]
     fn bytes_serde() {
         assert_eq!(serde_json::to_string(&Bytes::from("键")).unwrap(), "\"键\"");
-        assert_eq!(serde_json::to_string(&Bytes(vec![0xff, 0])).unwrap(), r#"{"hex":"ff00"}"#);
+        assert_eq!(
+            serde_json::to_string(&Bytes(vec![0xff, 0])).unwrap(),
+            r#"{"hex":"ff00"}"#
+        );
         let b: Bytes = serde_json::from_str(r#"{"hex":"ff00"}"#).unwrap();
         assert_eq!(b.0, [0xff, 0]);
         let b: Bytes = serde_json::from_str("\"a\"").unwrap();
@@ -1553,7 +1793,10 @@ mod tests {
 
     #[test]
     fn blob_serde() {
-        assert_eq!(serde_json::to_string(&Blob::new(b"abc".to_vec(), 10)).unwrap(), "\"abc\"");
+        assert_eq!(
+            serde_json::to_string(&Blob::new(b"abc".to_vec(), 10)).unwrap(),
+            "\"abc\""
+        );
         assert_eq!(
             serde_json::to_string(&Blob::new("中文".as_bytes().to_vec(), 4)).unwrap(),
             r#"{"text":"中","len":6}"#
@@ -1566,7 +1809,9 @@ mod tests {
 
     #[test]
     fn info_lines() {
-        let i = parse_info("# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0\r\ndb5:keys=1,expires=1,avg_ttl=9\r\n");
+        let i = parse_info(
+            "# Keyspace\r\ndb0:keys=3,expires=0,avg_ttl=0\r\ndb5:keys=1,expires=1,avg_ttl=9\r\n",
+        );
         assert_eq!(i.len(), 2);
         assert_eq!(i[1], ("db5".into(), "keys=1,expires=1,avg_ttl=9".into()));
     }

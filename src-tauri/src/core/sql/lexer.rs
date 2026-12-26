@@ -41,9 +41,13 @@ impl<'a> Lexer<'a> {
                 self.i += 1;
             }
             if self.s[self.i..].starts_with("--") {
-                self.i = self.s[self.i..].find('\n').map_or(b.len(), |p| self.i + p + 1);
+                self.i = self.s[self.i..]
+                    .find('\n')
+                    .map_or(b.len(), |p| self.i + p + 1);
             } else if self.s[self.i..].starts_with("/*") {
-                self.i = self.s[self.i + 2..].find("*/").map_or(b.len(), |p| self.i + p + 4);
+                self.i = self.s[self.i + 2..]
+                    .find("*/")
+                    .map_or(b.len(), |p| self.i + p + 4);
             } else {
                 break;
             }

@@ -162,12 +162,22 @@ pub struct TypeSize {
 impl TypeSize {
     /// `sized` 是有默认长度的类型；`plain` 里的其他类型换过去时清空长度。
     pub fn list(sized: &[(&str, u32, Option<u32>)], plain: &[&str]) -> Vec<TypeSize> {
-        let mut out: Vec<TypeSize> =
-            sized.iter().map(|&(name, length, scale)| TypeSize { name: name.to_ascii_lowercase(), length: Some(length), scale }).collect();
+        let mut out: Vec<TypeSize> = sized
+            .iter()
+            .map(|&(name, length, scale)| TypeSize {
+                name: name.to_ascii_lowercase(),
+                length: Some(length),
+                scale,
+            })
+            .collect();
         for name in plain {
             let name = name.to_ascii_lowercase();
             if !out.iter().any(|t| t.name == name) {
-                out.push(TypeSize { name, length: None, scale: None });
+                out.push(TypeSize {
+                    name,
+                    length: None,
+                    scale: None,
+                });
             }
         }
         out
@@ -256,7 +266,9 @@ pub struct UserItem {
 }
 
 /// 授权的范围。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum GrantLevel {
     #[default]
@@ -313,12 +325,21 @@ pub struct RoleGrant {
 
 impl Default for RoleGrant {
     fn default() -> Self {
-        RoleGrant { name: String::new(), host: String::new(), admin: false, default: false, inherit: true, set: true }
+        RoleGrant {
+            name: String::new(),
+            host: String::new(),
+            admin: false,
+            default: false,
+            inherit: true,
+            set: true,
+        }
     }
 }
 
 /// PostgreSQL 默认权限作用的对象（`ALTER DEFAULT PRIVILEGES ... ON ...`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum DefaultObject {
     #[default]
@@ -447,7 +468,11 @@ pub struct LevelInfo {
 
 impl LevelInfo {
     pub fn new(level: GrantLevel, privileges: &[&str], grant_option: bool) -> Self {
-        LevelInfo { level, privileges: privileges.iter().map(|s| s.to_string()).collect(), grant_option }
+        LevelInfo {
+            level,
+            privileges: privileges.iter().map(|s| s.to_string()).collect(),
+            grant_option,
+        }
     }
 }
 
@@ -505,7 +530,13 @@ pub struct UserInfo {
 }
 
 /// 外键动作，与 SQL 写法一致。
-pub const FK_RULES: [&str; 5] = ["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"];
+pub const FK_RULES: [&str; 5] = [
+    "CASCADE",
+    "SET NULL",
+    "SET DEFAULT",
+    "RESTRICT",
+    "NO ACTION",
+];
 
 /// 去掉外面一层完整的括号：`(a > 0)` → `a > 0`，`(a) + (b)` 不变。
 pub fn strip_parens(s: &str) -> &str {
@@ -541,8 +572,15 @@ mod tests {
 
     #[test]
     fn type_sizes() {
-        let list = TypeSize::list(&[("VARCHAR", 255, None), ("decimal", 10, Some(2))], &["int", "Decimal", "TEXT"]);
-        let size = |n: &str| list.iter().find(|t| t.name == n).map(|t| (t.length, t.scale));
+        let list = TypeSize::list(
+            &[("VARCHAR", 255, None), ("decimal", 10, Some(2))],
+            &["int", "Decimal", "TEXT"],
+        );
+        let size = |n: &str| {
+            list.iter()
+                .find(|t| t.name == n)
+                .map(|t| (t.length, t.scale))
+        };
         assert_eq!(size("varchar"), Some((Some(255), None)));
         assert_eq!(size("decimal"), Some((Some(10), Some(2))));
         assert_eq!(size("int"), Some((None, None)));

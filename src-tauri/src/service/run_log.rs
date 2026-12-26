@@ -121,7 +121,10 @@ impl RunLogs {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
             }
-            match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<RunLog>(&b).map_err(|e| e.to_string())) {
+            match std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<RunLog>(&b).map_err(|e| e.to_string()))
+            {
                 Ok(r) => out.push(r),
                 Err(e) => warn!(path = %path.display(), error = %e, "读取运行记录失败"),
             }
@@ -140,7 +143,9 @@ impl RunLogs {
         let path = self.path(id)?;
         match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| error::RUN_LOG_IO.cause(e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(error::RUN_LOG_NOT_FOUND.err()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(error::RUN_LOG_NOT_FOUND.err())
+            }
             Err(e) => Err(error::RUN_LOG_IO.cause(e)),
         }
     }
@@ -235,9 +240,20 @@ mod tests {
         assert_eq!(list.len(), KEEP);
         assert_eq!(list[0].started_at, 101);
         assert_eq!(list.last().unwrap().started_at, 2);
-        assert_eq!(logs.get(&saved.id).unwrap_err().code, error::RUN_LOG_NOT_FOUND.0);
+        assert_eq!(
+            logs.get(&saved.id).unwrap_err().code,
+            error::RUN_LOG_NOT_FOUND.0
+        );
 
-        assert_eq!(logs.add(RunLog { kind: "nope".into(), ..sample(200) }).unwrap_err().code, error::PARAM_INVALID.0);
+        assert_eq!(
+            logs.add(RunLog {
+                kind: "nope".into(),
+                ..sample(200)
+            })
+            .unwrap_err()
+            .code,
+            error::PARAM_INVALID.0
+        );
         assert_eq!(logs.get("../x").unwrap_err().code, error::PARAM_INVALID.0);
         logs.clear().unwrap();
         assert!(logs.list().unwrap().is_empty());

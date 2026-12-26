@@ -35,7 +35,9 @@ fn prefix(kind: DbKind) -> &'static str {
     match kind {
         DbKind::Mysql => "EXPLAIN ",
         DbKind::Postgres => "EXPLAIN (FORMAT JSON) ",
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "EXPLAIN QUERY PLAN ",
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            "EXPLAIN QUERY PLAN "
+        }
     }
 }
 
@@ -65,9 +67,12 @@ pub async fn explain(s: &mut dyn Session, kind: DbKind, sql: &str) -> DbResult<P
                 .and_then(|r| r.first())
                 .and_then(Cell::as_text)
                 .unwrap_or("[]");
-            plan.nodes = pg_nodes(text).ok_or_else(|| DbError::new(format!("无法解析执行计划：{text}")))?;
+            plan.nodes =
+                pg_nodes(text).ok_or_else(|| DbError::new(format!("无法解析执行计划：{text}")))?;
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => plan.nodes = sqlite_nodes(&c.rows),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            plan.nodes = sqlite_nodes(&c.rows)
+        }
     }
     Ok(plan)
 }
@@ -116,7 +121,11 @@ fn text(v: &Value) -> String {
 
 fn number(v: Option<&Value>) -> Option<String> {
     let f = v?.as_f64()?;
-    Some(if f.fract() == 0.0 { format!("{f:.0}") } else { format!("{f:.2}") })
+    Some(if f.fract() == 0.0 {
+        format!("{f:.0}")
+    } else {
+        format!("{f:.2}")
+    })
 }
 
 /// 和 EXPLAIN 文本格式一样的标题，如 `Hash Left Join`、`Index Scan Backward using idx on t x`。
@@ -188,11 +197,22 @@ fn pg_node(v: &Value) -> PlanNode {
 
 /// EXPLAIN QUERY PLAN 的结果：每行是 id、parent、notused、detail，按 parent 组成树。
 fn sqlite_nodes(rows: &[Vec<Cell>]) -> Vec<PlanNode> {
-    let num = |c: Option<&Cell>| c.and_then(Cell::as_text).and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
+    let num = |c: Option<&Cell>| {
+        c.and_then(Cell::as_text)
+            .and_then(|t| t.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
     let mut children: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
     for r in rows {
-        let detail = r.get(3).and_then(Cell::as_text).unwrap_or_default().to_string();
-        children.entry(num(r.get(1))).or_default().push((num(r.first()), detail));
+        let detail = r
+            .get(3)
+            .and_then(Cell::as_text)
+            .unwrap_or_default()
+            .to_string();
+        children
+            .entry(num(r.get(1)))
+            .or_default()
+            .push((num(r.first()), detail));
     }
     fn build(id: i64, map: &HashMap<i64, Vec<(i64, String)>>, depth: usize) -> Vec<PlanNode> {
         if depth > 64 {
@@ -231,13 +251,26 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         let root = &nodes[0];
         assert_eq!(root.title, "Hash Left Join");
-        assert_eq!((root.cost.as_str(), root.rows.as_str()), ("1.50..30.25", "100"));
-        assert!(root.details.contains(&("Hash Cond".into(), "(a.id = b.aid)".into())));
+        assert_eq!(
+            (root.cost.as_str(), root.rows.as_str()),
+            ("1.50..30.25", "100")
+        );
+        assert!(
+            root.details
+                .contains(&("Hash Cond".into(), "(a.id = b.aid)".into()))
+        );
         assert!(root.details.contains(&("Plan Width".into(), "8".into())));
         assert_eq!(root.children[0].title, "Seq Scan on a");
-        assert_eq!(root.children[0].details, vec![("Filter".to_string(), "(x > 1)".to_string())]);
-        assert_eq!(root.children[1].title, "Index Scan Backward using b_pk on b bb");
-        let agg = pg_nodes(r#"[{"Plan": {"Node Type": "Aggregate", "Strategy": "Hashed"}}]"#).unwrap();
+        assert_eq!(
+            root.children[0].details,
+            vec![("Filter".to_string(), "(x > 1)".to_string())]
+        );
+        assert_eq!(
+            root.children[1].title,
+            "Index Scan Backward using b_pk on b bb"
+        );
+        let agg =
+            pg_nodes(r#"[{"Plan": {"Node Type": "Aggregate", "Strategy": "Hashed"}}]"#).unwrap();
         assert_eq!(agg[0].title, "HashAggregate");
         assert!(pg_nodes("not json").is_none());
     }
@@ -245,7 +278,12 @@ mod tests {
     #[test]
     fn sqlite_tree() {
         let row = |id: i64, parent: i64, detail: &str| {
-            vec![Cell::Text(id.to_string()), Cell::Text(parent.to_string()), Cell::Text("0".into()), Cell::Text(detail.into())]
+            vec![
+                Cell::Text(id.to_string()),
+                Cell::Text(parent.to_string()),
+                Cell::Text("0".into()),
+                Cell::Text(detail.into()),
+            ]
         };
         let nodes = sqlite_nodes(&[
             row(2, 0, "SCAN a"),
@@ -254,7 +292,10 @@ mod tests {
             row(9, 8, "LEFT-MOST SUBQUERY"),
         ]);
         let titles: Vec<&str> = nodes.iter().map(|n| n.title.as_str()).collect();
-        assert_eq!(titles, ["SCAN a", "SEARCH b USING INDEX ib (x=?)", "COMPOUND QUERY"]);
+        assert_eq!(
+            titles,
+            ["SCAN a", "SEARCH b USING INDEX ib (x=?)", "COMPOUND QUERY"]
+        );
         assert_eq!(nodes[2].children[0].title, "LEFT-MOST SUBQUERY");
     }
 }

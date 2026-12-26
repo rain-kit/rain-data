@@ -8,9 +8,9 @@ use rusqlite::{InterruptHandle, OpenFlags, OptionalExtension};
 use tokio::sync::mpsc;
 
 use super::{
-    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError,
-    DbObject, DbResult, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, TableStat, Variable,
-    ValueKind, query_scalar, terminate,
+    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo,
+    DbError, DbObject, DbResult, LintInfo, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink,
+    Session, TableStat, ValueKind, Variable, query_scalar, terminate,
 };
 use crate::core::schema::{
     CheckDef, Collation, ColumnDef, DesignInfo, FK_RULES, ForeignKeyDef, IndexDef, IndexPart,
@@ -281,7 +281,11 @@ impl Session for SqliteSession {
                     out.push(r?);
                 }
             }
-            out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.database.cmp(&b.database)));
+            out.sort_by(|a, b| {
+                a.name
+                    .cmp(&b.name)
+                    .then_with(|| a.database.cmp(&b.database))
+            });
             out.truncate(MAX_RELATIONS);
             Ok(out)
         })
@@ -306,12 +310,15 @@ impl Session for SqliteSession {
         let db = quote(database);
         let name = database.to_string();
         self.with(move |c| {
-            let pragma = |p: &str| c.query_row(&format!("PRAGMA {db}.{p}"), [], |r| r.get::<_, i64>(0));
+            let pragma =
+                |p: &str| c.query_row(&format!("PRAGMA {db}.{p}"), [], |r| r.get::<_, i64>(0));
             let size = pragma("page_count")?.checked_mul(pragma("page_size")?);
             let charset = c.query_row(&format!("PRAGMA {db}.encoding"), [], |r| r.get(0))?;
             let mut stmt = c.prepare("PRAGMA database_list")?;
             let file = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
                 .find(|(n, _)| *n == name)
@@ -385,7 +392,10 @@ impl Session for SqliteSession {
                     let type_name: String = r.get(2)?;
                     let pk: i64 = r.get(5)?;
                     let hidden: i64 = r.get(6)?;
-                    let boolean = matches!(type_name.trim().to_ascii_uppercase().as_str(), "BOOLEAN" | "BOOL");
+                    let boolean = matches!(
+                        type_name.trim().to_ascii_uppercase().as_str(),
+                        "BOOLEAN" | "BOOL"
+                    );
                     Ok((
                         hidden,
                         ColumnInfo {
@@ -397,8 +407,16 @@ impl Session for SqliteSession {
                             generated: hidden == 2 || hidden == 3,
                             type_name,
                             comment: String::new(),
-                            value_kind: if boolean { ValueKind::Bool } else { ValueKind::Plain },
-                            options: if boolean { vec!["1".into(), "0".into()] } else { Vec::new() },
+                            value_kind: if boolean {
+                                ValueKind::Bool
+                            } else {
+                                ValueKind::Plain
+                            },
+                            options: if boolean {
+                                vec!["1".into(), "0".into()]
+                            } else {
+                                Vec::new()
+                            },
                         },
                     ))
                 })?
@@ -472,7 +490,9 @@ impl Session for SqliteSession {
         self.with(move |c| {
             let sql: Option<String> = c
                 .query_row(
-                    &format!("SELECT sql FROM {db}.sqlite_master WHERE type = 'table' AND name = ?1"),
+                    &format!(
+                        "SELECT sql FROM {db}.sqlite_master WHERE type = 'table' AND name = ?1"
+                    ),
                     [table.as_str()],
                     |r| r.get(0),
                 )
@@ -497,7 +517,9 @@ impl Session for SqliteSession {
         self.with(move |c| {
             let sql: Option<String> = c
                 .query_row(
-                    &format!("SELECT sql FROM {db}.sqlite_master WHERE type = 'table' AND name = ?1"),
+                    &format!(
+                        "SELECT sql FROM {db}.sqlite_master WHERE type = 'table' AND name = ?1"
+                    ),
                     [table.as_str()],
                     |r| r.get(0),
                 )
@@ -564,7 +586,11 @@ impl Session for SqliteSession {
             let mut indexes = c
                 .prepare(&format!("PRAGMA {db}.index_list({})", quote(&table)))?
                 .query_map([], |r| {
-                    Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             indexes.sort();
@@ -574,7 +600,9 @@ impl Session for SqliteSession {
                 }
                 let sql: String = c
                     .query_row(
-                        &format!("SELECT sql FROM {db}.sqlite_master WHERE type = 'index' AND name = ?1"),
+                        &format!(
+                            "SELECT sql FROM {db}.sqlite_master WHERE type = 'index' AND name = ?1"
+                        ),
                         [name.as_str()],
                         |r| r.get::<_, Option<String>>(0),
                     )
@@ -599,7 +627,11 @@ impl Session for SqliteSession {
                     .filter(|p| p.3)
                     .enumerate()
                     .map(|(i, (cid, column, desc, _))| IndexPart {
-                        expr: if cid == -2 { exprs.get(i).cloned().unwrap_or_default() } else { String::new() },
+                        expr: if cid == -2 {
+                            exprs.get(i).cloned().unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
                         column: column.unwrap_or_default(),
                         length: None,
                         desc,
@@ -608,7 +640,11 @@ impl Session for SqliteSession {
                 let constraint = origin == "u";
                 let cols: Vec<String> = columns.iter().map(|p| p.column.clone()).collect();
                 t.indexes.push(IndexDef {
-                    name: if constraint { name_of(&parsed.uniques, &cols) } else { name },
+                    name: if constraint {
+                        name_of(&parsed.uniques, &cols)
+                    } else {
+                        name
+                    },
                     columns,
                     unique: unique == 1,
                     constraint,
@@ -624,36 +660,61 @@ impl Session for SqliteSession {
     async fn design_info(&mut self) -> DbResult<DesignInfo> {
         let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         Ok(DesignInfo {
-            types: list(&["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME", "VARCHAR"]),
+            types: list(&[
+                "INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME",
+                "VARCHAR",
+            ]),
             sizes: TypeSize::list(
                 &[("VARCHAR", 255, None)],
-                &["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME"],
+                &[
+                    "INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC", "BOOLEAN", "DATE", "DATETIME",
+                ],
             ),
             collations: ["BINARY", "NOCASE", "RTRIM"]
                 .iter()
-                .map(|n| Collation { name: n.to_string(), charset: String::new() })
+                .map(|n| Collation {
+                    name: n.to_string(),
+                    charset: String::new(),
+                })
                 .collect(),
             fk_rules: list(&FK_RULES),
             ..Default::default()
         })
     }
 
-    async fn view_def(&mut self, database: &str, _schema: &str, view: &str) -> DbResult<Option<ViewDef>> {
-        let sql = format!("SELECT sql FROM {}.sqlite_master WHERE type = 'view' AND name = ?1", quote(database));
+    async fn view_def(
+        &mut self,
+        database: &str,
+        _schema: &str,
+        view: &str,
+    ) -> DbResult<Option<ViewDef>> {
+        let sql = format!(
+            "SELECT sql FROM {}.sqlite_master WHERE type = 'view' AND name = ?1",
+            quote(database)
+        );
         let name = view.to_string();
         let Some(ddl) = self
-            .with(move |c| c.query_row(&sql, [name.as_str()], |r| r.get::<_, Option<String>>(0)).optional())
+            .with(move |c| {
+                c.query_row(&sql, [name.as_str()], |r| r.get::<_, Option<String>>(0))
+                    .optional()
+            })
             .await?
             .flatten()
         else {
             return Ok(None);
         };
-        let mut v = parse_create_view(&ddl).ok_or_else(|| DbError::new(format!("无法解析视图定义：{ddl}")))?;
+        let mut v = parse_create_view(&ddl)
+            .ok_or_else(|| DbError::new(format!("无法解析视图定义：{ddl}")))?;
         v.name = view.to_string();
         Ok(Some(v))
     }
 
-    async fn routine_def(&mut self, _database: &str, _schema: &str, _obj: &ObjRef) -> DbResult<Option<RoutineDef>> {
+    async fn routine_def(
+        &mut self,
+        _database: &str,
+        _schema: &str,
+        _obj: &ObjRef,
+    ) -> DbResult<Option<RoutineDef>> {
         Ok(None)
     }
 
@@ -689,17 +750,31 @@ impl Session for SqliteSession {
             dbs.insert(0, "temp".into());
             let mut relations = Vec::new();
             for db in &dbs {
-                let master = if db == "temp" { "sqlite_temp_master".to_string() } else { format!("{}.sqlite_master", quote(db)) };
+                let master = if db == "temp" {
+                    "sqlite_temp_master".to_string()
+                } else {
+                    format!("{}.sqlite_master", quote(db))
+                };
                 let sql = format!("SELECT name FROM {master} WHERE type IN ('table', 'view')");
                 let mut stmt = c.prepare(&sql)?;
                 for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
                     relations.push((db.clone(), name?));
                 }
-                let builtin: &[&str] =
-                    if db == "temp" { &["sqlite_temp_master", "sqlite_temp_schema"] } else { &["sqlite_master", "sqlite_schema"] };
+                let builtin: &[&str] = if db == "temp" {
+                    &["sqlite_temp_master", "sqlite_temp_schema"]
+                } else {
+                    &["sqlite_master", "sqlite_schema"]
+                };
                 relations.extend(builtin.iter().map(|t| (db.clone(), t.to_string())));
             }
-            Ok(LintInfo { version, case_sensitive: false, search: dbs, scopes: Vec::new(), all_scopes: true, relations })
+            Ok(LintInfo {
+                version,
+                case_sensitive: false,
+                search: dbs,
+                scopes: Vec::new(),
+                all_scopes: true,
+                relations,
+            })
         })
         .await
     }
@@ -748,8 +823,13 @@ const PRAGMAS: &[&str] = &[
 
 /// 列和 cols 相同（不区分大小写）的约束的名字，没有名字时为空。
 fn name_of(list: &[(Vec<String>, String)], cols: &[String]) -> String {
-    let same = |a: &[String]| a.len() == cols.len() && a.iter().zip(cols).all(|(x, y)| x.eq_ignore_ascii_case(y));
-    list.iter().find(|(c, _)| same(c)).map(|(_, n)| n.clone()).unwrap_or_default()
+    let same = |a: &[String]| {
+        a.len() == cols.len() && a.iter().zip(cols).all(|(x, y)| x.eq_ignore_ascii_case(y))
+    };
+    list.iter()
+        .find(|(c, _)| same(c))
+        .map(|(_, n)| n.clone())
+        .unwrap_or_default()
 }
 
 /// 表的外键，按声明的顺序；names 是从 CREATE TABLE 里解析出的外键约束名。db 是加了引号的库名。
@@ -908,7 +988,9 @@ fn parse_create(sql: &str) -> Parsed {
     };
     p.options = sql[end..].trim().trim_end_matches(';').trim().to_string();
     for toks in items {
-        let Some((_, _, first)) = toks.first() else { continue };
+        let Some((_, _, first)) = toks.first() else {
+            continue;
+        };
         let table_level = ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
             .iter()
             .any(|k| first.is(k));
@@ -920,15 +1002,25 @@ fn parse_create(sql: &str) -> Parsed {
         let mut i = usize::from(column.is_some());
         while i < toks.len() {
             let t = &toks[i].2;
-            let extra = column.as_ref().and_then(|_| p.columns.last_mut()).map(|(_, e)| e);
+            let extra = column
+                .as_ref()
+                .and_then(|_| p.columns.last_mut())
+                .map(|(_, e)| e);
             if t.is("CONSTRAINT") {
-                name = toks.get(i + 1).and_then(|t| t.2.ident()).unwrap_or_default().to_string();
+                name = toks
+                    .get(i + 1)
+                    .and_then(|t| t.2.ident())
+                    .unwrap_or_default()
+                    .to_string();
                 i += 2;
                 continue;
             }
             if t.is("CHECK") {
                 if let Some((expr, next)) = group(sql, &toks, i + 1) {
-                    p.checks.push(CheckDef { name: std::mem::take(&mut name), expr });
+                    p.checks.push(CheckDef {
+                        name: std::mem::take(&mut name),
+                        expr,
+                    });
                     i = next;
                     continue;
                 }
@@ -951,10 +1043,14 @@ fn parse_create(sql: &str) -> Parsed {
             } else if t.is("PRIMARY") {
                 p.pk_name = std::mem::take(&mut name);
             } else if t.is("UNIQUE") {
-                let cols = column.clone().map_or_else(|| group_names(&toks, i + 1), |c| vec![c]);
+                let cols = column
+                    .clone()
+                    .map_or_else(|| group_names(&toks, i + 1), |c| vec![c]);
                 p.uniques.push((cols, std::mem::take(&mut name)));
             } else if t.is("FOREIGN") || (t.is("REFERENCES") && column.is_some()) {
-                let cols = column.clone().map_or_else(|| group_names(&toks, i + 2), |c| vec![c]);
+                let cols = column
+                    .clone()
+                    .map_or_else(|| group_names(&toks, i + 2), |c| vec![c]);
                 p.fks.push((cols, std::mem::take(&mut name)));
             } else if t.is("NOT") || t.is("DEFAULT") || t.is("GENERATED") {
                 name.clear();
@@ -1104,18 +1200,31 @@ mod tests {
         assert!(p.columns[0].1.autoincrement);
         assert_eq!(p.columns[1].1.collation, "NOCASE");
         assert_eq!(p.columns[2].1.generated, "price * (qty + 1)");
-        assert_eq!(p.uniques, vec![(vec!["name".to_string()], "u_name".to_string())]);
+        assert_eq!(
+            p.uniques,
+            vec![(vec!["name".to_string()], "u_name".to_string())]
+        );
         assert_eq!(
             p.fks,
             vec![
                 (vec!["pid".to_string()], String::new()),
-                (vec!["pid".to_string(), "name".to_string()], "fk_x".to_string()),
+                (
+                    vec!["pid".to_string(), "name".to_string()],
+                    "fk_x".to_string()
+                ),
             ]
         );
-        let checks: Vec<(&str, &str)> = p.checks.iter().map(|c| (c.name.as_str(), c.expr.as_str())).collect();
+        let checks: Vec<(&str, &str)> = p
+            .checks
+            .iter()
+            .map(|c| (c.name.as_str(), c.expr.as_str()))
+            .collect();
         assert_eq!(checks, vec![("", "total > 0"), ("ck", "length(name) > 1")]);
         assert_eq!(p.options, "WITHOUT ROWID");
-        assert_eq!(index_parts("CREATE INDEX i ON t (lower(a) DESC, b, (a + b))"), vec!["lower(a)", "b", "a + b"]);
+        assert_eq!(
+            index_parts("CREATE INDEX i ON t (lower(a) DESC, b, (a + b))"),
+            vec!["lower(a)", "b", "a + b"]
+        );
     }
 
     #[tokio::test]

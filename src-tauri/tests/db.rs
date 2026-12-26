@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use rain_data::config::ProxySettings;
 use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslConfig, SslMode, ValueKind};
+use rain_data::core::import::{Format as ImportFormat, SourceOptions};
 use rain_data::core::proxy::{ProxyConfig, ProxyKind};
 use rain_data::core::redis::server::AclEdit;
 use rain_data::core::redis::{Bytes, Expect, KvOp, NewValue};
 use rain_data::core::schema::{
-    CheckDef, ColumnDef, DefaultGrant, DefaultObject, ForeignKeyDef, Grant, GrantLevel, IndexDef, IndexPart,
-    RoleGrant, RoutineParam, TableDef, UserDef, ViewDef,
+    CheckDef, ColumnDef, DefaultGrant, DefaultObject, ForeignKeyDef, Grant, GrantLevel, IndexDef,
+    IndexPart, RoleGrant, RoutineParam, TableDef, UserDef, ViewDef,
 };
-use rain_data::core::import::{Format as ImportFormat, SourceOptions};
 use rain_data::core::search::bulk::Action as BulkAction;
 use rain_data::core::search::query::{Filter, Node as QueryNode, Op as QueryOp, Rule, SortKey};
 use rain_data::core::sql::ddl::Maintain;
@@ -311,7 +311,11 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     assert_eq!(columns.len(), 4);
     assert!(columns[0].primary_key);
     assert!(!columns[1].nullable);
-    assert!(columns.iter().all(|c| c.value_kind == ValueKind::Plain && c.options.is_empty()));
+    assert!(
+        columns
+            .iter()
+            .all(|c| c.value_kind == ValueKind::Plain && c.options.is_empty())
+    );
 
     // 枚举、SET、布尔列的可选值，按定义顺序。
     let script = match kind {
@@ -344,14 +348,27 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     assert_eq!(col("id").value_kind, ValueKind::Plain);
     match kind {
         DbKind::Mysql => {
-            assert_eq!((col("mood").value_kind, &col("mood").options), (ValueKind::Enum, &moods));
+            assert_eq!(
+                (col("mood").value_kind, &col("mood").options),
+                (ValueKind::Enum, &moods)
+            );
             assert_eq!(col("perm").value_kind, ValueKind::Set);
             assert_eq!(col("perm").options, ["r", "w", "x"]);
-            assert_eq!((col("flag").value_kind, col("flag").options.as_slice()), (ValueKind::Bool, ["1", "0"].map(String::from).as_slice()));
+            assert_eq!(
+                (col("flag").value_kind, col("flag").options.as_slice()),
+                (ValueKind::Bool, ["1", "0"].map(String::from).as_slice())
+            );
         }
         DbKind::Postgres => {
-            assert_eq!((col("mood").value_kind, &col("mood").options), (ValueKind::Enum, &moods));
-            assert_eq!((col("mood2").value_kind, &col("mood2").options), (ValueKind::Enum, &moods), "基于枚举的域");
+            assert_eq!(
+                (col("mood").value_kind, &col("mood").options),
+                (ValueKind::Enum, &moods)
+            );
+            assert_eq!(
+                (col("mood2").value_kind, &col("mood2").options),
+                (ValueKind::Enum, &moods),
+                "基于枚举的域"
+            );
             assert_eq!(col("flag").value_kind, ValueKind::Bool);
             assert_eq!(col("flag").options, ["t", "f"]);
         }
@@ -360,7 +377,11 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
             assert_eq!(col("flag").options, ["1", "0"]);
         }
     }
-    let cleanup = if kind == DbKind::Postgres { "DROP TABLE opt; DROP DOMAIN mood_d; DROP TYPE mood;" } else { "DROP TABLE opt;" };
+    let cleanup = if kind == DbKind::Postgres {
+        "DROP TABLE opt; DROP DOMAIN mood_d; DROP TYPE mood;"
+    } else {
+        "DROP TABLE opt;"
+    };
     assert!(of_type(&f.run(&tab.id, cleanup, 1000).await, "error").is_empty());
 
     // 表数据分页。
@@ -388,7 +409,11 @@ async fn exercise(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     req.filter = "price > 2".into();
     let c = f.queries.count(&tab, &req).await.unwrap();
     assert_eq!(c.count, 1);
-    assert!(c.sql.starts_with("SELECT COUNT(*) FROM ") && c.sql.ends_with(" WHERE price > 2"), "{}", c.sql);
+    assert!(
+        c.sql.starts_with("SELECT COUNT(*) FROM ") && c.sql.ends_with(" WHERE price > 2"),
+        "{}",
+        c.sql
+    );
 
     edit_table(f, id, &tab, database, schema).await;
 
@@ -770,7 +795,12 @@ async fn manual_tx(f: &Fixture, id: &str, database: &str) {
         }
         let ev = f.run_opts(&a.id, insert, false, bulk, 10).await;
         let event = if bulk.is_some() { "stmtError" } else { "error" };
-        assert!(of_type(&ev, event).iter().any(|e| e["error"]["code"] == 300002), "{ev:?}");
+        assert!(
+            of_type(&ev, event)
+                .iter()
+                .any(|e| e["error"]["code"] == 300002),
+            "{ev:?}"
+        );
         assert_eq!(ev.last().unwrap()["inTx"], false, "{ev:?}");
         assert_eq!(count().await, before);
         assert_eq!(f.queries.end_tx(&a, true).await.unwrap_err().code, 300002);
@@ -1017,16 +1047,24 @@ async fn meta_sessions(f: &Fixture, id: &str, database: &str, schema: &str) {
     f.pool.open(id, None).await.unwrap();
     let tab = f.pool.tab_open(id, database).await.unwrap();
     let ev = f
-        .run_with(&tab.id, "LOCK TABLE item IN ACCESS EXCLUSIVE MODE", true, 10)
+        .run_with(
+            &tab.id,
+            "LOCK TABLE item IN ACCESS EXCLUSIVE MODE",
+            true,
+            10,
+        )
         .await;
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
     // 统计模式大小要等表锁释放。
     let info = f.pool.database_info(id, database, schema);
     let objects = async {
-        let list = tokio::time::timeout(Duration::from_secs(10), f.pool.objects(id, database, schema))
-            .await
-            .expect("读取对象列表在等前面的慢查询")
-            .unwrap();
+        let list = tokio::time::timeout(
+            Duration::from_secs(10),
+            f.pool.objects(id, database, schema),
+        )
+        .await
+        .expect("读取对象列表在等前面的慢查询")
+        .unwrap();
         assert!(list.iter().any(|o| o.name == "item"), "{list:?}");
         f.queries.end_tx(&tab, false).await.unwrap();
     };
@@ -1041,9 +1079,19 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     let mysql = kind == DbKind::Mysql;
     let host = if mysql { "%" } else { "" };
     let info = user::info(&f.pool, id).await.unwrap();
-    let table_level = info.levels.iter().find(|l| l.level == GrantLevel::Table).expect("表一级");
-    assert!(table_level.privileges.contains(&"SELECT".to_string()), "{info:?}");
-    assert!(info.levels.iter().any(|l| l.level == GrantLevel::Column), "{info:?}");
+    let table_level = info
+        .levels
+        .iter()
+        .find(|l| l.level == GrantLevel::Table)
+        .expect("表一级");
+    assert!(
+        table_level.privileges.contains(&"SELECT".to_string()),
+        "{info:?}"
+    );
+    assert!(
+        info.levels.iter().any(|l| l.level == GrantLevel::Column),
+        "{info:?}"
+    );
     assert!(info.roles, "{info:?}");
     assert_eq!(info.host, mysql);
     assert_eq!(info.members, !mysql);
@@ -1070,13 +1118,22 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
 
     // 角色：MySQL 8.0 用 CREATE ROLE，PostgreSQL 是不能登录的角色。
-    let role = UserDef { name: "rd_it_role".into(), host: host.into(), role: mysql, ..UserDef::default() };
+    let role = UserDef {
+        name: "rd_it_role".into(),
+        host: host.into(),
+        role: mysql,
+        ..UserDef::default()
+    };
     user::save(&f.pool, id, &req(None, &role)).await.unwrap();
 
     let grant = |level, name: &str, privileges: &[&str]| Grant {
         level,
         database: database.into(),
-        schema: if level == GrantLevel::Database { String::new() } else { schema.into() },
+        schema: if level == GrantLevel::Database {
+            String::new()
+        } else {
+            schema.into()
+        },
         name: name.into(),
         privileges: privileges.iter().map(|p| p.to_string()).collect(),
         ..Grant::default()
@@ -1086,13 +1143,31 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         host: host.into(),
         password: "Pw_it_1234".into(),
         login: true,
-        roles: vec![RoleGrant { name: "rd_it_role".into(), host: host.into(), admin: true, default: mysql, inherit: mysql, ..RoleGrant::default() }],
+        roles: vec![RoleGrant {
+            name: "rd_it_role".into(),
+            host: host.into(),
+            admin: true,
+            default: mysql,
+            inherit: mysql,
+            ..RoleGrant::default()
+        }],
         ..UserDef::default()
     };
     if !mysql {
         u.default_grants = vec![
-            DefaultGrant { owner: "postgres".into(), object: DefaultObject::Sequences, privileges: vec!["USAGE".into()], grant_option: true, ..DefaultGrant::default() },
-            DefaultGrant { owner: "postgres".into(), schema: schema.into(), privileges: vec!["SELECT".into()], ..DefaultGrant::default() },
+            DefaultGrant {
+                owner: "postgres".into(),
+                object: DefaultObject::Sequences,
+                privileges: vec!["USAGE".into()],
+                grant_option: true,
+                ..DefaultGrant::default()
+            },
+            DefaultGrant {
+                owner: "postgres".into(),
+                schema: schema.into(),
+                privileges: vec!["SELECT".into()],
+                ..DefaultGrant::default()
+            },
         ];
     }
     if mysql {
@@ -1101,51 +1176,110 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         u.max_queries = 1000;
         u.grants = vec![
             grant(GrantLevel::Database, "", &["SELECT"]),
-            Grant { grant_option: true, ..grant(GrantLevel::Table, "item", &["INSERT", "UPDATE"]) },
-            Grant { column: "name".into(), ..grant(GrantLevel::Column, "item", &["SELECT", "UPDATE"]) },
+            Grant {
+                grant_option: true,
+                ..grant(GrantLevel::Table, "item", &["INSERT", "UPDATE"])
+            },
+            Grant {
+                column: "name".into(),
+                ..grant(GrantLevel::Column, "item", &["SELECT", "UPDATE"])
+            },
             grant(GrantLevel::Procedure, "rd_it_p", &["EXECUTE"]),
         ];
     } else {
         u.grants = vec![
             grant(GrantLevel::Database, "", &["CONNECT"]),
             grant(GrantLevel::Schema, "", &["USAGE"]),
-            Grant { grant_option: true, ..grant(GrantLevel::Table, "item", &["INSERT", "UPDATE"]) },
-            Grant { column: "price".into(), ..grant(GrantLevel::Column, "item", &["UPDATE"]) },
+            Grant {
+                grant_option: true,
+                ..grant(GrantLevel::Table, "item", &["INSERT", "UPDATE"])
+            },
+            Grant {
+                column: "price".into(),
+                ..grant(GrantLevel::Column, "item", &["UPDATE"])
+            },
             grant(GrantLevel::Sequence, "rd_it_seq", &["USAGE"]),
-            Grant { args: "a integer, b text".into(), ..grant(GrantLevel::Function, "rd_it_f", &["EXECUTE"]) },
+            Grant {
+                args: "a integer, b text".into(),
+                ..grant(GrantLevel::Function, "rd_it_f", &["EXECUTE"])
+            },
         ];
     }
     let preview = user::statements(&f.pool, id, &req(None, &u)).await.unwrap();
-    assert!(preview.iter().any(|s| s.contains("'******'")), "{preview:?}");
-    assert!(!preview.iter().any(|s| s.contains("Pw_it_1234")), "{preview:?}");
+    assert!(
+        preview.iter().any(|s| s.contains("'******'")),
+        "{preview:?}"
+    );
+    assert!(
+        !preview.iter().any(|s| s.contains("Pw_it_1234")),
+        "{preview:?}"
+    );
     user::save(&f.pool, id, &req(None, &u)).await.unwrap();
 
-    let loaded = user::load(&f.pool, id, database, "rd_it_user", host).await.unwrap();
+    let loaded = user::load(&f.pool, id, database, "rd_it_user", host)
+        .await
+        .unwrap();
     assert!(loaded.password.is_empty());
     assert_eq!(loaded.grants, u.grants);
     assert_eq!(loaded.roles, u.roles);
     assert_eq!(loaded.default_grants, u.default_grants);
-    let script = user::script(&f.pool, id, database, "rd_it_user", host).await.unwrap();
-    assert!(script[0].starts_with(if mysql { "CREATE USER" } else { "CREATE ROLE" }), "{script:?}");
-    assert!(script.iter().any(|s| s.contains("rd_it_role")), "{script:?}");
+    let script = user::script(&f.pool, id, database, "rd_it_user", host)
+        .await
+        .unwrap();
+    assert!(
+        script[0].starts_with(if mysql { "CREATE USER" } else { "CREATE ROLE" }),
+        "{script:?}"
+    );
+    assert!(
+        script.iter().any(|s| s.contains("rd_it_role")),
+        "{script:?}"
+    );
     if !mysql {
         assert!(script[0].contains("PASSWORD 'SCRAM-SHA-256$"), "{script:?}");
-        assert!(script.iter().any(|s| s.starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE \"postgres\"")), "{script:?}");
+        assert!(
+            script
+                .iter()
+                .any(|s| s.starts_with("ALTER DEFAULT PRIVILEGES FOR ROLE \"postgres\"")),
+            "{script:?}"
+        );
     }
     if mysql {
         assert_eq!(loaded.global, ["PROCESS"]);
         assert_eq!((loaded.max_user_connections, loaded.max_queries), (4, 1000));
     } else {
         assert!(loaded.login && !loaded.superuser && loaded.inherit && loaded.conn_limit == -1);
-        let r = user::load(&f.pool, id, database, "rd_it_role", host).await.unwrap();
+        let r = user::load(&f.pool, id, database, "rd_it_role", host)
+            .await
+            .unwrap();
         assert!(!r.login);
-        assert_eq!(r.members, [RoleGrant { name: "rd_it_user".into(), admin: true, inherit: false, ..RoleGrant::default() }]);
+        assert_eq!(
+            r.members,
+            [RoleGrant {
+                name: "rd_it_user".into(),
+                admin: true,
+                inherit: false,
+                ..RoleGrant::default()
+            }]
+        );
     }
     let listed = user::list(&f.pool, id).await.unwrap();
-    assert!(listed.iter().any(|x| x.name == "rd_it_user" && x.host == host && !x.role && !x.current), "{listed:?}");
+    assert!(
+        listed
+            .iter()
+            .any(|x| x.name == "rd_it_user" && x.host == host && !x.role && !x.current),
+        "{listed:?}"
+    );
     if mysql {
-        assert!(listed.iter().any(|x| x.name == "rd_it_role" && x.role), "{listed:?}");
-        assert!(user::load(&f.pool, id, database, "rd_it_role", host).await.unwrap().role);
+        assert!(
+            listed.iter().any(|x| x.name == "rd_it_role" && x.role),
+            "{listed:?}"
+        );
+        assert!(
+            user::load(&f.pool, id, database, "rd_it_role", host)
+                .await
+                .unwrap()
+                .role
+        );
     }
     let login = f.save(Connection {
         name: "rd_it_user".into(),
@@ -1153,12 +1287,21 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
     });
     f.pool.open(&login, None).await.unwrap();
     f.pool.close(&login);
-    assert!(user::statements(&f.pool, id, &req(Some(&loaded), &loaded)).await.unwrap().is_empty());
+    assert!(
+        user::statements(&f.pool, id, &req(Some(&loaded), &loaded))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let mut changed = loaded.clone();
     changed.name = "rd_it_user2".into();
     changed.grants.truncate(1);
-    changed.grants[0].privileges = if mysql { vec!["INSERT".into(), "SELECT".into()] } else { vec!["CONNECT".into(), "CREATE".into()] };
+    changed.grants[0].privileges = if mysql {
+        vec!["INSERT".into(), "SELECT".into()]
+    } else {
+        vec!["CONNECT".into(), "CREATE".into()]
+    };
     changed.roles[0].admin = false;
     changed.roles[0].default = false;
     changed.roles[0].inherit = true;
@@ -1174,10 +1317,16 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         changed.create_db = true;
         changed.comment = "集成测试".into();
     }
-    user::save(&f.pool, id, &req(Some(&loaded), &changed)).await.unwrap();
-    let again = user::load(&f.pool, id, database, "rd_it_user2", host).await.unwrap();
+    user::save(&f.pool, id, &req(Some(&loaded), &changed))
+        .await
+        .unwrap();
+    let again = user::load(&f.pool, id, database, "rd_it_user2", host)
+        .await
+        .unwrap();
     assert_eq!(again, changed);
-    let gone = user::load(&f.pool, id, database, "rd_it_user", host).await.unwrap_err();
+    let gone = user::load(&f.pool, id, database, "rd_it_user", host)
+        .await
+        .unwrap_err();
     assert_eq!(gone.code, 600009);
 
     let drop_req = |user: &UserDef, release: bool, reassign: &str| DropReq {
@@ -1186,22 +1335,51 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         reassign: reassign.into(),
     };
     if mysql {
-        user::drop(&f.pool, id, &drop_req(&again, false, "")).await.unwrap();
+        user::drop(&f.pool, id, &drop_req(&again, false, ""))
+            .await
+            .unwrap();
     } else {
         // 角色还拥有对象、带着授权时，先在每个库里把对象转给 postgres 并撤销授权，再删除。
-        let ev = f.run(&tab.id, "ALTER TABLE rd_it_owned OWNER TO rd_it_user2", 10).await;
+        let ev = f
+            .run(&tab.id, "ALTER TABLE rd_it_owned OWNER TO rd_it_user2", 10)
+            .await;
         assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
-        assert!(user::drop(&f.pool, id, &drop_req(&again, false, "")).await.is_err());
-        let plan = user::drop_plan(&f.pool, id, &drop_req(&again, true, "postgres")).await.unwrap();
+        assert!(
+            user::drop(&f.pool, id, &drop_req(&again, false, ""))
+                .await
+                .is_err()
+        );
+        let plan = user::drop_plan(&f.pool, id, &drop_req(&again, true, "postgres"))
+            .await
+            .unwrap();
         assert!(plan.databases.iter().any(|d| d == database), "{plan:?}");
-        assert_eq!(plan.each, ["REASSIGN OWNED BY \"rd_it_user2\" TO \"postgres\"", "DROP OWNED BY \"rd_it_user2\""]);
-        user::drop(&f.pool, id, &drop_req(&again, true, "postgres")).await.unwrap();
-        let ev = f.run(&tab.id, "SELECT tableowner FROM pg_tables WHERE tablename = 'rd_it_owned'", 10).await;
+        assert_eq!(
+            plan.each,
+            [
+                "REASSIGN OWNED BY \"rd_it_user2\" TO \"postgres\"",
+                "DROP OWNED BY \"rd_it_user2\""
+            ]
+        );
+        user::drop(&f.pool, id, &drop_req(&again, true, "postgres"))
+            .await
+            .unwrap();
+        let ev = f
+            .run(
+                &tab.id,
+                "SELECT tableowner FROM pg_tables WHERE tablename = 'rd_it_owned'",
+                10,
+            )
+            .await;
         assert_eq!(of_type(&ev, "rows")[0]["rows"][0][0], "postgres", "{ev:?}");
     }
-    user::drop(&f.pool, id, &drop_req(&role, false, "")).await.unwrap();
+    user::drop(&f.pool, id, &drop_req(&role, false, ""))
+        .await
+        .unwrap();
     let after = user::list(&f.pool, id).await.unwrap();
-    assert!(!after.iter().any(|x| x.name.starts_with("rd_it_")), "{after:?}");
+    assert!(
+        !after.iter().any(|x| x.name.starts_with("rd_it_")),
+        "{after:?}"
+    );
     let cleanup = if mysql {
         "DROP PROCEDURE rd_it_p"
     } else {
@@ -1824,14 +2002,31 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
         }
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
     }
-    let one = f.pool.table_stat(id, database, schema, "src").await.unwrap().expect("有 src");
-    assert_eq!((one.kind, &one.engine, &one.owner, &one.comment), (src.kind, &src.engine, &src.owner, &src.comment));
-    assert!(f.pool.table_stat(id, database, schema, "no_such_table").await.unwrap().is_none());
+    let one = f
+        .pool
+        .table_stat(id, database, schema, "src")
+        .await
+        .unwrap()
+        .expect("有 src");
+    assert_eq!(
+        (one.kind, &one.engine, &one.owner, &one.comment),
+        (src.kind, &src.engine, &src.owner, &src.comment)
+    );
+    assert!(
+        f.pool
+            .table_stat(id, database, schema, "no_such_table")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let info = f.pool.database_info(id, database, "").await.unwrap();
     match kind {
         DbKind::Mysql => {
-            assert!(!info.charset.is_empty() && !info.collation.is_empty(), "{info:?}");
+            assert!(
+                !info.charset.is_empty() && !info.collation.is_empty(),
+                "{info:?}"
+            );
             assert!(info.size.is_some_and(|n| n > 0), "{info:?}");
         }
         DbKind::Postgres => {
@@ -1839,7 +2034,10 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             assert_eq!(info.owner, "postgres");
             assert!(info.size.is_some_and(|n| n > 0), "{info:?}");
             let sc = f.pool.database_info(id, database, schema).await.unwrap();
-            assert!(!sc.owner.is_empty() && sc.size.is_some_and(|n| n > 0), "{sc:?}");
+            assert!(
+                !sc.owner.is_empty() && sc.size.is_some_and(|n| n > 0),
+                "{sc:?}"
+            );
         }
         DbKind::Sqlite => {
             assert_eq!(info.charset, "UTF-8");
@@ -1960,10 +2158,21 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             .await;
         assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
         let opts = f.pool.database_options(id).await.unwrap();
-        assert!(!opts.charset.is_empty() && !opts.collation.is_empty(), "{opts:?}");
+        assert!(
+            !opts.charset.is_empty() && !opts.collation.is_empty(),
+            "{opts:?}"
+        );
         let create = if kind == DbKind::Mysql {
-            assert!(opts.charsets.iter().any(|c| c.name == "utf8mb4" && !c.collation.is_empty()));
-            assert!(opts.collations.iter().any(|c| c.name == "utf8mb4_bin" && c.charset == "utf8mb4"));
+            assert!(
+                opts.charsets
+                    .iter()
+                    .any(|c| c.name == "utf8mb4" && !c.collation.is_empty())
+            );
+            assert!(
+                opts.collations
+                    .iter()
+                    .any(|c| c.name == "utf8mb4_bin" && c.charset == "utf8mb4")
+            );
             serde_json::json!({ "type": "createDatabase", "name": tmp, "charset": "utf8mb4", "collation": "utf8mb4_bin" })
         } else {
             assert!(opts.charsets.iter().any(|c| c.name == "UTF8"));
@@ -2179,12 +2388,19 @@ async fn table_design(f: &Fixture, id: &str, kind: DbKind, database: &str, schem
     let loaded = if kind == DbKind::Mysql {
         let mut bumped = loaded.clone();
         bumped.auto_increment = Some(100);
-        design::save(&f.pool, id, &req(Some(loaded), bumped)).await.unwrap();
+        design::save(&f.pool, id, &req(Some(loaded), bumped))
+            .await
+            .unwrap();
         let reread = design::load(&f.pool, id, database, schema, "d_child")
             .await
             .unwrap();
         assert_eq!(reread.auto_increment, Some(100), "{reread:?}");
-        let stat = f.pool.table_stat(id, database, schema, "d_child").await.unwrap().expect("有 d_child");
+        let stat = f
+            .pool
+            .table_stat(id, database, schema, "d_child")
+            .await
+            .unwrap()
+            .expect("有 d_child");
         assert_eq!(stat.auto_increment, Some(100), "{stat:?}");
         reread
     } else {
@@ -2288,7 +2504,11 @@ async fn lint(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str)
     assert!(!info.version.is_empty());
     let home = if schema.is_empty() { database } else { schema };
     assert!(info.search.iter().any(|s| s == home), "{:?}", info.search);
-    assert!(info.relations.iter().any(|(s, t)| s == home && t == "item"), "{:?}", info.search);
+    assert!(
+        info.relations.iter().any(|(s, t)| s == home && t == "item"),
+        "{:?}",
+        info.search
+    );
     let svc = LintService::default();
     svc.set(id, database, kind, &info);
     let keys = |sql: &str| -> Vec<&'static str> {
@@ -2298,7 +2518,11 @@ async fn lint(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str)
             conn_id: Some(id.into()),
             database: database.into(),
             mode: LintMode::Full,
-            columns: [("item".to_string(), ["id", "name", "price", "data"].map(String::from).to_vec())].into(),
+            columns: [(
+                "item".to_string(),
+                ["id", "name", "price", "data"].map(String::from).to_vec(),
+            )]
+            .into(),
             columns_schema: home.into(),
             other_columns: Vec::new(),
             loose: false,
@@ -2306,13 +2530,19 @@ async fn lint(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str)
         svc.lint(&req).into_iter().map(|d| d.message.i18n).collect()
     };
     assert!(keys("SELECT i.id, name FROM item i WHERE price > 1 ORDER BY 1").is_empty());
-    assert_eq!(keys("SELECT nme FROM item; SELECT * FROM no_such_table"), ["lint.unknownColumnBare", "lint.unknownTable"]);
+    assert_eq!(
+        keys("SELECT nme FROM item; SELECT * FROM no_such_table"),
+        ["lint.unknownColumnBare", "lint.unknownTable"]
+    );
     let builtin = match kind {
         DbKind::Postgres => "pg_class",
         DbKind::Sqlite => "sqlite_master",
         _ => "item",
     };
-    assert!(keys(&format!("SELECT * FROM {builtin}")).is_empty(), "{builtin}");
+    assert!(
+        keys(&format!("SELECT * FROM {builtin}")).is_empty(),
+        "{builtin}"
+    );
     // 同一连接下其他库或模式的表。
     let (other, unknown) = match kind {
         DbKind::Postgres => ("information_schema.tables", "lint.unknownSchema"),
@@ -2320,8 +2550,14 @@ async fn lint(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &str)
         _ => ("information_schema.TABLES", "lint.unknownDatabase"),
     };
     let prefix = other.split('.').next().unwrap();
-    assert!(keys(&format!("SELECT * FROM {other}, {home}.item")).is_empty(), "{other}");
-    assert_eq!(keys(&format!("SELECT * FROM {prefix}.no_such_table")), ["lint.unknownTable"]);
+    assert!(
+        keys(&format!("SELECT * FROM {other}, {home}.item")).is_empty(),
+        "{other}"
+    );
+    assert_eq!(
+        keys(&format!("SELECT * FROM {prefix}.no_such_table")),
+        ["lint.unknownTable"]
+    );
     assert_eq!(keys("SELECT * FROM no_such_scope.item"), [unknown]);
 }
 
@@ -2653,14 +2889,28 @@ async fn routines(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
             "CREATE OR REPLACE FUNCTION {name}(a integer) RETURNS integer LANGUAGE sql\nBEGIN ATOMIC\n  \
              SELECT a;\n  SELECT CASE WHEN a > 1 THEN a * 2 ELSE 0 END;\nEND"
         );
-        let ev = f.run(&tab.id, &format!("{source};\nSELECT {name}(4);"), 10).await;
+        let ev = f
+            .run(&tab.id, &format!("{source};\nSELECT {name}(4);"), 10)
+            .await;
         assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
         assert_eq!(last_value(&ev), "8");
-        let saved = routine::save(&f.pool, id, &rreq(None, source)).await.unwrap();
-        let def = routine::load(&f.pool, id, database, schema, &saved.obj).await.unwrap();
+        let saved = routine::save(&f.pool, id, &rreq(None, source))
+            .await
+            .unwrap();
+        let def = routine::load(&f.pool, id, database, schema, &saved.obj)
+            .await
+            .unwrap();
         assert!(def.source.contains("BEGIN ATOMIC"), "{def:?}");
-        routine::save(&f.pool, id, &rreq(Some(saved.obj), def.source)).await.unwrap();
-        let ev = f.run(&tab.id, &format!("SELECT {name}(5);\nDROP FUNCTION {name}(integer)"), 10).await;
+        routine::save(&f.pool, id, &rreq(Some(saved.obj), def.source))
+            .await
+            .unwrap();
+        let ev = f
+            .run(
+                &tab.id,
+                &format!("SELECT {name}(5);\nDROP FUNCTION {name}(integer)"),
+                10,
+            )
+            .await;
         assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
     }
 
@@ -2719,7 +2969,11 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
     let ssh = f.conns.ssh().resolve(&conn.ssh_id).unwrap();
     let t = f
         .tunnels
-        .get(&id, &conn.name, &TunnelSpec::from_conn(&conn, Some(&ssh), None).unwrap())
+        .get(
+            &id,
+            &conn.name,
+            &TunnelSpec::from_conn(&conn, Some(&ssh), None).unwrap(),
+        )
         .await
         .unwrap();
     assert!(Arc::strong_count(&t) >= 3, "会话没有共用隧道");
@@ -2740,7 +2994,14 @@ async fn ssh_tunnel(f: &Fixture, c: &Containers) {
 
     // PostgreSQL 经跳板机，隧道主机用加了密码的私钥登录。
     let (key, public) = keyfile::generate("phrase").unwrap();
-    let key_id = f.conns.ssh().keys().add("tunnel", &key, "phrase").unwrap().0.id;
+    let key_id = f
+        .conns
+        .ssh()
+        .keys()
+        .add("tunnel", &key, "phrase")
+        .unwrap()
+        .0
+        .id;
     let out = compose(&[
         "exec",
         "-T",
@@ -3833,9 +4094,18 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
         .find(|d| d.name == "customer")
         .unwrap()
         .items;
-    assert!(cust_items.iter().any(|i| i.id == "col:+:email"), "{kind:?}: {cust_items:?}");
-    assert!(cust_items.iter().any(|i| i.name == "idx_email"), "{kind:?}: {cust_items:?}");
-    assert!(cust_items.iter().any(|i| i.id == "col:-:legacy"), "{kind:?}: {cust_items:?}");
+    assert!(
+        cust_items.iter().any(|i| i.id == "col:+:email"),
+        "{kind:?}: {cust_items:?}"
+    );
+    assert!(
+        cust_items.iter().any(|i| i.name == "idx_email"),
+        "{kind:?}: {cust_items:?}"
+    );
+    assert!(
+        cust_items.iter().any(|i| i.id == "col:-:legacy"),
+        "{kind:?}: {cust_items:?}"
+    );
     let partial = schema_sync::plan(
         &syncs,
         &stored.id,
@@ -3849,7 +4119,11 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
     )
     .unwrap();
     assert_eq!(partial.losses, 0, "{kind:?}: {:?}", partial.data_loss);
-    assert!(!partial.script.contains("idx_email"), "{kind:?}:\n{}", partial.script);
+    assert!(
+        !partial.script.contains("idx_email"),
+        "{kind:?}:\n{}",
+        partial.script
+    );
     let partial_run = schema_sync::run(
         &f.pool,
         &g.ctl,
@@ -3869,17 +4143,26 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
     let r = sync_compare(f, s, t, "").await;
     let cust_after_partial = r.diffs.iter().find(|d| d.name == "customer").unwrap();
     assert!(
-        !cust_after_partial.items.iter().any(|i| i.id == "col:+:email"),
+        !cust_after_partial
+            .items
+            .iter()
+            .any(|i| i.id == "col:+:email"),
         "{kind:?}: {:?}",
         cust_after_partial.items
     );
     assert!(
-        cust_after_partial.items.iter().any(|i| i.name == "idx_email"),
+        cust_after_partial
+            .items
+            .iter()
+            .any(|i| i.name == "idx_email"),
         "{kind:?}: {:?}",
         cust_after_partial.items
     );
     assert!(
-        cust_after_partial.items.iter().any(|i| i.id == "col:-:legacy"),
+        cust_after_partial
+            .items
+            .iter()
+            .any(|i| i.id == "col:-:legacy"),
         "{kind:?}: {:?}",
         cust_after_partial.items
     );
@@ -4175,18 +4458,50 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
     );
 
     // 只比较一部分差异：没勾选的种类不统计，不比较修改时两边都有的行都算相同。
-    let only = |op: &str| {
-        serde_json::json!({ "insert": op == "insert", "update": op == "update", "delete": op == "delete" })
-    };
+    let only = |op: &str| serde_json::json!({ "insert": op == "insert", "update": op == "update", "delete": op == "delete" });
     let expect = [
-        ("insert", [[3, 1, 0, 0, 0], [1, 2, 0, 0, 0], [2, 1, 0, 0, 0], [1, 1, 0, 0, 0], [2, 0, 0, 0, 0]]),
-        ("update", [[1, 0, 2, 0, 0], [0, 0, 1, 0, 0], [1, 0, 1, 0, 0], [1, 0, 0, 0, 0], [0, 0, 2, 0, 2]]),
-        ("delete", [[3, 0, 0, 2, 0], [1, 0, 0, 2, 0], [2, 0, 0, 1, 0], [1, 0, 0, 1, 0], [2, 0, 0, 0, 0]]),
+        (
+            "insert",
+            [
+                [3, 1, 0, 0, 0],
+                [1, 2, 0, 0, 0],
+                [2, 1, 0, 0, 0],
+                [1, 1, 0, 0, 0],
+                [2, 0, 0, 0, 0],
+            ],
+        ),
+        (
+            "update",
+            [
+                [1, 0, 2, 0, 0],
+                [0, 0, 1, 0, 0],
+                [1, 0, 1, 0, 0],
+                [1, 0, 0, 0, 0],
+                [0, 0, 2, 0, 2],
+            ],
+        ),
+        (
+            "delete",
+            [
+                [3, 0, 0, 2, 0],
+                [1, 0, 0, 2, 0],
+                [2, 0, 0, 1, 0],
+                [1, 0, 0, 1, 0],
+                [2, 0, 0, 0, 0],
+            ],
+        ),
     ];
     for (op, want) in expect {
         let r = ds_compare_ops(f, &syncs, op, s, t, pairs.clone(), only(op)).await;
-        assert_eq!(r.ops, serde_json::from_value::<data_sync::CompareOps>(only(op)).unwrap(), "{kind:?}");
-        for (name, c) in ["parent", "child", "pair_key", "nokey", "swap"].iter().zip(want) {
+        assert_eq!(
+            r.ops,
+            serde_json::from_value::<data_sync::CompareOps>(only(op)).unwrap(),
+            "{kind:?}"
+        );
+        for (name, c) in ["parent", "child", "pair_key", "nokey", "swap"]
+            .iter()
+            .zip(want)
+        {
             assert_eq!(counts(name, &r), c, "{kind:?} {op} {name}");
         }
         syncs.close(op);
@@ -4194,10 +4509,18 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
     // 只比较新增或删除时，明细里仍是整行的值。
     let r = ds_compare_ops(f, &syncs, "partial", s, t, pairs.clone(), only("insert")).await;
     let ins = data_sync::rows(&syncs, "partial", 1, DsOp::Insert, 0, 10).unwrap();
-    assert_eq!(ins.rows[0].source.len(), r.tables[1].columns.len(), "{kind:?}");
+    assert_eq!(
+        ins.rows[0].source.len(),
+        r.tables[1].columns.len(),
+        "{kind:?}"
+    );
     let r = ds_compare_ops(f, &syncs, "partial", s, t, pairs.clone(), only("delete")).await;
     let del = data_sync::rows(&syncs, "partial", 1, DsOp::Delete, 0, 10).unwrap();
-    assert_eq!(del.rows[0].target.len(), r.tables[1].columns.len(), "{kind:?}");
+    assert_eq!(
+        del.rows[0].target.len(),
+        r.tables[1].columns.len(),
+        "{kind:?}"
+    );
     syncs.close("partial");
 
     // 只执行互换唯一值的修改：违反唯一约束，在事务里整体回滚。
@@ -4213,10 +4536,20 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
         "index": 0, "insert": true, "update": true,
         "pickInsert": true, "skipInsert": [1], "pickUpdate": true,
     }] });
-    let script = data_sync::script(&syncs, "first", &serde_json::from_value(picked).unwrap()).unwrap();
+    let script =
+        data_sync::script(&syncs, "first", &serde_json::from_value(picked).unwrap()).unwrap();
     let stmts = |op: &str| script.sql.lines().filter(|l| l.starts_with(op)).count();
-    assert_eq!((stmts("INSERT"), stmts("UPDATE")), (1, 0), "{kind:?}:\n{}", script.sql);
-    assert!(script.sql.contains("(12, 3, 1)") && !script.sql.contains("(11, 5, 7)"), "{kind:?}:\n{}", script.sql);
+    assert_eq!(
+        (stmts("INSERT"), stmts("UPDATE")),
+        (1, 0),
+        "{kind:?}:\n{}",
+        script.sql
+    );
+    assert!(
+        script.sql.contains("(12, 3, 1)") && !script.sql.contains("(11, 5, 7)"),
+        "{kind:?}:\n{}",
+        script.sql
+    );
 
     // 互换的修改不执行，pair_key 的那一行删除不执行。
     let all = |i: usize| serde_json::json!({ "index": i, "insert": true, "update": true, "delete": true });
@@ -4334,12 +4667,19 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
         assert_eq!(b.total, Some(u64::from(N) + 1), "{kind:?}");
         // 不比较修改时只校验比较键，改了值的那一段也算相同。
         let big_pair = serde_json::json!([{ "source": "big", "target": "big" }]);
-        for (op, want) in [("insert", (u64::from(N) - 1, 2, 0, 0)), ("delete", (u64::from(N) - 1, 0, 0, 1))] {
+        for (op, want) in [
+            ("insert", (u64::from(N) - 1, 2, 0, 0)),
+            ("delete", (u64::from(N) - 1, 0, 0, 1)),
+        ] {
             let ops = serde_json::json!({ "insert": op == "insert", "update": false, "delete": op == "delete" });
             let r = ds_compare_ops(f, &syncs, "big-part", s, t, big_pair.clone(), ops).await;
             let p = &r.tables[0];
             assert!(p.error.is_none(), "{kind:?}: {:?}", p.error);
-            assert_eq!((p.same, p.insert, p.update, p.delete), want, "{kind:?} {op}");
+            assert_eq!(
+                (p.same, p.insert, p.update, p.delete),
+                want,
+                "{kind:?} {op}"
+            );
         }
         syncs.close("big-part");
         let (res, ev) = ds_run(f, &syncs, "big", serde_json::json!({ "tables": [all(0)] })).await;
@@ -4387,17 +4727,31 @@ fn conn_file(f: &Fixture) {
 
     // 导入到另一台电脑：SSH 配置和密码一起带过去。
     let other = Fixture::new();
-    let r = other.conns.import_with_ssh(parsed.connections.clone(), parsed.ssh.clone()).unwrap();
+    let r = other
+        .conns
+        .import_with_ssh(parsed.connections.clone(), parsed.ssh.clone())
+        .unwrap();
     assert_eq!((r.imported, r.failed.len()), (1, 0));
     let new = &other.conns.list().unwrap()[0];
     assert_eq!(new.conn.name, "exported");
     let (conn, opts) = other.conns.connect_options(&new.conn.id, None).unwrap();
     assert_eq!(opts.password, "secret");
-    assert_eq!(other.conns.ssh().resolve(&conn.ssh_id).unwrap().server.password, "sshpw");
+    assert_eq!(
+        other
+            .conns
+            .ssh()
+            .resolve(&conn.ssh_id)
+            .unwrap()
+            .server
+            .password,
+        "sshpw"
+    );
 
     // 导入到同一台电脑：复用已有的 SSH 配置。
     let before = f.conns.list().unwrap().len();
-    f.conns.import_with_ssh(parsed.connections, parsed.ssh).unwrap();
+    f.conns
+        .import_with_ssh(parsed.connections, parsed.ssh)
+        .unwrap();
     let list = f.conns.list().unwrap();
     assert_eq!(list.len(), before + 1);
     let new = list.last().unwrap();
@@ -4431,7 +4785,8 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
     }
     let count = |ev: Vec<Value>| -> u64 {
         let v = &of_type(&ev, "rows")[0]["rows"][0][0];
-        v.as_u64().unwrap_or_else(|| v.as_str().unwrap().parse().unwrap())
+        v.as_u64()
+            .unwrap_or_else(|| v.as_str().unwrap().parse().unwrap())
     };
     let opts = |continue_on_error, batch, no_autocommit| BulkOpts {
         continue_on_error,
@@ -4440,9 +4795,30 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
     };
     let cases = [
         // (选项, 出错的语句, 执行到第几条, 剩下的行数, 提交, 回滚)
-        (opts(true, true, true), vec![100, 250, 300, 1100], 1200, 1196, true, false),
-        (opts(true, true, false), vec![100, 250, 300, 1100], 1200, 1196, false, false),
-        (opts(true, false, true), vec![100, 250, 300, 1100], 1200, 1196, true, false),
+        (
+            opts(true, true, true),
+            vec![100, 250, 300, 1100],
+            1200,
+            1196,
+            true,
+            false,
+        ),
+        (
+            opts(true, true, false),
+            vec![100, 250, 300, 1100],
+            1200,
+            1196,
+            false,
+            false,
+        ),
+        (
+            opts(true, false, true),
+            vec![100, 250, 300, 1100],
+            1200,
+            1196,
+            true,
+            false,
+        ),
         (opts(false, true, false), vec![100], 101, 100, false, false),
         (opts(false, true, true), vec![100], 101, 0, false, true),
     ];
@@ -4457,7 +4833,10 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
         assert_eq!(failed, errors, "{opts:?} {ev:?}");
         for e in of_type(&ev, "stmtError") {
             if let Some(p) = e["error"]["position"].as_u64() {
-                assert!(e["start"].as_u64().unwrap() <= p && p <= e["end"].as_u64().unwrap(), "{e}");
+                assert!(
+                    e["start"].as_u64().unwrap() <= p && p <= e["end"].as_u64().unwrap(),
+                    "{e}"
+                );
             }
         }
         let summary = of_type(&ev, "summary")[0];
@@ -4472,33 +4851,51 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
     }
     // 手动提交模式下执行完不提交，留给用户回滚。
     f.run(&tab.id, "DELETE FROM bulk_t", 10).await;
-    let ev = f.run_bulk(&tab.id, &script, true, opts(true, true, true)).await;
+    let ev = f
+        .run_bulk(&tab.id, &script, true, opts(true, true, true))
+        .await;
     assert_eq!(of_type(&ev, "summary")[0]["committed"], false, "{ev:?}");
     assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
-    f.queries.end_tx(&f.pool.tab(&tab.id).unwrap(), false).await.unwrap();
-    assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 0);
+    f.queries
+        .end_tx(&f.pool.tab(&tab.id).unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await),
+        0
+    );
 
     // 脚本结束了批量执行开启的事务，又显式开启一个；后者必须留给用户。
-    let ev = f.run_bulk(
-        &tab.id,
-        "INSERT INTO bulk_t VALUES (1,1); COMMIT; BEGIN; INSERT INTO bulk_t VALUES (2,2)",
-        false,
-        opts(true, true, true),
-    ).await;
+    let ev = f
+        .run_bulk(
+            &tab.id,
+            "INSERT INTO bulk_t VALUES (1,1); COMMIT; BEGIN; INSERT INTO bulk_t VALUES (2,2)",
+            false,
+            opts(true, true, true),
+        )
+        .await;
     assert_eq!(of_type(&ev, "summary")[0]["committed"], false, "{ev:?}");
     assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
     f.queries.end_tx(&tab, false).await.unwrap();
-    assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 1);
+    assert_eq!(
+        count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await),
+        1
+    );
 
     // 查询夹在写入语句中间时也能正常执行，包括 PostgreSQL 的保存点模式。
-    let ev = f.run_bulk(
-        &tab.id,
-        "INSERT INTO bulk_t VALUES (2,2); SELECT * FROM bulk_t; DELETE FROM bulk_t",
-        false,
-        opts(false, true, true),
-    ).await;
+    let ev = f
+        .run_bulk(
+            &tab.id,
+            "INSERT INTO bulk_t VALUES (2,2); SELECT * FROM bulk_t; DELETE FROM bulk_t",
+            false,
+            opts(false, true, true),
+        )
+        .await;
     assert_eq!(of_type(&ev, "summary")[0]["committed"], true, "{ev:?}");
-    assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 0);
+    assert_eq!(
+        count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await),
+        0
+    );
 
     if tab.kind == DbKind::Sqlite {
         // 冲突策略撤销了整个事务，后续语句不能落在自动提交模式里。
@@ -4512,7 +4909,10 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
         assert_eq!(summary["statements"], 2, "{ev:?}");
         assert_eq!(summary["rolledBack"], true, "{ev:?}");
         assert_eq!(ev.last().unwrap()["inTx"], false, "{ev:?}");
-        assert_eq!(count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await), 0);
+        assert_eq!(
+            count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await),
+            0
+        );
 
         // 延迟外键到提交时才报错，必须保留此前的逐条错误和仍未提交的事务。
         let ev = f.run(
@@ -4917,7 +5317,15 @@ async fn servers_body() {
     postgres_transfer_schema(&f, &pg).await;
     bulk_run(&f, &pg, "shop").await;
     meta_sessions(&f, &pg, "shop", "public").await;
-    users(&f, &pg, DbKind::Postgres, c.port("postgres", "5432"), "shop", "public").await;
+    users(
+        &f,
+        &pg,
+        DbKind::Postgres,
+        c.port("postgres", "5432"),
+        "shop",
+        "public",
+    )
+    .await;
     export_data(&f, &pg, DbKind::Postgres, "shop", "public").await;
     binary_cell(&f, &pg, "shop", "public").await;
     type_coverage(&f, &pg, DbKind::Postgres, "shop", "public").await;
@@ -5696,15 +6104,26 @@ async fn redis(f: &Fixture, c: &Containers) {
     };
     f.pool.open(&id, None).await.unwrap();
     let preview = kv.acl_preview(&id, "", &user).unwrap();
-    assert!(preview[0].starts_with("ACL SETUSER rd_acl on resetpass >******"), "{preview:?}");
+    assert!(
+        preview[0].starts_with("ACL SETUSER rd_acl on resetpass >******"),
+        "{preview:?}"
+    );
     kv.acl_save(&id, "", &user, false).await.unwrap();
     let users = kv.acl_users(&id).await.unwrap().users;
     let u = users.iter().find(|u| u.name == "rd_acl").unwrap();
     assert_eq!((u.passwords, u.hashes.len()), (1, 1));
     assert_eq!(u.keys, ["~app:*"]);
     assert_eq!(u.channels, ["resetchannels", "&news"]);
-    assert!(u.commands.contains(&"+@all".to_string()) && u.commands.contains(&"-flushdb".to_string()), "{:?}", u.commands);
-    assert!(u.selectors[0].contains("~tmp:*") && u.selectors[0].contains("+@write"), "{:?}", u.selectors);
+    assert!(
+        u.commands.contains(&"+@all".to_string()) && u.commands.contains(&"-flushdb".to_string()),
+        "{:?}",
+        u.commands
+    );
+    assert!(
+        u.selectors[0].contains("~tmp:*") && u.selectors[0].contains("+@write"),
+        "{:?}",
+        u.selectors
+    );
     let login = |name: &str| {
         f.save(Connection {
             user: name.into(),
@@ -5733,13 +6152,34 @@ async fn redis(f: &Fixture, c: &Containers) {
             .code,
         900010
     );
-    let names: Vec<String> = kv.acl_users(&id).await.unwrap().users.into_iter().map(|u| u.name).collect();
-    assert!(names.contains(&"rd_acl2".to_string()) && !names.contains(&"rd_acl".to_string()), "{names:?}");
+    let names: Vec<String> = kv
+        .acl_users(&id)
+        .await
+        .unwrap()
+        .users
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    assert!(
+        names.contains(&"rd_acl2".to_string()) && !names.contains(&"rd_acl".to_string()),
+        "{names:?}"
+    );
     let l = login("rd_acl2");
     f.pool.open(&l, None).await.unwrap();
     f.pool.close(&l);
     assert_eq!(
-        kv.acl_save(&id, "", &AclEdit { keys: s(&["app:*"]), ..renamed.clone() }, false).await.unwrap_err().code,
+        kv.acl_save(
+            &id,
+            "",
+            &AclEdit {
+                keys: s(&["app:*"]),
+                ..renamed.clone()
+            },
+            false
+        )
+        .await
+        .unwrap_err()
+        .code,
         600008
     );
     // 名称已被占用时不能新建，default 用户不能改名。
@@ -5762,7 +6202,14 @@ async fn redis(f: &Fixture, c: &Containers) {
         900012
     );
     kv.acl_drop(&id, "rd_acl2", false).await.unwrap();
-    assert!(!kv.acl_users(&id).await.unwrap().users.iter().any(|u| u.name == "rd_acl2"));
+    assert!(
+        !kv.acl_users(&id)
+            .await
+            .unwrap()
+            .users
+            .iter()
+            .any(|u| u.name == "rd_acl2")
+    );
 
     // ACL 用户名登录；密码错误时报连接失败。
     let acl = f.save(Connection {
@@ -6856,7 +7303,11 @@ async fn search_exercise(f: &Fixture, case: &SearchCase, conn: Connection) {
     assert_eq!(text.lines().count() as u64, total, "{svc}");
     let line = text.lines().find(|l| l.contains("\"full\"")).unwrap();
     let v: Value = serde_json::from_str(line).unwrap();
-    assert_eq!((&v["_id"], &v["tag"]), (&json!("full"), &json!("标签")), "{svc}");
+    assert_eq!(
+        (&v["_id"], &v["tag"]),
+        (&json!("full"), &json!("标签")),
+        "{svc}"
+    );
 
     let _ = sp.exec(&id, "DELETE", "/rd_copy", None).await;
     let import_req = DocImportReq {
@@ -6877,8 +7328,19 @@ async fn search_exercise(f: &Fixture, case: &SearchCase, conn: Connection) {
         .await
         .unwrap_or_else(|e| panic!("{svc}: {e}"));
     drop(g);
-    assert_eq!((r.read, r.ok, r.failed), (total, total, 0), "{svc}: {:?}", r.errors);
-    assert_eq!(sp.count(&id, "rd_copy", None, Filter::default()).await.unwrap(), total, "{svc}");
+    assert_eq!(
+        (r.read, r.ok, r.failed),
+        (total, total, 0),
+        "{svc}: {:?}",
+        r.errors
+    );
+    assert_eq!(
+        sp.count(&id, "rd_copy", None, Filter::default())
+            .await
+            .unwrap(),
+        total,
+        "{svc}"
+    );
     let got = sp.get(&id, "/rd_copy/_doc/full").await.unwrap();
     assert_eq!(got["_source"]["items"], full["items"], "{svc}");
 
@@ -6897,7 +7359,11 @@ async fn search_exercise(f: &Fixture, case: &SearchCase, conn: Connection) {
         .unwrap();
     drop(g);
     assert_eq!((r.ok, r.failed), (0, total), "{svc}");
-    assert!(r.errors[0].reason.contains("version_conflict"), "{svc}: {}", r.errors[0].reason);
+    assert!(
+        r.errors[0].reason.contains("version_conflict"),
+        "{svc}: {}",
+        r.errors[0].reason
+    );
 
     let csv = f.dir.join(format!("{svc}-docs.csv"));
     let g = tasks.start("export").unwrap();

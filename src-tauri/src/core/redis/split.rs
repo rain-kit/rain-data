@@ -63,7 +63,10 @@ pub fn parse_args(line: &str) -> Option<Vec<Vec<u8>>> {
                 match c {
                     None => return None,
                     Some(b'\\') if s.get(i + 1) == Some(&b'x') => {
-                        match (s.get(i + 2).and_then(|&b| hex(b)), s.get(i + 3).and_then(|&b| hex(b))) {
+                        match (
+                            s.get(i + 2).and_then(|&b| hex(b)),
+                            s.get(i + 3).and_then(|&b| hex(b)),
+                        ) {
                             (Some(h), Some(l)) => {
                                 cur.push(h * 16 + l);
                                 i += 3;
@@ -131,7 +134,9 @@ pub fn quote(arg: &[u8]) -> String {
     let text = std::str::from_utf8(arg).ok();
     if let Some(s) = text
         && !s.is_empty()
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
     {
         return s.to_string();
     }
@@ -197,7 +202,10 @@ mod tests {
     fn plain_and_quoted() {
         assert_eq!(args("SET  a   b"), ["SET", "a", "b"]);
         assert_eq!(args(r#"SET "a b" 'c d'"#), ["SET", "a b", "c d"]);
-        assert_eq!(args(r#"SET k "line\nnext\t\"q\"\\""#), ["SET", "k", "line\nnext\t\"q\"\\"]);
+        assert_eq!(
+            args(r#"SET k "line\nnext\t\"q\"\\""#),
+            ["SET", "k", "line\nnext\t\"q\"\\"]
+        );
         assert_eq!(args(r"SET k 'it\'s \n'"), ["SET", "k", "it's \\n"]);
         assert_eq!(args(r#"SET k "中文""#), ["SET", "k", "中文"]);
         assert_eq!(args(r#"SET k a"b c""#), ["SET", "k", "ab c"]);
@@ -228,8 +236,14 @@ mod tests {
         assert_eq!((l[0].start, l[0].end), (2, 7));
         assert!(l[0].args.is_some());
         let u: Vec<u16> = text.encode_utf16().collect();
-        assert_eq!(String::from_utf16(&u[l[1].start..l[1].end]).unwrap(), "SET a 'b");
+        assert_eq!(
+            String::from_utf16(&u[l[1].start..l[1].end]).unwrap(),
+            "SET a 'b"
+        );
         assert_eq!(l[1].args, None);
-        assert_eq!(String::from_utf16(&u[l[2].start..l[2].end]).unwrap(), "😀 PING");
+        assert_eq!(
+            String::from_utf16(&u[l[2].start..l[2].end]).unwrap(),
+            "😀 PING"
+        );
     }
 }

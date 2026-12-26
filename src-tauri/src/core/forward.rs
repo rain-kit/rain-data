@@ -15,7 +15,10 @@ use crate::i18n::Msg;
 
 pub enum Upstream {
     /// name 是 SSH 主机的地址，出错时提示。
-    Ssh { client: Arc<SshClient>, name: String },
+    Ssh {
+        client: Arc<SshClient>,
+        name: String,
+    },
     Proxy(ProxyConfig),
 }
 

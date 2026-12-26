@@ -42,7 +42,11 @@ fn strip_check_option(body: &str) -> (&str, String) {
         .take(4)
         .map(|w| (w.as_ptr() as usize - body.as_ptr() as usize, w))
         .collect();
-    let is = |i: usize, kw: &str| words.get(i).is_some_and(|(_, w)| w.eq_ignore_ascii_case(kw));
+    let is = |i: usize, kw: &str| {
+        words
+            .get(i)
+            .is_some_and(|(_, w)| w.eq_ignore_ascii_case(kw))
+    };
     if !(is(0, "OPTION") && is(1, "CHECK")) {
         return (body, String::new());
     }
@@ -118,7 +122,12 @@ fn normalized(v: &ViewDef) -> ViewDef {
     ViewDef {
         name: v.name.trim().to_string(),
         columns: v.columns.trim().to_string(),
-        definition: v.definition.trim().trim_end_matches(';').trim_end().to_string(),
+        definition: v
+            .definition
+            .trim()
+            .trim_end_matches(';')
+            .trim_end()
+            .to_string(),
         algorithm: v.algorithm.trim().to_ascii_uppercase(),
         definer: v.definer.trim().to_string(),
         security: v.security.trim().to_ascii_uppercase(),
@@ -141,7 +150,11 @@ fn validate(v: &ViewDef) -> R<()> {
         (v.check_option.as_str(), &CHECK_OPTIONS[..]),
     ] {
         if !allowed(value, list) {
-            return Err(msg!("err.view.optionInvalid", "视图选项无效：{value}", value));
+            return Err(msg!(
+                "err.view.optionInvalid",
+                "视图选项无效：{value}",
+                value
+            ));
         }
     }
     Ok(())
@@ -264,7 +277,11 @@ mod tests {
     fn scope(kind: DbKind) -> Scope<'static> {
         Scope {
             kind,
-            database: if kind == DbKind::Sqlite { "main" } else { "shop" },
+            database: if kind == DbKind::Sqlite {
+                "main"
+            } else {
+                "shop"
+            },
             schema: "public",
         }
     }
@@ -281,7 +298,10 @@ mod tests {
         assert_eq!(v.definer, "`root`@`%`");
         assert_eq!(v.security, "DEFINER");
         assert_eq!(v.check_option, "CASCADED");
-        assert_eq!(v.definition, "select `shop`.`t`.`id` AS `id` from `shop`.`t`");
+        assert_eq!(
+            v.definition,
+            "select `shop`.`t`.`id` AS `id` from `shop`.`t`"
+        );
 
         let v = parse_create_view(
             "create view if not exists main.\"v b\" (x, \"y(z\") as\n  SELECT 1, 2 -- 注释\n;",
@@ -292,8 +312,12 @@ mod tests {
         assert_eq!(v.definition, "SELECT 1, 2 -- 注释");
         assert_eq!(v.check_option, "");
 
-        let v = parse_create_view("CREATE VIEW v AS SELECT a FROM t WITH LOCAL CHECK OPTION").unwrap();
-        assert_eq!((v.definition.as_str(), v.check_option.as_str()), ("SELECT a FROM t", "LOCAL"));
+        let v =
+            parse_create_view("CREATE VIEW v AS SELECT a FROM t WITH LOCAL CHECK OPTION").unwrap();
+        assert_eq!(
+            (v.definition.as_str(), v.check_option.as_str()),
+            ("SELECT a FROM t", "LOCAL")
+        );
         let v = parse_create_view("CREATE VIEW v AS SELECT 'option' AS check_option").unwrap();
         assert_eq!(v.definition, "SELECT 'option' AS check_option");
         assert!(parse_create_view("CREATE TABLE t (a int)").is_none());
@@ -310,7 +334,9 @@ mod tests {
         };
         assert_eq!(
             view_statements(scope(DbKind::Mysql), None, &v, &[]).unwrap(),
-            vec!["CREATE ALGORITHM = MERGE VIEW `shop`.`v` AS\nSELECT id FROM t\nWITH LOCAL CHECK OPTION"]
+            vec![
+                "CREATE ALGORITHM = MERGE VIEW `shop`.`v` AS\nSELECT id FROM t\nWITH LOCAL CHECK OPTION"
+            ]
         );
         assert_eq!(
             view_statements(scope(DbKind::Postgres), None, &v, &[]).unwrap(),
@@ -321,13 +347,19 @@ mod tests {
             vec!["CREATE VIEW \"v\" AS\nSELECT id FROM t"]
         );
         // 只改名
-        let renamed = ViewDef { name: "w".into(), ..v.clone() };
+        let renamed = ViewDef {
+            name: "w".into(),
+            ..v.clone()
+        };
         assert_eq!(
             view_statements(scope(DbKind::Postgres), Some(&v), &renamed, &[]).unwrap(),
             vec!["ALTER VIEW \"public\".\"v\" RENAME TO \"w\""]
         );
         // 改查询和名称：先替换再改名
-        let both = ViewDef { definition: "SELECT 1".into(), ..renamed };
+        let both = ViewDef {
+            definition: "SELECT 1".into(),
+            ..renamed
+        };
         assert_eq!(
             view_statements(scope(DbKind::Mysql), Some(&v), &both, &[]).unwrap(),
             vec![
@@ -335,7 +367,9 @@ mod tests {
                 "RENAME TABLE `shop`.`v` TO `shop`.`w`",
             ]
         );
-        let triggers = ["CREATE TRIGGER tr INSTEAD OF UPDATE OF a, b ON \"v\" BEGIN SELECT 1; END".to_string()];
+        let triggers = [
+            "CREATE TRIGGER tr INSTEAD OF UPDATE OF a, b ON \"v\" BEGIN SELECT 1; END".to_string(),
+        ];
         assert_eq!(
             view_statements(scope(DbKind::Sqlite), Some(&v), &both, &triggers).unwrap(),
             vec![
@@ -345,16 +379,50 @@ mod tests {
             ]
         );
         // 只有空白和分号不同算没有修改
-        let same = ViewDef { definition: " SELECT id FROM t ".into(), check_option: "LOCAL".into(), ..v.clone() };
-        assert!(view_statements(scope(DbKind::Mysql), Some(&v), &same, &[]).unwrap().is_empty());
+        let same = ViewDef {
+            definition: " SELECT id FROM t ".into(),
+            check_option: "LOCAL".into(),
+            ..v.clone()
+        };
+        assert!(
+            view_statements(scope(DbKind::Mysql), Some(&v), &same, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
     fn rejects_invalid() {
-        let v = ViewDef { name: "v".into(), definition: "SELECT 1".into(), ..Default::default() };
-        let err = |v: &ViewDef| view_statements(scope(DbKind::Mysql), None, v, &[]).unwrap_err().i18n;
-        assert_eq!(err(&ViewDef { name: " ".into(), ..v.clone() }), "err.view.nameEmpty");
-        assert_eq!(err(&ViewDef { definition: ";".into(), ..v.clone() }), "err.view.definitionEmpty");
-        assert_eq!(err(&ViewDef { security: "x; DROP".into(), ..v.clone() }), "err.view.optionInvalid");
+        let v = ViewDef {
+            name: "v".into(),
+            definition: "SELECT 1".into(),
+            ..Default::default()
+        };
+        let err = |v: &ViewDef| {
+            view_statements(scope(DbKind::Mysql), None, v, &[])
+                .unwrap_err()
+                .i18n
+        };
+        assert_eq!(
+            err(&ViewDef {
+                name: " ".into(),
+                ..v.clone()
+            }),
+            "err.view.nameEmpty"
+        );
+        assert_eq!(
+            err(&ViewDef {
+                definition: ";".into(),
+                ..v.clone()
+            }),
+            "err.view.definitionEmpty"
+        );
+        assert_eq!(
+            err(&ViewDef {
+                security: "x; DROP".into(),
+                ..v.clone()
+            }),
+            "err.view.optionInvalid"
+        );
     }
 }

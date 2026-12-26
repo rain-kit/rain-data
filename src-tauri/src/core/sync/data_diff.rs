@@ -82,24 +82,42 @@ pub fn order_expr(kind: DbKind, col: &str, order: KeyOrder) -> String {
 }
 
 /// 按比较键排序读取：columns 的前 orders.len() 列是比较键，cond 是 WHERE 条件（可以为空）。
-pub fn select_sql(kind: DbKind, table: &str, columns: &[String], orders: &[KeyOrder], cond: &str) -> String {
+pub fn select_sql(
+    kind: DbKind,
+    table: &str,
+    columns: &[String],
+    orders: &[KeyOrder],
+    cond: &str,
+) -> String {
     let q = |c: &String| kind.quote_ident(c);
     let cols = columns.iter().map(q).collect::<Vec<_>>().join(", ");
-    let nulls = if kind == DbKind::Postgres { " NULLS FIRST" } else { "" };
+    let nulls = if kind == DbKind::Postgres {
+        " NULLS FIRST"
+    } else {
+        ""
+    };
     let order = columns
         .iter()
         .zip(orders)
         .map(|(c, o)| format!("{}{nulls}", order_expr(kind, &q(c), *o)))
         .collect::<Vec<_>>()
         .join(", ");
-    let filter = if cond.is_empty() { String::new() } else { format!(" WHERE {cond}") };
+    let filter = if cond.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {cond}")
+    };
     format!("SELECT {cols} FROM {table}{filter} ORDER BY {order}")
 }
 
 /// 一段行的行数和校验和，两边相同时跳过逐行比较。SQLite 在本机读取很快，不分段。
 /// 每列写成“长度:值”，NULL 写成 N，拼接后不会有歧义；MD5 分成两段 60 位整数分别求和。
 pub fn checksum_sql(kind: DbKind, table: &str, columns: &[String], cond: &str) -> Option<String> {
-    let filter = if cond.is_empty() { String::new() } else { format!(" WHERE {cond}") };
+    let filter = if cond.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {cond}")
+    };
     let q = |c: &String| kind.quote_ident(c);
     match kind {
         DbKind::Mysql => {
@@ -111,7 +129,11 @@ pub fn checksum_sql(kind: DbKind, table: &str, columns: &[String], cond: &str) -
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let half = |from: u32| format!("COALESCE(SUM(CAST(CONV(SUBSTRING(m, {from}, 15), 16, 10) AS UNSIGNED)), 0)");
+            let half = |from: u32| {
+                format!(
+                    "COALESCE(SUM(CAST(CONV(SUBSTRING(m, {from}, 15), 16, 10) AS UNSIGNED)), 0)"
+                )
+            };
             Some(format!(
                 "SELECT COUNT(*), {}, {} FROM (SELECT MD5(CONCAT({parts})) AS m FROM {table}{filter}) x",
                 half(1),
@@ -127,7 +149,9 @@ pub fn checksum_sql(kind: DbKind, table: &str, columns: &[String], cond: &str) -
                 })
                 .collect::<Vec<_>>()
                 .join(" || ");
-            let half = |from: u32| format!("coalesce(sum(('x' || substr(m, {from}, 15))::bit(60)::bigint), 0)");
+            let half = |from: u32| {
+                format!("coalesce(sum(('x' || substr(m, {from}, 15))::bit(60)::bigint), 0)")
+            };
             Some(format!(
                 "SELECT count(*), {}, {} FROM (SELECT md5({parts}) AS m FROM {table}{filter}) x",
                 half(1),
@@ -168,11 +192,19 @@ impl<'a> Dec<'a> {
         }
         let int = int.trim_start_matches('0');
         let frac = frac.trim_end_matches('0');
-        Some(Dec { neg: neg && !(int.is_empty() && frac.is_empty()), int, frac })
+        Some(Dec {
+            neg: neg && !(int.is_empty() && frac.is_empty()),
+            int,
+            frac,
+        })
     }
 
     fn magnitude(&self, o: &Dec) -> Ordering {
-        self.int.len().cmp(&o.int.len()).then_with(|| self.int.cmp(o.int)).then_with(|| self.frac.cmp(o.frac))
+        self.int
+            .len()
+            .cmp(&o.int.len())
+            .then_with(|| self.int.cmp(o.int))
+            .then_with(|| self.frac.cmp(o.frac))
     }
 }
 
@@ -218,7 +250,9 @@ pub fn same_value(a: &Cell, b: &Cell, kind: ValueKind) -> bool {
     match (a, b) {
         (Cell::Null, Cell::Null) => true,
         (Cell::Null, _) | (_, Cell::Null) => false,
-        (Cell::Text(x), Cell::Text(y)) if kind == ValueKind::Number => cmp_num(x, y) == Ordering::Equal,
+        (Cell::Text(x), Cell::Text(y)) if kind == ValueKind::Number => {
+            cmp_num(x, y) == Ordering::Equal
+        }
         (Cell::Text(x), Cell::Text(y)) => x == y,
         (Cell::Bin { hex: x, .. }, Cell::Bin { hex: y, .. }) => x == y,
         _ => bytes(a) == bytes(b),
@@ -247,7 +281,11 @@ pub enum Diff {
     /// 只有目标有的行：从目标删除。
     Delete(Vec<Cell>),
     /// 比较键相同、其他列不同：changed 是不同的列。
-    Update { source: Vec<Cell>, target: Vec<Cell>, changed: Vec<u32> },
+    Update {
+        source: Vec<Cell>,
+        target: Vec<Cell>,
+        changed: Vec<u32>,
+    },
 }
 
 /// 一边读出的行，按批从通道收到。
@@ -260,7 +298,12 @@ pub struct RowStream {
 
 impl RowStream {
     pub fn new(rx: mpsc::Receiver<Vec<Vec<Cell>>>, side: Side) -> Self {
-        RowStream { rx, buf: VecDeque::new(), last: None, side }
+        RowStream {
+            rx,
+            buf: VecDeque::new(),
+            last: None,
+            side,
+        }
     }
 
     /// 缓冲里有下一行时返回 true。
@@ -299,7 +342,12 @@ pub struct Spec {
 }
 
 /// 归并两边的行，每得到一个结果调用一次 emit，emit 返回 false 时停下。返回 true 表示两边都读完了。
-pub async fn merge(src: &mut RowStream, dst: &mut RowStream, spec: &Spec, mut emit: impl FnMut(Diff) -> bool) -> Result<bool, MergeError> {
+pub async fn merge(
+    src: &mut RowStream,
+    dst: &mut RowStream,
+    spec: &Spec,
+    mut emit: impl FnMut(Diff) -> bool,
+) -> Result<bool, MergeError> {
     let orders = &spec.orders[..];
     let k = orders.len();
     loop {
@@ -317,12 +365,24 @@ pub async fn merge(src: &mut RowStream, dst: &mut RowStream, spec: &Spec, mut em
             Ordering::Equal => {
                 let s = src.take(orders)?;
                 let t = dst.take(orders)?;
-                let compared = if spec.compare_values { s.len().min(t.len()) } else { k };
+                let compared = if spec.compare_values {
+                    s.len().min(t.len())
+                } else {
+                    k
+                };
                 let changed: Vec<u32> = (k..compared)
                     .filter(|&i| !same_value(&s[i], &t[i], spec.values[i]))
                     .map(|i| i as u32)
                     .collect();
-                if changed.is_empty() { Diff::Same } else { Diff::Update { source: s, target: t, changed } }
+                if changed.is_empty() {
+                    Diff::Same
+                } else {
+                    Diff::Update {
+                        source: s,
+                        target: t,
+                        changed,
+                    }
+                }
             }
         };
         if !emit(d) {
@@ -384,16 +444,26 @@ fn hash_cells(set: usize, row: &[Cell], cols: &[usize]) -> Option<u64> {
 
 impl SwapCheck {
     pub fn new(sets: Vec<Vec<usize>>, values: Vec<ValueKind>) -> Self {
-        SwapCheck { sets, values, filters: None }
+        SwapCheck {
+            sets,
+            values,
+            filters: None,
+        }
     }
 
     fn changed(cols: &[usize], values: &[ValueKind], source: &[Cell], target: &[Cell]) -> bool {
-        !cols.iter().all(|&i| same_value(&source[i], &target[i], values[i]))
+        !cols
+            .iter()
+            .all(|&i| same_value(&source[i], &target[i], values[i]))
     }
 
     /// 比较时按顺序记录每一条修改。
     pub fn update(&mut self, source: &[Cell], target: &[Cell]) {
-        let SwapCheck { sets, values, filters } = self;
+        let SwapCheck {
+            sets,
+            values,
+            filters,
+        } = self;
         for (j, cols) in sets.iter().enumerate() {
             if !Self::changed(cols, values, source, target) {
                 continue;
@@ -409,7 +479,10 @@ impl SwapCheck {
     }
 
     /// 可能冲突的修改的序号。records 按顺序再给一遍全部修改：(序号, 修改后, 修改前)。
-    pub fn finish<E>(self, records: impl Iterator<Item = Result<(u64, Vec<Cell>, Vec<Cell>), E>>) -> Result<HashSet<u64>, E> {
+    pub fn finish<E>(
+        self,
+        records: impl Iterator<Item = Result<(u64, Vec<Cell>, Vec<Cell>), E>>,
+    ) -> Result<HashSet<u64>, E> {
         let mut out = HashSet::new();
         let Some((old_filter, new_filter)) = &self.filters else {
             return Ok(out);
@@ -473,7 +546,9 @@ impl RowSql<'_> {
             Cell::Bin { hex, .. } => bin_literal(self.kind, hex),
             Cell::Text(s) => match kind {
                 ValueKind::Number | ValueKind::Loose if is_number(s) => s.clone(),
-                ValueKind::Binary if self.kind != DbKind::Postgres => bin_literal(self.kind, &hex_upper(s.as_bytes())),
+                ValueKind::Binary if self.kind != DbKind::Postgres => {
+                    bin_literal(self.kind, &hex_upper(s.as_bytes()))
+                }
                 _ => text_literal(self.kind, s, self.backslash),
             },
         }
@@ -513,14 +588,33 @@ impl RowSql<'_> {
     }
 
     pub fn insert(&self, rows: &[&[Cell]]) -> String {
-        let cols = (0..self.columns.len()).map(|i| self.ident(i)).collect::<Vec<_>>().join(", ");
-        let overriding = if self.overriding { " OVERRIDING SYSTEM VALUE" } else { "" };
+        let cols = (0..self.columns.len())
+            .map(|i| self.ident(i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let overriding = if self.overriding {
+            " OVERRIDING SYSTEM VALUE"
+        } else {
+            ""
+        };
         let values = rows
             .iter()
-            .map(|r| format!("({})", r.iter().enumerate().map(|(i, c)| self.literal(c, i)).collect::<Vec<_>>().join(", ")))
+            .map(|r| {
+                format!(
+                    "({})",
+                    r.iter()
+                        .enumerate()
+                        .map(|(i, c)| self.literal(c, i))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
             .collect::<Vec<_>>()
             .join(",\n");
-        format!("INSERT INTO {} ({cols}){overriding} VALUES\n{values}", self.table)
+        format!(
+            "INSERT INTO {} ({cols}){overriding} VALUES\n{values}",
+            self.table
+        )
     }
 
     pub fn delete(&self, keys: &[&[Cell]]) -> String {
@@ -539,7 +633,10 @@ impl RowSql<'_> {
                 .map(|e| format!(" AND {e} IN ({list})"));
             format!("{} IN ({list}){}", self.ident(0), exact.unwrap_or_default())
         } else {
-            keys.iter().map(|k| format!("({})", self.cond(k))).collect::<Vec<_>>().join("\n   OR ")
+            keys.iter()
+                .map(|k| format!("({})", self.cond(k)))
+                .collect::<Vec<_>>()
+                .join("\n   OR ")
         };
         format!("DELETE FROM {} WHERE {cond}", self.table)
     }
@@ -553,19 +650,35 @@ impl RowSql<'_> {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("UPDATE {} SET {set} WHERE {}", self.table, self.cond(target))
+        format!(
+            "UPDATE {} SET {set} WHERE {}",
+            self.table,
+            self.cond(target)
+        )
     }
 
     /// 比较键在 [lo, hi) 之间的条件，用于分段校验；比较键都是 [`KeyOrder::native`] 且不为 NULL。
     pub fn range(&self, lo: Option<&[Cell]>, hi: Option<&[Cell]>) -> String {
         let tuple = |key: &[Cell]| {
-            let vals = (0..self.key).map(|i| self.literal(&key[i], i)).collect::<Vec<_>>();
-            if self.key == 1 { vals[0].clone() } else { format!("({})", vals.join(", ")) }
+            let vals = (0..self.key)
+                .map(|i| self.literal(&key[i], i))
+                .collect::<Vec<_>>();
+            if self.key == 1 {
+                vals[0].clone()
+            } else {
+                format!("({})", vals.join(", "))
+            }
         };
         let cols = if self.key == 1 {
             self.ident(0)
         } else {
-            format!("({})", (0..self.key).map(|i| self.ident(i)).collect::<Vec<_>>().join(", "))
+            format!(
+                "({})",
+                (0..self.key)
+                    .map(|i| self.ident(i))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         };
         let mut parts = Vec::new();
         if let Some(lo) = lo {
@@ -624,28 +737,62 @@ mod tests {
 
         // 文本按字节：大写在小写前面，与忽略大小写的排序规则不同。
         assert_eq!(cmp_cell(&t("B"), &t("a"), KeyOrder::Text), Ordering::Less);
-        assert_eq!(cmp_cell(&t("é"), &t("z"), KeyOrder::Text), Ordering::Greater);
-        assert_eq!(cmp_cell(&Cell::Null, &t(""), KeyOrder::Text), Ordering::Less);
-        assert_eq!(cmp_cell(&t("10"), &t("9"), KeyOrder::Number), Ordering::Greater);
-        assert_eq!(cmp_cell(&t("2024-01-01 10:00:00"), &t("2024-01-01 10:00:00.5"), KeyOrder::Native), Ordering::Less);
+        assert_eq!(
+            cmp_cell(&t("é"), &t("z"), KeyOrder::Text),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_cell(&Cell::Null, &t(""), KeyOrder::Text),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_cell(&t("10"), &t("9"), KeyOrder::Number),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_cell(
+                &t("2024-01-01 10:00:00"),
+                &t("2024-01-01 10:00:00.5"),
+                KeyOrder::Native
+            ),
+            Ordering::Less
+        );
     }
 
     #[test]
     fn sql_shapes() {
         let cols = vec!["id".to_string(), "name".to_string()];
         assert_eq!(
-            select_sql(DbKind::Postgres, "\"s\".\"t\"", &cols, &[KeyOrder::Text], ""),
+            select_sql(
+                DbKind::Postgres,
+                "\"s\".\"t\"",
+                &cols,
+                &[KeyOrder::Text],
+                ""
+            ),
             "SELECT \"id\", \"name\" FROM \"s\".\"t\" ORDER BY (\"id\"::text) COLLATE \"C\" NULLS FIRST"
         );
         assert_eq!(
-            select_sql(DbKind::Mysql, "`d`.`t`", &cols, &[KeyOrder::Number], "`id` >= 5"),
+            select_sql(
+                DbKind::Mysql,
+                "`d`.`t`",
+                &cols,
+                &[KeyOrder::Number],
+                "`id` >= 5"
+            ),
             "SELECT `id`, `name` FROM `d`.`t` WHERE `id` >= 5 ORDER BY `id`"
         );
         let my = checksum_sql(DbKind::Mysql, "`t`", &cols, "").unwrap();
-        assert!(my.starts_with("SELECT COUNT(*), COALESCE(SUM(CAST(CONV(SUBSTRING(m, 1, 15), 16, 10) AS UNSIGNED)), 0)"));
-        assert!(my.contains("MD5(CONCAT(COALESCE(CONCAT(LENGTH(`id`), ':', `id`), 'N'), COALESCE("));
+        assert!(my.starts_with(
+            "SELECT COUNT(*), COALESCE(SUM(CAST(CONV(SUBSTRING(m, 1, 15), 16, 10) AS UNSIGNED)), 0)"
+        ));
+        assert!(
+            my.contains("MD5(CONCAT(COALESCE(CONCAT(LENGTH(`id`), ':', `id`), 'N'), COALESCE(")
+        );
         let pg = checksum_sql(DbKind::Postgres, "\"t\"", &cols, "\"id\" < 9").unwrap();
-        assert!(pg.contains("md5(coalesce(length(\"id\"::text) || ':' || \"id\"::text, 'N') || coalesce("));
+        assert!(pg.contains(
+            "md5(coalesce(length(\"id\"::text) || ':' || \"id\"::text, 'N') || coalesce("
+        ));
         assert!(pg.ends_with("FROM \"t\" WHERE \"id\" < 9) x"));
         assert!(checksum_sql(DbKind::Sqlite, "\"t\"", &cols, "").is_none());
     }
@@ -654,16 +801,30 @@ mod tests {
     fn statements() {
         let cols = vec!["id".to_string(), "name".to_string(), "data".to_string()];
         let values = [ValueKind::Number, ValueKind::Other, ValueKind::Binary];
-        let mut w = RowSql { kind: DbKind::Mysql, table: "`d`.`t`", columns: &cols, values: &values, key: 1, backslash: true, overriding: false };
+        let mut w = RowSql {
+            kind: DbKind::Mysql,
+            table: "`d`.`t`",
+            columns: &cols,
+            values: &values,
+            key: 1,
+            backslash: true,
+            overriding: false,
+        };
         let a = vec![t("1"), t("O'Re\\illy"), t("ab")];
         let b = vec![t("2"), Cell::Null, Cell::bin(&[0xff])];
         assert_eq!(
             w.insert(&[&a, &b]),
             "INSERT INTO `d`.`t` (`id`, `name`, `data`) VALUES\n(1, 'O''Re\\\\illy', X'6162'),\n(2, NULL, X'FF')"
         );
-        assert_eq!(w.delete(&[&a, &b]), "DELETE FROM `d`.`t` WHERE `id` IN (1, 2)");
+        assert_eq!(
+            w.delete(&[&a, &b]),
+            "DELETE FROM `d`.`t` WHERE `id` IN (1, 2)"
+        );
         assert_eq!(w.delete(&[&a]), "DELETE FROM `d`.`t` WHERE `id` = 1");
-        assert_eq!(w.update(&b, &a, &[1, 2]), "UPDATE `d`.`t` SET `name` = NULL, `data` = X'FF' WHERE `id` = 1");
+        assert_eq!(
+            w.update(&b, &a, &[1, 2]),
+            "UPDATE `d`.`t` SET `name` = NULL, `data` = X'FF' WHERE `id` = 1"
+        );
         assert_eq!(w.range(Some(&a), Some(&b)), "`id` >= 1 AND `id` < 2");
         let names = ["name".to_string()];
         let text = RowSql {
@@ -690,9 +851,18 @@ mod tests {
         w.kind = DbKind::Postgres;
         w.overriding = true;
         let c = vec![t("3"), Cell::Null, t("\\x00")];
-        assert_eq!(w.delete(&[&a, &c]), "DELETE FROM `d`.`t` WHERE (\"id\" = 1 AND \"name\" = 'O''Re\\illy')\n   OR (\"id\" = 3 AND \"name\" IS NULL)");
-        assert!(w.insert(&[&c]).contains(") OVERRIDING SYSTEM VALUE VALUES\n(3, NULL, '\\x00')"));
-        assert_eq!(w.range(Some(&a), None), "(\"id\", \"name\") >= (1, 'O''Re\\illy')");
+        assert_eq!(
+            w.delete(&[&a, &c]),
+            "DELETE FROM `d`.`t` WHERE (\"id\" = 1 AND \"name\" = 'O''Re\\illy')\n   OR (\"id\" = 3 AND \"name\" IS NULL)"
+        );
+        assert!(
+            w.insert(&[&c])
+                .contains(") OVERRIDING SYSTEM VALUE VALUES\n(3, NULL, '\\x00')")
+        );
+        assert_eq!(
+            w.range(Some(&a), None),
+            "(\"id\", \"name\") >= (1, 'O''Re\\illy')"
+        );
     }
 
     fn stream(rows: Vec<Vec<Cell>>, side: Side) -> RowStream {
@@ -709,16 +879,37 @@ mod tests {
 
     #[tokio::test]
     async fn merge_rows() {
-        let spec = Spec { orders: vec![KeyOrder::Number], values: vec![ValueKind::Number, ValueKind::Other], compare_values: true };
-        let mut s = stream(vec![row("1", "a"), row("2", "b"), row("4", "d"), row("10", "x")], Side::Source);
-        let mut d = stream(vec![row("2", "B"), row("3", "c"), row("4", "d"), row("11", "y")], Side::Target);
+        let spec = Spec {
+            orders: vec![KeyOrder::Number],
+            values: vec![ValueKind::Number, ValueKind::Other],
+            compare_values: true,
+        };
+        let mut s = stream(
+            vec![row("1", "a"), row("2", "b"), row("4", "d"), row("10", "x")],
+            Side::Source,
+        );
+        let mut d = stream(
+            vec![row("2", "B"), row("3", "c"), row("4", "d"), row("11", "y")],
+            Side::Target,
+        );
         let mut out = Vec::new();
-        assert_eq!(merge(&mut s, &mut d, &spec, |x| { out.push(x); true }).await, Ok(true));
+        assert_eq!(
+            merge(&mut s, &mut d, &spec, |x| {
+                out.push(x);
+                true
+            })
+            .await,
+            Ok(true)
+        );
         assert_eq!(
             out,
             vec![
                 Diff::Insert(row("1", "a")),
-                Diff::Update { source: row("2", "b"), target: row("2", "B"), changed: vec![1] },
+                Diff::Update {
+                    source: row("2", "b"),
+                    target: row("2", "B"),
+                    changed: vec![1]
+                },
                 Diff::Delete(row("3", "c")),
                 Diff::Same,
                 Diff::Insert(row("10", "x")),
@@ -727,26 +918,59 @@ mod tests {
         );
 
         // 不比较值：比较键相同就算相同，目标可以只读比较键。
-        let keys_only = Spec { compare_values: false, ..spec.clone() };
+        let keys_only = Spec {
+            compare_values: false,
+            ..spec.clone()
+        };
         let mut s = stream(vec![row("1", "a"), row("2", "b")], Side::Source);
         let mut d = stream(vec![vec![t("2")], vec![t("3")]], Side::Target);
         let mut out = Vec::new();
-        assert_eq!(merge(&mut s, &mut d, &keys_only, |x| { out.push(x); true }).await, Ok(true));
-        assert_eq!(out, vec![Diff::Insert(row("1", "a")), Diff::Same, Diff::Delete(vec![t("3")])]);
+        assert_eq!(
+            merge(&mut s, &mut d, &keys_only, |x| {
+                out.push(x);
+                true
+            })
+            .await,
+            Ok(true)
+        );
+        assert_eq!(
+            out,
+            vec![
+                Diff::Insert(row("1", "a")),
+                Diff::Same,
+                Diff::Delete(vec![t("3")])
+            ]
+        );
 
         let mut s = stream(vec![row("1", "a"), row("1", "b")], Side::Source);
         let mut d = stream(vec![], Side::Target);
-        assert_eq!(merge(&mut s, &mut d, &spec, |_| true).await, Err(MergeError::Duplicate(Side::Source, vec![t("1")])));
+        assert_eq!(
+            merge(&mut s, &mut d, &spec, |_| true).await,
+            Err(MergeError::Duplicate(Side::Source, vec![t("1")]))
+        );
 
         let mut s = stream(vec![], Side::Source);
         let mut d = stream(vec![row("b", ""), row("a", "")], Side::Target);
-        let text = Spec { orders: vec![KeyOrder::Text], ..spec.clone() };
-        assert_eq!(merge(&mut s, &mut d, &text, |_| true).await, Err(MergeError::Order(Side::Target)));
+        let text = Spec {
+            orders: vec![KeyOrder::Text],
+            ..spec.clone()
+        };
+        assert_eq!(
+            merge(&mut s, &mut d, &text, |_| true).await,
+            Err(MergeError::Order(Side::Target))
+        );
 
         let mut s = stream(vec![row("1", "a"), row("2", "b")], Side::Source);
         let mut d = stream(vec![], Side::Target);
         let mut n = 0;
-        assert_eq!(merge(&mut s, &mut d, &spec, |_| { n += 1; false }).await, Ok(false));
+        assert_eq!(
+            merge(&mut s, &mut d, &spec, |_| {
+                n += 1;
+                false
+            })
+            .await,
+            Ok(false)
+        );
         assert_eq!(n, 1);
     }
 
@@ -760,20 +984,29 @@ mod tests {
             (vec![t("2"), t("a"), t("x")], vec![t("2"), t("b"), t("x")]),
             (vec![t("3"), t("z"), t("x")], vec![t("3"), t("c"), t("x")]),
             (vec![t("4"), t("d"), t("y")], vec![t("4"), t("d"), t("x")]),
-            (vec![t("5"), Cell::Null, t("x")], vec![t("5"), t("e"), t("x")]),
+            (
+                vec![t("5"), Cell::Null, t("x")],
+                vec![t("5"), t("e"), t("x")],
+            ),
             (vec![t("6"), t("c"), t("x")], vec![t("6"), t("f"), t("x")]),
         ];
         let mut c = SwapCheck::new(vec![vec![1]], values.clone());
         for (s, d) in &updates {
             c.update(s, d);
         }
-        let records = updates.iter().enumerate().map(|(i, (s, d))| Ok::<_, ()>((i as u64, s.clone(), d.clone())));
+        let records = updates
+            .iter()
+            .enumerate()
+            .map(|(i, (s, d))| Ok::<_, ()>((i as u64, s.clone(), d.clone())));
         assert_eq!(c.finish(records), Ok(HashSet::from([0, 1, 2, 5])));
 
         // 没有改到唯一键时不分配过滤器，也不再读一遍。
         let mut c = SwapCheck::new(vec![vec![1]], values);
         c.update(&updates[3].0, &updates[3].1);
         assert!(c.filters.is_none());
-        assert_eq!(c.finish(std::iter::once(Err("不应读取"))), Ok(HashSet::new()));
+        assert_eq!(
+            c.finish(std::iter::once(Err("不应读取"))),
+            Ok(HashSet::new())
+        );
     }
 }

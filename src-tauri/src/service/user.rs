@@ -41,7 +41,13 @@ pub async fn list(pool: &DbPool, conn_id: &str) -> ApiResult<Vec<UserItem>> {
     pool.users(conn_id).await
 }
 
-pub async fn load(pool: &DbPool, conn_id: &str, database: &str, name: &str, host: &str) -> ApiResult<UserDef> {
+pub async fn load(
+    pool: &DbPool,
+    conn_id: &str,
+    database: &str,
+    name: &str,
+    host: &str,
+) -> ApiResult<UserDef> {
     supported(pool, conn_id)?;
     pool.user_def(conn_id, database, name, host)
         .await?
@@ -49,7 +55,13 @@ pub async fn load(pool: &DbPool, conn_id: &str, database: &str, name: &str, host
 }
 
 /// 导出成 SQL：重新建出这个账户的语句，能读到时带上密码的摘要。
-pub async fn script(pool: &DbPool, conn_id: &str, database: &str, name: &str, host: &str) -> ApiResult<Vec<String>> {
+pub async fn script(
+    pool: &DbPool,
+    conn_id: &str,
+    database: &str,
+    name: &str,
+    host: &str,
+) -> ApiResult<Vec<String>> {
     supported(pool, conn_id)?;
     pool.user_script(conn_id, database, name, host)
         .await?
@@ -118,7 +130,11 @@ pub async fn drop_plan(pool: &DbPool, conn_id: &str, req: &DropReq) -> ApiResult
     let info = pool.user_info(conn_id).await?;
     let last = user::drop_user(kind, &info, &req.user);
     if !req.release || !info.members {
-        return Ok(DropPlan { databases: Vec::new(), each: Vec::new(), last });
+        return Ok(DropPlan {
+            databases: Vec::new(),
+            each: Vec::new(),
+            last,
+        });
     }
     Ok(DropPlan {
         databases: pool.all_databases(conn_id).await?,

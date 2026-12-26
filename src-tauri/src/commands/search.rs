@@ -132,7 +132,11 @@ pub async fn search_exec(
 
 /// 选择导出文件的位置，取消时返回 None。
 #[tauri::command]
-pub async fn search_export_pick(app: AppHandle, name: String, format: DocFormat) -> ApiResult<Option<String>> {
+pub async fn search_export_pick(
+    app: AppHandle,
+    name: String,
+    format: DocFormat,
+) -> ApiResult<Option<String>> {
     let ext = match format {
         DocFormat::Ndjson => "ndjson",
         DocFormat::Json => "json",
@@ -159,7 +163,10 @@ pub async fn search_export(
     channel: Channel<DocExportProgress>,
 ) -> ApiResult<DocExportResult> {
     let guard = s.tasks.start(&task)?;
-    s.pool.search().export_docs(&id, &guard.ctl, &req, channel).await
+    s.pool
+        .search()
+        .export_docs(&id, &guard.ctl, &req, channel)
+        .await
 }
 
 /// 导入文档（`_bulk`）。只读连接拒绝；进度经 channel 推送，用 task_cancel 停止。
@@ -172,7 +179,10 @@ pub async fn search_import(
     channel: Channel<DocImportProgress>,
 ) -> ApiResult<DocImportResult> {
     let guard = s.tasks.start(&task)?;
-    s.pool.search().import_docs(&id, &guard.ctl, &req, channel).await
+    s.pool
+        .search()
+        .import_docs(&id, &guard.ctl, &req, channel)
+        .await
 }
 
 #[tauri::command]

@@ -61,9 +61,8 @@ fn dml_error(e: DmlError) -> ApiError {
             "列 {column} 的二进制值太长，不能用来定位行",
             column
         )),
-        DmlError::File { path, message } => error::FILE_IO.msg(
-            msg!("err.edit.fileRead", "读取文件 {path} 失败", path).with_cause(message),
-        ),
+        DmlError::File { path, message } => error::FILE_IO
+            .msg(msg!("err.edit.fileRead", "读取文件 {path} 失败", path).with_cause(message)),
         DmlError::FileTooLarge(path) => error::EDIT_FILE_TOO_LARGE.msg(msg!(
             "err.edit.fileTooLarge",
             "文件 {path} 超过 {max}，不能载入",
@@ -151,7 +150,10 @@ fn statements<'a>(
 async fn auto_columns(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<HashSet<String>> {
     if tab.kind != DbKind::Mysql
         || req.returning.is_empty()
-        || !req.changes.iter().any(|c| matches!(c, Change::Insert { .. }))
+        || !req
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::Insert { .. }))
     {
         return Ok(HashSet::new());
     }
@@ -185,8 +187,13 @@ async fn insert_returning(
             .join(", ");
         let mut c = Collect::with_limit(2);
         c.binary = Some(usize::MAX);
-        s.execute(&format!("{sql} RETURNING {cols}"), &mut c).await?;
-        return Ok(if c.rows.len() == 1 { c.rows.pop() } else { None });
+        s.execute(&format!("{sql} RETURNING {cols}"), &mut c)
+            .await?;
+        return Ok(if c.rows.len() == 1 {
+            c.rows.pop()
+        } else {
+            None
+        });
     }
     exec(s, sql).await?;
     let mut last_id = None;
@@ -317,7 +324,11 @@ pub async fn read_rows(
         let sql = target.select_row(key, &columns).map_err(dml_error)?;
         let mut c = Collect::with_limit(2);
         s.execute(&sql, &mut c).await?;
-        out.push(if c.rows.len() == 1 { c.rows.pop() } else { None });
+        out.push(if c.rows.len() == 1 {
+            c.rows.pop()
+        } else {
+            None
+        });
     }
     Ok(out)
 }
@@ -371,7 +382,11 @@ pub async fn apply(
         )
     } else {
         let commit = (!keep_tx).then(|| "COMMIT".to_string());
-        (dml::begin(tab.kind).to_string(), "ROLLBACK".to_string(), commit)
+        (
+            dml::begin(tab.kind).to_string(),
+            "ROLLBACK".to_string(),
+            commit,
+        )
     };
     let auto = auto_columns(pool, tab, req).await?;
     let mut inserted = Vec::new();
@@ -404,14 +419,12 @@ pub async fn apply(
                 _ => exec(&mut **s, sql).await,
             };
             let failed = match r {
-                Ok(affected) if affected != Some(1) => {
-                    Some(error::EDIT_ROW_CHANGED.msg(msg!(
-                        "err.edit.rowChanged",
-                        "第 {n} 条语句影响了 {count} 行，要修改的行不存在或已被修改，已回滚",
-                        n,
-                        count = affected.unwrap_or(0)
-                    )))
-                }
+                Ok(affected) if affected != Some(1) => Some(error::EDIT_ROW_CHANGED.msg(msg!(
+                    "err.edit.rowChanged",
+                    "第 {n} 条语句影响了 {count} 行，要修改的行不存在或已被修改，已回滚",
+                    n,
+                    count = affected.unwrap_or(0)
+                ))),
                 Ok(_) => None,
                 Err(e) if e.connection_lost => return Err(ApiError::from(e)),
                 Err(e) => Some(

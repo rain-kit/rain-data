@@ -281,7 +281,8 @@ fn header(t: &mut Toks, m: &mut ObjModel) -> Option<String> {
             m.options.push("CONSTRAINT".into());
         } else if t.eat("RECURSIVE") {
             m.options.push("RECURSIVE".into());
-        } else if t.eat("TEMP") || t.eat("TEMPORARY") || t.eat("MATERIALIZED") || t.eat("AGGREGATE") {
+        } else if t.eat("TEMP") || t.eat("TEMPORARY") || t.eat("MATERIALIZED") || t.eat("AGGREGATE")
+        {
         } else {
             break;
         }
@@ -298,11 +299,15 @@ fn header(t: &mut Toks, m: &mut ObjModel) -> Option<String> {
 
 fn view(t: &mut Toks, m: &mut ObjModel) -> Option<()> {
     if t.peek_punct('(') {
-        m.columns = split_list(t.group()?).into_iter().map(|c| unquote(&c)).collect();
+        m.columns = split_list(t.group()?)
+            .into_iter()
+            .map(|c| unquote(&c))
+            .collect();
     }
     if t.peek_is("WITH") && t.peek_at(1) == Some(&Tok::Punct('(')) {
         t.i += 1;
-        m.options.extend(split_list(t.group()?).iter().map(|o| norm_opt(o)));
+        m.options
+            .extend(split_list(t.group()?).iter().map(|o| norm_opt(o)));
     }
     if !t.eat("AS") {
         return None;
@@ -310,7 +315,11 @@ fn view(t: &mut Toks, m: &mut ObjModel) -> Option<()> {
     let mut body = t.rest();
     loop {
         let upper = body.to_ascii_uppercase();
-        let tail = |suffix: &str| upper.ends_with(suffix).then(|| upper[..upper.len() - suffix.len()].trim_end().len());
+        let tail = |suffix: &str| {
+            upper
+                .ends_with(suffix)
+                .then(|| upper[..upper.len() - suffix.len()].trim_end().len())
+        };
         if let Some(end) = tail("CHECK OPTION") {
             let head = &upper[..end];
             let (level, head) = if let Some(h) = head.strip_suffix("CASCADED") {
@@ -338,7 +347,10 @@ fn view(t: &mut Toks, m: &mut ObjModel) -> Option<()> {
 }
 
 fn routine(t: &mut Toks, m: &mut ObjModel, kind: DbKind) -> Option<()> {
-    m.params = split_list(t.group()?).iter().filter_map(|p| param(p)).collect();
+    m.params = split_list(t.group()?)
+        .iter()
+        .filter_map(|p| param(p))
+        .collect();
     let rest = t.rest();
     if kind == DbKind::Postgres {
         // pg_get_functiondef 每个子句一行，AS 或 BEGIN ATOMIC 之后是主体。
@@ -360,10 +372,19 @@ fn routine(t: &mut Toks, m: &mut ObjModel, kind: DbKind) -> Option<()> {
                 return Some(());
             } else {
                 let o = norm_opt(l);
-                let o = if o == "RETURNS NULL ON NULL INPUT" { "STRICT".to_string() } else { o };
+                let o = if o == "RETURNS NULL ON NULL INPUT" {
+                    "STRICT".to_string()
+                } else {
+                    o
+                };
                 if !matches!(
                     o.as_str(),
-                    "VOLATILE" | "CALLED ON NULL INPUT" | "SECURITY INVOKER" | "EXTERNAL SECURITY INVOKER" | "PARALLEL UNSAFE" | "NOT LEAKPROOF"
+                    "VOLATILE"
+                        | "CALLED ON NULL INPUT"
+                        | "SECURITY INVOKER"
+                        | "EXTERNAL SECURITY INVOKER"
+                        | "PARALLEL UNSAFE"
+                        | "NOT LEAKPROOF"
                 ) {
                     m.options.push(o);
                 }
@@ -462,7 +483,11 @@ fn param(text: &str) -> Option<Param> {
         Some((s, e)) => (&rest[..s], &rest[e..]),
         None => (rest, ""),
     };
-    Some(Param { mode, def: collapse(def), default: collapse(default) })
+    Some(Param {
+        mode,
+        def: collapse(def),
+        default: collapse(default),
+    })
 }
 
 fn trigger(t: &mut Toks, m: &mut ObjModel, kind: DbKind) -> Option<()> {
@@ -520,7 +545,10 @@ fn trigger(t: &mut Toks, m: &mut ObjModel, kind: DbKind) -> Option<()> {
             }
         }
     }
-    let misc = misc.join(" ").replace("NOT DEFERRABLE", "").replace("INITIALLY IMMEDIATE", "");
+    let misc = misc
+        .join(" ")
+        .replace("NOT DEFERRABLE", "")
+        .replace("INITIALLY IMMEDIATE", "");
     let misc = collapse(&misc);
     if !misc.is_empty() {
         m.options.push(misc);
@@ -692,7 +720,8 @@ fn collapse(s: &str) -> String {
 }
 
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+    s.get(..prefix.len())
+        .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -713,7 +742,12 @@ mod tests {
         .unwrap();
         assert_eq!(v.body, "select `t`.`id` AS `id` from `t`");
         assert_eq!(v.options, ["CHECK OPTION=CASCADED"]);
-        let plain = parse(DbKind::Mysql, ObjectKind::View, "CREATE VIEW `v` AS select `t`.`id` AS `id` from `t` WITH CHECK OPTION").unwrap();
+        let plain = parse(
+            DbKind::Mysql,
+            ObjectKind::View,
+            "CREATE VIEW `v` AS select `t`.`id` AS `id` from `t` WITH CHECK OPTION",
+        )
+        .unwrap();
         assert_eq!(plain, v);
 
         let f = parse(
@@ -724,7 +758,10 @@ mod tests {
         .unwrap();
         assert_eq!(f.params.len(), 2);
         assert_eq!(f.params[1].def, "s varchar(10)");
-        assert_eq!((f.returns.as_str(), f.comment.as_str(), f.body.as_str()), ("int", "hi", "RETURN x + 1"));
+        assert_eq!(
+            (f.returns.as_str(), f.comment.as_str(), f.body.as_str()),
+            ("int", "hi", "RETURN x + 1")
+        );
         assert_eq!(f.options, ["DETERMINISTIC"]);
 
         let p = parse(
@@ -744,7 +781,10 @@ mod tests {
             "DELIMITER $$\nCREATE DEFINER=`root`@`%` TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW FOLLOWS `x` SET NEW.a = 1$$\nDELIMITER ;",
         )
         .unwrap();
-        assert_eq!((tr.timing.as_str(), tr.table.as_str(), tr.row_level), ("BEFORE", "t", true));
+        assert_eq!(
+            (tr.timing.as_str(), tr.table.as_str(), tr.row_level),
+            ("BEFORE", "t", true)
+        );
         assert_eq!(tr.events, ["INSERT"]);
         assert_eq!(tr.options, ["FOLLOWS x"]);
         assert_eq!(tr.body, "SET NEW.a = 1");
@@ -763,7 +803,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(e1, e2);
-        assert_eq!((e1.schedule.as_str(), e1.body.as_str()), ("EVERY 1 DAY", "DELETE FROM t"));
+        assert_eq!(
+            (e1.schedule.as_str(), e1.body.as_str()),
+            ("EVERY 1 DAY", "DELETE FROM t")
+        );
 
         let s = parse(
             DbKind::Mysql,
@@ -772,7 +815,10 @@ mod tests {
         )
         .unwrap();
         let s = s.sequence.unwrap();
-        assert_eq!((s.start, s.increment, s.cache, s.cycle), (Some(1), Some(1), Some(1000), false));
+        assert_eq!(
+            (s.start, s.increment, s.cache, s.cycle),
+            (Some(1), Some(1), Some(1000), false)
+        );
     }
 
     #[test]
@@ -784,7 +830,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(f.params[1].default, "'a'::text");
-        assert_eq!((f.returns.as_str(), f.body.as_str(), f.comment.as_str()), ("integer", "SELECT x + 1;", "note"));
+        assert_eq!(
+            (f.returns.as_str(), f.body.as_str(), f.comment.as_str()),
+            ("integer", "SELECT x + 1;", "note")
+        );
         assert_eq!(f.options, ["IMMUTABLE", "LANGUAGE SQL"]);
 
         let a = parse(
@@ -811,7 +860,10 @@ mod tests {
         .unwrap()
         .sequence
         .unwrap();
-        assert_eq!((s.data_type.as_str(), s.start, s.max), ("bigint", Some(100), Some(i64::MAX)));
+        assert_eq!(
+            (s.data_type.as_str(), s.start, s.max),
+            ("bigint", Some(100), Some(i64::MAX))
+        );
         let mut n = s.clone();
         n.increment = Some(5);
         n.cycle = true;
@@ -824,6 +876,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.body, "SELECT 1 AS x");
-        assert_eq!(v.options, ["+ CREATE INDEX mv_x ON public.mv USING btree (x)"]);
+        assert_eq!(
+            v.options,
+            ["+ CREATE INDEX mv_x ON public.mv USING btree (x)"]
+        );
     }
 }

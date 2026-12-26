@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 
 use crate::core::db::DbKind;
-use crate::core::sql::lint::{self, Diagnostic, LintContext, LintIndex, LintInfo, LintMode, SyntaxCache};
+use crate::core::sql::lint::{
+    self, Diagnostic, LintContext, LintIndex, LintInfo, LintMode, SyntaxCache,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,21 +44,43 @@ pub struct LintService {
 impl LintService {
     pub fn set(&self, conn_id: &str, database: &str, kind: DbKind, info: &LintInfo) {
         let index = Arc::new(LintIndex::new(kind, info));
-        self.indexes.lock().unwrap().insert((conn_id.to_string(), database.to_string()), index);
+        self.indexes
+            .lock()
+            .unwrap()
+            .insert((conn_id.to_string(), database.to_string()), index);
     }
 
     /// 连接关闭或配置修改后丢掉缓存。
     pub fn forget(&self, conn_id: &str) {
-        self.indexes.lock().unwrap().retain(|(c, _), _| c != conn_id);
+        self.indexes
+            .lock()
+            .unwrap()
+            .retain(|(c, _), _| c != conn_id);
     }
 
     pub fn lint(&self, req: &LintReq) -> Vec<Diagnostic> {
-        let index = req
-            .conn_id
-            .as_ref()
-            .and_then(|c| self.indexes.lock().unwrap().get(&(c.clone(), req.database.clone())).cloned());
-        let columns = lint::columns_map(req.kind, index.as_deref(), &req.columns, &req.columns_schema, &req.other_columns);
-        let ctx = LintContext::new(req.kind, req.mode, index.as_deref(), &columns, &req.columns_schema, req.loose);
+        let index = req.conn_id.as_ref().and_then(|c| {
+            self.indexes
+                .lock()
+                .unwrap()
+                .get(&(c.clone(), req.database.clone()))
+                .cloned()
+        });
+        let columns = lint::columns_map(
+            req.kind,
+            index.as_deref(),
+            &req.columns,
+            &req.columns_schema,
+            &req.other_columns,
+        );
+        let ctx = LintContext::new(
+            req.kind,
+            req.mode,
+            index.as_deref(),
+            &columns,
+            &req.columns_schema,
+            req.loose,
+        );
         let mut cache = self.syntax.lock().unwrap();
         lint::lint(&req.sql, req.kind, &ctx, &mut cache)
     }

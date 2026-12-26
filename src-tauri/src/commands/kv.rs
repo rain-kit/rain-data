@@ -5,16 +5,16 @@ use tauri::ipc::Channel;
 
 use crate::app::AppState;
 use crate::core::redis::{
-    Blob, Bytes, FieldValue, KeyInfo, KvOp, Members, NewValue, PendingEntry, ScanPage, ScoredMember, StreamConsumer,
-    StreamEntry, StreamGroup,
+    Blob, Bytes, FieldValue, KeyInfo, KvOp, Members, NewValue, PendingEntry, ScanPage,
+    ScoredMember, StreamConsumer, StreamEntry, StreamGroup,
     decode::{Codec, Decoded},
     docs::CommandDoc,
     server::{AclEdit, Metrics},
 };
 use crate::error::ApiResult;
 use crate::service::kv::{
-    AclUsers, AnalyzeProgress, AnalyzeReq, AnalyzeResult, BatchProgress, BatchReq, BatchResult, CmdRange, ExecResult, KvDb, KvPool, MemberRef, ScanReq, WatchEvent, ZsetQuery,
-    split_commands,
+    AclUsers, AnalyzeProgress, AnalyzeReq, AnalyzeResult, BatchProgress, BatchReq, BatchResult,
+    CmdRange, ExecResult, KvDb, KvPool, MemberRef, ScanReq, WatchEvent, ZsetQuery, split_commands,
 };
 
 type S<'a> = State<'a, AppState>;
@@ -51,11 +51,21 @@ pub async fn kv_hash(
     pattern: String,
     count: u32,
 ) -> ApiResult<Members<FieldValue>> {
-    s.pool.kv().hash(&id, db, &key, &cursor, &pattern, count).await
+    s.pool
+        .kv()
+        .hash(&id, db, &key, &cursor, &pattern, count)
+        .await
 }
 
 #[tauri::command]
-pub async fn kv_list(s: S<'_>, id: String, db: u32, key: Bytes, start: i64, stop: i64) -> ApiResult<Vec<Blob>> {
+pub async fn kv_list(
+    s: S<'_>,
+    id: String,
+    db: u32,
+    key: Bytes,
+    start: i64,
+    stop: i64,
+) -> ApiResult<Vec<Blob>> {
     s.pool.kv().list(&id, db, &key, start, stop).await
 }
 
@@ -69,11 +79,20 @@ pub async fn kv_set(
     pattern: String,
     count: u32,
 ) -> ApiResult<Members<Bytes>> {
-    s.pool.kv().set(&id, db, &key, &cursor, &pattern, count).await
+    s.pool
+        .kv()
+        .set(&id, db, &key, &cursor, &pattern, count)
+        .await
 }
 
 #[tauri::command]
-pub async fn kv_zset(s: S<'_>, id: String, db: u32, key: Bytes, query: ZsetQuery) -> ApiResult<Members<ScoredMember>> {
+pub async fn kv_zset(
+    s: S<'_>,
+    id: String,
+    db: u32,
+    key: Bytes,
+    query: ZsetQuery,
+) -> ApiResult<Members<ScoredMember>> {
     s.pool.kv().zset(&id, db, &key, &query).await
 }
 
@@ -89,11 +108,19 @@ pub async fn kv_stream(
     rev: bool,
     count: u32,
 ) -> ApiResult<Vec<StreamEntry>> {
-    s.pool.kv().stream(&id, db, &key, &start, &end, rev, count).await
+    s.pool
+        .kv()
+        .stream(&id, db, &key, &start, &end, rev, count)
+        .await
 }
 
 #[tauri::command]
-pub async fn kv_stream_groups(s: S<'_>, id: String, db: u32, key: Bytes) -> ApiResult<Vec<StreamGroup>> {
+pub async fn kv_stream_groups(
+    s: S<'_>,
+    id: String,
+    db: u32,
+    key: Bytes,
+) -> ApiResult<Vec<StreamGroup>> {
     s.pool.kv().stream_groups(&id, db, &key).await
 }
 
@@ -117,7 +144,10 @@ pub async fn kv_stream_pending(
     group: String,
     count: u32,
 ) -> ApiResult<Vec<PendingEntry>> {
-    s.pool.kv().stream_pending(&id, db, &key, &group, count).await
+    s.pool
+        .kv()
+        .stream_pending(&id, db, &key, &group, count)
+        .await
 }
 
 /// 修剪 stream，返回删掉的条目数。minid 为假时按 MAXLEN 保留最新的 threshold 条。
@@ -132,12 +162,21 @@ pub async fn kv_stream_trim(
     threshold: String,
     approx: bool,
 ) -> ApiResult<u64> {
-    s.pool.kv().stream_trim(&id, db, &key, minid, &threshold, approx).await
+    s.pool
+        .kv()
+        .stream_trim(&id, db, &key, minid, &threshold, approx)
+        .await
 }
 
 /// 值的完整内容（编辑只读取了开头部分的值时用）。
 #[tauri::command]
-pub async fn kv_member_value(s: S<'_>, id: String, db: u32, key: Bytes, member: MemberRef) -> ApiResult<Bytes> {
+pub async fn kv_member_value(
+    s: S<'_>,
+    id: String,
+    db: u32,
+    key: Bytes,
+    member: MemberRef,
+) -> ApiResult<Bytes> {
     s.pool.kv().member_value(&id, db, &key, &member).await
 }
 
@@ -147,7 +186,14 @@ pub async fn kv_delete(s: S<'_>, id: String, db: u32, keys: Vec<Bytes>) -> ApiRe
 }
 
 #[tauri::command]
-pub async fn kv_rename(s: S<'_>, id: String, db: u32, key: Bytes, to: Bytes, overwrite: bool) -> ApiResult<()> {
+pub async fn kv_rename(
+    s: S<'_>,
+    id: String,
+    db: u32,
+    key: Bytes,
+    to: Bytes,
+    overwrite: bool,
+) -> ApiResult<()> {
     s.pool.kv().rename(&id, db, &key, &to, overwrite).await
 }
 
@@ -174,7 +220,13 @@ pub async fn kv_move(s: S<'_>, id: String, db: u32, key: Bytes, to_db: u32) -> A
 
 /// 设置过期时间（毫秒），ttl 为 None 时移除过期时间。
 #[tauri::command]
-pub async fn kv_expire(s: S<'_>, id: String, db: u32, key: Bytes, ttl: Option<i64>) -> ApiResult<()> {
+pub async fn kv_expire(
+    s: S<'_>,
+    id: String,
+    db: u32,
+    key: Bytes,
+    ttl: Option<i64>,
+) -> ApiResult<()> {
     s.pool.kv().expire(&id, db, &key, ttl).await
 }
 
@@ -197,7 +249,13 @@ pub async fn kv_apply(s: S<'_>, id: String, db: u32, key: Bytes, ops: Vec<KvOp>)
 
 /// 提交这些修改时会执行的命令，每条一行。
 #[tauri::command]
-pub async fn kv_preview(s: S<'_>, id: String, db: u32, key: Bytes, ops: Vec<KvOp>) -> ApiResult<Vec<String>> {
+pub async fn kv_preview(
+    s: S<'_>,
+    id: String,
+    db: u32,
+    key: Bytes,
+    ops: Vec<KvOp>,
+) -> ApiResult<Vec<String>> {
     s.pool.kv().preview(&id, db, &key, &ops).await
 }
 
@@ -226,7 +284,10 @@ pub async fn kv_analyze(
     channel: Channel<AnalyzeProgress>,
 ) -> ApiResult<AnalyzeResult> {
     let guard = s.tasks.start(&task)?;
-    s.pool.kv().analyze(&id, db, &req, &guard.ctl, &channel).await
+    s.pool
+        .kv()
+        .analyze(&id, db, &req, &guard.ctl, &channel)
+        .await
 }
 
 /// 清空数据库，db 为空时清空全部数据库。
@@ -274,7 +335,13 @@ pub async fn kv_exec(s: S<'_>, id: String, text: String) -> ApiResult<ExecResult
 
 /// 在命令行标签上执行 Lua 脚本。
 #[tauri::command]
-pub async fn kv_eval(s: S<'_>, id: String, script: String, keys: Vec<Bytes>, args: Vec<Bytes>) -> ApiResult<ExecResult> {
+pub async fn kv_eval(
+    s: S<'_>,
+    id: String,
+    script: String,
+    keys: Vec<Bytes>,
+    args: Vec<Bytes>,
+) -> ApiResult<ExecResult> {
     s.pool.kv().eval(&id, &script, &keys, &args).await
 }
 
@@ -321,13 +388,24 @@ pub async fn kv_acl_users(s: S<'_>, id: String) -> ApiResult<AclUsers> {
 
 /// 保存 ACL 用户时要执行的命令（新密码显示成星号）。
 #[tauri::command]
-pub fn kv_acl_preview(s: S<'_>, id: String, original: String, user: AclEdit) -> ApiResult<Vec<String>> {
+pub fn kv_acl_preview(
+    s: S<'_>,
+    id: String,
+    original: String,
+    user: AclEdit,
+) -> ApiResult<Vec<String>> {
     s.pool.kv().acl_preview(&id, &original, &user)
 }
 
 /// 新建或修改 ACL 用户；original 是改名前的名称，新建时为空。
 #[tauri::command]
-pub async fn kv_acl_save(s: S<'_>, id: String, original: String, user: AclEdit, persist: bool) -> ApiResult<()> {
+pub async fn kv_acl_save(
+    s: S<'_>,
+    id: String,
+    original: String,
+    user: AclEdit,
+    persist: bool,
+) -> ApiResult<()> {
     s.pool.kv().acl_save(&id, &original, &user, persist).await
 }
 
@@ -351,13 +429,25 @@ pub async fn kv_subscribe(
     patterns: Vec<Bytes>,
     channel: Channel<WatchEvent>,
 ) -> ApiResult<String> {
-    s.pool.kv().subscribe(&id, &channels, &patterns, channel).await
+    s.pool
+        .kv()
+        .subscribe(&id, &channels, &patterns, channel)
+        .await
 }
 
 /// 增加（add 为真）或取消订阅的频道和模式。
 #[tauri::command]
-pub async fn kv_watch_update(s: S<'_>, watch: String, channels: Vec<Bytes>, patterns: Vec<Bytes>, add: bool) -> ApiResult<()> {
-    s.pool.kv().watch_update(&watch, &channels, &patterns, add).await
+pub async fn kv_watch_update(
+    s: S<'_>,
+    watch: String,
+    channels: Vec<Bytes>,
+    patterns: Vec<Bytes>,
+    add: bool,
+) -> ApiResult<()> {
+    s.pool
+        .kv()
+        .watch_update(&watch, &channels, &patterns, add)
+        .await
 }
 
 /// 开始 MONITOR，返回 ID；执行的命令经 channel 推送。

@@ -67,9 +67,13 @@ pub async fn dump_run(
 #[tauri::command]
 pub async fn import_pick(app: AppHandle) -> ApiResult<Option<String>> {
     let dlg = open_filters(
-        app.dialog().file().set_title(pick(["导入向导", "匯入精靈", "Import wizard"])),
+        app.dialog()
+            .file()
+            .set_title(pick(["导入向导", "匯入精靈", "Import wizard"])),
         "CSV / JSON / Excel",
-        &["csv", "txt", "tsv", "json", "ndjson", "jsonl", "xlsx", "xls", "xlsm", "ods"],
+        &[
+            "csv", "txt", "tsv", "json", "ndjson", "jsonl", "xlsx", "xls", "xlsm", "ods",
+        ],
     );
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
 }

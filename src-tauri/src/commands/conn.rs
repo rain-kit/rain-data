@@ -174,13 +174,17 @@ pub async fn conn_export(
     let count = conns.len();
     let settings = if ids.is_empty() {
         let proxy_password = s.conns.proxy().password()?;
-        Some(Settings::from_config(&s.config.lock().unwrap(), proxy_password))
+        Some(Settings::from_config(
+            &s.config.lock().unwrap(),
+            proxy_password,
+        ))
     } else {
         None
     };
-    let text = tokio::task::spawn_blocking(move || connfile::export(conns, ssh, settings, &password))
-        .await
-        .map_err(|e| error::SERVICE_ERROR.cause(e))??;
+    let text =
+        tokio::task::spawn_blocking(move || connfile::export(conns, ssh, settings, &password))
+            .await
+            .map_err(|e| error::SERVICE_ERROR.cause(e))??;
     write_file_atomic(&path, text.as_bytes()).map_err(|e| error::FILE_IO.cause(e))?;
     info!(connections = count, "已导出");
     Ok(Some(ExportResult {
@@ -248,9 +252,11 @@ pub async fn conn_import(
 #[tauri::command]
 pub async fn conn_import_navicat(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
     let dlg = open_filters(
-        app.dialog()
-            .file()
-            .set_title(pick(["从 Navicat 导入", "從 Navicat 匯入", "Import from Navicat"])),
+        app.dialog().file().set_title(pick([
+            "从 Navicat 导入",
+            "從 Navicat 匯入",
+            "Import from Navicat",
+        ])),
         "Navicat",
         &["ncx"],
     );
@@ -258,7 +264,8 @@ pub async fn conn_import_navicat(app: AppHandle, s: S<'_>) -> ApiResult<Option<I
         return Ok(None);
     };
     let text = read_text(&path)?;
-    let conns = navicat::parse(text.trim_start()).map_err(|e| error::NAVICAT_FILE_INVALID.cause(e))?;
+    let conns =
+        navicat::parse(text.trim_start()).map_err(|e| error::NAVICAT_FILE_INVALID.cause(e))?;
     import_conns(&s, conns)
 }
 
@@ -266,9 +273,11 @@ pub async fn conn_import_navicat(app: AppHandle, s: S<'_>) -> ApiResult<Option<I
 #[tauri::command]
 pub async fn conn_import_dbeaver(app: AppHandle, s: S<'_>) -> ApiResult<Option<ImportConnResult>> {
     let mut dlg = open_filters(
-        app.dialog()
-            .file()
-            .set_title(pick(["从 DBeaver 导入", "從 DBeaver 匯入", "Import from DBeaver"])),
+        app.dialog().file().set_title(pick([
+            "从 DBeaver 导入",
+            "從 DBeaver 匯入",
+            "Import from DBeaver",
+        ])),
         "DBeaver",
         &["json"],
     );
@@ -283,7 +292,8 @@ pub async fn conn_import_dbeaver(app: AppHandle, s: S<'_>) -> ApiResult<Option<I
         .iter()
         .find_map(|p| std::fs::read(p).ok())
         .and_then(|b| dbeaver::decrypt_credentials(&b));
-    let conns = dbeaver::parse(&text, creds.as_ref()).map_err(|e| error::DBEAVER_FILE_INVALID.cause(e))?;
+    let conns =
+        dbeaver::parse(&text, creds.as_ref()).map_err(|e| error::DBEAVER_FILE_INVALID.cause(e))?;
     import_conns(&s, conns)
 }
 
@@ -315,7 +325,9 @@ fn read_text(path: &Path) -> ApiResult<String> {
 
 fn import_conns(s: &S<'_>, conns: Vec<Connection>) -> ApiResult<Option<ImportConnResult>> {
     if conns.is_empty() {
-        return Err(error::CONN_IMPORT_FAILED.msg(msg!("err.import.empty", "文件中没有可以导入的连接")));
+        return Err(
+            error::CONN_IMPORT_FAILED.msg(msg!("err.import.empty", "文件中没有可以导入的连接"))
+        );
     }
     s.conns.import(conns).map(Some)
 }

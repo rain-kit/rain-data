@@ -4,8 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
 use super::navicat::aes128_cbc_decrypt;
@@ -24,7 +24,11 @@ pub fn default_dir() -> Option<PathBuf> {
     let base = dirs::home_dir()?.join("Library");
     #[cfg(not(target_os = "macos"))]
     let base = dirs::data_dir()?;
-    let dir = base.join("DBeaverData").join("workspace6").join("General").join(".dbeaver");
+    let dir = base
+        .join("DBeaverData")
+        .join("workspace6")
+        .join("General")
+        .join(".dbeaver");
     dir.is_dir().then_some(dir)
 }
 
@@ -33,7 +37,10 @@ pub fn credential_files(data_sources: &Path) -> Vec<PathBuf> {
     let Some(dir) = data_sources.parent() else {
         return Vec::new();
     };
-    let stem = data_sources.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = data_sources
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
     let mut out = Vec::new();
     if let Some(suffix) = stem.strip_prefix("data-sources").filter(|s| !s.is_empty()) {
         out.push(dir.join(format!("credentials-config{suffix}.json")));
@@ -103,7 +110,10 @@ fn flag(v: Option<&Value>) -> bool {
 }
 
 fn first(items: impl IntoIterator<Item = String>) -> String {
-    items.into_iter().find(|s| !s.is_empty()).unwrap_or_default()
+    items
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
 }
 
 /// 只填了 JDBC URL 的连接：`jdbc:mysql://host:port/db?…` 取出主机、端口和数据库。
@@ -118,7 +128,10 @@ fn parse_url(url: &str) -> Option<(String, u16, String)> {
 }
 
 /// 解析 data-sources.json。只取 Rain Data 支持的数据库类型，其他类型的连接跳过。
-pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>, serde_json::Error> {
+pub fn parse(
+    json: &str,
+    credentials: Option<&Value>,
+) -> Result<Vec<Connection>, serde_json::Error> {
     let file: File = serde_json::from_str(json)?;
     let entries = file
         .connections
@@ -148,7 +161,13 @@ pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>,
             ..Default::default()
         };
         if kind == DbKind::Sqlite {
-            c.file = first([cf("database"), cf("url").strip_prefix("jdbc:sqlite:").unwrap_or("").to_string()]);
+            c.file = first([
+                cf("database"),
+                cf("url")
+                    .strip_prefix("jdbc:sqlite:")
+                    .unwrap_or("")
+                    .to_string(),
+            ]);
             out.push(c);
             continue;
         }
@@ -174,7 +193,10 @@ pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>,
         if kind == DbKind::Redis && c.database.parse::<u32>().is_err() {
             c.database.clear();
         }
-        if let Some(queries) = cfg.pointer("/bootstrap/initQueries").and_then(Value::as_array) {
+        if let Some(queries) = cfg
+            .pointer("/bootstrap/initQueries")
+            .and_then(Value::as_array)
+        {
             let lines: Vec<&str> = queries
                 .iter()
                 .filter_map(Value::as_str)
@@ -239,7 +261,10 @@ pub fn parse(json: &str, credentials: Option<&Value>) -> Result<Vec<Connection>,
                     c.ssl.ca_file = first([p("ssl.ca.cert"), p("sslRootCert"), p("ssl.root.cert")]);
                     c.ssl.cert_file = first([p("ssl.client.cert"), p("sslClientCert")]);
                     c.ssl.key_file = first([p("ssl.client.key"), p("sslClientKey")]);
-                    c.ssl.mode = match first([p("ssl.mode"), p("sslMode")]).to_ascii_lowercase().as_str() {
+                    c.ssl.mode = match first([p("ssl.mode"), p("sslMode")])
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
                         "disable" => SslMode::Disable,
                         "allow" | "prefer" => SslMode::Prefer,
                         "require" => SslMode::Require,
@@ -341,8 +366,14 @@ mod tests {
         let list = parse(json, Some(&creds)).unwrap();
         assert_eq!(list.len(), 3);
         let pg = &list[0];
-        assert_eq!((pg.kind, pg.name.as_str(), pg.group.as_str()), (DbKind::Postgres, "pg", "Prod"));
-        assert_eq!((pg.host.as_str(), pg.port, pg.database.as_str()), ("db", 5433, "app"));
+        assert_eq!(
+            (pg.kind, pg.name.as_str(), pg.group.as_str()),
+            (DbKind::Postgres, "pg", "Prod")
+        );
+        assert_eq!(
+            (pg.host.as_str(), pg.port, pg.database.as_str()),
+            ("db", 5433, "app")
+        );
         assert_eq!((pg.user.as_str(), pg.password.as_str()), ("app", "pw"));
         assert!(pg.production && pg.read_only && pg.save_password);
         assert_eq!(pg.init_sql, "SET search_path = app;\nSET a = 1;");
@@ -350,17 +381,26 @@ mod tests {
         assert_eq!(ssh.server.auth, SshAuth::Key);
         assert_eq!((ssh.server.port, ssh.server.user.as_str()), (2222, "ops"));
         assert_eq!(ssh.server.passphrase, "kp");
-        assert_eq!((pg.ssl.mode, pg.ssl.ca_file.as_str()), (SslMode::VerifyFull, "/ca.pem"));
+        assert_eq!(
+            (pg.ssl.mode, pg.ssl.ca_file.as_str()),
+            (SslMode::VerifyFull, "/ca.pem")
+        );
         assert!(pg.proxy_mode.is_none());
 
         let my = &list[1];
         assert_eq!(my.kind, DbKind::Mysql);
-        assert_eq!((my.host.as_str(), my.port, my.database.as_str()), ("127.0.0.1", 3307, "shop"));
+        assert_eq!(
+            (my.host.as_str(), my.port, my.database.as_str()),
+            ("127.0.0.1", 3307, "shop")
+        );
         assert_eq!(my.user, "root");
         assert!(!my.save_password && !my.production);
         assert_eq!(my.ssl.mode, SslMode::VerifyCa);
 
-        assert_eq!((list[2].kind, list[2].file.as_str()), (DbKind::Sqlite, "C:\\data\\a.db"));
+        assert_eq!(
+            (list[2].kind, list[2].file.as_str()),
+            (DbKind::Sqlite, "C:\\data\\a.db")
+        );
 
         // 没有凭据文件时只导入连接。
         assert!(parse(json, None).unwrap()[0].password.is_empty());

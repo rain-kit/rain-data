@@ -138,7 +138,10 @@ impl ProxySettings {
             return Err(msg!("err.config.proxyHostRequired", "请填写代理地址"));
         }
         if self.port == 0 {
-            return Err(msg!("err.config.proxyPortInvalid", "端口应在 1 到 65535 之间"));
+            return Err(msg!(
+                "err.config.proxyPortInvalid",
+                "端口应在 1 到 65535 之间"
+            ));
         }
         if self.user.len() > MAX_PROXY_CREDENTIAL {
             return Err(msg!(
@@ -464,17 +467,29 @@ proxy:
 
         let mut cfg = AppConfig::default();
         cfg.proxy.kind = "socks5".into();
-        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyHostRequired");
+        assert_eq!(
+            cfg.validate().unwrap_err().i18n,
+            "err.config.proxyHostRequired"
+        );
         cfg.proxy.host = "127.0.0.1".into();
         assert!(cfg.validate().is_ok());
         cfg.proxy.port = 0;
-        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyPortInvalid");
+        assert_eq!(
+            cfg.validate().unwrap_err().i18n,
+            "err.config.proxyPortInvalid"
+        );
         cfg.proxy.port = 7890;
         cfg.proxy.user = "u".repeat(MAX_PROXY_CREDENTIAL + 1);
-        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyUserTooLong");
+        assert_eq!(
+            cfg.validate().unwrap_err().i18n,
+            "err.config.proxyUserTooLong"
+        );
         cfg.proxy.user.clear();
         cfg.proxy.kind = "ftp".into();
-        assert_eq!(cfg.validate().unwrap_err().i18n, "err.config.proxyKindInvalid");
+        assert_eq!(
+            cfg.validate().unwrap_err().i18n,
+            "err.config.proxyKindInvalid"
+        );
         cfg.proxy.kind = "none".into();
         cfg.proxy.host.clear();
         assert!(cfg.validate().is_ok(), "没有默认代理时不检查地址");
@@ -491,7 +506,11 @@ proxy:
         .unwrap();
         let cfg = load(&dir).unwrap();
         assert_eq!(cfg.proxy.kind, "none", "地址为空时不启用");
-        assert_eq!((cfg.proxy.port, cfg.proxy.user.as_str()), (8080, "u"), "填过的内容保留");
+        assert_eq!(
+            (cfg.proxy.port, cfg.proxy.user.as_str()),
+            (8080, "u"),
+            "填过的内容保留"
+        );
 
         std::fs::write(config_file(&dir), "proxy:\n    kind: ftp\n    host: h\n").unwrap();
         assert_eq!(load(&dir).unwrap().proxy, ProxySettings::default());

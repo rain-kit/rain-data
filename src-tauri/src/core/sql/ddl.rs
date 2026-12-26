@@ -70,7 +70,11 @@ impl Scope<'_> {
     pub fn rename_table(&self, from: &str, to: &str) -> String {
         match self.kind {
             DbKind::Mysql => format!("RENAME TABLE {} TO {}", self.name(from), self.name(to)),
-            _ => format!("ALTER TABLE {} RENAME TO {}", self.name(from), self.quote(to)),
+            _ => format!(
+                "ALTER TABLE {} RENAME TO {}",
+                self.name(from),
+                self.quote(to)
+            ),
         }
     }
 
@@ -178,7 +182,11 @@ fn valid_option(s: &str) -> bool {
 pub fn create_database(kind: DbKind, name: &str, charset: &str, collation: &str) -> Option<String> {
     let (charset, collation) = (charset.trim(), collation.trim());
     let valid_locale = |s: &str| !s.chars().any(|c| c == '\'' || c == '\\' || c.is_control());
-    let collation_ok = if kind == DbKind::Postgres { valid_locale(collation) } else { valid_option(collation) };
+    let collation_ok = if kind == DbKind::Postgres {
+        valid_locale(collation)
+    } else {
+        valid_option(collation)
+    };
     if !valid_option(charset) || !collation_ok {
         return None;
     }
@@ -334,7 +342,10 @@ mod tests {
             "DROP TRIGGER \"tr\""
         );
         assert!(lite.drop_object(&obj(ObjectKind::Sequence, "s")).is_none());
-        assert!(my.drop_object(&obj(ObjectKind::MaterializedView, "m")).is_none());
+        assert!(
+            my.drop_object(&obj(ObjectKind::MaterializedView, "m"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -349,10 +360,7 @@ mod tests {
             pg.rename_table("a", "b"),
             "ALTER TABLE \"public\".\"a\" RENAME TO \"b\""
         );
-        assert_eq!(
-            pg.truncate("a").unwrap(),
-            "TRUNCATE TABLE \"public\".\"a\""
-        );
+        assert_eq!(pg.truncate("a").unwrap(), "TRUNCATE TABLE \"public\".\"a\"");
         assert!(scope(DbKind::Sqlite).truncate("a").is_none());
         assert_eq!(my.empty("a"), "DELETE FROM `shop`.`a`");
         assert_eq!(
@@ -365,18 +373,24 @@ mod tests {
     fn copy_mysql_and_postgres() {
         let cols = vec!["id".to_string(), "name".to_string()];
         assert_eq!(
-            scope(DbKind::Mysql).copy_table("a", "b", &cols, "").unwrap(),
+            scope(DbKind::Mysql)
+                .copy_table("a", "b", &cols, "")
+                .unwrap(),
             vec![
                 "CREATE TABLE `shop`.`b` LIKE `shop`.`a`",
                 "INSERT INTO `shop`.`b` (`id`, `name`) SELECT `id`, `name` FROM `shop`.`a`",
             ]
         );
         assert_eq!(
-            scope(DbKind::Postgres).copy_table("a", "b", &[], "").unwrap(),
+            scope(DbKind::Postgres)
+                .copy_table("a", "b", &[], "")
+                .unwrap(),
             vec!["CREATE TABLE \"public\".\"b\" (LIKE \"public\".\"a\" INCLUDING ALL)"]
         );
         assert_eq!(
-            scope(DbKind::Postgres).copy_table("a", "b", &cols, "").unwrap()[1],
+            scope(DbKind::Postgres)
+                .copy_table("a", "b", &cols, "")
+                .unwrap()[1],
             "INSERT INTO \"public\".\"b\" (\"id\", \"name\") OVERRIDING SYSTEM VALUE \
              SELECT \"id\", \"name\" FROM \"public\".\"a\""
         );

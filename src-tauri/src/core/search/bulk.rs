@@ -93,7 +93,14 @@ pub fn doc_of_row(columns: &[String], row: Row, infer: bool) -> Doc {
             continue;
         }
         order.push(name.clone());
-        source.insert(name.clone(), if infer { infer_value(&v) } else { Value::String(v) });
+        source.insert(
+            name.clone(),
+            if infer {
+                infer_value(&v)
+            } else {
+                Value::String(v)
+            },
+        );
     }
     let mut text = String::from("{");
     for (i, k) in order.iter().enumerate() {
@@ -319,7 +326,10 @@ mod tests {
         assert_eq!(d.id.as_deref(), Some("a1"));
         assert_eq!(d.source, r#"{"z":1,"a":{"b": [1, 2]}}"#);
         let d = doc_of_json(&raw(r#"{"_index": "x", "_id": 7, "_source": {"t": "x"}}"#)).unwrap();
-        assert_eq!((d.id.as_deref(), d.source.as_str()), (Some("7"), r#"{"t": "x"}"#));
+        assert_eq!(
+            (d.id.as_deref(), d.source.as_str()),
+            (Some("7"), r#"{"t": "x"}"#)
+        );
         let d = doc_of_json(&raw(r#"{"t": "x"}"#)).unwrap();
         assert_eq!(d.id, None);
         assert!(doc_of_json(&raw("[1]")).is_err());
@@ -346,13 +356,20 @@ mod tests {
 
     #[test]
     fn row_docs() {
-        let cols: Vec<String> = ["_id", "n", "f", "b", "s", "z", "e"].map(String::from).into();
-        let row = ["k", "12", "1.5", "true", "007", "-3", ""].map(|s| Some(s.to_string())).to_vec();
+        let cols: Vec<String> = ["_id", "n", "f", "b", "s", "z", "e"]
+            .map(String::from)
+            .into();
+        let row = ["k", "12", "1.5", "true", "007", "-3", ""]
+            .map(|s| Some(s.to_string()))
+            .to_vec();
         let d = doc_of_row(&cols, row.clone(), true);
         assert_eq!(d.id.as_deref(), Some("k"));
         assert_eq!(d.source, r#"{"n":12,"f":1.5,"b":true,"s":"007","z":-3}"#);
         let d = doc_of_row(&cols, row, false);
-        assert_eq!(d.source, r#"{"n":"12","f":"1.5","b":"true","s":"007","z":"-3"}"#);
+        assert_eq!(
+            d.source,
+            r#"{"n":"12","f":"1.5","b":"true","s":"007","z":"-3"}"#
+        );
         assert_eq!(infer_value("1234567890123456"), json!("1234567890123456"));
         assert_eq!(infer_value("1.2.3"), json!("1.2.3"));
     }
@@ -369,7 +386,10 @@ mod tests {
         assert!(b.push(&doc(None)));
         let (body, n) = b.take();
         assert_eq!(n, 2);
-        assert_eq!(body, "{\"create\":{\"_id\":\"x\\\"y\"}}\n{\"a\":1}\n{\"create\":{}}\n{\"a\":1}\n");
+        assert_eq!(
+            body,
+            "{\"create\":{\"_id\":\"x\\\"y\"}}\n{\"a\":1}\n{\"create\":{}}\n{\"a\":1}\n"
+        );
         assert!(b.is_empty());
         let mut b = Batch::new(Action::Index, 100, 10);
         assert!(b.push(&doc(None)));
@@ -386,7 +406,10 @@ mod tests {
         assert_eq!(ok, 1);
         assert_eq!(failed.len(), 2);
         assert_eq!(failed[0].item, 12);
-        assert_eq!(failed[0].reason, "mapper_parsing_exception: failed to parse field [n] (For input string: \"x\")");
+        assert_eq!(
+            failed[0].reason,
+            "mapper_parsing_exception: failed to parse field [n] (For input string: \"x\")"
+        );
         assert_eq!(failed[1].id.as_deref(), Some("3"));
         assert_eq!(failed[1].item, 14);
     }
@@ -394,7 +417,10 @@ mod tests {
     #[test]
     fn export_rows() {
         let hit = json!({"_id": "1", "_source": {"b": 2, "a": {"x": [1]}, "s": "t", "n": null}});
-        assert_eq!(export_object(&hit, true), json!({"_id": "1", "b": 2, "a": {"x": [1]}, "s": "t", "n": null}));
+        assert_eq!(
+            export_object(&hit, true),
+            json!({"_id": "1", "b": 2, "a": {"x": [1]}, "s": "t", "n": null})
+        );
         assert_eq!(export_object(&hit, false).get("_id"), None);
         let src = &hit["_source"];
         assert_eq!(export_cell(src.get("a")).as_deref(), Some(r#"{"x":[1]}"#));

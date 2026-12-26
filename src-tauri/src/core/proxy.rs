@@ -63,7 +63,11 @@ impl ProxyConfig {
         let auth = if self.user.is_empty() {
             String::new()
         } else {
-            format!("{}:{}@", encode_userinfo(&self.user), encode_userinfo(&self.password))
+            format!(
+                "{}:{}@",
+                encode_userinfo(&self.user),
+                encode_userinfo(&self.password)
+            )
         };
         Some(format!("{scheme}://{auth}{}", self.addr()))
     }
@@ -96,7 +100,9 @@ pub async fn dial(
                 let _ = s.set_nodelay(true);
                 Ok(s)
             }
-            Ok(Err(e)) => Err(msg!("err.net.connectFailed", "连接 {target} 失败", target).with_cause(e)),
+            Ok(Err(e)) => {
+                Err(msg!("err.net.connectFailed", "连接 {target} 失败", target).with_cause(e))
+            }
             Err(_) => Err(msg!("err.net.timeout", "连接 {target} 超时", target)),
         };
     };
@@ -104,7 +110,9 @@ pub async fn dial(
     let work = async {
         let mut s = TcpStream::connect((p.host.as_str(), p.port))
             .await
-            .map_err(|e| msg!("err.proxy.connectFailed", "连接代理 {addr} 失败", addr).with_cause(e))?;
+            .map_err(|e| {
+                msg!("err.proxy.connectFailed", "连接代理 {addr} 失败", addr).with_cause(e)
+            })?;
         let _ = s.set_nodelay(true);
         match p.kind {
             ProxyKind::Http => http_connect(&mut s, p, &target).await?,
@@ -114,7 +122,12 @@ pub async fn dial(
     };
     match tokio::time::timeout(timeout, work).await {
         Ok(r) => r,
-        Err(_) => Err(msg!("err.proxy.timeout", "经代理 {addr} 连接 {target} 超时", addr, target)),
+        Err(_) => Err(msg!(
+            "err.proxy.timeout",
+            "经代理 {addr} 连接 {target} 超时",
+            addr,
+            target
+        )),
     }
 }
 
@@ -133,8 +146,8 @@ fn rejected(target: &str, reason: impl std::fmt::Display) -> Msg {
 async fn http_connect(s: &mut TcpStream, p: &ProxyConfig, target: &str) -> Result<(), Msg> {
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if !p.user.is_empty() {
-        let token = base64::engine::general_purpose::STANDARD
-            .encode(format!("{}:{}", p.user, p.password));
+        let token =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", p.user, p.password));
         req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
     }
     req.push_str("\r\n");
@@ -160,7 +173,10 @@ async fn http_connect(s: &mut TcpStream, p: &ProxyConfig, target: &str) -> Resul
     }
     match code {
         c if c.starts_with('2') => Ok(()),
-        "407" => Err(msg!("err.proxy.authFailed", "代理认证失败（用户名或密码错误）")),
+        "407" => Err(msg!(
+            "err.proxy.authFailed",
+            "代理认证失败（用户名或密码错误）"
+        )),
         _ => Err(rejected(target, status.trim())),
     }
 }
@@ -185,7 +201,10 @@ async fn socks5_connect(
         2 if with_auth => {
             let (user, pass) = (p.user.as_bytes(), p.password.as_bytes());
             if user.len() > 255 || pass.len() > 255 {
-                return Err(msg!("err.proxy.authTooLong", "SOCKS5 用户名和密码不能超过 255 字节"));
+                return Err(msg!(
+                    "err.proxy.authTooLong",
+                    "SOCKS5 用户名和密码不能超过 255 字节"
+                ));
             }
             let mut req = vec![1, user.len() as u8];
             req.extend_from_slice(user);
@@ -194,10 +213,18 @@ async fn socks5_connect(
             s.write_all(&req).await.map_err(io_failed)?;
             s.read_exact(&mut reply).await.map_err(io_failed)?;
             if reply[1] != 0 {
-                return Err(msg!("err.proxy.authFailed", "代理认证失败（用户名或密码错误）"));
+                return Err(msg!(
+                    "err.proxy.authFailed",
+                    "代理认证失败（用户名或密码错误）"
+                ));
             }
         }
-        _ => return Err(msg!("err.proxy.authRequired", "代理要求的认证方式不受支持，请检查用户名和密码")),
+        _ => {
+            return Err(msg!(
+                "err.proxy.authRequired",
+                "代理要求的认证方式不受支持，请检查用户名和密码"
+            ));
+        }
     }
 
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -278,7 +305,10 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            for answer in ["HTTP/1.1 200 Connection established\r\n\r\n", "HTTP/1.1 407 Auth\r\n\r\n"] {
+            for answer in [
+                "HTTP/1.1 200 Connection established\r\n\r\n",
+                "HTTP/1.1 407 Auth\r\n\r\n",
+            ] {
                 let (mut s, _) = l.accept().await.unwrap();
                 let mut buf = vec![0u8; 1024];
                 let n = s.read(&mut buf).await.unwrap();
@@ -318,7 +348,9 @@ mod tests {
             assert_eq!(&req[..5], &[5, 1, 0, 3, 8]);
             assert_eq!(&req[5..13], b"db.local");
             assert_eq!(u16::from_be_bytes([req[13], req[14]]), 5432);
-            s.write_all(&[5, 0, 0, 1, 10, 0, 0, 1, 0x15, 0x38]).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 10, 0, 0, 1, 0x15, 0x38])
+                .await
+                .unwrap();
             s.write_all(b"ok").await.unwrap();
 
             let (mut s, _) = l.accept().await.unwrap();
@@ -331,9 +363,14 @@ mod tests {
             assert_eq!(&req[3..8], &[1, 10, 1, 2, 3]);
             s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
         });
-        let mut s = dial(Some(&proxy(ProxyKind::Socks5, port, "u")), "db.local", 5432, T)
-            .await
-            .unwrap();
+        let mut s = dial(
+            Some(&proxy(ProxyKind::Socks5, port, "u")),
+            "db.local",
+            5432,
+            T,
+        )
+        .await
+        .unwrap();
         let mut data = [0u8; 2];
         s.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"ok");
@@ -347,11 +384,17 @@ mod tests {
 
     #[test]
     fn url_encodes_credentials() {
-        assert_eq!(proxy(ProxyKind::Socks5, 1080, "").url().as_deref(), Some("socks5h://127.0.0.1:1080"));
+        assert_eq!(
+            proxy(ProxyKind::Socks5, 1080, "").url().as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
         let mut p = proxy(ProxyKind::Http, 1080, "a@b");
         p.password = "p:w/%".into();
         p.host = "::1".into();
-        assert_eq!(p.url().as_deref(), Some("http://a%40b:p%3Aw%2F%25@[::1]:1080"));
+        assert_eq!(
+            p.url().as_deref(),
+            Some("http://a%40b:p%3Aw%2F%25@[::1]:1080")
+        );
         assert_eq!(proxy(ProxyKind::None, 1080, "").url(), None);
     }
 }

@@ -136,7 +136,11 @@ fn read_csv(path: &Path, opts: &SourceOptions, sink: &mut dyn RowSink) -> Result
                 .enumerate()
                 .map(|(i, s)| {
                     let s = s.trim();
-                    if s.is_empty() { column_name(i) } else { s.to_string() }
+                    if s.is_empty() {
+                        column_name(i)
+                    } else {
+                        s.to_string()
+                    }
                 })
                 .collect();
             continue;
@@ -446,7 +450,9 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
             && d.bytes().all(|b| b.is_ascii_digit())
             && !(d.len() > 1 && d.starts_with('0'))
     };
-    let num = |s: &str| super::export::is_number(s) && !(s.len() > 1 && s.starts_with('0') && !s.starts_with("0."));
+    let num = |s: &str| {
+        super::export::is_number(s) && !(s.len() > 1 && s.starts_with('0') && !s.starts_with("0."))
+    };
     let max = vals.iter().map(|s| s.chars().count()).max().unwrap_or(0);
     let ty = if !vals.is_empty() && vals.iter().all(|s| int(s)) {
         // 超过 64 位的整数不能用浮点数保存，会丢掉末尾几位。
@@ -474,7 +480,9 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
         (DbKind::Postgres, _) => "text".into(),
         (DbKind::Sqlite, "int") => "INTEGER".into(),
         (DbKind::Sqlite, "float") => "REAL".into(),
-        (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) => "TEXT".into(),
+        (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) => {
+            "TEXT".into()
+        }
     }
 }
 
@@ -525,7 +533,10 @@ impl Target<'_> {
             let hex = s
                 .strip_prefix("0x")
                 .or_else(|| s.strip_prefix("0X"))
-                .or_else(|| s.strip_prefix("\\x").filter(|_| self.kind == DbKind::Postgres));
+                .or_else(|| {
+                    s.strip_prefix("\\x")
+                        .filter(|_| self.kind == DbKind::Postgres)
+                });
             if let Some(hex) = hex.filter(|h| super::db::parse_hex(h).is_some()) {
                 return super::sql::dml::bin_literal(self.kind, &hex.to_ascii_uppercase());
             }
@@ -565,11 +576,17 @@ impl Target<'_> {
                     let set: Vec<String> = if rest.is_empty() {
                         vec![format!("{0} = {0}", self.q(&self.key[0]))]
                     } else {
-                        rest.iter().map(|c| format!("{0} = VALUES({0})", self.q(c))).collect()
+                        rest.iter()
+                            .map(|c| format!("{0} = VALUES({0})", self.q(c)))
+                            .collect()
                     };
                     s.push_str(&format!(" ON DUPLICATE KEY UPDATE {}", set.join(", ")));
                 }
-                DbKind::Postgres | DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+                DbKind::Postgres
+                | DbKind::Sqlite
+                | DbKind::Redis
+                | DbKind::Elasticsearch
+                | DbKind::Opensearch => {
                     let keys: Vec<String> = self.key.iter().map(|c| self.q(c)).collect();
                     if rest.is_empty() {
                         s.push_str(&format!(" ON CONFLICT ({}) DO NOTHING", keys.join(", ")));
@@ -618,9 +635,14 @@ impl Target<'_> {
 pub fn create_table(kind: DbKind, table: &str, columns: &[(String, String)]) -> Option<String> {
     let ok = |t: &str| {
         t.starts_with(|c: char| c.is_ascii_alphabetic())
-            && t.chars().all(|c| c.is_ascii_alphanumeric() || " _(),.".contains(c))
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || " _(),.".contains(c))
     };
-    if columns.is_empty() || columns.iter().any(|(n, t)| n.trim().is_empty() || !ok(t.trim())) {
+    if columns.is_empty()
+        || columns
+            .iter()
+            .any(|(n, t)| n.trim().is_empty() || !ok(t.trim()))
+    {
         return None;
     }
     let cols: Vec<String> = columns
@@ -668,14 +690,20 @@ mod tests {
         t.kind = DbKind::Postgres;
         t.binary = &[];
         t.mode = Mode::Upsert;
-        assert!(t.insert(&[&row]).ends_with(" ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\""));
+        assert!(
+            t.insert(&[&row])
+                .ends_with(" ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\"")
+        );
         assert_eq!(
             t.update(&row).unwrap(),
             "UPDATE \"public\".\"t\" SET \"name\" = 'a''b' WHERE \"id\" = '1'"
         );
         t.kind = DbKind::Mysql;
         t.table = "`t`";
-        assert!(t.insert(&[&row]).ends_with(" ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)"));
+        assert!(
+            t.insert(&[&row])
+                .ends_with(" ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)")
+        );
         assert_eq!(
             create_table(DbKind::Mysql, "`t`", &[("a".into(), "VARCHAR(255)".into())]).unwrap(),
             "CREATE TABLE `t` (\n  `a` VARCHAR(255)\n)"
@@ -695,7 +723,10 @@ mod tests {
 
     #[test]
     fn csv_reading() {
-        let p = temp("a.csv", "\u{feff}id,name\n1,\"a,b\"\n2,\"x\"\"y\"\n3\n".as_bytes());
+        let p = temp(
+            "a.csv",
+            "\u{feff}id,name\n1,\"a,b\"\n2,\"x\"\"y\"\n3\n".as_bytes(),
+        );
         let opts = SourceOptions {
             header: true,
             ..Default::default()
@@ -784,8 +815,14 @@ mod tests {
 
     #[test]
     fn type_inference() {
-        assert_eq!(infer_type(DbKind::Mysql, &[Some("1"), Some("-20"), None]), "BIGINT");
-        assert_eq!(infer_type(DbKind::Postgres, &[Some("1"), Some("2.5")]), "double precision");
+        assert_eq!(
+            infer_type(DbKind::Mysql, &[Some("1"), Some("-20"), None]),
+            "BIGINT"
+        );
+        assert_eq!(
+            infer_type(DbKind::Postgres, &[Some("1"), Some("2.5")]),
+            "double precision"
+        );
         assert_eq!(infer_type(DbKind::Sqlite, &[Some("007")]), "TEXT");
         assert_eq!(infer_type(DbKind::Mysql, &[Some("x")]), "VARCHAR(255)");
         assert_eq!(

@@ -223,7 +223,11 @@ impl ObjectDiff {
     }
 
     fn step(&mut self, phase: u8, order: u32, sql: &str) {
-        self.steps.push(Step { phase, order, sql: terminate(sql) });
+        self.steps.push(Step {
+            phase,
+            order,
+            sql: terminate(sql),
+        });
     }
 }
 
@@ -236,7 +240,11 @@ pub struct Side<'a> {
 
 impl Side<'_> {
     fn scope(&self, kind: DbKind) -> Scope<'_> {
-        Scope { kind, database: self.database, schema: self.schema }
+        Scope {
+            kind,
+            database: self.database,
+            schema: self.schema,
+        }
     }
 
     /// 定义里引用本库（模式）对象时的前缀名。
@@ -250,8 +258,20 @@ impl Side<'_> {
 }
 
 /// 比较两侧的结构。kinds 是要比较的对象类型；不比较的对象不出现在结果里。
-pub fn compare(kind: DbKind, source: &Side, target: &Side, opts: &CompareOptions, kinds: &[ObjectKind]) -> Vec<ObjectDiff> {
-    let cx = Ctx { kind, o: opts, src: source, tgt: target, kinds };
+pub fn compare(
+    kind: DbKind,
+    source: &Side,
+    target: &Side,
+    opts: &CompareOptions,
+    kinds: &[ObjectKind],
+) -> Vec<ObjectDiff> {
+    let cx = Ctx {
+        kind,
+        o: opts,
+        src: source,
+        tgt: target,
+        kinds,
+    };
     let views = cx.view_orders();
     let mut out = Vec::new();
     // 修改后依赖它的视图要重建的对象（PostgreSQL）：结果下标和目标里的名称。
@@ -276,16 +296,27 @@ pub fn plan(
     kinds: &[ObjectKind],
     selections: &[ObjectSelection],
 ) -> PlanOut {
-    let cx = Ctx { kind, o: opts, src: source, tgt: target, kinds };
+    let cx = Ctx {
+        kind,
+        o: opts,
+        src: source,
+        tgt: target,
+        kinds,
+    };
     let views = cx.view_orders();
     let mut out = Vec::new();
     let mut roots: Vec<(usize, String)> = Vec::new();
     let find_table = |name: &str| -> Option<&ObjectSelection> {
-        selections.iter().find(|s| s.kind == ObjectKind::Table && cx.same_name(&s.name, name))
+        selections
+            .iter()
+            .find(|s| s.kind == ObjectKind::Table && cx.same_name(&s.name, name))
     };
     let find_obj = |o: &ObjectDef| -> Option<&ObjectSelection> {
         selections.iter().find(|s| {
-            s.kind == o.kind && cx.same_name(&s.name, &o.name) && cx.same_name(&s.table, &o.table) && collapse(&s.args) == collapse(&o.args)
+            s.kind == o.kind
+                && cx.same_name(&s.name, &o.name)
+                && cx.same_name(&s.table, &o.table)
+                && collapse(&s.args) == collapse(&o.args)
         })
     };
 
@@ -300,11 +331,15 @@ pub fn plan(
             let Some(sel) = find_table(name).or_else(|| find_table(&s.name)) else {
                 continue;
             };
-            let pick: Option<HashSet<&str>> = sel.items.as_ref().map(|v| v.iter().map(String::as_str).collect());
+            let pick: Option<HashSet<&str>> = sel
+                .items
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
             match t_opt {
                 None => out.push(cx.create_table_picked(s, create_order[i], pick.as_ref())),
                 Some(t) => {
-                    let (d, destructive) = cx.alter_table_picked(s, t, create_order[i], pick.as_ref());
+                    let (d, destructive) =
+                        cx.alter_table_picked(s, t, create_order[i], pick.as_ref());
                     if destructive {
                         roots.push((out.len(), t.name.clone()));
                     }
@@ -318,9 +353,22 @@ pub fn plan(
                 continue;
             }
             let mut d = ObjectDiff::new(ObjectKind::Table, &t.name, DiffStatus::Drop);
-            d.data_loss.push(msg!("sync.loss.dropTable", "删除表 {name} 及其全部数据", name = &t.name));
-            let r = ObjRef { kind: ObjectKind::Table, name: t.name.clone(), table: String::new(), args: String::new() };
-            d.step(DROP_TABLE, tgt.len() as u32 - drop_order[i], &drop_if_exists(kind, &r, &|n| ts.name(n), false));
+            d.data_loss.push(msg!(
+                "sync.loss.dropTable",
+                "删除表 {name} 及其全部数据",
+                name = &t.name
+            ));
+            let r = ObjRef {
+                kind: ObjectKind::Table,
+                name: t.name.clone(),
+                table: String::new(),
+                args: String::new(),
+            };
+            d.step(
+                DROP_TABLE,
+                tgt.len() as u32 - drop_order[i],
+                &drop_if_exists(kind, &r, &|n| ts.name(n), false),
+            );
             out.push(d);
         }
     }
@@ -349,12 +397,25 @@ pub fn plan(
     let losses = data_loss.len();
     let (preview, statements) = preview_steps(&steps);
     let script = script(kind, target.database, target.schema, &steps);
-    PlanOut { script, preview, statements, notes, data_loss, error, drops, losses }
+    PlanOut {
+        script,
+        preview,
+        statements,
+        notes,
+        data_loss,
+        error,
+        drops,
+        losses,
+    }
 }
 
 /// 把一条语句收成一行。引号里的换行保留；DELIMITER 脚本的换行是语法的一部分，保持原样。
 fn one_line(sql: &str) -> String {
-    if sql.lines().any(|l| l.trim_start().get(..9).is_some_and(|s| s.eq_ignore_ascii_case("DELIMITER"))) {
+    if sql.lines().any(|l| {
+        l.trim_start()
+            .get(..9)
+            .is_some_and(|s| s.eq_ignore_ascii_case("DELIMITER"))
+    }) {
         return sql.to_string();
     }
     let mut out = String::with_capacity(sql.len());
@@ -438,10 +499,16 @@ pub fn script(kind: DbKind, database: &str, schema: &str, steps: &[Step]) -> Str
             "\n\nSET FOREIGN_KEY_CHECKS = 1;\n".to_string(),
         ),
         DbKind::Postgres => (
-            format!("SET search_path TO {}, public;\nSET check_function_bodies = false;\n\n", q(schema)),
+            format!(
+                "SET search_path TO {}, public;\nSET check_function_bodies = false;\n\n",
+                q(schema)
+            ),
             "\n".to_string(),
         ),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => ("PRAGMA foreign_keys = OFF;\n\n".to_string(), "\n\nPRAGMA foreign_keys = ON;\n".to_string()),
+        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => (
+            "PRAGMA foreign_keys = OFF;\n\n".to_string(),
+            "\n\nPRAGMA foreign_keys = ON;\n".to_string(),
+        ),
     };
     format!("{head}{}{foot}", body.join("\n"))
 }
@@ -476,7 +543,11 @@ fn terminate(sql: &str) -> String {
 }
 
 fn join_statements(stmts: &[String]) -> String {
-    stmts.iter().map(|s| terminate(s)).collect::<Vec<_>>().join("\n")
+    stmts
+        .iter()
+        .map(|s| terminate(s))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 下标在排序结果里的位置。
@@ -508,11 +579,19 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn key(&self, s: &str) -> String {
-        if self.o.ignore_case { s.to_lowercase() } else { s.to_string() }
+        if self.o.ignore_case {
+            s.to_lowercase()
+        } else {
+            s.to_string()
+        }
     }
 
     fn same_name(&self, a: &str, b: &str) -> bool {
-        if self.o.ignore_case { a.to_lowercase() == b.to_lowercase() } else { a == b }
+        if self.o.ignore_case {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
     }
 
     fn compared(&self, k: ObjectKind) -> bool {
@@ -524,7 +603,11 @@ impl Ctx<'_> {
     }
 
     fn display_scope(&self) -> Scope<'static> {
-        Scope { kind: self.kind, database: "", schema: "" }
+        Scope {
+            kind: self.kind,
+            database: "",
+            schema: "",
+        }
     }
 
     /// 比较用的规范形式：按选项去掉空白和注释差异、统一大小写（字符串字面量不变）。
@@ -534,7 +617,13 @@ impl Ctx<'_> {
         if !ws && !case {
             return text.to_string();
         }
-        let piece = |p: &str| if case && !p.starts_with('\'') { p.to_lowercase() } else { p.to_string() };
+        let piece = |p: &str| {
+            if case && !p.starts_with('\'') {
+                p.to_lowercase()
+            } else {
+                p.to_string()
+            }
+        };
         let mut out = String::new();
         let mut lx = Lexer::new(text);
         let mut last = 0;
@@ -550,7 +639,11 @@ impl Ctx<'_> {
             last = e;
         }
         // 引号没有闭合时记号切分提前结束，剩下的部分原样比较。
-        let rest = if ws { collapse(&text[lx.i.max(last)..]) } else { text[last..].to_string() };
+        let rest = if ws {
+            collapse(&text[lx.i.max(last)..])
+        } else {
+            text[last..].to_string()
+        };
         if !rest.is_empty() {
             if ws && !out.is_empty() {
                 out.push(' ');
@@ -594,16 +687,31 @@ impl Ctx<'_> {
             }
             let mut d = ObjectDiff::new(ObjectKind::Table, &t.name, DiffStatus::Drop);
             d.target_ddl = self.table_ddl(t);
-            d.data_loss.push(msg!("sync.loss.dropTable", "删除表 {name} 及其全部数据", name = &t.name));
-            let r = ObjRef { kind: ObjectKind::Table, name: t.name.clone(), table: String::new(), args: String::new() };
-            d.step(DROP_TABLE, tgt.len() as u32 - drop_order[i], &drop_if_exists(self.kind, &r, &|n| ts.name(n), false));
+            d.data_loss.push(msg!(
+                "sync.loss.dropTable",
+                "删除表 {name} 及其全部数据",
+                name = &t.name
+            ));
+            let r = ObjRef {
+                kind: ObjectKind::Table,
+                name: t.name.clone(),
+                table: String::new(),
+                args: String::new(),
+            };
+            d.step(
+                DROP_TABLE,
+                tgt.len() as u32 - drop_order[i],
+                &drop_if_exists(self.kind, &r, &|n| ts.name(n), false),
+            );
             out.push(d);
         }
     }
 
     /// 用于显示的建表语句。PostgreSQL 读到的索引定义带着模式名，生成时换成 scope 里的表名。
     fn table_ddl(&self, t: &TableDef) -> String {
-        design::create_table_synced(self.display_scope(), t).map(|s| join_statements(&s)).unwrap_or_default()
+        design::create_table_synced(self.display_scope(), t)
+            .map(|s| join_statements(&s))
+            .unwrap_or_default()
     }
 
     /// 按比较选项裁剪新建表的定义。
@@ -659,7 +767,12 @@ impl Ctx<'_> {
         def
     }
 
-    fn create_table_picked(&self, s: &TableDef, order: u32, pick: Option<&HashSet<&str>>) -> ObjectDiff {
+    fn create_table_picked(
+        &self,
+        s: &TableDef,
+        order: u32,
+        pick: Option<&HashSet<&str>>,
+    ) -> ObjectDiff {
         let mut d = ObjectDiff::new(ObjectKind::Table, &s.name, DiffStatus::Create);
         d.source_ddl = self.table_ddl(s);
         let base = self.filtered_create_def(s);
@@ -667,8 +780,10 @@ impl Ctx<'_> {
         let on = |id: &str| pick.is_none_or(|p| p.contains(id));
 
         let mut def = base.clone();
-        def.columns
-            .retain(|c| (self.kind == DbKind::Postgres && c.inherited && base.has_parent()) || on(&format!("col:+:{}", c.name)));
+        def.columns.retain(|c| {
+            (self.kind == DbKind::Postgres && c.inherited && base.has_parent())
+                || on(&format!("col:+:{}", c.name))
+        });
         if def.columns.is_empty() {
             d.items = items;
             return d;
@@ -683,7 +798,8 @@ impl Ctx<'_> {
             .collect();
         let mentions_missing = |expr: &str| dropped_new.iter().any(|dc| mentions(expr, dc));
 
-        if !def.primary_key.is_empty() && (!on("pk") || !def.primary_key.iter().all(|c| has_col(c))) {
+        if !def.primary_key.is_empty() && (!on("pk") || !def.primary_key.iter().all(|c| has_col(c)))
+        {
             def.primary_key.clear();
             def.primary_key_name.clear();
         }
@@ -693,7 +809,13 @@ impl Ctx<'_> {
             .enumerate()
             .filter(|(i, idx)| {
                 on(&format!("idx:+:{i}:{}", idx.name))
-                    && idx.columns.iter().all(|p| if p.expr.is_empty() { has_col(&p.column) } else { !mentions_missing(&p.expr) })
+                    && idx.columns.iter().all(|p| {
+                        if p.expr.is_empty() {
+                            has_col(&p.column)
+                        } else {
+                            !mentions_missing(&p.expr)
+                        }
+                    })
                     && !mentions_missing(&design::index_tail(self.kind, &idx.sql))
             })
             .map(|(_, idx)| idx.clone())
@@ -702,7 +824,9 @@ impl Ctx<'_> {
             .foreign_keys
             .iter()
             .enumerate()
-            .filter(|(i, fk)| on(&format!("fk:+:{i}:{}", fk.name)) && fk.columns.iter().all(|c| has_col(c)))
+            .filter(|(i, fk)| {
+                on(&format!("fk:+:{i}:{}", fk.name)) && fk.columns.iter().all(|c| has_col(c))
+            })
             .map(|(_, fk)| fk.clone())
             .collect();
         def.checks = base
@@ -775,7 +899,10 @@ impl Ctx<'_> {
         let mut items = Vec::new();
         let inline_pk = self.kind == DbKind::Sqlite
             && def.primary_key.len() == 1
-            && def.columns.iter().any(|c| c.name == def.primary_key[0] && c.auto_increment);
+            && def
+                .columns
+                .iter()
+                .any(|c| c.name == def.primary_key[0] && c.auto_increment);
         let mut col_ids: Vec<(String, String)> = Vec::new();
         for c in &def.columns {
             if self.kind == DbKind::Postgres && c.inherited && def.has_parent() {
@@ -871,33 +998,96 @@ impl Ctx<'_> {
             ));
         }
         if !def.comment.is_empty() {
-            items.push(opt_item("opt:comment", "COMMENT", DiffStatus::Create, def.comment.clone(), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:comment",
+                "COMMENT",
+                DiffStatus::Create,
+                def.comment.clone(),
+                String::new(),
+                Vec::new(),
+            ));
         }
         if !def.engine.is_empty() {
-            items.push(opt_item("opt:engine", "ENGINE", DiffStatus::Create, def.engine.clone(), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:engine",
+                "ENGINE",
+                DiffStatus::Create,
+                def.engine.clone(),
+                String::new(),
+                Vec::new(),
+            ));
         }
         let cs = charset_text(&def.charset, &def.collation);
         if !cs.is_empty() {
-            items.push(opt_item("opt:charset", "CHARSET", DiffStatus::Create, cs, String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:charset",
+                "CHARSET",
+                DiffStatus::Create,
+                cs,
+                String::new(),
+                Vec::new(),
+            ));
         }
         if let Some(n) = def.auto_increment {
-            items.push(opt_item("opt:autoIncrement", "AUTO_INCREMENT", DiffStatus::Create, n.to_string(), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:autoIncrement",
+                "AUTO_INCREMENT",
+                DiffStatus::Create,
+                n.to_string(),
+                String::new(),
+                Vec::new(),
+            ));
         }
         let rf = row_format_text(&def.row_format, def.key_block_size);
         if !rf.is_empty() {
-            items.push(opt_item("opt:rowFormat", "ROW_FORMAT", DiffStatus::Create, rf, String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:rowFormat",
+                "ROW_FORMAT",
+                DiffStatus::Create,
+                rf,
+                String::new(),
+                Vec::new(),
+            ));
         }
         if !def.options.trim().is_empty() {
-            items.push(opt_item("opt:options", "OPTIONS", DiffStatus::Create, def.options.trim().to_string(), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:options",
+                "OPTIONS",
+                DiffStatus::Create,
+                def.options.trim().to_string(),
+                String::new(),
+                Vec::new(),
+            ));
         }
         if def.unlogged {
-            items.push(opt_item("opt:unlogged", "UNLOGGED", DiffStatus::Create, "UNLOGGED".into(), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:unlogged",
+                "UNLOGGED",
+                DiffStatus::Create,
+                "UNLOGGED".into(),
+                String::new(),
+                Vec::new(),
+            ));
         }
         if !def.tablespace.is_empty() {
-            items.push(opt_item("opt:tablespace", "TABLESPACE", DiffStatus::Create, def.tablespace.clone(), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:tablespace",
+                "TABLESPACE",
+                DiffStatus::Create,
+                def.tablespace.clone(),
+                String::new(),
+                Vec::new(),
+            ));
         }
         if !def.storage.is_empty() {
-            items.push(opt_item("opt:storage", "STORAGE", DiffStatus::Create, def.storage.join(", "), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:storage",
+                "STORAGE",
+                DiffStatus::Create,
+                def.storage.join(", "),
+                String::new(),
+                Vec::new(),
+            ));
         }
         if def.partition_of.is_empty() && !def.partition_by.trim().is_empty() {
             items.push(opt_item(
@@ -910,13 +1100,26 @@ impl Ctx<'_> {
             ));
         }
         if !def.inherits.is_empty() {
-            items.push(opt_item("opt:inherits", "INHERITS", DiffStatus::Create, def.inherits.join(", "), String::new(), Vec::new()));
+            items.push(opt_item(
+                "opt:inherits",
+                "INHERITS",
+                DiffStatus::Create,
+                def.inherits.join(", "),
+                String::new(),
+                Vec::new(),
+            ));
         }
         items
     }
 
     /// 修改表；第二个值表示是否删除了列或改了列的类型（PostgreSQL 依赖它的视图要重建）。
-    fn alter_table_picked(&self, s: &TableDef, t: &TableDef, order: u32, pick: Option<&HashSet<&str>>) -> (ObjectDiff, bool) {
+    fn alter_table_picked(
+        &self,
+        s: &TableDef,
+        t: &TableDef,
+        order: u32,
+        pick: Option<&HashSet<&str>>,
+    ) -> (ObjectDiff, bool) {
         let mut d = ObjectDiff::new(ObjectKind::Table, &s.name, DiffStatus::Same);
         d.source_ddl = self.table_ddl(s);
         d.target_ddl = self.table_ddl(t);
@@ -932,7 +1135,9 @@ impl Ctx<'_> {
             let notes = analysis
                 .renamed_cols
                 .iter()
-                .map(|(_, from, to)| msg!("sync.note.renameColumn", "列 {from} 改名为 {to}", from, to))
+                .map(|(_, from, to)| {
+                    msg!("sync.note.renameColumn", "列 {from} 改名为 {to}", from, to)
+                })
                 .collect();
             (merged.clone(), notes)
         } else {
@@ -954,7 +1159,10 @@ impl Ctx<'_> {
         let old_fks: Vec<ForeignKeyDef> = old
             .foreign_keys
             .iter()
-            .map(|f| ForeignKeyDef { columns: f.columns.iter().map(mapc).collect(), ..f.clone() })
+            .map(|f| ForeignKeyDef {
+                columns: f.columns.iter().map(mapc).collect(),
+                ..f.clone()
+            })
             .collect();
         let mut alter_new = new.clone();
         if split_fk {
@@ -980,8 +1188,16 @@ impl Ctx<'_> {
             }
         };
         if split_fk {
-            for f in old_fks.iter().zip(&old.foreign_keys).filter(|(m, _)| !new.foreign_keys.contains(m)) {
-                d.step(DROP_FK, order, &design::drop_foreign_key(ts, &old.name, f.1));
+            for f in old_fks
+                .iter()
+                .zip(&old.foreign_keys)
+                .filter(|(m, _)| !new.foreign_keys.contains(m))
+            {
+                d.step(
+                    DROP_FK,
+                    order,
+                    &design::drop_foreign_key(ts, &old.name, f.1),
+                );
             }
         }
         for sql in &stmts {
@@ -1017,10 +1233,14 @@ impl Ctx<'_> {
                     ));
                 }
                 Some(n) => {
-                    if n.data_type != c.data_type || n.collation != c.collation || n.generated != c.generated {
+                    if n.data_type != c.data_type
+                        || n.collation != c.collation
+                        || n.generated != c.generated
+                    {
                         destructive = true;
                     }
-                    if n.generated.is_empty() && type_narrows(self.kind, &c.data_type, &n.data_type) {
+                    if n.generated.is_empty() && type_narrows(self.kind, &c.data_type, &n.data_type)
+                    {
                         d.data_loss.push(msg!(
                             "sync.loss.changeType",
                             "列 {column} 的类型从 {from} 改为 {to}，可能截断或丢失数据",
@@ -1044,10 +1264,16 @@ impl Ctx<'_> {
         let pg = self.kind == DbKind::Postgres;
         let inline_old = self.kind == DbKind::Sqlite
             && old.primary_key.len() == 1
-            && old.columns.iter().any(|c| c.name == old.primary_key[0] && c.auto_increment);
+            && old
+                .columns
+                .iter()
+                .any(|c| c.name == old.primary_key[0] && c.auto_increment);
         let inline_new = self.kind == DbKind::Sqlite
             && merged.primary_key.len() == 1
-            && merged.columns.iter().any(|c| c.name == merged.primary_key[0] && c.auto_increment);
+            && merged
+                .columns
+                .iter()
+                .any(|c| c.name == merged.primary_key[0] && c.auto_increment);
 
         // 模拟列的相对顺序，找出位置变动的已有列（PostgreSQL 不调整列顺序）。
         let mut moved_origs: HashSet<String> = HashSet::new();
@@ -1086,7 +1312,11 @@ impl Ctx<'_> {
                     id,
                     TableItemKind::Column,
                     mc.name.clone(),
-                    design::column_spec(self.kind, mc, inline_new && mc.name == merged.primary_key[0]),
+                    design::column_spec(
+                        self.kind,
+                        mc,
+                        inline_new && mc.name == merged.primary_key[0],
+                    ),
                     Vec::new(),
                 ));
                 continue;
@@ -1131,7 +1361,11 @@ impl Ctx<'_> {
             };
             let old_prev = oi.checked_sub(1).map(|k| old.columns[k].name.as_str());
             let new_prev = mi.checked_sub(1).map(|k| merged.columns[k].name.as_str());
-            let label = if renamed { format!("{} → {}", oc.name, mc.name) } else { mc.name.clone() };
+            let label = if renamed {
+                format!("{} → {}", oc.name, mc.name)
+            } else {
+                mc.name.clone()
+            };
             items.push(TableItemDiff {
                 id,
                 kind: TableItemKind::Column,
@@ -1139,8 +1373,16 @@ impl Ctx<'_> {
                 source_name: mc.name.clone(),
                 target_name: oc.name.clone(),
                 status: DiffStatus::Alter,
-                source_def: design::column_spec(self.kind, mc, inline_new && mc.name == merged.primary_key[0]),
-                target_def: design::column_spec(self.kind, oc, inline_old && oc.name == old.primary_key[0]),
+                source_def: design::column_spec(
+                    self.kind,
+                    mc,
+                    inline_new && mc.name == merged.primary_key[0],
+                ),
+                target_def: design::column_spec(
+                    self.kind,
+                    oc,
+                    inline_old && oc.name == old.primary_key[0],
+                ),
                 changes: column_changes(self.kind, oc, mc, old_prev, new_prev, moved),
                 data_loss: loss,
                 requires: Vec::new(),
@@ -1193,12 +1435,16 @@ impl Ctx<'_> {
         };
         let mut drop_col_reqs: HashMap<String, Vec<String>> = HashMap::new();
         let mut add_drop_req = |col_id: &str, dep_id: &str| {
-            dedup_push(drop_col_reqs.entry(col_id.to_string()).or_default(), dep_id.to_string());
+            dedup_push(
+                drop_col_reqs.entry(col_id.to_string()).or_default(),
+                dep_id.to_string(),
+            );
         };
 
         // 主键
         let old_pk_mapped: Vec<String> = old.primary_key.iter().map(full_mapc).collect();
-        let pk_changed = old_pk_mapped != merged.primary_key || (pg && old.primary_key_name != merged.primary_key_name);
+        let pk_changed = old_pk_mapped != merged.primary_key
+            || (pg && old.primary_key_name != merged.primary_key_name);
         if pk_changed {
             let status = match (old.primary_key.is_empty(), merged.primary_key.is_empty()) {
                 (true, false) => DiffStatus::Create,
@@ -1210,18 +1456,34 @@ impl Ctx<'_> {
                     add_drop_req(oc_id, "pk");
                 }
             }
-            let s_name = if merged.primary_key.is_empty() { String::new() } else { pk_label(self.kind, merged) };
-            let t_name = if old.primary_key.is_empty() { String::new() } else { pk_label(self.kind, old) };
+            let s_name = if merged.primary_key.is_empty() {
+                String::new()
+            } else {
+                pk_label(self.kind, merged)
+            };
+            let t_name = if old.primary_key.is_empty() {
+                String::new()
+            } else {
+                pk_label(self.kind, old)
+            };
             items.push(TableItemDiff {
                 id: "pk".into(),
                 kind: TableItemKind::PrimaryKey,
-                name: if !s_name.is_empty() { s_name.clone() } else { t_name.clone() },
+                name: if !s_name.is_empty() {
+                    s_name.clone()
+                } else {
+                    t_name.clone()
+                },
                 source_name: s_name,
                 target_name: t_name,
                 status,
                 source_def: design::pk_spec(self.kind, merged),
                 target_def: design::pk_spec(self.kind, old),
-                changes: if status == DiffStatus::Alter { pk_changes(self.kind, old, merged) } else { Vec::new() },
+                changes: if status == DiffStatus::Alter {
+                    pk_changes(self.kind, old, merged)
+                } else {
+                    Vec::new()
+                },
                 data_loss: None,
                 requires: new_col_req(&merged.primary_key),
             });
@@ -1458,10 +1720,24 @@ impl Ctx<'_> {
 
         // 表属性与选项
         if old.comment != merged.comment {
-            items.push(opt_item("opt:comment", "COMMENT", prop_status(&old.comment, &merged.comment), merged.comment.clone(), old.comment.clone(), Vec::new()));
+            items.push(opt_item(
+                "opt:comment",
+                "COMMENT",
+                prop_status(&old.comment, &merged.comment),
+                merged.comment.clone(),
+                old.comment.clone(),
+                Vec::new(),
+            ));
         }
         if old.engine != merged.engine && !merged.engine.is_empty() {
-            items.push(opt_item("opt:engine", "ENGINE", DiffStatus::Alter, merged.engine.clone(), old.engine.clone(), Vec::new()));
+            items.push(opt_item(
+                "opt:engine",
+                "ENGINE",
+                DiffStatus::Alter,
+                merged.engine.clone(),
+                old.engine.clone(),
+                Vec::new(),
+            ));
         }
         let charset_changed = (old.charset != merged.charset && !merged.charset.is_empty())
             || (old.collation != merged.collation && !merged.collation.is_empty());
@@ -1480,17 +1756,27 @@ impl Ctx<'_> {
                 "opt:autoIncrement",
                 "AUTO_INCREMENT",
                 DiffStatus::Alter,
-                merged.auto_increment.map_or(String::new(), |n| n.to_string()),
+                merged
+                    .auto_increment
+                    .map_or(String::new(), |n| n.to_string()),
                 old.auto_increment.map_or(String::new(), |n| n.to_string()),
                 Vec::new(),
             ));
         }
         if !old.row_format.eq_ignore_ascii_case(&merged.row_format)
-            || design::positive_key_block(old.key_block_size) != design::positive_key_block(merged.key_block_size)
+            || design::positive_key_block(old.key_block_size)
+                != design::positive_key_block(merged.key_block_size)
         {
             let s_rf = row_format_text(&merged.row_format, merged.key_block_size);
             let t_rf = row_format_text(&old.row_format, old.key_block_size);
-            items.push(opt_item("opt:rowFormat", "ROW_FORMAT", prop_status(&t_rf, &s_rf), s_rf, t_rf, Vec::new()));
+            items.push(opt_item(
+                "opt:rowFormat",
+                "ROW_FORMAT",
+                prop_status(&t_rf, &s_rf),
+                s_rf,
+                t_rf,
+                Vec::new(),
+            ));
         }
         if design::sqlite_options(&old.options) != design::sqlite_options(&merged.options) {
             items.push(opt_item(
@@ -1507,7 +1793,12 @@ impl Ctx<'_> {
                 "opt:unlogged",
                 "LOGGED",
                 DiffStatus::Alter,
-                if merged.unlogged { "UNLOGGED" } else { "LOGGED" }.into(),
+                if merged.unlogged {
+                    "UNLOGGED"
+                } else {
+                    "LOGGED"
+                }
+                .into(),
                 if old.unlogged { "UNLOGGED" } else { "LOGGED" }.into(),
                 Vec::new(),
             ));
@@ -1517,19 +1808,35 @@ impl Ctx<'_> {
                 "opt:tablespace",
                 "TABLESPACE",
                 DiffStatus::Alter,
-                if merged.tablespace.is_empty() { "pg_default".into() } else { merged.tablespace.clone() },
-                if old.tablespace.is_empty() { "pg_default".into() } else { old.tablespace.clone() },
+                if merged.tablespace.is_empty() {
+                    "pg_default".into()
+                } else {
+                    merged.tablespace.clone()
+                },
+                if old.tablespace.is_empty() {
+                    "pg_default".into()
+                } else {
+                    old.tablespace.clone()
+                },
                 Vec::new(),
             ));
         }
         if old.storage != merged.storage {
             let s_st = merged.storage.join(", ");
             let t_st = old.storage.join(", ");
-            items.push(opt_item("opt:storage", "STORAGE", prop_status(&t_st, &s_st), s_st, t_st, Vec::new()));
+            items.push(opt_item(
+                "opt:storage",
+                "STORAGE",
+                prop_status(&t_st, &s_st),
+                s_st,
+                t_st,
+                Vec::new(),
+            ));
         }
         let part_changed = !design::same_text(&old.partition_by, &merged.partition_by)
             || old.partition_of != merged.partition_of
-            || (!merged.partition_of.is_empty() && !design::same_text(&old.partition_bound, &merged.partition_bound));
+            || (!merged.partition_of.is_empty()
+                && !design::same_text(&old.partition_bound, &merged.partition_bound));
         if part_changed {
             for (oc_name, oc_id) in &dropped_cols {
                 if mentions(&old.partition_by, oc_name) {
@@ -1550,7 +1857,14 @@ impl Ctx<'_> {
         if old.inherits != merged.inherits {
             let s_in = merged.inherits.join(", ");
             let t_in = old.inherits.join(", ");
-            items.push(opt_item("opt:inherits", "INHERITS", prop_status(&t_in, &s_in), s_in, t_in, Vec::new()));
+            items.push(opt_item(
+                "opt:inherits",
+                "INHERITS",
+                prop_status(&t_in, &s_in),
+                s_in,
+                t_in,
+                Vec::new(),
+            ));
         }
 
         for it in &mut items {
@@ -1589,14 +1903,20 @@ impl Ctx<'_> {
                 None => {
                     let drop_id = format!("col:-:{}", oc.name);
                     if !on(&drop_id) {
-                        cols.push(ColumnDef { orig: oc.name.clone(), ..oc.clone() });
+                        cols.push(ColumnDef {
+                            orig: oc.name.clone(),
+                            ..oc.clone()
+                        });
                     }
                 }
                 Some(mc) => {
                     let alt_id = format!("col:~:{}", oc.name);
                     let is_alt = a.altered_origs.contains(&oc.name);
                     if is_alt && !on(&alt_id) {
-                        cols.push(ColumnDef { orig: oc.name.clone(), ..oc.clone() });
+                        cols.push(ColumnDef {
+                            orig: oc.name.clone(),
+                            ..oc.clone()
+                        });
                     } else if !(is_alt && on(&alt_id) && a.moved_origs.contains(&oc.name)) {
                         cols.push(mc.clone());
                     }
@@ -1605,9 +1925,12 @@ impl Ctx<'_> {
         }
         for (mi, mc) in merged.columns.iter().enumerate() {
             let should_insert = if mc.orig.is_empty() {
-                !(self.kind == DbKind::Postgres && mc.inherited && merged.has_parent()) && on(&format!("col:+:{}", mc.name))
+                !(self.kind == DbKind::Postgres && mc.inherited && merged.has_parent())
+                    && on(&format!("col:+:{}", mc.name))
             } else {
-                a.altered_origs.contains(&mc.orig) && a.moved_origs.contains(&mc.orig) && on(&format!("col:~:{}", mc.orig))
+                a.altered_origs.contains(&mc.orig)
+                    && a.moved_origs.contains(&mc.orig)
+                    && on(&format!("col:~:{}", mc.orig))
             };
             if !should_insert {
                 continue;
@@ -1615,7 +1938,8 @@ impl Ctx<'_> {
             let mut insert_at = 0;
             for prev in merged.columns[..mi].iter().rev() {
                 let found = if prev.orig.is_empty() {
-                    cols.iter().position(|c| c.orig.is_empty() && self.same_name(&c.name, &prev.name))
+                    cols.iter()
+                        .position(|c| c.orig.is_empty() && self.same_name(&c.name, &prev.name))
                 } else {
                     cols.iter().position(|c| c.orig == prev.orig)
                 };
@@ -1648,7 +1972,10 @@ impl Ctx<'_> {
         }
         let resolve_col = |raw: &str, m: &HashMap<String, String>| -> Option<String> {
             let mapped = m.get(raw).map(String::as_str).unwrap_or(raw);
-            new.columns.iter().find(|c| self.same_name(&c.name, mapped)).map(|c| c.name.clone())
+            new.columns
+                .iter()
+                .find(|c| self.same_name(&c.name, mapped))
+                .map(|c| c.name.clone())
         };
         let missing_cols: Vec<String> = old
             .columns
@@ -1659,7 +1986,13 @@ impl Ctx<'_> {
                 merged
                     .columns
                     .iter()
-                    .filter(|mc| mc.orig.is_empty() && !new.columns.iter().any(|nc| self.same_name(&nc.name, &mc.name)))
+                    .filter(|mc| {
+                        mc.orig.is_empty()
+                            && !new
+                                .columns
+                                .iter()
+                                .any(|nc| self.same_name(&nc.name, &mc.name))
+                    })
                     .map(|mc| mc.name.clone()),
             )
             .collect();
@@ -1668,7 +2001,11 @@ impl Ctx<'_> {
         // 2. 主键
         let apply_pk = a.pk_changed && on("pk");
         if apply_pk {
-            let mapped: Option<Vec<String>> = merged.primary_key.iter().map(|c| resolve_col(c, &src_to_cur)).collect();
+            let mapped: Option<Vec<String>> = merged
+                .primary_key
+                .iter()
+                .map(|c| resolve_col(c, &src_to_cur))
+                .collect();
             if let Some(pk) = mapped {
                 new.primary_key = pk;
                 new.primary_key_name = merged.primary_key_name.clone();
@@ -1677,7 +2014,11 @@ impl Ctx<'_> {
                 new.primary_key_name.clear();
             }
         } else {
-            let mapped: Option<Vec<String>> = old.primary_key.iter().map(|c| resolve_col(c, &old_to_cur)).collect();
+            let mapped: Option<Vec<String>> = old
+                .primary_key
+                .iter()
+                .map(|c| resolve_col(c, &old_to_cur))
+                .collect();
             if let Some(pk) = mapped {
                 new.primary_key = pk;
                 new.primary_key_name = old.primary_key_name.clone();
@@ -1688,7 +2029,10 @@ impl Ctx<'_> {
         }
 
         // 3. 索引
-        let adapt_index = |idx: &IndexDef, m: &HashMap<String, String>, unrenamed_src: bool| -> Option<IndexDef> {
+        let adapt_index = |idx: &IndexDef,
+                           m: &HashMap<String, String>,
+                           unrenamed_src: bool|
+         -> Option<IndexDef> {
             let mut out = idx.clone();
             let mut col_renamed_back = false;
             for p in &mut out.columns {
@@ -1705,7 +2049,10 @@ impl Ctx<'_> {
             if !expr_ok(&design::index_tail(self.kind, &out.sql)) {
                 return None;
             }
-            if col_renamed_back && design::index_tail(self.kind, &out.sql).is_empty() && !design::index_only(&out.sql) {
+            if col_renamed_back
+                && design::index_tail(self.kind, &out.sql).is_empty()
+                && !design::index_only(&out.sql)
+            {
                 out.sql.clear();
             }
             Some(out)
@@ -1715,7 +2062,11 @@ impl Ctx<'_> {
             let picked = match p {
                 ItemPair::Same(oj) => adapt_index(&old.indexes[*oj], &old_to_cur, false),
                 ItemPair::Create { id, ni } => {
-                    if on(id) { adapt_index(&merged.indexes[*ni], &src_to_cur, true) } else { None }
+                    if on(id) {
+                        adapt_index(&merged.indexes[*ni], &src_to_cur, true)
+                    } else {
+                        None
+                    }
                 }
                 ItemPair::Alter { id, oj, ni } => {
                     if on(id) {
@@ -1725,7 +2076,11 @@ impl Ctx<'_> {
                     }
                 }
                 ItemPair::Drop { id, oj } => {
-                    if !on(id) { adapt_index(&old.indexes[*oj], &old_to_cur, false) } else { None }
+                    if !on(id) {
+                        adapt_index(&old.indexes[*oj], &old_to_cur, false)
+                    } else {
+                        None
+                    }
                 }
             };
             if let Some(x) = picked {
@@ -1737,14 +2092,21 @@ impl Ctx<'_> {
         // 4. 外键
         let adapt_fk = |fk: &ForeignKeyDef, m: &HashMap<String, String>| -> Option<ForeignKeyDef> {
             let cols: Option<Vec<String>> = fk.columns.iter().map(|c| resolve_col(c, m)).collect();
-            Some(ForeignKeyDef { columns: cols?, ..fk.clone() })
+            Some(ForeignKeyDef {
+                columns: cols?,
+                ..fk.clone()
+            })
         };
         let mut fks = Vec::new();
         for p in &a.fk_pairs {
             let picked = match p {
                 ItemPair::Same(oj) => adapt_fk(&old.foreign_keys[*oj], &old_to_cur),
                 ItemPair::Create { id, ni } => {
-                    if on(id) { adapt_fk(&merged.foreign_keys[*ni], &src_to_cur) } else { None }
+                    if on(id) {
+                        adapt_fk(&merged.foreign_keys[*ni], &src_to_cur)
+                    } else {
+                        None
+                    }
                 }
                 ItemPair::Alter { id, oj, ni } => {
                     if on(id) {
@@ -1754,7 +2116,11 @@ impl Ctx<'_> {
                     }
                 }
                 ItemPair::Drop { id, oj } => {
-                    if !on(id) { adapt_fk(&old.foreign_keys[*oj], &old_to_cur) } else { None }
+                    if !on(id) {
+                        adapt_fk(&old.foreign_keys[*oj], &old_to_cur)
+                    } else {
+                        None
+                    }
                 }
             };
             if let Some(x) = picked {
@@ -1764,21 +2130,24 @@ impl Ctx<'_> {
         new.foreign_keys = fks;
 
         // 5. 检查约束与排除约束
-        let pick_checks = |pairs: &[ItemPair], old_l: &[CheckDef], new_l: &[CheckDef]| -> Vec<CheckDef> {
-            let mut out = Vec::new();
-            for p in pairs {
-                let picked = match p {
-                    ItemPair::Same(oj) => Some(&old_l[*oj]),
-                    ItemPair::Create { id, ni } => on(id).then(|| &new_l[*ni]),
-                    ItemPair::Alter { id, oj, ni } => Some(if on(id) { &new_l[*ni] } else { &old_l[*oj] }),
-                    ItemPair::Drop { id, oj } => (!on(id)).then(|| &old_l[*oj]),
-                };
-                if let Some(ck) = picked.filter(|ck| expr_ok(&ck.expr)) {
-                    out.push(ck.clone());
+        let pick_checks =
+            |pairs: &[ItemPair], old_l: &[CheckDef], new_l: &[CheckDef]| -> Vec<CheckDef> {
+                let mut out = Vec::new();
+                for p in pairs {
+                    let picked = match p {
+                        ItemPair::Same(oj) => Some(&old_l[*oj]),
+                        ItemPair::Create { id, ni } => on(id).then(|| &new_l[*ni]),
+                        ItemPair::Alter { id, oj, ni } => {
+                            Some(if on(id) { &new_l[*ni] } else { &old_l[*oj] })
+                        }
+                        ItemPair::Drop { id, oj } => (!on(id)).then(|| &old_l[*oj]),
+                    };
+                    if let Some(ck) = picked.filter(|ck| expr_ok(&ck.expr)) {
+                        out.push(ck.clone());
+                    }
                 }
-            }
-            out
-        };
+                out
+            };
         new.checks = pick_checks(&a.chk_pairs, &old.checks, &merged.checks);
         new.exclusions = pick_checks(&a.excl_pairs, &old.exclusions, &merged.exclusions);
 
@@ -1862,13 +2231,20 @@ impl Ctx<'_> {
         }) || mentions(&design::index_tail(self.kind, &idx.sql), col)
     }
 
-    fn pair_indexes(&self, old: &TableDef, merged: &TableDef, full_mapc: &dyn Fn(&String) -> String) -> Vec<ItemPair> {
+    fn pair_indexes(
+        &self,
+        old: &TableDef,
+        merged: &TableDef,
+        full_mapc: &dyn Fn(&String) -> String,
+    ) -> Vec<ItemPair> {
         let mut old_used = vec![false; old.indexes.len()];
         let mut new_used = vec![false; merged.indexes.len()];
         let mut out = Vec::new();
         for (ni, si) in merged.indexes.iter().enumerate() {
             if let Some(oj) = (0..old.indexes.len()).find(|&oj| {
-                !old_used[oj] && self.same_name(&old.indexes[oj].name, &si.name) && self.same_index(si, &old.indexes[oj], full_mapc)
+                !old_used[oj]
+                    && self.same_name(&old.indexes[oj].name, &si.name)
+                    && self.same_index(si, &old.indexes[oj], full_mapc)
             }) {
                 old_used[oj] = true;
                 new_used[ni] = true;
@@ -1880,34 +2256,55 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some(oj) = (0..old.indexes.len()).find(|&oj| {
-                !old_used[oj] && !old.indexes[oj].name.is_empty() && self.same_name(&old.indexes[oj].name, &si.name)
+                !old_used[oj]
+                    && !old.indexes[oj].name.is_empty()
+                    && self.same_name(&old.indexes[oj].name, &si.name)
             }) {
                 old_used[oj] = true;
                 new_used[ni] = true;
-                out.push(ItemPair::Alter { id: format!("idx:~:{oj}:{}", old.indexes[oj].name), oj, ni });
+                out.push(ItemPair::Alter {
+                    id: format!("idx:~:{oj}:{}", old.indexes[oj].name),
+                    oj,
+                    ni,
+                });
             }
         }
         for (oj, ti) in old.indexes.iter().enumerate() {
             if !old_used[oj] {
-                out.push(ItemPair::Drop { id: format!("idx:-:{oj}:{}", ti.name), oj });
+                out.push(ItemPair::Drop {
+                    id: format!("idx:-:{oj}:{}", ti.name),
+                    oj,
+                });
             }
         }
         for (ni, si) in merged.indexes.iter().enumerate() {
             if !new_used[ni] {
-                out.push(ItemPair::Create { id: format!("idx:+:{ni}:{}", si.name), ni });
+                out.push(ItemPair::Create {
+                    id: format!("idx:+:{ni}:{}", si.name),
+                    ni,
+                });
             }
         }
         out
     }
 
-    fn pair_fks(&self, old: &TableDef, merged: &TableDef, full_mapc: &dyn Fn(&String) -> String) -> Vec<ItemPair> {
+    fn pair_fks(
+        &self,
+        old: &TableDef,
+        merged: &TableDef,
+        full_mapc: &dyn Fn(&String) -> String,
+    ) -> Vec<ItemPair> {
         let mut old_used = vec![false; old.foreign_keys.len()];
         let mut new_used = vec![false; merged.foreign_keys.len()];
         let mut out = Vec::new();
         for (ni, sf) in merged.foreign_keys.iter().enumerate() {
             if let Some(oj) = (0..old.foreign_keys.len()).find(|&oj| {
                 let tf = &old.foreign_keys[oj];
-                !old_used[oj] && ForeignKeyDef { columns: tf.columns.iter().map(full_mapc).collect(), ..tf.clone() } == *sf
+                !old_used[oj]
+                    && ForeignKeyDef {
+                        columns: tf.columns.iter().map(full_mapc).collect(),
+                        ..tf.clone()
+                    } == *sf
             }) {
                 old_used[oj] = true;
                 new_used[ni] = true;
@@ -1919,21 +2316,33 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some(oj) = (0..old.foreign_keys.len()).find(|&oj| {
-                !old_used[oj] && !old.foreign_keys[oj].name.is_empty() && self.same_name(&old.foreign_keys[oj].name, &sf.name)
+                !old_used[oj]
+                    && !old.foreign_keys[oj].name.is_empty()
+                    && self.same_name(&old.foreign_keys[oj].name, &sf.name)
             }) {
                 old_used[oj] = true;
                 new_used[ni] = true;
-                out.push(ItemPair::Alter { id: format!("fk:~:{oj}:{}", old.foreign_keys[oj].name), oj, ni });
+                out.push(ItemPair::Alter {
+                    id: format!("fk:~:{oj}:{}", old.foreign_keys[oj].name),
+                    oj,
+                    ni,
+                });
             }
         }
         for (oj, tf) in old.foreign_keys.iter().enumerate() {
             if !old_used[oj] {
-                out.push(ItemPair::Drop { id: format!("fk:-:{oj}:{}", tf.name), oj });
+                out.push(ItemPair::Drop {
+                    id: format!("fk:-:{oj}:{}", tf.name),
+                    oj,
+                });
             }
         }
         for (ni, sf) in merged.foreign_keys.iter().enumerate() {
             if !new_used[ni] {
-                out.push(ItemPair::Create { id: format!("fk:+:{ni}:{}", sf.name), ni });
+                out.push(ItemPair::Create {
+                    id: format!("fk:+:{ni}:{}", sf.name),
+                    ni,
+                });
             }
         }
         out
@@ -1955,21 +2364,33 @@ impl Ctx<'_> {
                 continue;
             }
             if let Some(oj) = (0..old_l.len()).find(|&oj| {
-                !old_used[oj] && !old_l[oj].name.is_empty() && self.same_name(&old_l[oj].name, &sc.name)
+                !old_used[oj]
+                    && !old_l[oj].name.is_empty()
+                    && self.same_name(&old_l[oj].name, &sc.name)
             }) {
                 old_used[oj] = true;
                 new_used[ni] = true;
-                out.push(ItemPair::Alter { id: format!("{prefix}:~:{oj}:{}", old_l[oj].name), oj, ni });
+                out.push(ItemPair::Alter {
+                    id: format!("{prefix}:~:{oj}:{}", old_l[oj].name),
+                    oj,
+                    ni,
+                });
             }
         }
         for (oj, tc) in old_l.iter().enumerate() {
             if !old_used[oj] {
-                out.push(ItemPair::Drop { id: format!("{prefix}:-:{oj}:{}", tc.name), oj });
+                out.push(ItemPair::Drop {
+                    id: format!("{prefix}:-:{oj}:{}", tc.name),
+                    oj,
+                });
             }
         }
         for (ni, sc) in new_l.iter().enumerate() {
             if !new_used[ni] {
-                out.push(ItemPair::Create { id: format!("{prefix}:+:{ni}:{}", sc.name), ni });
+                out.push(ItemPair::Create {
+                    id: format!("{prefix}:+:{ni}:{}", sc.name),
+                    ni,
+                });
             }
         }
         out
@@ -1985,7 +2406,10 @@ impl Ctx<'_> {
         let mut used = vec![false; t.columns.len()];
         let mut matched: Vec<Option<usize>> = Vec::with_capacity(s.columns.len());
         for c in &s.columns {
-            let j = t.columns.iter().position(|tc| self.same_name(&tc.name, &c.name));
+            let j = t
+                .columns
+                .iter()
+                .position(|tc| self.same_name(&tc.name, &c.name));
             if let Some(j) = j {
                 used[j] = true;
             }
@@ -2064,7 +2488,9 @@ impl Ctx<'_> {
             .map(|tc| tc.name.as_str())
             .collect();
         let mentions_dropped = |expr: &str| dropped_cols.iter().any(|dc| mentions(expr, dc));
-        let same_cols = |a: &[String], b: &[String]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.same_name(x, &mapc(y)));
+        let same_cols = |a: &[String], b: &[String]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.same_name(x, &mapc(y)))
+        };
 
         if !o.primary_key {
             let pk: Vec<String> = t.primary_key.iter().map(mapc).collect();
@@ -2111,7 +2537,9 @@ impl Ctx<'_> {
                 .map(|si| {
                     t.indexes
                         .iter()
-                        .find(|ti| self.same_name(&ti.name, &si.name) && self.same_index(si, ti, &mapc))
+                        .find(|ti| {
+                            self.same_name(&ti.name, &si.name) && self.same_index(si, ti, &mapc)
+                        })
                         .map_or_else(
                             || {
                                 let mut x = si.clone();
@@ -2132,14 +2560,23 @@ impl Ctx<'_> {
                 .collect();
         }
 
-        let rule = |r: &str| if r.is_empty() { "NO ACTION".to_string() } else { r.to_ascii_uppercase() };
+        let rule = |r: &str| {
+            if r.is_empty() {
+                "NO ACTION".to_string()
+            } else {
+                r.to_ascii_uppercase()
+            }
+        };
         if !o.foreign_keys {
             new.foreign_keys = t
                 .foreign_keys
                 .iter()
                 .filter_map(|tf| {
                     let cols: Vec<String> = tf.columns.iter().map(mapc).collect();
-                    cols.iter().all(|c| has_new_col(c)).then(|| ForeignKeyDef { columns: cols, ..tf.clone() })
+                    cols.iter().all(|c| has_new_col(c)).then(|| ForeignKeyDef {
+                        columns: cols,
+                        ..tf.clone()
+                    })
                 })
                 .collect();
         } else {
@@ -2155,21 +2592,41 @@ impl Ctx<'_> {
                                 && self.same_name(&sf.ref_schema, &tf.ref_schema)
                                 && self.same_name(&sf.ref_table, &tf.ref_table)
                                 && sf.ref_columns.len() == tf.ref_columns.len()
-                                && sf.ref_columns.iter().zip(&tf.ref_columns).all(|(a, b)| self.same_name(a, b))
+                                && sf
+                                    .ref_columns
+                                    .iter()
+                                    .zip(&tf.ref_columns)
+                                    .all(|(a, b)| self.same_name(a, b))
                                 && rule(&sf.on_update) == rule(&tf.on_update)
                                 && rule(&sf.on_delete) == rule(&tf.on_delete)
                         })
                         .map_or_else(
-                            || ForeignKeyDef { columns: sf.columns.iter().map(|c| fix_col(c)).collect(), ..sf.clone() },
-                            |tf| ForeignKeyDef { columns: tf.columns.iter().map(mapc).collect(), ..tf.clone() },
+                            || ForeignKeyDef {
+                                columns: sf.columns.iter().map(|c| fix_col(c)).collect(),
+                                ..sf.clone()
+                            },
+                            |tf| ForeignKeyDef {
+                                columns: tf.columns.iter().map(mapc).collect(),
+                                ..tf.clone()
+                            },
                         )
                 })
                 .collect();
         }
 
         if !o.checks {
-            new.checks = t.checks.iter().filter(|tc| !mentions_dropped(&tc.expr)).cloned().collect();
-            new.exclusions = t.exclusions.iter().filter(|tx| !mentions_dropped(&tx.expr)).cloned().collect();
+            new.checks = t
+                .checks
+                .iter()
+                .filter(|tc| !mentions_dropped(&tc.expr))
+                .cloned()
+                .collect();
+            new.exclusions = t
+                .exclusions
+                .iter()
+                .filter(|tx| !mentions_dropped(&tx.expr))
+                .cloned()
+                .collect();
         } else {
             new.checks = s
                 .checks
@@ -2177,7 +2634,9 @@ impl Ctx<'_> {
                 .map(|sc| {
                     t.checks
                         .iter()
-                        .find(|tc| self.same_name(&tc.name, &sc.name) && self.eq_expr(&sc.expr, &tc.expr))
+                        .find(|tc| {
+                            self.same_name(&tc.name, &sc.name) && self.eq_expr(&sc.expr, &tc.expr)
+                        })
                         .unwrap_or(sc)
                         .clone()
                 })
@@ -2188,7 +2647,9 @@ impl Ctx<'_> {
                 .map(|sx| {
                     t.exclusions
                         .iter()
-                        .find(|tx| self.same_name(&tx.name, &sx.name) && self.eq_expr(&sx.expr, &tx.expr))
+                        .find(|tx| {
+                            self.same_name(&tx.name, &sx.name) && self.eq_expr(&sx.expr, &tx.expr)
+                        })
                         .unwrap_or(sx)
                         .clone()
                 })
@@ -2216,7 +2677,10 @@ impl Ctx<'_> {
         if !o.table_options || new.row_format.eq_ignore_ascii_case(&t.row_format) {
             new.row_format = t.row_format.clone();
         }
-        if !o.table_options || design::positive_key_block(new.key_block_size) == design::positive_key_block(t.key_block_size) {
+        if !o.table_options
+            || design::positive_key_block(new.key_block_size)
+                == design::positive_key_block(t.key_block_size)
+        {
             new.key_block_size = design::positive_key_block(t.key_block_size);
         } else {
             new.key_block_size = design::positive_key_block(new.key_block_size);
@@ -2245,7 +2709,13 @@ impl Ctx<'_> {
             if self.same_name(&new.partition_of, &t.partition_of) {
                 new.partition_of = t.partition_of.clone();
             }
-            if new.inherits.len() == t.inherits.len() && new.inherits.iter().zip(&t.inherits).all(|(a, b)| self.same_name(a, b)) {
+            if new.inherits.len() == t.inherits.len()
+                && new
+                    .inherits
+                    .iter()
+                    .zip(&t.inherits)
+                    .all(|(a, b)| self.same_name(a, b))
+            {
                 new.inherits = t.inherits.clone();
             }
         }
@@ -2258,9 +2728,13 @@ impl Ctx<'_> {
             && si.method.eq_ignore_ascii_case(&ti.method)
             && si.columns.len() == ti.columns.len()
             && si.columns.iter().zip(&ti.columns).all(|(a, b)| {
-                self.same_name(&a.column, &mapc(&b.column)) && self.eq_expr(&a.expr, &b.expr) && a.length == b.length && a.desc == b.desc
+                self.same_name(&a.column, &mapc(&b.column))
+                    && self.eq_expr(&a.expr, &b.expr)
+                    && a.length == b.length
+                    && a.desc == b.desc
             })
-            && self.canonical(&design::index_tail(self.kind, &si.sql)) == self.canonical(&design::index_tail(self.kind, &ti.sql))
+            && self.canonical(&design::index_tail(self.kind, &si.sql))
+                == self.canonical(&design::index_tail(self.kind, &ti.sql))
             && design::index_only(&si.sql) == design::index_only(&ti.sql)
             && self.same_name(&si.attach_to, &ti.attach_to)
     }
@@ -2276,7 +2750,9 @@ impl Ctx<'_> {
             && list(&a.columns, &b.columns, &|p, q| self.same_name(p, q))
             && a.params.len() == b.params.len()
             && a.params.iter().zip(&b.params).all(|(p, q)| {
-                p.mode == q.mode && self.eq_expr(&p.def, &q.def) && self.eq_expr(&p.default, &q.default)
+                p.mode == q.mode
+                    && self.eq_expr(&p.def, &q.def)
+                    && self.eq_expr(&p.default, &q.default)
             })
             && self.eq_expr(&a.returns, &b.returns)
             && a.timing == b.timing
@@ -2290,15 +2766,28 @@ impl Ctx<'_> {
     }
 
     fn same_obj(&self, a: &ObjectDef, b: &ObjectDef) -> bool {
-        a.kind == b.kind && self.same_name(&a.name, &b.name) && self.same_name(&a.table, &b.table) && collapse(&a.args) == collapse(&b.args)
+        a.kind == b.kind
+            && self.same_name(&a.name, &b.name)
+            && self.same_name(&a.table, &b.table)
+            && collapse(&a.args) == collapse(&b.args)
     }
 
     fn target_views(&self) -> Vec<&ObjectDef> {
-        self.tgt.def.objects.iter().filter(|o| is_view(o.kind)).collect()
+        self.tgt
+            .def
+            .objects
+            .iter()
+            .filter(|o| is_view(o.kind))
+            .collect()
     }
 
     fn source_views(&self) -> Vec<&ObjectDef> {
-        self.src.def.objects.iter().filter(|o| is_view(o.kind) && self.compared(o.kind)).collect()
+        self.src
+            .def
+            .objects
+            .iter()
+            .filter(|o| is_view(o.kind) && self.compared(o.kind))
+            .collect()
     }
 
     fn view_orders(&self) -> ViewOrders {
@@ -2310,32 +2799,60 @@ impl Ctx<'_> {
             }
         }
         let rank = |list: &[&ObjectDef]| -> Vec<String> {
-            sort_views(list.iter().map(|o| (o.obj_ref(), o.ddl.clone())).collect()).into_iter().map(|(r, _)| self.key(&r.name)).collect()
+            sort_views(list.iter().map(|o| (o.obj_ref(), o.ddl.clone())).collect())
+                .into_iter()
+                .map(|(r, _)| self.key(&r.name))
+                .collect()
         };
-        let create = rank(&all).into_iter().enumerate().map(|(i, k)| (k, i as u32)).collect();
+        let create = rank(&all)
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, i as u32))
+            .collect();
         let dropped = rank(&tviews);
         let n = dropped.len() as u32;
-        let drop = dropped.into_iter().enumerate().map(|(i, k)| (k, n - i as u32)).collect();
+        let drop = dropped
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, n - i as u32))
+            .collect();
         ViewOrders { create, drop }
     }
 
     /// 显示用的定义：去掉本库（模式）的前缀和 MySQL 的 DEFINER。
     fn display(&self, o: &ObjectDef, side: &Side) -> String {
         let s = requalify(self.kind, &o.ddl, side.qualifier(self.kind), "");
-        let s = if self.kind == DbKind::Mysql { strip_definer(&s) } else { s };
+        let s = if self.kind == DbKind::Mysql {
+            strip_definer(&s)
+        } else {
+            s
+        };
         s.trim().to_string()
     }
 
     fn normalized(&self, o: &ObjectDef, side: &Side) -> String {
         let s = self.display(o, side);
-        let s = if self.kind == DbKind::Postgres && !self.o.comments { without_comment_on(self.kind, &s).0 } else { s };
+        let s = if self.kind == DbKind::Postgres && !self.o.comments {
+            without_comment_on(self.kind, &s).0
+        } else {
+            s
+        };
         self.canonical(&s)
     }
 
     /// 在目标中创建源对象的语句。
     fn create_sql(&self, s: &ObjectDef) -> String {
-        let sql = requalify(self.kind, &s.ddl, self.src.qualifier(self.kind), self.tgt.qualifier(self.kind));
-        let sql = if self.kind == DbKind::Mysql { strip_definer(&sql) } else { sql };
+        let sql = requalify(
+            self.kind,
+            &s.ddl,
+            self.src.qualifier(self.kind),
+            self.tgt.qualifier(self.kind),
+        );
+        let sql = if self.kind == DbKind::Mysql {
+            strip_definer(&sql)
+        } else {
+            sql
+        };
         terminate(&sql)
     }
 
@@ -2365,7 +2882,12 @@ impl Ctx<'_> {
         }
     }
 
-    fn objects(&self, views: &ViewOrders, out: &mut Vec<ObjectDiff>, roots: &mut Vec<(usize, String)>) {
+    fn objects(
+        &self,
+        views: &ViewOrders,
+        out: &mut Vec<ObjectDiff>,
+        roots: &mut Vec<(usize, String)>,
+    ) {
         self.objects_filtered(views, out, roots, &|_| true);
     }
 
@@ -2376,10 +2898,34 @@ impl Ctx<'_> {
         roots: &mut Vec<(usize, String)>,
         keep: &dyn Fn(&ObjectDef) -> bool,
     ) {
-        let src: Vec<&ObjectDef> = self.src.def.objects.iter().filter(|o| self.compared(o.kind)).collect();
-        let tgt: Vec<&ObjectDef> = self.tgt.def.objects.iter().filter(|o| self.compared(o.kind)).collect();
-        let create_order = |o: &ObjectDef| if is_view(o.kind) { views.create.get(&self.key(&o.name)).copied().unwrap_or(0) } else { 0 };
-        let drop_order = |o: &ObjectDef| if is_view(o.kind) { views.drop.get(&self.key(&o.name)).copied().unwrap_or(0) } else { 0 };
+        let src: Vec<&ObjectDef> = self
+            .src
+            .def
+            .objects
+            .iter()
+            .filter(|o| self.compared(o.kind))
+            .collect();
+        let tgt: Vec<&ObjectDef> = self
+            .tgt
+            .def
+            .objects
+            .iter()
+            .filter(|o| self.compared(o.kind))
+            .collect();
+        let create_order = |o: &ObjectDef| {
+            if is_view(o.kind) {
+                views.create.get(&self.key(&o.name)).copied().unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        let drop_order = |o: &ObjectDef| {
+            if is_view(o.kind) {
+                views.drop.get(&self.key(&o.name)).copied().unwrap_or(0)
+            } else {
+                0
+            }
+        };
         for s in &src {
             let Some(t) = tgt.iter().find(|t| self.same_obj(s, t)) else {
                 if !keep(s) {
@@ -2387,7 +2933,11 @@ impl Ctx<'_> {
                 }
                 let mut d = ObjectDiff::of(s, DiffStatus::Create);
                 d.source_ddl = self.display(s, self.src);
-                d.step(Self::create_phase(s.kind), create_order(s), &self.create_sql(s));
+                d.step(
+                    Self::create_phase(s.kind),
+                    create_order(s),
+                    &self.create_sql(s),
+                );
                 out.push(d);
                 continue;
             };
@@ -2397,7 +2947,11 @@ impl Ctx<'_> {
             let mut d = ObjectDiff::of(s, DiffStatus::Same);
             d.source_ddl = self.display(s, self.src);
             d.target_ddl = self.display(t, self.tgt);
-            let models = model::parse(self.kind, s.kind, &d.source_ddl).zip(model::parse(self.kind, t.kind, &d.target_ddl));
+            let models = model::parse(self.kind, s.kind, &d.source_ddl).zip(model::parse(
+                self.kind,
+                t.kind,
+                &d.target_ddl,
+            ));
             let same = match &models {
                 Some((a, b)) => self.same_model(a, b),
                 None => self.normalized(s, self.src) == self.normalized(t, self.tgt),
@@ -2419,7 +2973,11 @@ impl Ctx<'_> {
                     stmts.push(format!("ALTER SEQUENCE {name} {}", clauses.join(" ")));
                 }
                 if pg && self.o.comments && a.comment != b.comment {
-                    let value = if a.comment.is_empty() { "NULL".to_string() } else { format!("'{}'", a.comment.replace('\'', "''")) };
+                    let value = if a.comment.is_empty() {
+                        "NULL".to_string()
+                    } else {
+                        format!("'{}'", a.comment.replace('\'', "''"))
+                    };
                     stmts.push(format!("COMMENT ON SEQUENCE {name} IS {value}"));
                 }
                 Some(stmts)
@@ -2433,13 +2991,32 @@ impl Ctx<'_> {
                 ObjectKind::Function | ObjectKind::Procedure if pg => {
                     d.step(ROUTINE, 0, &create);
                     // CREATE OR REPLACE 不会去掉原来的注释。
-                    if self.o.comments && !without_comment_on(self.kind, &s.ddl).1 && without_comment_on(self.kind, &t.ddl).1 {
-                        let what = if s.kind == ObjectKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
-                        d.step(ROUTINE, 0, &format!("COMMENT ON {what} {}({}) IS NULL", self.tscope().name(&t.name), t.args));
+                    if self.o.comments
+                        && !without_comment_on(self.kind, &s.ddl).1
+                        && without_comment_on(self.kind, &t.ddl).1
+                    {
+                        let what = if s.kind == ObjectKind::Procedure {
+                            "PROCEDURE"
+                        } else {
+                            "FUNCTION"
+                        };
+                        d.step(
+                            ROUTINE,
+                            0,
+                            &format!(
+                                "COMMENT ON {what} {}({}) IS NULL",
+                                self.tscope().name(&t.name),
+                                t.args
+                            ),
+                        );
                     }
                 }
                 ObjectKind::Sequence if pg && create.starts_with("CREATE SEQUENCE ") => {
-                    d.step(SEQUENCE, 0, &create.replacen("CREATE SEQUENCE ", "ALTER SEQUENCE ", 1));
+                    d.step(
+                        SEQUENCE,
+                        0,
+                        &create.replacen("CREATE SEQUENCE ", "ALTER SEQUENCE ", 1),
+                    );
                 }
                 k => {
                     d.step(self.drop_phase(k), drop_order(t), &self.drop_sql(t));
@@ -2477,7 +3054,10 @@ impl Ctx<'_> {
             let mut frontier = vec![root.clone()];
             while let Some(name) = frontier.pop() {
                 for (vi, v) in tviews.iter().enumerate() {
-                    if found.contains(&vi) || self.same_name(&v.name, root) || self.same_name(&v.name, &name) {
+                    if found.contains(&vi)
+                        || self.same_name(&v.name, root)
+                        || self.same_name(&v.name, &name)
+                    {
                         continue;
                     }
                     if mentions(&v.ddl, &name) {
@@ -2494,9 +3074,17 @@ impl Ctx<'_> {
                     Some(s) => self.create_sql(s),
                     None => terminate(&v.ddl),
                 };
-                d.step(DROP_VIEW, views.drop.get(&k).copied().unwrap_or(0), &self.drop_sql(v));
+                d.step(
+                    DROP_VIEW,
+                    views.drop.get(&k).copied().unwrap_or(0),
+                    &self.drop_sql(v),
+                );
                 d.step(VIEW, views.create.get(&k).copied().unwrap_or(0), &create);
-                d.notes.push(msg!("sync.note.rebuildView", "重建依赖它的视图 {name}", name = &v.name));
+                d.notes.push(msg!(
+                    "sync.note.rebuildView",
+                    "重建依赖它的视图 {name}",
+                    name = &v.name
+                ));
             }
         }
     }
@@ -2588,8 +3176,16 @@ fn opt_item(
     TableItemDiff {
         id: id.into(),
         kind: TableItemKind::Option,
-        source_name: if status == DiffStatus::Drop { String::new() } else { name.into() },
-        target_name: if status == DiffStatus::Create { String::new() } else { name.into() },
+        source_name: if status == DiffStatus::Drop {
+            String::new()
+        } else {
+            name.into()
+        },
+        target_name: if status == DiffStatus::Create {
+            String::new()
+        } else {
+            name.into()
+        },
         name: name.into(),
         status,
         source_def,
@@ -2613,7 +3209,10 @@ fn auto_inc_text(kind: DbKind, c: &ColumnDef) -> String {
         return String::new();
     }
     match kind {
-        DbKind::Postgres => format!("IDENTITY ({})", if c.always { "ALWAYS" } else { "BY DEFAULT" }),
+        DbKind::Postgres => format!(
+            "IDENTITY ({})",
+            if c.always { "ALWAYS" } else { "BY DEFAULT" }
+        ),
         DbKind::Sqlite => "AUTOINCREMENT".into(),
         _ => "AUTO_INCREMENT".into(),
     }
@@ -2623,7 +3222,11 @@ fn gen_text(c: &ColumnDef) -> String {
     if c.generated.trim().is_empty() {
         String::new()
     } else {
-        format!("({}) {}", c.generated.trim(), if c.stored { "STORED" } else { "VIRTUAL" })
+        format!(
+            "({}) {}",
+            c.generated.trim(),
+            if c.stored { "STORED" } else { "VIRTUAL" }
+        )
     }
 }
 
@@ -2660,7 +3263,11 @@ fn column_changes(
     if mc.auto_increment != oc.auto_increment
         || (mc.auto_increment && kind == DbKind::Postgres && mc.always != oc.always)
     {
-        out.push(chg("autoIncrement", &auto_inc_text(kind, mc), &auto_inc_text(kind, oc)));
+        out.push(chg(
+            "autoIncrement",
+            &auto_inc_text(kind, mc),
+            &auto_inc_text(kind, oc),
+        ));
     }
     if !design::same_text(&mc.default, &oc.default) {
         out.push(chg("default", mc.default.trim(), oc.default.trim()));
@@ -2698,7 +3305,11 @@ fn pk_changes(kind: DbKind, old: &TableDef, merged: &TableDef) -> Vec<ItemChange
         out.push(chg("name", &merged.primary_key_name, &old.primary_key_name));
     }
     if merged.primary_key != old.primary_key {
-        out.push(chg("columns", &merged.primary_key.join(", "), &old.primary_key.join(", ")));
+        out.push(chg(
+            "columns",
+            &merged.primary_key.join(", "),
+            &old.primary_key.join(", "),
+        ));
     }
     out
 }
@@ -2707,7 +3318,11 @@ fn fmt_idx_parts(parts: &[IndexPart]) -> String {
     parts
         .iter()
         .map(|p| {
-            let mut s = if !p.expr.is_empty() { format!("({})", p.expr) } else { p.column.clone() };
+            let mut s = if !p.expr.is_empty() {
+                format!("({})", p.expr)
+            } else {
+                p.column.clone()
+            };
             if let Some(len) = p.length {
                 s.push_str(&format!("({len})"));
             }
@@ -2730,7 +3345,13 @@ fn idx_kind_text(ix: &IndexDef) -> String {
     }
 }
 
-fn index_changes(kind: DbKind, ti: &IndexDef, si: &IndexDef, s_def: &str, t_def: &str) -> Vec<ItemChange> {
+fn index_changes(
+    kind: DbKind,
+    ti: &IndexDef,
+    si: &IndexDef,
+    s_def: &str,
+    t_def: &str,
+) -> Vec<ItemChange> {
     let mut out = Vec::new();
     if !si.name.is_empty() && !ti.name.is_empty() && si.name != ti.name {
         out.push(chg("name", &si.name, &ti.name));
@@ -2779,7 +3400,11 @@ fn fk_changes(tf: &ForeignKeyDef, sf: &ForeignKeyDef) -> Vec<ItemChange> {
         out.push(chg("name", &sf.name, &tf.name));
     }
     if sf.columns != tf.columns {
-        out.push(chg("columns", &sf.columns.join(", "), &tf.columns.join(", ")));
+        out.push(chg(
+            "columns",
+            &sf.columns.join(", "),
+            &tf.columns.join(", "),
+        ));
     }
     let sr = fk_ref_text(sf);
     let tr = fk_ref_text(tf);
@@ -2833,7 +3458,13 @@ fn index_label(idx: &IndexDef) -> String {
     let cols: Vec<&str> = idx
         .columns
         .iter()
-        .map(|p| if p.expr.is_empty() { p.column.as_str() } else { p.expr.as_str() })
+        .map(|p| {
+            if p.expr.is_empty() {
+                p.column.as_str()
+            } else {
+                p.expr.as_str()
+            }
+        })
         .collect();
     format!("UNIQUE ({})", cols.join(", "))
 }
@@ -2876,7 +3507,11 @@ fn row_format_text(row_format: &str, key_block_size: Option<u32>) -> String {
 
 fn partition_text(t: &TableDef) -> String {
     if !t.partition_of.is_empty() {
-        let bound = if t.partition_bound.trim().is_empty() { "DEFAULT" } else { t.partition_bound.trim() };
+        let bound = if t.partition_bound.trim().is_empty() {
+            "DEFAULT"
+        } else {
+            t.partition_bound.trim()
+        };
         format!("PARTITION OF {} {bound}", t.partition_of)
     } else if !t.partition_by.trim().is_empty() {
         format!("PARTITION BY {}", collapse(&t.partition_by))
@@ -2892,17 +3527,29 @@ pub fn requalify(kind: DbKind, text: &str, from: &str, to: &str) -> String {
         return text.to_string();
     }
     let quoted = format!("{}.", kind.quote_ident(from));
-    let simple = from.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && from.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
+    let simple = from
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && from
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
     let plain = (kind == DbKind::Postgres && simple).then(|| format!("{from}."));
-    let repl = if to.is_empty() { String::new() } else { format!("{}.", kind.quote_ident(to)) };
+    let repl = if to.is_empty() {
+        String::new()
+    } else {
+        format!("{}.", kind.quote_ident(to))
+    };
     let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '"' | '`' | '.');
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
         if !text[..i].chars().next_back().is_some_and(ident) {
-            let hit = [Some(quoted.as_str()), plain.as_deref()].into_iter().flatten().find(|p| rest.starts_with(p));
+            let hit = [Some(quoted.as_str()), plain.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|p| rest.starts_with(p));
             if let Some(p) = hit {
                 out.push_str(&repl);
                 i += p.len();
@@ -2927,7 +3574,12 @@ pub fn strip_definer(text: &str) -> String {
     };
     let header = upper[c + "CREATE".len()..i]
         .split(|ch: char| ch.is_ascii_whitespace() || ch == '=')
-        .all(|w| matches!(w, "" | "OR" | "REPLACE" | "ALGORITHM" | "UNDEFINED" | "MERGE" | "TEMPTABLE"));
+        .all(|w| {
+            matches!(
+                w,
+                "" | "OR" | "REPLACE" | "ALGORITHM" | "UNDEFINED" | "MERGE" | "TEMPTABLE"
+            )
+        });
     if !header {
         return text.to_string();
     }
@@ -2958,7 +3610,10 @@ fn without_comment_on(kind: DbKind, ddl: &str) -> (String, bool) {
         .iter()
         .map(|s| s.text(ddl))
         .filter(|t| {
-            let c = t.trim_start().get(..10).is_some_and(|h| h.eq_ignore_ascii_case("COMMENT ON"));
+            let c = t
+                .trim_start()
+                .get(..10)
+                .is_some_and(|h| h.eq_ignore_ascii_case("COMMENT ON"));
             had |= c;
             !c
         })
@@ -2968,13 +3623,21 @@ fn without_comment_on(kind: DbKind, ddl: &str) -> (String, bool) {
 
 /// 列类型从 from 改成 to 时是否可能截断或丢失数据。判断不了时按会丢失处理。
 pub fn type_narrows(kind: DbKind, from: &str, to: &str) -> bool {
-    let (a, b) = (collapse(from).to_ascii_lowercase(), collapse(to).to_ascii_lowercase());
+    let (a, b) = (
+        collapse(from).to_ascii_lowercase(),
+        collapse(to).to_ascii_lowercase(),
+    );
     if a == b {
         return false;
     }
     if kind == DbKind::Sqlite {
         let (x, y) = (affinity(&a), affinity(&b));
-        return x != y && !matches!((x, y), (Affinity::Integer, Affinity::Real | Affinity::Numeric) | (_, Affinity::Text | Affinity::Blob));
+        return x != y
+            && !matches!(
+                (x, y),
+                (Affinity::Integer, Affinity::Real | Affinity::Numeric)
+                    | (_, Affinity::Text | Affinity::Blob)
+            );
     }
     if a.contains("unsigned") != b.contains("unsigned") {
         return true;
@@ -3015,7 +3678,11 @@ pub fn type_narrows(kind: DbKind, from: &str, to: &str) -> bool {
         if pa.is_empty() {
             return true;
         }
-        let nums = |p: &[String]| p.iter().map(|x| x.parse::<u64>().ok()).collect::<Option<Vec<_>>>();
+        let nums = |p: &[String]| {
+            p.iter()
+                .map(|x| x.parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()
+        };
         return match (nums(&pa), nums(&pb)) {
             (Some(x), Some(y)) => y.len() < x.len() || x.iter().zip(&y).any(|(o, n)| n < o),
             // enum、set：新的取值要包含原来的全部取值。
@@ -3029,12 +3696,20 @@ pub fn type_narrows(kind: DbKind, from: &str, to: &str) -> bool {
 fn split_type(t: &str) -> (String, Vec<String>) {
     let (base, params) = match (t.find('('), t.rfind(')')) {
         (Some(l), Some(r)) if l < r => {
-            let params = t[l + 1..r].split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+            let params = t[l + 1..r]
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
             (format!("{} {}", &t[..l], &t[r + 1..]), params)
         }
         _ => (t.to_string(), Vec::new()),
     };
-    let base = base.split_whitespace().filter(|w| !matches!(*w, "unsigned" | "zerofill")).collect::<Vec<_>>().join(" ");
+    let base = base
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "unsigned" | "zerofill"))
+        .collect::<Vec<_>>()
+        .join(" ");
     (base, params)
 }
 
@@ -3112,14 +3787,30 @@ mod tests {
 
     #[test]
     fn script_statement_is_one_line() {
-        let flat = one_line("ALTER TABLE `db`.`t`\n  ADD COLUMN `a` int,\n  ADD COLUMN `b` int COMMENT 'a\nb';");
-        assert_eq!(flat, "ALTER TABLE `db`.`t` ADD COLUMN `a` int, ADD COLUMN `b` int COMMENT 'a\nb';");
-        assert!(one_line("DELIMITER $$\nCREATE PROCEDURE `p`()\nBEGIN SELECT 1; END$$\nDELIMITER ;").contains('\n'));
-        assert_eq!(one_line("SELECT 1 -- keep\nFROM t"), "SELECT 1 -- keep\nFROM t");
+        let flat = one_line(
+            "ALTER TABLE `db`.`t`\n  ADD COLUMN `a` int,\n  ADD COLUMN `b` int COMMENT 'a\nb';",
+        );
+        assert_eq!(
+            flat,
+            "ALTER TABLE `db`.`t` ADD COLUMN `a` int, ADD COLUMN `b` int COMMENT 'a\nb';"
+        );
+        assert!(
+            one_line("DELIMITER $$\nCREATE PROCEDURE `p`()\nBEGIN SELECT 1; END$$\nDELIMITER ;")
+                .contains('\n')
+        );
+        assert_eq!(
+            one_line("SELECT 1 -- keep\nFROM t"),
+            "SELECT 1 -- keep\nFROM t"
+        );
     }
 
     fn col(name: &str, ty: &str) -> ColumnDef {
-        ColumnDef { name: name.into(), data_type: ty.into(), orig: name.into(), ..Default::default() }
+        ColumnDef {
+            name: name.into(),
+            data_type: ty.into(),
+            orig: name.into(),
+            ..Default::default()
+        }
     }
 
     fn table(name: &str, cols: &[(&str, &str)]) -> TableDef {
@@ -3134,18 +3825,39 @@ mod tests {
     fn index(name: &str, cols: &[&str]) -> IndexDef {
         IndexDef {
             name: name.into(),
-            columns: cols.iter().map(|c| IndexPart { column: c.to_string(), ..Default::default() }).collect(),
+            columns: cols
+                .iter()
+                .map(|c| IndexPart {
+                    column: c.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         }
     }
 
     fn obj(kind: ObjectKind, name: &str, ddl: &str) -> ObjectDef {
-        ObjectDef { kind, name: name.into(), table: String::new(), args: String::new(), ddl: ddl.into() }
+        ObjectDef {
+            kind,
+            name: name.into(),
+            table: String::new(),
+            args: String::new(),
+            ddl: ddl.into(),
+        }
     }
 
     fn all_kinds() -> Vec<ObjectKind> {
         use ObjectKind::*;
-        vec![Table, View, MaterializedView, Function, Procedure, Trigger, Event, Sequence]
+        vec![
+            Table,
+            View,
+            MaterializedView,
+            Function,
+            Procedure,
+            Trigger,
+            Event,
+            Sequence,
+        ]
     }
 
     fn run(kind: DbKind, src: &SchemaDef, tgt: &SchemaDef, o: &CompareOptions) -> Vec<ObjectDiff> {
@@ -3153,9 +3865,21 @@ mod tests {
             DbKind::Mysql => ("shop", "shop2"),
             _ => ("main", "main"),
         };
-        let (ss, ts) = if kind == DbKind::Postgres { ("public", "tgt") } else { ("", "") };
-        let source = Side { def: src, database: sdb, schema: ss };
-        let target = Side { def: tgt, database: tdb, schema: ts };
+        let (ss, ts) = if kind == DbKind::Postgres {
+            ("public", "tgt")
+        } else {
+            ("", "")
+        };
+        let source = Side {
+            def: src,
+            database: sdb,
+            schema: ss,
+        };
+        let target = Side {
+            def: tgt,
+            database: tdb,
+            schema: ts,
+        };
         compare(kind, &source, &target, o, &all_kinds())
     }
 
@@ -3171,7 +3895,14 @@ mod tests {
     fn identical_schemas_are_same() {
         let mut t = table("t", &[("id", "int"), ("name", "varchar(20)")]);
         t.indexes.push(index("idx_name", &["name"]));
-        let def = SchemaDef { tables: vec![t], objects: vec![obj(ObjectKind::View, "v", "CREATE VIEW `shop`.`v` AS select 1")] };
+        let def = SchemaDef {
+            tables: vec![t],
+            objects: vec![obj(
+                ObjectKind::View,
+                "v",
+                "CREATE VIEW `shop`.`v` AS select 1",
+            )],
+        };
         let mut tgt = def.clone();
         tgt.objects[0].ddl = "CREATE  VIEW `shop2`.`v`\nAS select 1".into();
         let d = run(DbKind::Mysql, &def, &tgt, &CompareOptions::default());
@@ -3186,9 +3917,20 @@ mod tests {
         let mut tgt = src.clone();
         tgt.row_format = "Dynamic".into();
         tgt.key_block_size = Some(0);
-        let src_def = SchemaDef { tables: vec![src], objects: Vec::new() };
-        let tgt_def = SchemaDef { tables: vec![tgt], objects: Vec::new() };
-        let d = run(DbKind::Mysql, &src_def, &tgt_def, &CompareOptions::default());
+        let src_def = SchemaDef {
+            tables: vec![src],
+            objects: Vec::new(),
+        };
+        let tgt_def = SchemaDef {
+            tables: vec![tgt],
+            objects: Vec::new(),
+        };
+        let d = run(
+            DbKind::Mysql,
+            &src_def,
+            &tgt_def,
+            &CompareOptions::default(),
+        );
         assert_eq!(find(&d, "t").status, DiffStatus::Same, "{d:#?}");
         assert!(script(DbKind::Mysql, "shop2", "", &all_steps(&d)).is_empty());
 
@@ -3197,12 +3939,17 @@ mod tests {
         let d = run(
             DbKind::Mysql,
             &src_def,
-            &SchemaDef { tables: vec![compact], objects: Vec::new() },
+            &SchemaDef {
+                tables: vec![compact],
+                objects: Vec::new(),
+            },
             &CompareOptions::default(),
         );
         let t = find(&d, "t");
         assert_eq!(t.status, DiffStatus::Alter);
-        assert!(t.items.iter().any(|i| i.id == "opt:rowFormat" && i.source_def == "ROW_FORMAT=DYNAMIC" && i.target_def == "ROW_FORMAT=COMPACT"));
+        assert!(t.items.iter().any(|i| i.id == "opt:rowFormat"
+            && i.source_def == "ROW_FORMAT=DYNAMIC"
+            && i.target_def == "ROW_FORMAT=COMPACT"));
         let sql = script(DbKind::Mysql, "shop2", "", &all_steps(&d));
         assert!(sql.contains("ROW_FORMAT=DYNAMIC"), "{sql}");
         assert!(!sql.contains("KEY_BLOCK_SIZE"), "{sql}");
@@ -3210,7 +3957,14 @@ mod tests {
 
     #[test]
     fn mysql_alter_with_foreign_keys_and_ordering() {
-        let mut orders = table("orders", &[("id", "int"), ("customer_id", "int"), ("note", "varchar(50)")]);
+        let mut orders = table(
+            "orders",
+            &[
+                ("id", "int"),
+                ("customer_id", "int"),
+                ("note", "varchar(50)"),
+            ],
+        );
         orders.foreign_keys.push(ForeignKeyDef {
             name: "fk_customer".into(),
             columns: vec!["customer_id".into()],
@@ -3219,13 +3973,19 @@ mod tests {
             ..Default::default()
         });
         let customer = table("customer", &[("id", "int")]);
-        let src = SchemaDef { tables: vec![orders.clone(), customer], objects: Vec::new() };
+        let src = SchemaDef {
+            tables: vec![orders.clone(), customer],
+            objects: Vec::new(),
+        };
         let mut old = orders.clone();
         old.foreign_keys.clear();
         old.columns[2].data_type = "varchar(100)".into();
         old.columns.push(col("legacy", "int"));
         old.comment = "旧".into();
-        let tgt = SchemaDef { tables: vec![old, table("gone", &[("id", "int")])], objects: Vec::new() };
+        let tgt = SchemaDef {
+            tables: vec![old, table("gone", &[("id", "int")])],
+            objects: Vec::new(),
+        };
 
         let d = run(DbKind::Mysql, &src, &tgt, &CompareOptions::default());
         assert_eq!(find(&d, "customer").status, DiffStatus::Create);
@@ -3236,28 +3996,45 @@ mod tests {
         let sql = script(DbKind::Mysql, "shop2", "", &all_steps(&d));
         let pos = |s: &str| sql.find(s).unwrap_or_else(|| panic!("{s} not in {sql}"));
         assert!(sql.starts_with("USE `shop2`;\nSET FOREIGN_KEY_CHECKS = 0;"));
-        assert!(pos("DROP TABLE IF EXISTS `shop2`.`gone`;") < pos("CREATE TABLE `shop2`.`customer`"));
+        assert!(
+            pos("DROP TABLE IF EXISTS `shop2`.`gone`;") < pos("CREATE TABLE `shop2`.`customer`")
+        );
         assert!(pos("CREATE TABLE `shop2`.`customer`") < pos("ADD CONSTRAINT `fk_customer`"));
         assert!(pos("DROP COLUMN `legacy`") < pos("ADD CONSTRAINT `fk_customer`"));
         assert!(sql.contains("COMMENT=''"));
 
         // 不比较注释时不改注释。
-        let o = CompareOptions { comments: false, ..Default::default() };
+        let o = CompareOptions {
+            comments: false,
+            ..Default::default()
+        };
         let d = run(DbKind::Mysql, &src, &tgt, &o);
         assert!(!script(DbKind::Mysql, "shop2", "", &all_steps(&d)).contains("COMMENT="));
     }
 
     #[test]
     fn rename_detection_and_case() {
-        let src = SchemaDef { tables: vec![table("t", &[("id", "int"), ("title", "text")])], objects: Vec::new() };
-        let tgt = SchemaDef { tables: vec![table("T", &[("ID", "INT"), ("name", "text")])], objects: Vec::new() };
-        let o = CompareOptions { ignore_case: true, ..Default::default() };
+        let src = SchemaDef {
+            tables: vec![table("t", &[("id", "int"), ("title", "text")])],
+            objects: Vec::new(),
+        };
+        let tgt = SchemaDef {
+            tables: vec![table("T", &[("ID", "INT"), ("name", "text")])],
+            objects: Vec::new(),
+        };
+        let o = CompareOptions {
+            ignore_case: true,
+            ..Default::default()
+        };
         let d = run(DbKind::Postgres, &src, &tgt, &o);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].notes.len(), 1);
         assert!(d[0].data_loss.is_empty());
         assert_eq!(
-            d[0].steps.iter().map(|s| s.sql.as_str()).collect::<Vec<_>>(),
+            d[0].steps
+                .iter()
+                .map(|s| s.sql.as_str())
+                .collect::<Vec<_>>(),
             ["ALTER TABLE \"tgt\".\"T\" RENAME COLUMN \"name\" TO \"title\";"]
         );
     }
@@ -3265,10 +4042,26 @@ mod tests {
     #[test]
     fn sqlite_rebuild_keeps_triggers() {
         let mut s = table("t", &[("id", "integer"), ("a", "text")]);
-        s.checks.push(CheckDef { name: "ck".into(), expr: "a <> ''".into() });
-        let trg = ObjectDef { table: "t".into(), ..obj(ObjectKind::Trigger, "trg", "CREATE TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; END") };
-        let src = SchemaDef { tables: vec![s], objects: vec![trg.clone()] };
-        let tgt = SchemaDef { tables: vec![table("t", &[("id", "integer"), ("a", "text")])], objects: vec![trg] };
+        s.checks.push(CheckDef {
+            name: "ck".into(),
+            expr: "a <> ''".into(),
+        });
+        let trg = ObjectDef {
+            table: "t".into(),
+            ..obj(
+                ObjectKind::Trigger,
+                "trg",
+                "CREATE TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; END",
+            )
+        };
+        let src = SchemaDef {
+            tables: vec![s],
+            objects: vec![trg.clone()],
+        };
+        let tgt = SchemaDef {
+            tables: vec![table("t", &[("id", "integer"), ("a", "text")])],
+            objects: vec![trg],
+        };
         let d = run(DbKind::Sqlite, &src, &tgt, &CompareOptions::default());
         let sql = script(DbKind::Sqlite, "main", "", &all_steps(&d));
         assert!(sql.starts_with("PRAGMA foreign_keys = OFF;"));
@@ -3282,15 +4075,31 @@ mod tests {
         let src = SchemaDef {
             tables: vec![table("t", &[("id", "integer")])],
             objects: vec![
-                obj(ObjectKind::View, "v1", "CREATE OR REPLACE VIEW public.v1 AS\n SELECT t.id FROM t;"),
-                obj(ObjectKind::View, "v2", "CREATE OR REPLACE VIEW public.v2 AS\n SELECT v1.id FROM v1;"),
+                obj(
+                    ObjectKind::View,
+                    "v1",
+                    "CREATE OR REPLACE VIEW public.v1 AS\n SELECT t.id FROM t;",
+                ),
+                obj(
+                    ObjectKind::View,
+                    "v2",
+                    "CREATE OR REPLACE VIEW public.v2 AS\n SELECT v1.id FROM v1;",
+                ),
             ],
         };
         let tgt = SchemaDef {
             tables: vec![table("t", &[("id", "integer"), ("extra", "text")])],
             objects: vec![
-                obj(ObjectKind::View, "v1", "CREATE OR REPLACE VIEW tgt.v1 AS\n SELECT t.id FROM t;"),
-                obj(ObjectKind::View, "v2", "CREATE OR REPLACE VIEW tgt.v2 AS\n SELECT v1.id FROM v1;"),
+                obj(
+                    ObjectKind::View,
+                    "v1",
+                    "CREATE OR REPLACE VIEW tgt.v1 AS\n SELECT t.id FROM t;",
+                ),
+                obj(
+                    ObjectKind::View,
+                    "v2",
+                    "CREATE OR REPLACE VIEW tgt.v2 AS\n SELECT v1.id FROM v1;",
+                ),
             ],
         };
         let d = run(DbKind::Postgres, &src, &tgt, &CompareOptions::default());
@@ -3300,10 +4109,14 @@ mod tests {
         let sql = script(DbKind::Postgres, "", "tgt", &t.steps);
         let pos = |s: &str| sql.find(s).unwrap_or_else(|| panic!("{s} not in {sql}"));
         assert!(sql.starts_with("SET search_path TO \"tgt\", public;"));
-        assert!(pos("DROP VIEW IF EXISTS \"tgt\".\"v2\"") < pos("DROP VIEW IF EXISTS \"tgt\".\"v1\""));
+        assert!(
+            pos("DROP VIEW IF EXISTS \"tgt\".\"v2\"") < pos("DROP VIEW IF EXISTS \"tgt\".\"v1\"")
+        );
         assert!(pos("DROP VIEW IF EXISTS \"tgt\".\"v1\"") < pos("DROP COLUMN \"extra\""));
         assert!(pos("DROP COLUMN \"extra\"") < pos("CREATE OR REPLACE VIEW \"tgt\".v1"));
-        assert!(pos("CREATE OR REPLACE VIEW \"tgt\".v1") < pos("CREATE OR REPLACE VIEW \"tgt\".v2"));
+        assert!(
+            pos("CREATE OR REPLACE VIEW \"tgt\".v1") < pos("CREATE OR REPLACE VIEW \"tgt\".v2")
+        );
     }
 
     #[test]
@@ -3311,16 +4124,36 @@ mod tests {
         let src = SchemaDef {
             tables: Vec::new(),
             objects: vec![
-                obj(ObjectKind::Procedure, "p", "DELIMITER $$\nCREATE DEFINER=`root`@`%` PROCEDURE `p`()\nBEGIN SELECT 2; END$$\nDELIMITER ;"),
-                obj(ObjectKind::Function, "f", "DELIMITER $$\nCREATE DEFINER=`a`@`localhost` FUNCTION `f`() RETURNS int\nRETURN 1$$\nDELIMITER ;"),
+                obj(
+                    ObjectKind::Procedure,
+                    "p",
+                    "DELIMITER $$\nCREATE DEFINER=`root`@`%` PROCEDURE `p`()\nBEGIN SELECT 2; END$$\nDELIMITER ;",
+                ),
+                obj(
+                    ObjectKind::Function,
+                    "f",
+                    "DELIMITER $$\nCREATE DEFINER=`a`@`localhost` FUNCTION `f`() RETURNS int\nRETURN 1$$\nDELIMITER ;",
+                ),
             ],
         };
         let tgt = SchemaDef {
             tables: Vec::new(),
             objects: vec![
-                obj(ObjectKind::Procedure, "p", "DELIMITER $$\nCREATE DEFINER=`root`@`%` PROCEDURE `p`()\nBEGIN SELECT 1; END$$\nDELIMITER ;"),
-                obj(ObjectKind::Function, "f", "DELIMITER $$\nCREATE DEFINER=`b`@`%` FUNCTION `f`() RETURNS int\n  RETURN 1$$\nDELIMITER ;"),
-                obj(ObjectKind::Event, "e", "DELIMITER $$\nCREATE EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1$$\nDELIMITER ;"),
+                obj(
+                    ObjectKind::Procedure,
+                    "p",
+                    "DELIMITER $$\nCREATE DEFINER=`root`@`%` PROCEDURE `p`()\nBEGIN SELECT 1; END$$\nDELIMITER ;",
+                ),
+                obj(
+                    ObjectKind::Function,
+                    "f",
+                    "DELIMITER $$\nCREATE DEFINER=`b`@`%` FUNCTION `f`() RETURNS int\n  RETURN 1$$\nDELIMITER ;",
+                ),
+                obj(
+                    ObjectKind::Event,
+                    "e",
+                    "DELIMITER $$\nCREATE EVENT `e` ON SCHEDULE EVERY 1 DAY DO SELECT 1$$\nDELIMITER ;",
+                ),
             ],
         };
         let d = run(DbKind::Mysql, &src, &tgt, &CompareOptions::default());
@@ -3329,32 +4162,69 @@ mod tests {
         let p = find(&d, "p");
         assert_eq!(p.status, DiffStatus::Alter);
         assert_eq!(p.steps[0].sql, "DROP PROCEDURE IF EXISTS `shop2`.`p`;");
-        assert_eq!(p.steps[1].sql, "DELIMITER $$\nCREATE PROCEDURE `p`()\nBEGIN SELECT 2; END$$\nDELIMITER ;");
+        assert_eq!(
+            p.steps[1].sql,
+            "DELIMITER $$\nCREATE PROCEDURE `p`()\nBEGIN SELECT 2; END$$\nDELIMITER ;"
+        );
         assert!(!p.source_ddl.contains("DEFINER="));
     }
 
     #[test]
     fn requalify_names() {
         assert_eq!(
-            requalify(DbKind::Postgres, "CREATE FUNCTION public.f() ... \"public\".t, xpublic.t, a.public.t", "public", "tgt"),
+            requalify(
+                DbKind::Postgres,
+                "CREATE FUNCTION public.f() ... \"public\".t, xpublic.t, a.public.t",
+                "public",
+                "tgt"
+            ),
             "CREATE FUNCTION \"tgt\".f() ... \"tgt\".t, xpublic.t, a.public.t"
         );
-        assert_eq!(requalify(DbKind::Mysql, "select `shop`.`t`.`id` from `shop`.`t`", "shop", ""), "select `t`.`id` from `t`");
+        assert_eq!(
+            requalify(
+                DbKind::Mysql,
+                "select `shop`.`t`.`id` from `shop`.`t`",
+                "shop",
+                ""
+            ),
+            "select `t`.`id` from `t`"
+        );
         assert_eq!(requalify(DbKind::Mysql, "shop.t", "shop", "x"), "shop.t");
     }
 
     #[test]
     fn definer_and_canonical() {
         assert_eq!(
-            strip_definer("CREATE ALGORITHM=UNDEFINED DEFINER=`ro ot`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1"),
+            strip_definer(
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`ro ot`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1"
+            ),
             "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1"
         );
-        assert_eq!(strip_definer("CREATE VIEW v AS SELECT 'DEFINER=x'"), "CREATE VIEW v AS SELECT 'DEFINER=x'");
-        let o = CompareOptions { ignore_case: true, ..Default::default() };
+        assert_eq!(
+            strip_definer("CREATE VIEW v AS SELECT 'DEFINER=x'"),
+            "CREATE VIEW v AS SELECT 'DEFINER=x'"
+        );
+        let o = CompareOptions {
+            ignore_case: true,
+            ..Default::default()
+        };
         let src = SchemaDef::default();
-        let side = Side { def: &src, database: "", schema: "" };
-        let cx = Ctx { kind: DbKind::Postgres, o: &o, src: &side, tgt: &side, kinds: &[] };
-        assert_eq!(cx.canonical("SELECT  A -- note\n FROM \"T\" WHERE x = 'Ab'"), "select a from \"t\" where x = 'Ab'");
+        let side = Side {
+            def: &src,
+            database: "",
+            schema: "",
+        };
+        let cx = Ctx {
+            kind: DbKind::Postgres,
+            o: &o,
+            src: &side,
+            tgt: &side,
+            kinds: &[],
+        };
+        assert_eq!(
+            cx.canonical("SELECT  A -- note\n FROM \"T\" WHERE x = 'Ab'"),
+            "select a from \"t\" where x = 'Ab'"
+        );
         assert_eq!(cx.canonical("SELECT 'open"), "select 'open");
     }
 
@@ -3373,7 +4243,11 @@ mod tests {
         assert!(!type_narrows(m, "enum('a','b')", "enum('a','b','c')"));
         assert!(type_narrows(m, "enum('a','b')", "enum('a')"));
         assert!(type_narrows(m, "datetime", "date"));
-        assert!(!type_narrows(DbKind::Postgres, "timestamp(3) without time zone", "timestamp(6) without time zone"));
+        assert!(!type_narrows(
+            DbKind::Postgres,
+            "timestamp(3) without time zone",
+            "timestamp(6) without time zone"
+        ));
         assert!(!type_narrows(DbKind::Postgres, "integer", "numeric"));
         assert!(!type_narrows(DbKind::Sqlite, "INTEGER", "TEXT"));
         assert!(type_narrows(DbKind::Sqlite, "TEXT", "INTEGER"));
@@ -3381,7 +4255,15 @@ mod tests {
 
     #[test]
     fn selective_table_items_mysql_postgres_sqlite() {
-        let mut src_t = table("orders", &[("id", "int"), ("customer_id", "int"), ("email", "varchar(100)"), ("note", "varchar(50)")]);
+        let mut src_t = table(
+            "orders",
+            &[
+                ("id", "int"),
+                ("customer_id", "int"),
+                ("email", "varchar(100)"),
+                ("note", "varchar(50)"),
+            ],
+        );
         src_t.indexes.push(index("idx_email", &["email"]));
         src_t.indexes.push(index("idx_note", &["note"]));
         src_t.foreign_keys.push(ForeignKeyDef {
@@ -3393,26 +4275,57 @@ mod tests {
         });
         src_t.comment = "订单".into();
 
-        let mut tgt_t = table("orders", &[("id", "int"), ("customer_id", "int"), ("note", "varchar(100)"), ("legacy", "int")]);
+        let mut tgt_t = table(
+            "orders",
+            &[
+                ("id", "int"),
+                ("customer_id", "int"),
+                ("note", "varchar(100)"),
+                ("legacy", "int"),
+            ],
+        );
         tgt_t.indexes.push(index("idx_legacy", &["legacy"]));
         tgt_t.comment = "旧".into();
 
-        let src = SchemaDef { tables: vec![src_t], objects: Vec::new() };
-        let tgt = SchemaDef { tables: vec![tgt_t], objects: Vec::new() };
+        let src = SchemaDef {
+            tables: vec![src_t],
+            objects: Vec::new(),
+        };
+        let tgt = SchemaDef {
+            tables: vec![tgt_t],
+            objects: Vec::new(),
+        };
         let o = CompareOptions::default();
 
         // MySQL：展开细项包含字段、索引、外键、表属性，且依赖关系正确。
-        let s_side = Side { def: &src, database: "shop", schema: "" };
-        let t_side = Side { def: &tgt, database: "shop2", schema: "" };
+        let s_side = Side {
+            def: &src,
+            database: "shop",
+            schema: "",
+        };
+        let t_side = Side {
+            def: &tgt,
+            database: "shop2",
+            schema: "",
+        };
         let diffs = compare(DbKind::Mysql, &s_side, &t_side, &o, &all_kinds());
         let ord = find(&diffs, "orders");
-        assert!(ord.items.iter().any(|x| x.id == "col:+:email" && x.status == DiffStatus::Create && x.source_name == "email" && x.target_name.is_empty()));
+        assert!(ord.items.iter().any(|x| x.id == "col:+:email"
+            && x.status == DiffStatus::Create
+            && x.source_name == "email"
+            && x.target_name.is_empty()));
         let alt_note = ord.items.iter().find(|x| x.id == "col:~:note").unwrap();
         assert_eq!(alt_note.status, DiffStatus::Alter);
         assert!(alt_note.data_loss.is_some());
         assert_eq!(alt_note.source_name, "note");
         assert_eq!(alt_note.target_name, "note");
-        assert!(alt_note.changes.contains(&chg("type", "varchar(50)", "varchar(100)")), "{:?}", alt_note.changes);
+        assert!(
+            alt_note
+                .changes
+                .contains(&chg("type", "varchar(50)", "varchar(100)")),
+            "{:?}",
+            alt_note.changes
+        );
         let opt_comment = ord.items.iter().find(|x| x.id == "opt:comment").unwrap();
         assert_eq!(opt_comment.changes, vec![chg("value", "订单", "旧")]);
         let drop_legacy = ord.items.iter().find(|x| x.id == "col:-:legacy").unwrap();
@@ -3447,8 +4360,16 @@ mod tests {
         let add_idx_note = ord.items.iter().find(|x| x.name == "idx_note").unwrap();
         let sqlite_plan = plan(
             DbKind::Sqlite,
-            &Side { def: &src, database: "main", schema: "" },
-            &Side { def: &tgt, database: "main", schema: "" },
+            &Side {
+                def: &src,
+                database: "main",
+                schema: "",
+            },
+            &Side {
+                def: &tgt,
+                database: "main",
+                schema: "",
+            },
             &o,
             &all_kinds(),
             &[ObjectSelection {
@@ -3458,22 +4379,42 @@ mod tests {
                 ..Default::default()
             }],
         );
-        assert!(sqlite_plan.script.contains("CREATE INDEX \"idx_note\" ON \"orders\" (\"note\")"));
+        assert!(
+            sqlite_plan
+                .script
+                .contains("CREATE INDEX \"idx_note\" ON \"orders\" (\"note\")")
+        );
         assert!(!sqlite_plan.script.contains("_rd_new_"));
 
         // PostgreSQL：未勾选删列时不删除重建依赖它的视图。
         let pg_src = SchemaDef {
             tables: src.tables.clone(),
-            objects: vec![obj(ObjectKind::View, "v1", "CREATE OR REPLACE VIEW public.v1 AS SELECT orders.id FROM orders;")],
+            objects: vec![obj(
+                ObjectKind::View,
+                "v1",
+                "CREATE OR REPLACE VIEW public.v1 AS SELECT orders.id FROM orders;",
+            )],
         };
         let pg_tgt = SchemaDef {
             tables: tgt.tables.clone(),
-            objects: vec![obj(ObjectKind::View, "v1", "CREATE OR REPLACE VIEW tgt.v1 AS SELECT orders.id FROM orders;")],
+            objects: vec![obj(
+                ObjectKind::View,
+                "v1",
+                "CREATE OR REPLACE VIEW tgt.v1 AS SELECT orders.id FROM orders;",
+            )],
         };
         let pg_plan = plan(
             DbKind::Postgres,
-            &Side { def: &pg_src, database: "main", schema: "public" },
-            &Side { def: &pg_tgt, database: "main", schema: "tgt" },
+            &Side {
+                def: &pg_src,
+                database: "main",
+                schema: "public",
+            },
+            &Side {
+                def: &pg_tgt,
+                database: "main",
+                schema: "tgt",
+            },
             &o,
             &all_kinds(),
             &[ObjectSelection {
@@ -3487,7 +4428,11 @@ mod tests {
         assert!(!pg_plan.script.contains("DROP VIEW"));
 
         // 比较选项关闭索引和外键比较时，即使同时删列也不产生悬空索引引用。
-        let no_idx_fk = CompareOptions { indexes: false, foreign_keys: false, ..Default::default() };
+        let no_idx_fk = CompareOptions {
+            indexes: false,
+            foreign_keys: false,
+            ..Default::default()
+        };
         let d2 = compare(DbKind::Mysql, &s_side, &t_side, &no_idx_fk, &all_kinds());
         let o2 = find(&d2, "orders");
         assert!(o2.error.is_none(), "{:?}", o2.error);

@@ -390,7 +390,14 @@ impl SshClient {
         cancel: &CancellationToken,
     ) -> Result<russh::ChannelStream<client::Msg>, SshError> {
         let addr = join_host_port(host, port);
-        let failed = || msg!("err.ssh.channelFailed", "{jump} 无法连接到 {addr}", jump, addr);
+        let failed = || {
+            msg!(
+                "err.ssh.channelFailed",
+                "{jump} 无法连接到 {addr}",
+                jump,
+                addr
+            )
+        };
         let open = self
             .handle
             .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0);

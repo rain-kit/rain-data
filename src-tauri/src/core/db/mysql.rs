@@ -14,15 +14,16 @@ use mysql_async::{
 };
 
 use super::{
-    BATCH_ROWS, Canceller, Cell, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo, DbError, DbObject,
-    DbResult, Collect, Grid, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS, ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, Variable, parse_u64,
-    ValueKind, query_grid, query_variables, read_pem, terminate,
+    BATCH_ROWS, Canceller, Cell, Collect, Column, ColumnInfo, ColumnSource, ConnectOptions,
+    DatabaseInfo, DbError, DbObject, DbResult, Grid, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS,
+    ObjRef, ObjectKind, Relation, ResultSink, Session, SslMode, TableStat, ValueKind, Variable,
+    parse_u64, query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel,
-    IndexDef, IndexPart, LevelInfo, Privilege, RoleGrant, RoutineDef, RoutineParam, TableDef, TypeSize, UserDef,
-    UserInfo, UserItem, ViewDef, strip_parens,
+    Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DesignInfo, FK_RULES, ForeignKeyDef,
+    Grant, GrantLevel, IndexDef, IndexPart, LevelInfo, Privilege, RoleGrant, RoutineDef,
+    RoutineParam, TableDef, TypeSize, UserDef, UserInfo, UserItem, ViewDef, strip_parens,
 };
 use crate::core::sql::dml::text_literal;
 use crate::core::sql::view::parse_create_view;
@@ -81,8 +82,8 @@ const BINARY_CHARSET: u16 = 63;
 
 /// 连接可选的字符集。
 pub const CHARSETS: &[&str] = &[
-    "utf8mb4", "utf8mb3", "utf8", "ascii", "latin1", "latin2", "cp1250", "cp1251", "gbk",
-    "gb2312", "gb18030", "big5", "sjis", "cp932", "ujis", "euckr",
+    "utf8mb4", "utf8mb3", "utf8", "ascii", "latin1", "latin2", "cp1250", "cp1251", "gbk", "gb2312",
+    "gb18030", "big5", "sjis", "cp932", "ujis", "euckr",
 ];
 
 /// 字符集对应的编码，UTF-8 兼容的字符集返回 None。
@@ -295,17 +296,26 @@ impl MysqlSession {
     }
 
     /// 带参数的查询，每行按小写列名取值，NULL 的列不在里面。
-    async fn named_rows(&mut self, sql: &str, params: Vec<Value>) -> DbResult<Vec<HashMap<String, String>>> {
+    async fn named_rows(
+        &mut self,
+        sql: &str,
+        params: Vec<Value>,
+    ) -> DbResult<Vec<HashMap<String, String>>> {
         let codec = self.codec;
         let params = params.into_iter().map(|v| codec.param(v)).collect();
-        let r: Result<Vec<Row>, _> =
-            self.conn.exec(codec.encode(sql), Params::Positional(params)).await;
+        let r: Result<Vec<Row>, _> = self
+            .conn
+            .exec(codec.encode(sql), Params::Positional(params))
+            .await;
         let rows = self.check(r)?;
         Ok(rows
             .into_iter()
             .map(|r| {
-                let names: Vec<String> =
-                    r.columns_ref().iter().map(|c| c.name_str().to_lowercase()).collect();
+                let names: Vec<String> = r
+                    .columns_ref()
+                    .iter()
+                    .map(|c| c.name_str().to_lowercase())
+                    .collect();
                 names
                     .into_iter()
                     .zip(r.unwrap())
@@ -371,15 +381,40 @@ fn table_privileges(set: &str) -> (Vec<String>, bool) {
 
 /// 库一级可以授予的权限。
 const MYSQL_DB_PRIVILEGES: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "REFERENCES", "INDEX", "ALTER",
-    "CREATE TEMPORARY TABLES", "LOCK TABLES", "CREATE VIEW", "SHOW VIEW", "CREATE ROUTINE",
-    "ALTER ROUTINE", "EXECUTE", "EVENT", "TRIGGER",
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "REFERENCES",
+    "INDEX",
+    "ALTER",
+    "CREATE TEMPORARY TABLES",
+    "LOCK TABLES",
+    "CREATE VIEW",
+    "SHOW VIEW",
+    "CREATE ROUTINE",
+    "ALTER ROUTINE",
+    "EXECUTE",
+    "EVENT",
+    "TRIGGER",
 ];
 
 /// 表一级可以授予的权限。
 const MYSQL_TABLE_PRIVILEGES: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "REFERENCES", "INDEX", "ALTER",
-    "CREATE VIEW", "SHOW VIEW", "TRIGGER",
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "REFERENCES",
+    "INDEX",
+    "ALTER",
+    "CREATE VIEW",
+    "SHOW VIEW",
+    "TRIGGER",
 ];
 
 /// 角色：授予了别人的账户，以及 `CREATE ROLE` 建出来的（锁定、密码过期、没有认证串）。
@@ -496,12 +531,19 @@ impl MysqlSession {
     async fn rows(&mut self, sql: &str, params: Vec<Value>) -> DbResult<Vec<Vec<Option<String>>>> {
         let codec = self.codec;
         let params = params.into_iter().map(|v| codec.param(v)).collect();
-        let r: Result<Vec<Row>, _> =
-            self.conn.exec(codec.encode(sql), Params::Positional(params)).await;
+        let r: Result<Vec<Row>, _> = self
+            .conn
+            .exec(codec.encode(sql), Params::Positional(params))
+            .await;
         let rows = self.check(r)?;
         Ok(rows
             .into_iter()
-            .map(|r| r.unwrap().into_iter().map(|v| value_text(codec, v)).collect())
+            .map(|r| {
+                r.unwrap()
+                    .into_iter()
+                    .map(|v| value_text(codec, v))
+                    .collect()
+            })
             .collect())
     }
 
@@ -522,16 +564,19 @@ impl MysqlSession {
 
     async fn restore_stats(&mut self, fresh: bool) {
         if fresh {
-            let _ = self.text_rows("SET SESSION information_schema_stats_expiry = @rain_data_stats_expiry").await;
+            let _ = self
+                .text_rows("SET SESSION information_schema_stats_expiry = @rain_data_stats_expiry")
+                .await;
         }
     }
 
     /// 数据库下表和视图的统计信息，指定 table 时只查这一张，并且不用缓存的统计信息。
     async fn stats(&mut self, database: &str, table: Option<&str>) -> DbResult<Vec<TableStat>> {
-        let mut sql = "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, ENGINE, \
+        let mut sql =
+            "SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, ENGINE, \
                        TABLE_COLLATION, AUTO_INCREMENT, CREATE_TIME, UPDATE_TIME, TABLE_COMMENT \
                        FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?"
-            .to_string();
+                .to_string();
         let mut params: Vec<Value> = vec![database.into()];
         if let Some(t) = table {
             sql.push_str(" AND TABLE_NAME = ?");
@@ -574,14 +619,22 @@ impl MysqlSession {
         let rows = self.check(r)?;
         Ok(rows
             .into_iter()
-            .map(|r| r.unwrap().into_iter().map(|v| value_text(codec, v)).collect())
+            .map(|r| {
+                r.unwrap()
+                    .into_iter()
+                    .map(|v| value_text(codec, v))
+                    .collect()
+            })
             .collect())
     }
 
     /// 用文本协议执行多条语句，取每个结果集的第一行。某条出错时后面的不再执行，
     /// 返回出错前各条的结果和这个错误；错误属于第 `rows.len()` 条语句。
     /// 出错前的每条语句都要有结果行，否则无法区分错误属于哪一条。
-    async fn first_rows(&mut self, sql: &str) -> (Vec<Option<Vec<Option<String>>>>, Option<DbError>) {
+    async fn first_rows(
+        &mut self,
+        sql: &str,
+    ) -> (Vec<Option<Vec<Option<String>>>>, Option<DbError>) {
         let codec = self.codec;
         let mut rows = Vec::new();
         let encoded = codec.encode(sql);
@@ -597,7 +650,12 @@ impl MysqlSession {
                 Ok(Some(row)) => {
                     seen = true;
                     if first.is_none() {
-                        first = Some(row.unwrap().into_iter().map(|v| value_text(codec, v)).collect());
+                        first = Some(
+                            row.unwrap()
+                                .into_iter()
+                                .map(|v| value_text(codec, v))
+                                .collect(),
+                        );
                     }
                 }
                 Ok(None) => {
@@ -662,7 +720,11 @@ impl MysqlSession {
                 _ => fks.push(ForeignKeyDef {
                     name,
                     columns: vec![column],
-                    ref_schema: if ref_schema == database { String::new() } else { ref_schema },
+                    ref_schema: if ref_schema == database {
+                        String::new()
+                    } else {
+                        ref_schema
+                    },
                     ref_table,
                     ref_columns: vec![ref_column],
                     on_update: next(),
@@ -698,10 +760,15 @@ fn partition_clause(ddl: &str) -> String {
         let mut t = line.trim_start();
         let commented = t.starts_with("/*!");
         if commented {
-            t = t[3..].trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
+            t = t[3..]
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start();
         }
         if t.starts_with("PARTITION BY ") {
-            found = Some((offset + (line.len() - t.len()) + "PARTITION BY ".len(), commented));
+            found = Some((
+                offset + (line.len() - t.len()) + "PARTITION BY ".len(),
+                commented,
+            ));
             break;
         }
         offset += line.len();
@@ -830,14 +897,15 @@ fn columns_of(codec: Codec, cols: &[mysql_async::Column]) -> Vec<Column> {
         .map(|c| {
             let (t, numeric) = type_name(c);
             // 表达式和常量的原始表名、列名为空；派生表合并到外层查询时给的是底层的表。
-            let source = (!c.org_table_ref().is_empty() && !c.org_name_ref().is_empty()).then(|| {
-                ColumnSource {
-                    database: codec.decode_lossy(c.schema_ref()),
-                    schema: String::new(),
-                    table: codec.decode_lossy(c.org_table_ref()),
-                    column: codec.decode_lossy(c.org_name_ref()),
-                }
-            });
+            let source =
+                (!c.org_table_ref().is_empty() && !c.org_name_ref().is_empty()).then(|| {
+                    ColumnSource {
+                        database: codec.decode_lossy(c.schema_ref()),
+                        schema: String::new(),
+                        table: codec.decode_lossy(c.org_table_ref()),
+                        column: codec.decode_lossy(c.org_name_ref()),
+                    }
+                });
             Column {
                 name: codec.decode_lossy(c.name_ref()),
                 type_name: t.to_string(),
@@ -945,7 +1013,8 @@ impl Session for MysqlSession {
     }
 
     async fn objects(&mut self, database: &str, _schema: &str) -> DbResult<Vec<DbObject>> {
-        let text = |v: &mut std::vec::IntoIter<Option<String>>| v.next().flatten().unwrap_or_default();
+        let text =
+            |v: &mut std::vec::IntoIter<Option<String>>| v.next().flatten().unwrap_or_default();
         let mut out = Vec::new();
         if self.dictionary {
             for r in self
@@ -968,7 +1037,10 @@ impl Session for MysqlSession {
             }
         } else {
             // SHOW FULL TABLES 只读表的类型，不打开表定义；注释由 table_comments 补上。
-            let sql = format!("SHOW FULL TABLES FROM {}", super::DbKind::Mysql.quote_ident(database));
+            let sql = format!(
+                "SHOW FULL TABLES FROM {}",
+                super::DbKind::Mysql.quote_ident(database)
+            );
             for r in self.text_rows(&sql).await? {
                 let mut it = r.into_iter();
                 let name = text(&mut it);
@@ -1016,12 +1088,20 @@ impl Session for MysqlSession {
             .await?
         {
             let mut it = r.into_iter();
-            out.push(DbObject::new(text(&mut it), ObjectKind::Event, text(&mut it)));
+            out.push(DbObject::new(
+                text(&mut it),
+                ObjectKind::Event,
+                text(&mut it),
+            ));
         }
         Ok(out)
     }
 
-    async fn table_comments(&mut self, database: &str, _schema: &str) -> DbResult<Vec<(String, String)>> {
+    async fn table_comments(
+        &mut self,
+        database: &str,
+        _schema: &str,
+    ) -> DbResult<Vec<(String, String)>> {
         if self.dictionary {
             return Ok(Vec::new());
         }
@@ -1142,7 +1222,10 @@ impl Session for MysqlSession {
             let sql = batch
                 .iter()
                 .map(|&(i, what, _)| {
-                    format!("SHOW CREATE {what} {}", super::DbKind::Mysql.qualified(database, "", &objs[i].name))
+                    format!(
+                        "SHOW CREATE {what} {}",
+                        super::DbKind::Mysql.qualified(database, "", &objs[i].name)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(";\n");
@@ -1197,9 +1280,13 @@ impl Session for MysqlSession {
                     primary_key,
                     auto_increment: extra.contains("AUTO_INCREMENT"),
                     // MySQL 8 的表达式默认值是 DEFAULT_GENERATED，不是生成列。
-                    generated: ["VIRTUAL GENERATED", "STORED GENERATED", "PERSISTENT GENERATED"]
-                        .iter()
-                        .any(|g| extra.contains(g)),
+                    generated: [
+                        "VIRTUAL GENERATED",
+                        "STORED GENERATED",
+                        "PERSISTENT GENERATED",
+                    ]
+                    .iter()
+                    .any(|g| extra.contains(g)),
                     comment,
                     value_kind,
                     options,
@@ -1230,9 +1317,17 @@ impl Session for MysqlSession {
             })
             .collect();
         // 含表达式的索引没有列名，剩下的列单独不唯一，不能用来定位行。
-        let exprs: HashSet<String> = rows.iter().filter(|(_, c)| c.is_none()).map(|(n, _)| n.clone()).collect();
+        let exprs: HashSet<String> = rows
+            .iter()
+            .filter(|(_, c)| c.is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
         Ok(super::group_keys(rows.into_iter().filter_map(|(n, c)| {
-            if exprs.contains(&n) { None } else { Some((n, c?)) }
+            if exprs.contains(&n) {
+                None
+            } else {
+                Some((n, c?))
+            }
         })))
     }
 
@@ -1242,7 +1337,10 @@ impl Session for MysqlSession {
         schema: &str,
         table: &str,
     ) -> DbResult<Option<TableDef>> {
-        Ok(self.table_defs(database, schema, &[table.to_string()]).await?.pop())
+        Ok(self
+            .table_defs(database, schema, &[table.to_string()])
+            .await?
+            .pop())
     }
 
     /// 每类信息一条查询，按表名分到各张表。
@@ -1317,7 +1415,12 @@ impl Session for MysqlSession {
         let partitioned: Vec<ObjRef> = defs
             .iter()
             .filter(|t| !t.partition_by.is_empty())
-            .map(|t| ObjRef { kind: ObjectKind::Table, name: t.name.clone(), table: String::new(), args: String::new() })
+            .map(|t| ObjRef {
+                kind: ObjectKind::Table,
+                name: t.name.clone(),
+                table: String::new(),
+                args: String::new(),
+            })
             .collect();
         if !partitioned.is_empty() {
             let ddls = self.ddls(database, "", &partitioned).await?;
@@ -1412,7 +1515,12 @@ impl Session for MysqlSession {
                 t.primary_key.push(column);
                 continue;
             }
-            let part = IndexPart { column, expr, length, desc };
+            let part = IndexPart {
+                column,
+                expr,
+                length,
+                desc,
+            };
             match t.indexes.last_mut() {
                 Some(idx) if idx.name == name => idx.columns.push(part),
                 _ => {
@@ -1460,8 +1568,16 @@ impl Session for MysqlSession {
         }
 
         // 按要求的顺序返回；表名大小写可能和请求的不同（lower_case_table_names）。
-        let pos: HashMap<String, usize> = tables.iter().enumerate().map(|(i, t)| (t.to_lowercase(), i)).collect();
-        defs.sort_by_key(|t| pos.get(&t.name.to_lowercase()).copied().unwrap_or(usize::MAX));
+        let pos: HashMap<String, usize> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.to_lowercase(), i))
+            .collect();
+        defs.sort_by_key(|t| {
+            pos.get(&t.name.to_lowercase())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
         Ok(defs)
     }
 
@@ -1522,7 +1638,12 @@ impl Session for MysqlSession {
         })
     }
 
-    async fn view_def(&mut self, database: &str, _schema: &str, view: &str) -> DbResult<Option<ViewDef>> {
+    async fn view_def(
+        &mut self,
+        database: &str,
+        _schema: &str,
+        view: &str,
+    ) -> DbResult<Option<ViewDef>> {
         let name = super::DbKind::Mysql.qualified(database, "", view);
         let rows = match self.text_rows(&format!("SHOW CREATE VIEW {name}")).await {
             Ok(r) => r,
@@ -1530,15 +1651,25 @@ impl Session for MysqlSession {
             Err(e) if not_found(&e) || e.message.starts_with("ERROR 1347 ") => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some(sql) = rows.into_iter().next().and_then(|r| r.into_iter().nth(1).flatten()) else {
+        let Some(sql) = rows
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().nth(1).flatten())
+        else {
             return Ok(None);
         };
-        let mut v = parse_create_view(&sql).ok_or_else(|| DbError::new(format!("无法解析视图定义：{sql}")))?;
+        let mut v = parse_create_view(&sql)
+            .ok_or_else(|| DbError::new(format!("无法解析视图定义：{sql}")))?;
         v.name = view.to_string();
         Ok(Some(v))
     }
 
-    async fn routine_def(&mut self, database: &str, _schema: &str, obj: &ObjRef) -> DbResult<Option<RoutineDef>> {
+    async fn routine_def(
+        &mut self,
+        database: &str,
+        _schema: &str,
+        obj: &ObjRef,
+    ) -> DbResult<Option<RoutineDef>> {
         let what = match obj.kind {
             ObjectKind::Function => "FUNCTION",
             ObjectKind::Procedure => "PROCEDURE",
@@ -1553,7 +1684,11 @@ impl Session for MysqlSession {
         };
         let col = if obj.kind == ObjectKind::Event { 3 } else { 2 };
         // 没有权限查看定义时这一列为 NULL。
-        let Some(source) = rows.into_iter().next().and_then(|r| r.into_iter().nth(col).flatten()) else {
+        let Some(source) = rows
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().nth(col).flatten())
+        else {
             return Ok(None);
         };
         let mut def = RoutineDef {
@@ -1580,7 +1715,11 @@ impl Session for MysqlSession {
             if pos == "0" {
                 def.returns = data_type;
             } else {
-                def.params.push(RoutineParam { name, mode, data_type });
+                def.params.push(RoutineParam {
+                    name,
+                    mode,
+                    data_type,
+                });
             }
         }
         Ok(Some(def))
@@ -1615,7 +1754,10 @@ impl Session for MysqlSession {
 
     async fn lint_info(&mut self, database: &str) -> DbResult<LintInfo> {
         let row = self
-            .rows("SELECT CONCAT(VERSION(), ' ', @@version_comment), @@lower_case_table_names", vec![])
+            .rows(
+                "SELECT CONCAT(VERSION(), ' ', @@version_comment), @@lower_case_table_names",
+                vec![],
+            )
             .await?
             .into_iter()
             .next()
@@ -1623,16 +1765,26 @@ impl Session for MysqlSession {
         let mut it = row.into_iter().map(Option::unwrap_or_default);
         let version = it.next().unwrap_or_default();
         let case_sensitive = it.next().is_some_and(|v| v.trim() == "0");
-        let search: Vec<String> = if database.is_empty() { Vec::new() } else { vec![database.to_string()] };
+        let search: Vec<String> = if database.is_empty() {
+            Vec::new()
+        } else {
+            vec![database.to_string()]
+        };
         let all = self
             .rows(
-                &format!("SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES LIMIT {}", MAX_LINT_RELATIONS + 1),
+                &format!(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES LIMIT {}",
+                    MAX_LINT_RELATIONS + 1
+                ),
                 vec![],
             )
             .await?;
         if all.len() <= MAX_LINT_RELATIONS {
             let scopes = self
-                .rows("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA", vec![])
+                .rows(
+                    "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA",
+                    vec![],
+                )
                 .await?
                 .into_iter()
                 .filter_map(|r| r.into_iter().next().flatten())
@@ -1644,10 +1796,21 @@ impl Session for MysqlSession {
                     Some((it.next().flatten()?, it.next().flatten()?))
                 })
                 .collect();
-            return Ok(LintInfo { version, case_sensitive, search, scopes, all_scopes: true, relations });
+            return Ok(LintInfo {
+                version,
+                case_sensitive,
+                search,
+                scopes,
+                all_scopes: true,
+                relations,
+            });
         }
         if database.is_empty() {
-            return Ok(LintInfo { version, case_sensitive, ..LintInfo::default() });
+            return Ok(LintInfo {
+                version,
+                case_sensitive,
+                ..LintInfo::default()
+            });
         }
         let relations = self
             .rows(
@@ -1659,7 +1822,13 @@ impl Session for MysqlSession {
             .filter_map(|r| r.into_iter().next().flatten())
             .map(|t| (database.to_string(), t))
             .collect();
-        Ok(LintInfo { version, case_sensitive, search, relations, ..LintInfo::default() })
+        Ok(LintInfo {
+            version,
+            case_sensitive,
+            search,
+            relations,
+            ..LintInfo::default()
+        })
     }
 
     async fn user_info(&mut self) -> DbResult<UserInfo> {
@@ -1708,7 +1877,11 @@ impl Session for MysqlSession {
             levels: vec![
                 LevelInfo::new(GrantLevel::Database, MYSQL_DB_PRIVILEGES, true),
                 LevelInfo::new(GrantLevel::Table, MYSQL_TABLE_PRIVILEGES, true),
-                LevelInfo::new(GrantLevel::Column, &["SELECT", "INSERT", "UPDATE", "REFERENCES"], false),
+                LevelInfo::new(
+                    GrantLevel::Column,
+                    &["SELECT", "INSERT", "UPDATE", "REFERENCES"],
+                    false,
+                ),
                 LevelInfo::new(GrantLevel::Function, &routine, true),
                 LevelInfo::new(GrantLevel::Procedure, &routine, true),
             ],
@@ -1731,7 +1904,9 @@ impl Session for MysqlSession {
             .next()
             .and_then(|r| r.into_iter().next().flatten())
             .unwrap_or_default();
-        let current = current.rsplit_once('@').map(|(u, h)| (u.to_string(), h.to_string()));
+        let current = current
+            .rsplit_once('@')
+            .map(|(u, h)| (u.to_string(), h.to_string()));
         let roles_sql = if self.mariadb {
             Some("SELECT User, Host FROM mysql.user WHERE is_role = 'Y'")
         } else if self.version.0 >= 8 {
@@ -1744,11 +1919,19 @@ impl Session for MysqlSession {
             (it.next().unwrap_or_default(), it.next().unwrap_or_default())
         };
         let roles: Vec<(String, String)> = match roles_sql {
-            Some(sql) => self.rows(sql, vec![]).await?.into_iter().map(pair).collect(),
+            Some(sql) => self
+                .rows(sql, vec![])
+                .await?
+                .into_iter()
+                .map(pair)
+                .collect(),
             None => Vec::new(),
         };
         Ok(self
-            .rows("SELECT User, Host FROM mysql.user ORDER BY User, Host", vec![])
+            .rows(
+                "SELECT User, Host FROM mysql.user ORDER BY User, Host",
+                vec![],
+            )
             .await?
             .into_iter()
             .map(pair)
@@ -1764,17 +1947,31 @@ impl Session for MysqlSession {
             .collect())
     }
 
-    async fn user_def(&mut self, name: &str, host: &str, _database: &str) -> DbResult<Option<UserDef>> {
+    async fn user_def(
+        &mut self,
+        name: &str,
+        host: &str,
+        _database: &str,
+    ) -> DbResult<Option<UserDef>> {
         let account = || -> Vec<Value> { vec![name.into(), host.into()] };
         let Some(row) = self
-            .named_rows("SELECT * FROM mysql.user WHERE User = ? AND Host = ?", account())
+            .named_rows(
+                "SELECT * FROM mysql.user WHERE User = ? AND Host = ?",
+                account(),
+            )
             .await?
             .pop()
         else {
             return Ok(None);
         };
-        let yes = |r: &HashMap<String, String>, k: &str| r.get(k).is_some_and(|v| v.eq_ignore_ascii_case("Y"));
-        let num = |k: &str| row.get(k).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        let yes = |r: &HashMap<String, String>, k: &str| {
+            r.get(k).is_some_and(|v| v.eq_ignore_ascii_case("Y"))
+        };
+        let num = |k: &str| {
+            row.get(k)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        };
         let mut def = UserDef {
             name: name.to_string(),
             host: host.to_string(),
@@ -1794,7 +1991,9 @@ impl Session for MysqlSession {
             self.version.0 >= 8
                 && def.locked
                 && def.expired
-                && row.get("authentication_string").is_none_or(|v| v.is_empty())
+                && row
+                    .get("authentication_string")
+                    .is_none_or(|v| v.is_empty())
         };
         let mut lifetime = row.get("password_lifetime").cloned();
         // MariaDB 的 mysql.user 视图里没有有效期和锁定，在 global_priv 的 JSON 里。
@@ -1827,14 +2026,28 @@ impl Session for MysqlSession {
             .collect();
         if !self.mariadb && self.version.0 >= 8 {
             let dynamic = self
-                .rows("SELECT PRIV FROM mysql.global_grants WHERE USER = ? AND HOST = ?", account())
+                .rows(
+                    "SELECT PRIV FROM mysql.global_grants WHERE USER = ? AND HOST = ?",
+                    account(),
+                )
                 .await?;
-            def.global.extend(dynamic.into_iter().filter_map(|r| r.into_iter().next().flatten()).map(|p| p.to_uppercase()));
+            def.global.extend(
+                dynamic
+                    .into_iter()
+                    .filter_map(|r| r.into_iter().next().flatten())
+                    .map(|p| p.to_uppercase()),
+            );
         }
         def.global.sort();
         def.global.dedup();
 
-        for r in self.named_rows("SELECT * FROM mysql.db WHERE User = ? AND Host = ?", account()).await? {
+        for r in self
+            .named_rows(
+                "SELECT * FROM mysql.db WHERE User = ? AND Host = ?",
+                account(),
+            )
+            .await?
+        {
             let mut privileges: Vec<String> = r
                 .iter()
                 .filter(|(_, v)| v.eq_ignore_ascii_case("Y"))
@@ -1897,7 +2110,12 @@ impl Session for MysqlSession {
             def.grants.push(Grant { level, database, name: routine, privileges, grant_option, ..Grant::default() });
         }
         def.grants.sort_by(|a, b| {
-            (a.level, &a.database, &a.name, &a.column).cmp(&(b.level, &b.database, &b.name, &b.column))
+            (a.level, &a.database, &a.name, &a.column).cmp(&(
+                b.level,
+                &b.database,
+                &b.name,
+                &b.column,
+            ))
         });
 
         if self.mariadb {
@@ -1929,13 +2147,22 @@ impl Session for MysqlSession {
                 def.roles.push(RoleGrant { name, host, admin, default, ..RoleGrant::default() });
             }
         }
-        def.roles.sort_by(|a, b| (&a.name, &a.host).cmp(&(&b.name, &b.host)));
+        def.roles
+            .sort_by(|a, b| (&a.name, &a.host).cmp(&(&b.name, &b.host)));
         Ok(Some(def))
     }
 
-    async fn user_script(&mut self, name: &str, host: &str, _database: &str) -> DbResult<Option<Vec<String>>> {
+    async fn user_script(
+        &mut self,
+        name: &str,
+        host: &str,
+        _database: &str,
+    ) -> DbResult<Option<Vec<String>>> {
         let Some(row) = self
-            .named_rows("SELECT * FROM mysql.user WHERE User = ? AND Host = ?", vec![name.into(), host.into()])
+            .named_rows(
+                "SELECT * FROM mysql.user WHERE User = ? AND Host = ?",
+                vec![name.into(), host.into()],
+            )
             .await?
             .pop()
         else {
@@ -1950,7 +2177,10 @@ impl Session for MysqlSession {
             .unwrap_or_default();
         let backslash = !sql_mode.to_uppercase().contains("NO_BACKSLASH_ESCAPES");
         let lit = |s: &str| text_literal(super::DbKind::Mysql, s, backslash);
-        let mariadb_role = self.mariadb && row.get("is_role").is_some_and(|v| v.eq_ignore_ascii_case("Y"));
+        let mariadb_role = self.mariadb
+            && row
+                .get("is_role")
+                .is_some_and(|v| v.eq_ignore_ascii_case("Y"));
         let mut out = Vec::new();
         let account = if mariadb_role {
             let ident = super::DbKind::Mysql.quote_ident(name);
@@ -1960,12 +2190,23 @@ impl Session for MysqlSession {
             let account = format!("{}@{}", lit(name), lit(host));
             // 8.0.17 起认证串可以写成十六进制，caching_sha2_password 的摘要里有不可见字符。
             if !self.mariadb && self.version >= (8, 0, 17) {
-                self.text_rows("SET SESSION print_identified_with_as_hex = ON").await?;
+                self.text_rows("SET SESSION print_identified_with_as_hex = ON")
+                    .await?;
             }
-            out.extend(self.text_rows(&format!("SHOW CREATE USER {account}")).await?.into_iter().filter_map(|r| r.into_iter().next().flatten()));
+            out.extend(
+                self.text_rows(&format!("SHOW CREATE USER {account}"))
+                    .await?
+                    .into_iter()
+                    .filter_map(|r| r.into_iter().next().flatten()),
+            );
             account
         };
-        out.extend(self.text_rows(&format!("SHOW GRANTS FOR {account}")).await?.into_iter().filter_map(|r| r.into_iter().next().flatten()));
+        out.extend(
+            self.text_rows(&format!("SHOW GRANTS FOR {account}"))
+                .await?
+                .into_iter()
+                .filter_map(|r| r.into_iter().next().flatten()),
+        );
         Ok(Some(out))
     }
 
@@ -1975,16 +2216,58 @@ impl Session for MysqlSession {
 }
 
 const MYSQL_TYPES: &[&str] = &[
-    "tinyint", "smallint", "mediumint", "int", "bigint", "decimal", "float", "double", "bit",
-    "char", "varchar", "binary", "varbinary", "tinytext", "text", "mediumtext", "longtext",
-    "tinyblob", "blob", "mediumblob", "longblob", "enum", "set", "date", "time", "datetime",
-    "timestamp", "year", "json", "geometry", "point", "linestring", "polygon",
+    "tinyint",
+    "smallint",
+    "mediumint",
+    "int",
+    "bigint",
+    "decimal",
+    "float",
+    "double",
+    "bit",
+    "char",
+    "varchar",
+    "binary",
+    "varbinary",
+    "tinytext",
+    "text",
+    "mediumtext",
+    "longtext",
+    "tinyblob",
+    "blob",
+    "mediumblob",
+    "longblob",
+    "enum",
+    "set",
+    "date",
+    "time",
+    "datetime",
+    "timestamp",
+    "year",
+    "json",
+    "geometry",
+    "point",
+    "linestring",
+    "polygon",
 ];
 
 /// char、binary 的长度因用途而异，换过去时保留原来的长度。
 fn mysql_type_sizes() -> Vec<TypeSize> {
-    let plain: Vec<&str> = MYSQL_TYPES.iter().copied().filter(|t| !matches!(*t, "char" | "binary")).chain(["integer", "bool", "boolean", "real", "numeric"]).collect();
-    TypeSize::list(&[("varchar", 255, None), ("varbinary", 255, None), ("decimal", 10, Some(2)), ("numeric", 10, Some(2))], &plain)
+    let plain: Vec<&str> = MYSQL_TYPES
+        .iter()
+        .copied()
+        .filter(|t| !matches!(*t, "char" | "binary"))
+        .chain(["integer", "bool", "boolean", "real", "numeric"])
+        .collect();
+    TypeSize::list(
+        &[
+            ("varchar", 255, None),
+            ("varbinary", 255, None),
+            ("decimal", 10, Some(2)),
+            ("numeric", 10, Some(2)),
+        ],
+        &plain,
+    )
 }
 
 /// 实际行格式优先。列是空或 DEFAULT 时才用 CREATE_OPTIONS 里写明的值。
@@ -2014,16 +2297,32 @@ fn mysql_default(v: Option<String>, data_type: &str, extra: &str, mariadb: bool)
         return if v == "NULL" { String::new() } else { v };
     }
     let upper = v.to_ascii_uppercase();
-    let now = ["CURRENT_TIMESTAMP", "NOW(", "LOCALTIME"].iter().any(|p| upper.starts_with(p));
+    let now = ["CURRENT_TIMESTAMP", "NOW(", "LOCALTIME"]
+        .iter()
+        .any(|p| upper.starts_with(p));
     if extra.contains("DEFAULT_GENERATED") {
         let v = unescape(&v);
         return if now { v } else { format!("({v})") };
     }
     let ty = data_type.to_ascii_lowercase();
-    let numeric = ["tinyint", "smallint", "mediumint", "int", "bigint", "decimal", "numeric", "float", "double", "real"]
-        .iter()
-        .any(|p| ty.starts_with(p));
-    if (numeric && v.parse::<f64>().is_ok()) || upper.starts_with("B'") || (now && (ty.starts_with("timestamp") || ty.starts_with("datetime"))) {
+    let numeric = [
+        "tinyint",
+        "smallint",
+        "mediumint",
+        "int",
+        "bigint",
+        "decimal",
+        "numeric",
+        "float",
+        "double",
+        "real",
+    ]
+    .iter()
+    .any(|p| ty.starts_with(p));
+    if (numeric && v.parse::<f64>().is_ok())
+        || upper.starts_with("B'")
+        || (now && (ty.starts_with("timestamp") || ty.starts_with("datetime")))
+    {
         v
     } else {
         text_literal(super::DbKind::Mysql, &v, true)
@@ -2038,10 +2337,19 @@ mod tests {
     fn column_value_options() {
         assert_eq!(
             value_options("enum('a','it''s','x\\\\y','(b)')"),
-            (ValueKind::Enum, vec!["a".into(), "it's".into(), "x\\y".into(), "(b)".into()])
+            (
+                ValueKind::Enum,
+                vec!["a".into(), "it's".into(), "x\\y".into(), "(b)".into()]
+            )
         );
-        assert_eq!(value_options("set('r','w')"), (ValueKind::Set, vec!["r".into(), "w".into()]));
-        assert_eq!(value_options("tinyint(1)"), (ValueKind::Bool, vec!["1".into(), "0".into()]));
+        assert_eq!(
+            value_options("set('r','w')"),
+            (ValueKind::Set, vec!["r".into(), "w".into()])
+        );
+        assert_eq!(
+            value_options("tinyint(1)"),
+            (ValueKind::Bool, vec!["1".into(), "0".into()])
+        );
         assert_eq!(value_options("tinyint(4)"), (ValueKind::Plain, vec![]));
         assert_eq!(value_options("varchar(10)"), (ValueKind::Plain, vec![]));
     }
@@ -2056,7 +2364,10 @@ mod tests {
         );
         let mariadb = "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB\n PARTITION BY HASH (`id`)\nPARTITIONS 4;";
         assert_eq!(partition_clause(mariadb), "HASH (`id`)\nPARTITIONS 4");
-        assert_eq!(partition_clause("CREATE TABLE `t` (`id` int) ENGINE=InnoDB;"), "");
+        assert_eq!(
+            partition_clause("CREATE TABLE `t` (`id` int) ENGINE=InnoDB;"),
+            ""
+        );
     }
 
     #[test]

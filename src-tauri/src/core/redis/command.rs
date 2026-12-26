@@ -2,21 +2,28 @@
 
 /// 命令名（大写），参数为空时为空字符串。
 pub fn name(args: &[Vec<u8>]) -> String {
-    args.first().map(|a| String::from_utf8_lossy(a).to_ascii_uppercase()).unwrap_or_default()
+    args.first()
+        .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+        .unwrap_or_default()
 }
 
 fn sub(args: &[Vec<u8>]) -> String {
-    args.get(1).map(|a| String::from_utf8_lossy(a).to_ascii_uppercase()).unwrap_or_default()
+    args.get(1)
+        .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+        .unwrap_or_default()
 }
 
 /// 危险命令：清空数据、阻塞服务器、改变服务器配置或复制关系，执行前要确认。
 pub fn danger(args: &[Vec<u8>]) -> bool {
     match name(args).as_str() {
-        "FLUSHDB" | "FLUSHALL" | "KEYS" | "SHUTDOWN" | "DEBUG" | "SWAPDB" | "REPLICAOF" | "SLAVEOF"
-        | "FAILOVER" | "MIGRATE" => true,
+        "FLUSHDB" | "FLUSHALL" | "KEYS" | "SHUTDOWN" | "DEBUG" | "SWAPDB" | "REPLICAOF"
+        | "SLAVEOF" | "FAILOVER" | "MIGRATE" => true,
         "CONFIG" => matches!(sub(args).as_str(), "SET" | "RESETSTAT" | "REWRITE"),
         "SCRIPT" | "FUNCTION" => sub(args) == "FLUSH",
-        "CLUSTER" => matches!(sub(args).as_str(), "RESET" | "FLUSHSLOTS" | "FAILOVER" | "FORGET"),
+        "CLUSTER" => matches!(
+            sub(args).as_str(),
+            "RESET" | "FLUSHSLOTS" | "FAILOVER" | "FORGET"
+        ),
         "CLIENT" => sub(args) == "KILL",
         "ACL" => matches!(sub(args).as_str(), "SETUSER" | "DELUSER" | "LOAD"),
         _ => false,
@@ -54,29 +61,124 @@ pub fn builtin_write(args: &[Vec<u8>]) -> bool {
     }
     matches!(
         n.as_str(),
-        "SET" | "SETNX" | "SETEX" | "PSETEX" | "MSET" | "MSETNX" | "GETSET" | "GETDEL" | "GETEX"
-            | "APPEND" | "SETRANGE" | "SETBIT" | "BITFIELD" | "BITOP" | "INCR" | "INCRBY"
-            | "INCRBYFLOAT" | "DECR" | "DECRBY" | "DEL" | "UNLINK" | "RENAME" | "RENAMENX"
-            | "MOVE" | "COPY" | "RESTORE" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT"
-            | "PERSIST" | "HSET" | "HSETNX" | "HMSET" | "HDEL" | "HINCRBY" | "HINCRBYFLOAT"
-            | "HEXPIRE" | "HPEXPIRE" | "HPERSIST" | "HGETDEL" | "HGETEX" | "HSETEX" | "LPUSH"
-            | "LPUSHX" | "RPUSH" | "RPUSHX" | "LPOP" | "RPOP" | "LSET" | "LREM" | "LTRIM"
-            | "LINSERT" | "LMOVE" | "RPOPLPUSH" | "BLPOP" | "BRPOP" | "BLMOVE" | "BRPOPLPUSH"
-            | "LMPOP" | "BLMPOP" | "SADD" | "SREM" | "SPOP" | "SMOVE" | "SINTERSTORE"
-            | "SUNIONSTORE" | "SDIFFSTORE" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX"
-            | "BZPOPMIN" | "BZPOPMAX" | "ZMPOP" | "BZMPOP" | "ZREMRANGEBYRANK"
-            | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANGESTORE" | "ZUNIONSTORE"
-            | "ZINTERSTORE" | "ZDIFFSTORE" | "XADD" | "XDEL" | "XTRIM" | "XGROUP" | "XACK"
-            | "XCLAIM" | "XAUTOCLAIM" | "XSETID" | "PFADD" | "PFMERGE" | "GEOADD"
-            | "GEOSEARCHSTORE" | "SORT" | "EVAL" | "EVALSHA" | "FCALL" | "SCRIPT" | "FUNCTION"
-            | "FLUSHDB" | "FLUSHALL" | "SWAPDB" | "MIGRATE" | "JSON.SET" | "JSON.DEL"
+        "SET"
+            | "SETNX"
+            | "SETEX"
+            | "PSETEX"
+            | "MSET"
+            | "MSETNX"
+            | "GETSET"
+            | "GETDEL"
+            | "GETEX"
+            | "APPEND"
+            | "SETRANGE"
+            | "SETBIT"
+            | "BITFIELD"
+            | "BITOP"
+            | "INCR"
+            | "INCRBY"
+            | "INCRBYFLOAT"
+            | "DECR"
+            | "DECRBY"
+            | "DEL"
+            | "UNLINK"
+            | "RENAME"
+            | "RENAMENX"
+            | "MOVE"
+            | "COPY"
+            | "RESTORE"
+            | "EXPIRE"
+            | "PEXPIRE"
+            | "EXPIREAT"
+            | "PEXPIREAT"
+            | "PERSIST"
+            | "HSET"
+            | "HSETNX"
+            | "HMSET"
+            | "HDEL"
+            | "HINCRBY"
+            | "HINCRBYFLOAT"
+            | "HEXPIRE"
+            | "HPEXPIRE"
+            | "HPERSIST"
+            | "HGETDEL"
+            | "HGETEX"
+            | "HSETEX"
+            | "LPUSH"
+            | "LPUSHX"
+            | "RPUSH"
+            | "RPUSHX"
+            | "LPOP"
+            | "RPOP"
+            | "LSET"
+            | "LREM"
+            | "LTRIM"
+            | "LINSERT"
+            | "LMOVE"
+            | "RPOPLPUSH"
+            | "BLPOP"
+            | "BRPOP"
+            | "BLMOVE"
+            | "BRPOPLPUSH"
+            | "LMPOP"
+            | "BLMPOP"
+            | "SADD"
+            | "SREM"
+            | "SPOP"
+            | "SMOVE"
+            | "SINTERSTORE"
+            | "SUNIONSTORE"
+            | "SDIFFSTORE"
+            | "ZADD"
+            | "ZREM"
+            | "ZINCRBY"
+            | "ZPOPMIN"
+            | "ZPOPMAX"
+            | "BZPOPMIN"
+            | "BZPOPMAX"
+            | "ZMPOP"
+            | "BZMPOP"
+            | "ZREMRANGEBYRANK"
+            | "ZREMRANGEBYSCORE"
+            | "ZREMRANGEBYLEX"
+            | "ZRANGESTORE"
+            | "ZUNIONSTORE"
+            | "ZINTERSTORE"
+            | "ZDIFFSTORE"
+            | "XADD"
+            | "XDEL"
+            | "XTRIM"
+            | "XGROUP"
+            | "XACK"
+            | "XCLAIM"
+            | "XAUTOCLAIM"
+            | "XSETID"
+            | "PFADD"
+            | "PFMERGE"
+            | "GEOADD"
+            | "GEOSEARCHSTORE"
+            | "SORT"
+            | "EVAL"
+            | "EVALSHA"
+            | "FCALL"
+            | "SCRIPT"
+            | "FUNCTION"
+            | "FLUSHDB"
+            | "FLUSHALL"
+            | "SWAPDB"
+            | "MIGRATE"
+            | "JSON.SET"
+            | "JSON.DEL"
     )
 }
 
 /// 命令行里不能执行的命令：订阅和 MONITOR 会让连接进入推送模式，不再返回普通结果。
 /// 执行 Lua 脚本的命令，停止时要用 `SCRIPT KILL`。
 pub fn is_script(args: &[Vec<u8>]) -> bool {
-    matches!(name(args).as_str(), "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO")
+    matches!(
+        name(args).as_str(),
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO"
+    )
 }
 
 pub fn unsupported(args: &[Vec<u8>]) -> bool {
@@ -90,11 +192,17 @@ pub fn unsupported(args: &[Vec<u8>]) -> bool {
 
 /// 参数里可能有密码的命令，不记入历史。
 pub fn sensitive(args: &[Vec<u8>]) -> bool {
-    let has = |word: &str| args.iter().skip(1).any(|a| a.eq_ignore_ascii_case(word.as_bytes()));
+    let has = |word: &str| {
+        args.iter()
+            .skip(1)
+            .any(|a| a.eq_ignore_ascii_case(word.as_bytes()))
+    };
     match name(args).as_str() {
         "AUTH" => true,
         "ACL" => sub(args) == "SETUSER",
-        "CONFIG" => sub(args) == "SET" && (has("requirepass") || has("masterauth") || has("masteruser")),
+        "CONFIG" => {
+            sub(args) == "SET" && (has("requirepass") || has("masterauth") || has("masteruser"))
+        }
         "MIGRATE" => has("AUTH") || has("AUTH2"),
         _ => false,
     }

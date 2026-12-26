@@ -136,7 +136,8 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
                     table: String::new(),
                     args: String::new(),
                 };
-                pool.ddl(conn_id, &req.database, &req.schema, &table).await?
+                pool.ddl(conn_id, &req.database, &req.schema, &table)
+                    .await?
             } else {
                 String::new()
             };
@@ -193,7 +194,12 @@ pub async fn run(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiResult<Run
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "postgres".into());
             if db == target {
-                db = if target == "postgres" { "template1" } else { "postgres" }.into();
+                db = if target == "postgres" {
+                    "template1"
+                } else {
+                    "postgres"
+                }
+                .into();
             }
             db
         }
@@ -279,7 +285,11 @@ async fn exec_all(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> ApiRes
         }
         let n = i + 1;
         let msg = if tx {
-            msg!("err.object.stmtFailedRolledBack", "第 {n} 条语句执行失败，已回滚", n)
+            msg!(
+                "err.object.stmtFailedRolledBack",
+                "第 {n} 条语句执行失败，已回滚",
+                n
+            )
         } else {
             msg!("err.object.stmtFailed", "第 {n} 条语句执行失败", n)
         };

@@ -21,8 +21,8 @@ use super::pool::DbPool;
 use super::sqlfile::Discard;
 use super::task::{TaskCtl, Throttle};
 use crate::core::db::{
-    Canceller, Cell, Column, DbError, DbKind, DbObject, DbResult, ObjRef, ObjectKind, ResultSink, Session,
-    query_scalar, query_strings,
+    Canceller, Cell, Column, DbError, DbKind, DbObject, DbResult, ObjRef, ObjectKind, ResultSink,
+    Session, query_scalar, query_strings,
 };
 use crate::core::dump::{self, Content, drop_if_exists, sort_views};
 use crate::core::export::is_number;
@@ -197,10 +197,17 @@ pub struct PlanTable {
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum TransferEvent {
     /// 开始写入：要处理的表（按处理顺序）和其他对象的数量。
-    Plan { tables: Vec<PlanTable>, objects: usize },
+    Plan {
+        tables: Vec<PlanTable>,
+        objects: usize,
+    },
     Table {
         index: usize,
         state: TableState,
@@ -209,7 +216,9 @@ pub enum TransferEvent {
         errors: u64,
         elapsed_ms: u64,
     },
-    Log { entry: LogEntry },
+    Log {
+        entry: LogEntry,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -251,14 +260,25 @@ fn kind_msg(kind: ObjectKind) -> Msg {
 /// SQLite 没有声明类型的列：按前 1000 个非空值的存储类型推断。
 async fn infer_sqlite_types(s: &mut dyn Session, database: &str, t: &mut TableDef) {
     let table = DbKind::Sqlite.qualified(database, "", &t.name);
-    for c in t.columns.iter_mut().filter(|c| c.data_type.trim().is_empty()) {
+    for c in t
+        .columns
+        .iter_mut()
+        .filter(|c| c.data_type.trim().is_empty())
+    {
         let col = DbKind::Sqlite.quote_ident(&c.name);
-        let sql = format!("SELECT DISTINCT typeof({col}) FROM (SELECT {col} FROM {table} WHERE {col} IS NOT NULL LIMIT 1000)");
+        let sql = format!(
+            "SELECT DISTINCT typeof({col}) FROM (SELECT {col} FROM {table} WHERE {col} IS NOT NULL LIMIT 1000)"
+        );
         let types: Vec<String> = match query_strings(s, &sql).await {
-            Ok(rows) => rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect(),
+            Ok(rows) => rows
+                .into_iter()
+                .filter_map(|r| r.into_iter().next().flatten())
+                .collect(),
             Err(_) => continue,
         };
-        let all = |allowed: &[&str]| !types.is_empty() && types.iter().all(|t| allowed.contains(&t.as_str()));
+        let all = |allowed: &[&str]| {
+            !types.is_empty() && types.iter().all(|t| allowed.contains(&t.as_str()))
+        };
         c.data_type = if all(&["integer"]) {
             "INTEGER"
         } else if all(&["integer", "real"]) {
@@ -320,7 +340,16 @@ fn plan(
         .map(|t| {
             let o = opt(&t.name);
             let target = target_name(&t.name);
-            let c = convert_table(from, to, &t, &target, &copts, o.map_or(&empty, |o| &o.types), &rename, &mut used);
+            let c = convert_table(
+                from,
+                to,
+                &t,
+                &target,
+                &copts,
+                o.map_or(&empty, |o| &o.types),
+                &rename,
+                &mut used,
+            );
             TablePlan {
                 filter: o.map(|o| o.filter.trim().to_string()).unwrap_or_default(),
                 source: t,
@@ -340,8 +369,15 @@ fn plan(
 fn align_foreign_keys(to: DbKind, plans: &mut [TablePlan], table_opts: &[TableOpt]) {
     let mut changes: Vec<(usize, String, String)> = Vec::new();
     for (i, p) in plans.iter().enumerate() {
-        for fk in p.target.foreign_keys.iter().filter(|f| f.ref_schema.is_empty()) {
-            let Some(r) = plans.iter().find(|r| r.target.name == fk.ref_table) else { continue };
+        for fk in p
+            .target
+            .foreign_keys
+            .iter()
+            .filter(|f| f.ref_schema.is_empty())
+        {
+            let Some(r) = plans.iter().find(|r| r.target.name == fk.ref_table) else {
+                continue;
+            };
             for (col, ref_col) in fk.columns.iter().zip(&fk.ref_columns) {
                 let (Some(c), Some(rc)) = (
                     p.target.columns.iter().find(|c| &c.name == col),
@@ -349,7 +385,10 @@ fn align_foreign_keys(to: DbKind, plans: &mut [TablePlan], table_opts: &[TableOp
                 ) else {
                     continue;
                 };
-                if c.data_type != rc.data_type && family(to, &c.data_type) == Family::Integer && family(to, &rc.data_type) == Family::Integer {
+                if c.data_type != rc.data_type
+                    && family(to, &c.data_type) == Family::Integer
+                    && family(to, &rc.data_type) == Family::Integer
+                {
                     changes.push((i, col.clone(), rc.data_type.clone()));
                 }
             }
@@ -357,10 +396,12 @@ fn align_foreign_keys(to: DbKind, plans: &mut [TablePlan], table_opts: &[TableOp
     }
     for (i, col, ty) in changes {
         let p = &mut plans[i];
-        let Some(m) = p.columns.iter_mut().find(|m| m.target == col) else { continue };
-        let overridden = table_opts
-            .iter()
-            .any(|t| t.name == p.source.name && t.types.get(&m.name).is_some_and(|v| !v.trim().is_empty()));
+        let Some(m) = p.columns.iter_mut().find(|m| m.target == col) else {
+            continue;
+        };
+        let overridden = table_opts.iter().any(|t| {
+            t.name == p.source.name && t.types.get(&m.name).is_some_and(|v| !v.trim().is_empty())
+        });
         if overridden {
             continue;
         }
@@ -375,17 +416,25 @@ fn align_foreign_keys(to: DbKind, plans: &mut [TablePlan], table_opts: &[TableOp
 fn ordered(defs: Vec<TableDef>) -> Vec<TableDef> {
     let order = table_order(&defs);
     let mut slots: Vec<Option<TableDef>> = defs.into_iter().map(Some).collect();
-    order.into_iter().map(|i| slots[i].take().unwrap()).collect()
+    order
+        .into_iter()
+        .map(|i| slots[i].take().unwrap())
+        .collect()
 }
 
 /// 读取要预览的表，返回字段映射。
 pub async fn map(pool: &DbPool, req: &MapReq) -> ApiResult<Vec<TableMap>> {
     let from = pool.conn(&req.source.conn_id)?.kind;
-    let mut s = pool.temp_session(&req.source.conn_id, &req.source.database).await?;
+    let mut s = pool
+        .temp_session(&req.source.conn_id, &req.source.database)
+        .await?;
     let r = async {
         let mut defs = Vec::new();
         for t in &req.tables {
-            if let Some(mut d) = s.table_def(&req.source.database, &req.source.schema, &t.name).await? {
+            if let Some(mut d) = s
+                .table_def(&req.source.database, &req.source.schema, &t.name)
+                .await?
+            {
                 if from == DbKind::Sqlite && req.target_kind != DbKind::Sqlite {
                     infer_sqlite_types(&mut *s, &req.source.database, &mut d).await;
                 }
@@ -445,15 +494,18 @@ impl Out {
     async fn exec(&mut self, sql: &str) -> Result<(), DbError> {
         match self {
             Out::Db(s) => s.execute(sql, &mut Discard).await,
-            Out::File(w) => {
-                w.write_all(sql.as_bytes()).and_then(|_| w.write_all(b";\n")).map_err(|e| DbError::lost(e.to_string()))
-            }
+            Out::File(w) => w
+                .write_all(sql.as_bytes())
+                .and_then(|_| w.write_all(b";\n"))
+                .map_err(|e| DbError::lost(e.to_string())),
         }
     }
 
     fn write_raw(&mut self, text: &str) -> Result<(), DbError> {
         match self {
-            Out::File(w) => w.write_all(text.as_bytes()).map_err(|e| DbError::lost(e.to_string())),
+            Out::File(w) => w
+                .write_all(text.as_bytes())
+                .map_err(|e| DbError::lost(e.to_string())),
             Out::Db(_) => Ok(()),
         }
     }
@@ -538,7 +590,11 @@ impl Engine<'_> {
 
     fn scope(&self) -> Scope<'_> {
         // 写文件时不带库名，在哪个库里执行就写入哪个库；PostgreSQL 带上模式。
-        let database = if self.file() { "" } else { self.target.database.as_str() };
+        let database = if self.file() {
+            ""
+        } else {
+            self.target.database.as_str()
+        };
         Scope {
             kind: self.to,
             database,
@@ -551,7 +607,8 @@ impl Engine<'_> {
     }
 
     fn sname(&self, name: &str) -> String {
-        self.from.qualified(&self.source.database, &self.source.schema, name)
+        self.from
+            .qualified(&self.source.database, &self.source.schema, name)
     }
 
     fn lit(&self, s: &str) -> String {
@@ -579,7 +636,9 @@ impl Engine<'_> {
                 e
             }),
         };
-        let _ = self.channel.send(TransferEvent::Log { entry: entry.clone() });
+        let _ = self.channel.send(TransferEvent::Log {
+            entry: entry.clone(),
+        });
         if self.log.len() < MAX_ENTRIES {
             self.log.push(entry);
         }
@@ -638,13 +697,20 @@ impl Engine<'_> {
         let list = || self.existing.iter().filter(|o| kinds.contains(&o.kind));
         list()
             .find(|o| o.name == name)
-            .or_else(|| (self.to != DbKind::Postgres).then(|| list().find(|o| o.name.eq_ignore_ascii_case(name))).flatten())
+            .or_else(|| {
+                (self.to != DbKind::Postgres)
+                    .then(|| list().find(|o| o.name.eq_ignore_ascii_case(name)))
+                    .flatten()
+            })
             .map(|o| o.name.clone())
     }
 
     async fn setup_source(&mut self, src: &mut dyn Session, snapshot: bool) -> DbResult<()> {
         let mut stmts: Vec<&str> = match self.from {
-            DbKind::Mysql => vec!["SET SESSION net_write_timeout = 3600", "SET time_zone = '+00:00'"],
+            DbKind::Mysql => vec![
+                "SET SESSION net_write_timeout = 3600",
+                "SET time_zone = '+00:00'",
+            ],
             DbKind::Postgres => vec!["SET TIME ZONE 'UTC'", "SET extra_float_digits = 3"],
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
         };
@@ -655,7 +721,9 @@ impl Engine<'_> {
                     "START TRANSACTION WITH CONSISTENT SNAPSHOT",
                 ][..],
                 DbKind::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"][..],
-                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &["BEGIN"][..],
+                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+                    &["BEGIN"][..]
+                }
             });
         }
         for sql in stmts {
@@ -745,7 +813,10 @@ impl Engine<'_> {
             if !self.source.schema.is_empty() {
                 h.push_str(&format!("-- Source schema: {}\n", self.source.schema));
             }
-            h.push_str(&format!("-- Date: {}\n\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
+            h.push_str(&format!(
+                "-- Date: {}\n\n",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+            ));
             h.push_str(&dump::preamble(to, true, &self.target.schema));
             if let Some(sql) = self.search_path() {
                 h.push_str(&format!("{sql};\n\n"));
@@ -767,7 +838,9 @@ impl Engine<'_> {
         if self.opts.disable_fk_checks {
             match to {
                 DbKind::Mysql => stmts.push("SET FOREIGN_KEY_CHECKS = 0"),
-                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => stmts.push("PRAGMA foreign_keys = OFF"),
+                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+                    stmts.push("PRAGMA foreign_keys = OFF")
+                }
                 DbKind::Postgres => {}
             }
         }
@@ -779,7 +852,9 @@ impl Engine<'_> {
             s.execute(sql, &mut Discard).await?;
         }
         let backslash = to != DbKind::Mysql
-            || !query_scalar(s, "SELECT @@SESSION.sql_mode").await?.contains("NO_BACKSLASH_ESCAPES");
+            || !query_scalar(s, "SELECT @@SESSION.sql_mode")
+                .await?
+                .contains("NO_BACKSLASH_ESCAPES");
         let existing = s.objects(&database, &schema).await?;
         self.backslash = backslash;
         self.existing = existing;
@@ -791,13 +866,24 @@ impl Engine<'_> {
         let mut dropped = HashSet::new();
         let view_kinds = [ObjectKind::View, ObjectKind::MaterializedView];
         for v in views.iter().rev() {
-            let name = if self.file() { Some(v.name.clone()) } else { self.find_existing(&view_kinds, &v.name) };
+            let name = if self.file() {
+                Some(v.name.clone())
+            } else {
+                self.find_existing(&view_kinds, &v.name)
+            };
             let Some(name) = name else { continue };
-            let o = ObjRef { name: name.clone(), ..v.obj_ref() };
+            let o = ObjRef {
+                name: name.clone(),
+                ..v.obj_ref()
+            };
             let sql = drop_if_exists(self.to, &o, &|n| self.tname(n), false);
             self.info(msg!("transfer.log.drop", "删除 {name}", name = &name));
             if let Err(e) = self.out.exec(&sql).await {
-                self.fail(msg!("transfer.log.dropFailed", "删除 {name} 失败", name = &name), &sql, e);
+                self.fail(
+                    msg!("transfer.log.dropFailed", "删除 {name} 失败", name = &name),
+                    &sql,
+                    e,
+                );
                 if self.halted {
                     return dropped;
                 }
@@ -807,7 +893,11 @@ impl Engine<'_> {
             if self.ctl.stopped() {
                 break;
             }
-            let name = if self.file() { Some(p.target.name.clone()) } else { self.find_existing(&[ObjectKind::Table], &p.target.name) };
+            let name = if self.file() {
+                Some(p.target.name.clone())
+            } else {
+                self.find_existing(&[ObjectKind::Table], &p.target.name)
+            };
             let Some(name) = name else { continue };
             let o = ObjRef {
                 kind: ObjectKind::Table,
@@ -823,7 +913,11 @@ impl Engine<'_> {
                     dropped.insert(i);
                 }
                 Err(e) => {
-                    self.fail(msg!("transfer.log.dropFailed", "删除 {name} 失败", name = &name), &sql, e);
+                    self.fail(
+                        msg!("transfer.log.dropFailed", "删除 {name} 失败", name = &name),
+                        &sql,
+                        e,
+                    );
                     if self.halted {
                         break;
                     }
@@ -842,15 +936,24 @@ impl Engine<'_> {
         if self.from != self.to {
             self.entry(
                 Level::Warn,
-                msg!("transfer.log.skipObject", "{kind} {name} 不能在不同类型的数据库之间传输，已跳过", kind = kind_msg(o.kind), name = &name),
+                msg!(
+                    "transfer.log.skipObject",
+                    "{kind} {name} 不能在不同类型的数据库之间传输，已跳过",
+                    kind = kind_msg(o.kind),
+                    name = &name
+                ),
                 None,
                 None,
             );
             return false;
         }
         let kinds = match o.kind {
-            ObjectKind::View | ObjectKind::MaterializedView => vec![ObjectKind::View, ObjectKind::MaterializedView],
-            ObjectKind::Function | ObjectKind::Procedure => vec![ObjectKind::Function, ObjectKind::Procedure],
+            ObjectKind::View | ObjectKind::MaterializedView => {
+                vec![ObjectKind::View, ObjectKind::MaterializedView]
+            }
+            ObjectKind::Function | ObjectKind::Procedure => {
+                vec![ObjectKind::Function, ObjectKind::Procedure]
+            }
             k => vec![k],
         };
         let is_view = matches!(o.kind, ObjectKind::View | ObjectKind::MaterializedView);
@@ -864,14 +967,21 @@ impl Engine<'_> {
             if !self.opts.drop {
                 self.entry(
                     Level::Warn,
-                    msg!("transfer.log.objectExists", "目标中已有 {name}，跳过", name = &existing),
+                    msg!(
+                        "transfer.log.objectExists",
+                        "目标中已有 {name}，跳过",
+                        name = &existing
+                    ),
                     None,
                     None,
                 );
                 return false;
             }
             if !is_view {
-                let r = ObjRef { name: existing.clone(), ..o.obj_ref() };
+                let r = ObjRef {
+                    name: existing.clone(),
+                    ..o.obj_ref()
+                };
                 let sql = drop_if_exists(self.to, &r, &|n| self.tname(n), false);
                 self.info(msg!("transfer.log.drop", "删除 {name}", name = &existing));
                 if let Err(e) = self.out.exec(&sql).await {
@@ -938,7 +1048,12 @@ impl Engine<'_> {
                 self.halted |= !self.opts.continue_on_error;
                 self.entry(
                     Level::Error,
-                    msg!("transfer.log.tableInvalid", "无法生成表 {name} 的建表语句：{detail}", name = &name, detail = m),
+                    msg!(
+                        "transfer.log.tableInvalid",
+                        "无法生成表 {name} 的建表语句：{detail}",
+                        name = &name,
+                        detail = m
+                    ),
                     None,
                     None,
                 );
@@ -952,7 +1067,8 @@ impl Engine<'_> {
             Cell::Null => s.push_str("NULL"),
             Cell::Bin { hex, .. } => s.push_str(&bin_literal(self.to, &hex)),
             Cell::Text(v)
-                if (matches!(fam, Family::Integer | Family::Numeric) || (fam == Family::Bool && self.to != DbKind::Postgres))
+                if (matches!(fam, Family::Integer | Family::Numeric)
+                    || (fam == Family::Bool && self.to != DbKind::Postgres))
                     && is_number(&v) =>
             {
                 s.push_str(&v)
@@ -967,10 +1083,16 @@ impl Engine<'_> {
         }
         self.out.exec(&format!("SAVEPOINT {SAVEPOINT}")).await?;
         match self.out.exec(sql).await {
-            Ok(()) => self.out.exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}")).await,
+            Ok(()) => {
+                self.out
+                    .exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}"))
+                    .await
+            }
             Err(e) => {
                 if !e.connection_lost {
-                    self.out.exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}")).await?;
+                    self.out
+                        .exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
+                        .await?;
                 }
                 Err(e)
             }
@@ -986,7 +1108,12 @@ impl Engine<'_> {
             let name = w.name.clone();
             self.entry(
                 Level::Error,
-                msg!("transfer.log.rowError", "表 {name} 第 {row} 行写入失败", name, row),
+                msg!(
+                    "transfer.log.rowError",
+                    "表 {name} 第 {row} 行写入失败",
+                    name,
+                    row
+                ),
                 Some(sql),
                 Some(e),
             );
@@ -1042,7 +1169,11 @@ impl Engine<'_> {
                         s.push_str(", ");
                     }
                     let c = w.convs.get(i).copied().unwrap_or_default().apply(c);
-                    self.value(c, w.families.get(i).copied().unwrap_or(Family::Other), &mut s);
+                    self.value(
+                        c,
+                        w.families.get(i).copied().unwrap_or(Family::Other),
+                        &mut s,
+                    );
                 }
                 s.push(')');
                 w.read += 1;
@@ -1065,26 +1196,54 @@ impl Engine<'_> {
     }
 
     /// 复制一张表的数据。existed 表示写入目标中已有的表。
-    async fn copy_data(&mut self, src: &mut dyn Session, index: usize, p: &TablePlan, existed: bool) -> TableState {
+    async fn copy_data(
+        &mut self,
+        src: &mut dyn Session,
+        index: usize,
+        p: &TablePlan,
+        existed: bool,
+    ) -> TableState {
         let name = p.target.name.clone();
         let target = self.tname(&name);
         // 目标列：新建的表按转换后的定义，已有的表按目标里实际的列。
         let mut cols: Vec<(&ColumnMap, String, Family)> = Vec::new();
         let identity = if existed {
             let (db, schema) = (self.target.database.clone(), self.target.schema.clone());
-            let info = match self.out.session().expect("目标是数据库").columns(&db, &schema, &name).await {
+            let info = match self
+                .out
+                .session()
+                .expect("目标是数据库")
+                .columns(&db, &schema, &name)
+                .await
+            {
                 Ok(c) => c,
                 Err(e) => {
-                    self.fail(msg!("transfer.log.copyFailed", "复制表 {name} 的数据失败", name = &name), "", e);
+                    self.fail(
+                        msg!(
+                            "transfer.log.copyFailed",
+                            "复制表 {name} 的数据失败",
+                            name = &name
+                        ),
+                        "",
+                        e,
+                    );
                     return TableState::Failed;
                 }
             };
             for m in p.columns.iter().filter(|m| m.copy) {
-                match info.iter().find(|c| c.name.eq_ignore_ascii_case(&m.target) && !c.generated) {
+                match info
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&m.target) && !c.generated)
+                {
                     Some(c) => cols.push((m, c.name.clone(), family(self.to, &c.type_name))),
                     None => self.entry(
                         Level::Warn,
-                        msg!("transfer.log.skipColumn", "目标表 {name} 没有列 {column}，跳过这一列", name = &name, column = &m.target),
+                        msg!(
+                            "transfer.log.skipColumn",
+                            "目标表 {name} 没有列 {column}，跳过这一列",
+                            name = &name,
+                            column = &m.target
+                        ),
                         None,
                         None,
                     ),
@@ -1093,7 +1252,12 @@ impl Engine<'_> {
             info.iter().any(|c| c.auto_increment)
         } else {
             for m in p.columns.iter().filter(|m| m.copy) {
-                let ty = p.target.columns.iter().find(|c| c.name == m.target).map_or("", |c| c.data_type.as_str());
+                let ty = p
+                    .target
+                    .columns
+                    .iter()
+                    .find(|c| c.name == m.target)
+                    .map_or("", |c| c.data_type.as_str());
                 cols.push((m, m.target.clone(), family(self.to, ty)));
             }
             p.target.columns.iter().any(|c| c.auto_increment)
@@ -1102,16 +1266,34 @@ impl Engine<'_> {
             return TableState::Done;
         }
         let source = self.sname(&p.source.name);
-        let only = if self.from == DbKind::Postgres { "ONLY " } else { "" };
-        let filter = if p.filter.is_empty() { String::new() } else { format!(" WHERE ({})", p.filter) };
+        let only = if self.from == DbKind::Postgres {
+            "ONLY "
+        } else {
+            ""
+        };
+        let filter = if p.filter.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE ({})", p.filter)
+        };
         let select = format!(
             "SELECT {} FROM {only}{source}{filter}",
-            cols.iter().map(|(m, ..)| self.from.quote_ident(&m.name)).collect::<Vec<_>>().join(", ")
+            cols.iter()
+                .map(|(m, ..)| self.from.quote_ident(&m.name))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
-        let overriding = if self.to == DbKind::Postgres && identity { " OVERRIDING SYSTEM VALUE" } else { "" };
+        let overriding = if self.to == DbKind::Postgres && identity {
+            " OVERRIDING SYSTEM VALUE"
+        } else {
+            ""
+        };
         let head = format!(
             "INSERT INTO {target} ({}){overriding} VALUES",
-            cols.iter().map(|(_, n, _)| self.to.quote_ident(n)).collect::<Vec<_>>().join(", ")
+            cols.iter()
+                .map(|(_, n, _)| self.to.quote_ident(n))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         let pg_src = self.from == DbKind::Postgres;
         let mut w = TableWrite {
@@ -1120,7 +1302,13 @@ impl Engine<'_> {
             head,
             convs: cols
                 .iter()
-                .map(|(m, ..)| if self.from == self.to { Conv::None } else { value_conv(self.from, self.to, &m.source_type) })
+                .map(|(m, ..)| {
+                    if self.from == self.to {
+                        Conv::None
+                    } else {
+                        value_conv(self.from, self.to, &m.source_type)
+                    }
+                })
                 .collect(),
             families: cols.iter().map(|(.., f)| *f).collect(),
             batch: Vec::new(),
@@ -1134,8 +1322,20 @@ impl Engine<'_> {
         };
 
         // PostgreSQL 的读取在事务里，语句出错（例如条件写错）会让整个事务不可用，用保存点隔开。
-        if pg_src && let Err(e) = src.execute(&format!("SAVEPOINT {READ_SAVEPOINT}"), &mut Discard).await {
-            self.fail(msg!("transfer.log.copyFailed", "复制表 {name} 的数据失败", name = &name), "", e);
+        if pg_src
+            && let Err(e) = src
+                .execute(&format!("SAVEPOINT {READ_SAVEPOINT}"), &mut Discard)
+                .await
+        {
+            self.fail(
+                msg!(
+                    "transfer.log.copyFailed",
+                    "复制表 {name} 的数据失败",
+                    name = &name
+                ),
+                "",
+                e,
+            );
             return TableState::Failed;
         }
         let count_sql = format!("SELECT COUNT(*) FROM {only}{source}{filter}");
@@ -1143,23 +1343,54 @@ impl Engine<'_> {
             Ok(n) => w.total = n.parse().ok(),
             Err(e) => {
                 if pg_src {
-                    let _ = src.execute(&format!("ROLLBACK TO SAVEPOINT {READ_SAVEPOINT}"), &mut Discard).await;
+                    let _ = src
+                        .execute(
+                            &format!("ROLLBACK TO SAVEPOINT {READ_SAVEPOINT}"),
+                            &mut Discard,
+                        )
+                        .await;
                 }
-                self.fail(msg!("transfer.log.copyFailed", "复制表 {name} 的数据失败", name = &name), &count_sql, e);
+                self.fail(
+                    msg!(
+                        "transfer.log.copyFailed",
+                        "复制表 {name} 的数据失败",
+                        name = &name
+                    ),
+                    &count_sql,
+                    e,
+                );
                 return TableState::Failed;
             }
         }
         self.table_event(&w, TableState::Running);
 
-        if w.in_tx && let Err(e) = self.out.exec(dml::begin(self.to)).await {
-            self.fail(msg!("transfer.log.copyFailed", "复制表 {name} 的数据失败", name = &name), dml::begin(self.to), e);
+        if w.in_tx
+            && let Err(e) = self.out.exec(dml::begin(self.to)).await
+        {
+            self.fail(
+                msg!(
+                    "transfer.log.copyFailed",
+                    "复制表 {name} 的数据失败",
+                    name = &name
+                ),
+                dml::begin(self.to),
+                e,
+            );
             return TableState::Failed;
         }
         if existed && self.opts.empty && !self.emptied {
             let sql = self.scope().empty(&name);
             self.info(msg!("transfer.log.empty", "清空表 {name}", name = &name));
             if let Err(e) = self.out.exec(&sql).await {
-                self.fail(msg!("transfer.log.copyFailed", "复制表 {name} 的数据失败", name = &name), &sql, e);
+                self.fail(
+                    msg!(
+                        "transfer.log.copyFailed",
+                        "复制表 {name} 的数据失败",
+                        name = &name
+                    ),
+                    &sql,
+                    e,
+                );
             }
         }
 
@@ -1168,7 +1399,10 @@ impl Engine<'_> {
         } else {
             let (tx, rx) = mpsc::channel::<Vec<Vec<Cell>>>(4);
             let reader = async {
-                let mut sink = Reader { tx, first_set: true };
+                let mut sink = Reader {
+                    tx,
+                    first_set: true,
+                };
                 let r = src.execute(&select, &mut sink).await;
                 drop(sink);
                 r
@@ -1180,11 +1414,25 @@ impl Engine<'_> {
         if let Err(e) = &read_result
             && !cancelled
         {
-            self.fail(msg!("transfer.log.copyFailed", "复制表 {name} 的数据失败", name = &name), &select, e.clone());
+            self.fail(
+                msg!(
+                    "transfer.log.copyFailed",
+                    "复制表 {name} 的数据失败",
+                    name = &name
+                ),
+                &select,
+                e.clone(),
+            );
         }
         if pg_src {
-            let sp = if read_result.is_err() { "ROLLBACK TO SAVEPOINT" } else { "RELEASE SAVEPOINT" };
-            let _ = src.execute(&format!("{sp} {READ_SAVEPOINT}"), &mut Discard).await;
+            let sp = if read_result.is_err() {
+                "ROLLBACK TO SAVEPOINT"
+            } else {
+                "RELEASE SAVEPOINT"
+            };
+            let _ = src
+                .execute(&format!("{sp} {READ_SAVEPOINT}"), &mut Discard)
+                .await;
         }
         let failed = cancelled || self.halted || read_result.is_err();
         if w.in_tx {
@@ -1195,15 +1443,32 @@ impl Engine<'_> {
                 Ok(()) if rollback => w.rows = 0,
                 Ok(()) => {}
                 Err(e) => {
-                    self.fail(msg!("transfer.log.copyFailed", "复制表 {name} 的数据失败", name = &name), sql, e);
+                    self.fail(
+                        msg!(
+                            "transfer.log.copyFailed",
+                            "复制表 {name} 的数据失败",
+                            name = &name
+                        ),
+                        sql,
+                        e,
+                    );
                     w.rows = 0;
                 }
             }
         }
         self.rows += w.rows;
-        let state = if failed || (w.errors > 0 && !self.opts.continue_on_error) { TableState::Failed } else { TableState::Done };
+        let state = if failed || (w.errors > 0 && !self.opts.continue_on_error) {
+            TableState::Failed
+        } else {
+            TableState::Done
+        };
         if !cancelled {
-            self.info(msg!("transfer.log.copied", "表 {name} 写入 {rows} 行", name = &name, rows = w.rows));
+            self.info(msg!(
+                "transfer.log.copied",
+                "表 {name} 写入 {rows} 行",
+                name = &name,
+                rows = w.rows
+            ));
         }
         self.table_event(&w, state);
         state
@@ -1220,12 +1485,22 @@ impl Engine<'_> {
                 Some(s) => s
                     .columns(&db, &schema, &p.target.name)
                     .await
-                    .map(|c| c.into_iter().filter(|c| c.auto_increment).map(|c| c.name).collect())
+                    .map(|c| {
+                        c.into_iter()
+                            .filter(|c| c.auto_increment)
+                            .map(|c| c.name)
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 None => Vec::new(),
             }
         } else {
-            p.target.columns.iter().filter(|c| c.auto_increment).map(|c| c.name.clone()).collect()
+            p.target
+                .columns
+                .iter()
+                .filter(|c| c.auto_increment)
+                .map(|c| c.name.clone())
+                .collect()
         };
         let table = self.tname(&p.target.name);
         for c in cols {
@@ -1237,7 +1512,15 @@ impl Engine<'_> {
             );
             if let Err(e) = self.out.exec(&sql).await {
                 let name = p.target.name.clone();
-                self.fail(msg!("transfer.log.sequenceFailed", "设置表 {name} 的自增值失败", name), &sql, e);
+                self.fail(
+                    msg!(
+                        "transfer.log.sequenceFailed",
+                        "设置表 {name} 的自增值失败",
+                        name
+                    ),
+                    &sql,
+                    e,
+                );
             }
         }
     }
@@ -1247,7 +1530,12 @@ impl Engine<'_> {
         if self.from != DbKind::Postgres || self.to != DbKind::Postgres || self.stopped() {
             return;
         }
-        let Ok(rows) = query_strings(src, &format!("SELECT last_value, is_called FROM {}", self.sname(&o.name))).await else {
+        let Ok(rows) = query_strings(
+            src,
+            &format!("SELECT last_value, is_called FROM {}", self.sname(&o.name)),
+        )
+        .await
+        else {
             return;
         };
         let Some(r) = rows.first() else { return };
@@ -1255,19 +1543,45 @@ impl Engine<'_> {
             "SELECT setval({}, {}, {})",
             self.lit(&self.tname(&o.name)),
             r[0].as_deref().unwrap_or("1"),
-            if r[1].as_deref() == Some("t") { "true" } else { "false" }
+            if r[1].as_deref() == Some("t") {
+                "true"
+            } else {
+                "false"
+            }
         );
         if let Err(e) = self.out.exec(&sql).await {
             let name = o.name.clone();
-            self.fail(msg!("transfer.log.sequenceFailed", "设置表 {name} 的自增值失败", name), &sql, e);
+            self.fail(
+                msg!(
+                    "transfer.log.sequenceFailed",
+                    "设置表 {name} 的自增值失败",
+                    name
+                ),
+                &sql,
+                e,
+            );
         }
     }
 
-    async fn run(&mut self, src: &mut dyn Session, req: &TransferReq, snapshot: bool, same_place: bool) -> ApiResult<()> {
+    async fn run(
+        &mut self,
+        src: &mut dyn Session,
+        req: &TransferReq,
+        snapshot: bool,
+        same_place: bool,
+    ) -> ApiResult<()> {
         self.setup_source(src, snapshot).await?;
         self.setup_target().await?;
         let ctl = self.ctl;
-        let mut schema = read_schema(src, &req.source.database, &req.source.schema, &req.objects, &|| ctl.stopped(), &mut |_, _, _| {}).await?;
+        let mut schema = read_schema(
+            src,
+            &req.source.database,
+            &req.source.schema,
+            &req.objects,
+            &|| ctl.stopped(),
+            &mut |_, _, _| {},
+        )
+        .await?;
         if ctl.stopped() {
             return Ok(());
         }
@@ -1304,21 +1618,30 @@ impl Engine<'_> {
         );
         if same_place
             && plans.iter().any(|p| {
-                p.target.name == p.source.name || (self.to != DbKind::Postgres && p.target.name.eq_ignore_ascii_case(&p.source.name))
+                p.target.name == p.source.name
+                    || (self.to != DbKind::Postgres
+                        && p.target.name.eq_ignore_ascii_case(&p.source.name))
             })
         {
             return Err(error::TRANSFER_SAME_TARGET.err());
         }
 
-        let by_kind = |kinds: &[ObjectKind]| -> Vec<&ObjectDef> { schema.objects.iter().filter(|o| kinds.contains(&o.kind)).collect() };
+        let by_kind = |kinds: &[ObjectKind]| -> Vec<&ObjectDef> {
+            schema
+                .objects
+                .iter()
+                .filter(|o| kinds.contains(&o.kind))
+                .collect()
+        };
         let sequences = by_kind(&[ObjectKind::Sequence]);
         let routines = by_kind(&[ObjectKind::Function, ObjectKind::Procedure]);
         let triggers = by_kind(&[ObjectKind::Trigger]);
         let events = by_kind(&[ObjectKind::Event]);
-        let view_defs: Vec<(ObjRef, String)> = by_kind(&[ObjectKind::View, ObjectKind::MaterializedView])
-            .into_iter()
-            .map(|o| (o.obj_ref(), o.ddl.clone()))
-            .collect();
+        let view_defs: Vec<(ObjRef, String)> =
+            by_kind(&[ObjectKind::View, ObjectKind::MaterializedView])
+                .into_iter()
+                .map(|o| (o.obj_ref(), o.ddl.clone()))
+                .collect();
         let views: Vec<&ObjectDef> = sort_views(view_defs)
             .into_iter()
             .filter_map(|(r, _)| schema.objects.iter().find(|o| o.obj_ref() == r))
@@ -1343,14 +1666,25 @@ impl Engine<'_> {
         for p in &plans {
             for w in &p.warnings {
                 let name = p.source.name.clone();
-                self.entry(Level::Warn, msg!("transfer.log.warn", "表 {name}：{detail}", name, detail = w.clone()), None, None);
+                self.entry(
+                    Level::Warn,
+                    msg!(
+                        "transfer.log.warn",
+                        "表 {name}：{detail}",
+                        name,
+                        detail = w.clone()
+                    ),
+                    None,
+                    None,
+                );
             }
         }
 
         let data = self.opts.content != Content::Structure;
         let same = self.from == self.to;
         let dropped = if structure && self.opts.drop {
-            self.drop_existing(&plans, if same { &views[..] } else { &[] }).await
+            self.drop_existing(&plans, if same { &views[..] } else { &[] })
+                .await
         } else {
             HashSet::new()
         };
@@ -1416,11 +1750,19 @@ impl Engine<'_> {
             }
             self.state(i, TableState::Running);
             let name = p.target.name.clone();
-            let found = if self.file() || dropped.contains(&i) { None } else { self.find_existing(&[ObjectKind::Table], &name) };
+            let found = if self.file() || dropped.contains(&i) {
+                None
+            } else {
+                self.find_existing(&[ObjectKind::Table], &name)
+            };
             if let Some(actual) = found {
                 existed[i] = true;
                 if structure {
-                    self.info(msg!("transfer.log.exists", "目标中已有表 {name}，写入已有的表", name = &actual));
+                    self.info(msg!(
+                        "transfer.log.exists",
+                        "目标中已有表 {name}，写入已有的表",
+                        name = &actual
+                    ));
                 }
             } else if structure && self.opts.create {
                 let Some(ddl) = self.table_ddl(p) else {
@@ -1428,18 +1770,47 @@ impl Engine<'_> {
                     self.state(i, TableState::Failed);
                     continue;
                 };
-                self.info(msg!("transfer.log.createTable", "创建表 {name}", name = &name));
-                if !self.run_all(&ddl.create, || msg!("transfer.log.createFailed", "创建表 {name} 失败", name = &name)).await {
+                self.info(msg!(
+                    "transfer.log.createTable",
+                    "创建表 {name}",
+                    name = &name
+                ));
+                if !self
+                    .run_all(&ddl.create, || {
+                        msg!(
+                            "transfer.log.createFailed",
+                            "创建表 {name} 失败",
+                            name = &name
+                        )
+                    })
+                    .await
+                {
                     states[i] = TableState::Failed;
                     self.state(i, TableState::Failed);
                     continue;
                 }
                 if !self.opts.indexes_after_data {
-                    self.run_all(&ddl.indexes, || msg!("transfer.log.indexFailed", "为表 {name} 创建索引失败", name = &name)).await;
+                    self.run_all(&ddl.indexes, || {
+                        msg!(
+                            "transfer.log.indexFailed",
+                            "为表 {name} 创建索引失败",
+                            name = &name
+                        )
+                    })
+                    .await;
                 }
                 created[i] = Some(ddl);
             } else if !self.file() {
-                self.entry(Level::Warn, msg!("transfer.log.missing", "目标中没有表 {name}，跳过", name = &name), None, None);
+                self.entry(
+                    Level::Warn,
+                    msg!(
+                        "transfer.log.missing",
+                        "目标中没有表 {name}，跳过",
+                        name = &name
+                    ),
+                    None,
+                    None,
+                );
                 states[i] = TableState::Skipped;
                 self.state(i, TableState::Skipped);
                 continue;
@@ -1466,7 +1837,14 @@ impl Engine<'_> {
                 }
                 let name = plans[i].target.name.clone();
                 if self.opts.indexes_after_data {
-                    self.run_all(&ddl.indexes, || msg!("transfer.log.indexFailed", "为表 {name} 创建索引失败", name = &name)).await;
+                    self.run_all(&ddl.indexes, || {
+                        msg!(
+                            "transfer.log.indexFailed",
+                            "为表 {name} 创建索引失败",
+                            name = &name
+                        )
+                    })
+                    .await;
                 }
             }
             for (i, ddl) in created.iter().enumerate() {
@@ -1475,7 +1853,14 @@ impl Engine<'_> {
                     break;
                 }
                 let name = plans[i].target.name.clone();
-                self.run_all(&ddl.foreign_keys, || msg!("transfer.log.fkFailed", "为表 {name} 添加外键失败", name = &name)).await;
+                self.run_all(&ddl.foreign_keys, || {
+                    msg!(
+                        "transfer.log.fkFailed",
+                        "为表 {name} 添加外键失败",
+                        name = &name
+                    )
+                })
+                .await;
             }
             if data {
                 for (i, p) in plans.iter().enumerate() {
@@ -1508,7 +1893,12 @@ impl Engine<'_> {
     }
 }
 
-pub async fn run(pool: &DbPool, ctl: &TaskCtl, req: &TransferReq, channel: Channel<TransferEvent>) -> ApiResult<TransferResult> {
+pub async fn run(
+    pool: &DbPool,
+    ctl: &TaskCtl,
+    req: &TransferReq,
+    channel: Channel<TransferEvent>,
+) -> ApiResult<TransferResult> {
     let started = Instant::now();
     let src_conn = pool.conn(&req.source.conn_id)?;
     let from = src_conn.kind;
@@ -1517,20 +1907,28 @@ pub async fn run(pool: &DbPool, ctl: &TaskCtl, req: &TransferReq, channel: Chann
         if req.target.path.trim().is_empty() {
             return Err(error::PARAM_INVALID.err());
         }
-        (req.target.kind.ok_or_else(|| error::PARAM_INVALID.err())?, false)
+        (
+            req.target.kind.ok_or_else(|| error::PARAM_INVALID.err())?,
+            false,
+        )
     } else {
         let c = pool.conn(&req.target.conn_id)?;
         if c.read_only {
             return Err(error::READ_ONLY.err());
         }
-        (c.kind, c.kind == DbKind::Sqlite && from == DbKind::Sqlite && c.file == src_conn.file)
+        (
+            c.kind,
+            c.kind == DbKind::Sqlite && from == DbKind::Sqlite && c.file == src_conn.file,
+        )
     };
     let same_place = !file
         && req.target.conn_id == req.source.conn_id
         && req.target.database == req.source.database
         && req.target.schema == req.source.schema;
 
-    let mut src = pool.temp_session(&req.source.conn_id, &req.source.database).await?;
+    let mut src = pool
+        .temp_session(&req.source.conn_id, &req.source.database)
+        .await?;
     let path = PathBuf::from(&req.target.path);
     let part = part_path(&path);
     let out = if file {
@@ -1542,7 +1940,10 @@ pub async fn run(pool: &DbPool, ctl: &TaskCtl, req: &TransferReq, channel: Chann
             }
         }
     } else {
-        match pool.temp_session(&req.target.conn_id, &req.target.database).await {
+        match pool
+            .temp_session(&req.target.conn_id, &req.target.database)
+            .await
+        {
             Ok(s) => Out::Db(s),
             Err(e) => {
                 src.close().await;
@@ -1620,7 +2021,14 @@ pub async fn run(pool: &DbPool, ctl: &TaskCtl, req: &TransferReq, channel: Chann
     };
     r?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    info!(tables = eng.tables_done, rows = eng.rows, errors = eng.errors, elapsed_ms, cancelled, "数据传输结束");
+    info!(
+        tables = eng.tables_done,
+        rows = eng.rows,
+        errors = eng.errors,
+        elapsed_ms,
+        cancelled,
+        "数据传输结束"
+    );
     Ok(TransferResult {
         tables: eng.tables_done,
         objects: eng.objects_done,

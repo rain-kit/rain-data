@@ -44,7 +44,10 @@ struct Arg {
 
 fn parse_arg(v: Value) -> Arg {
     let mut f = named(v);
-    let flags: Vec<String> = items(take(&mut f, "flags")).into_iter().filter_map(text).collect();
+    let flags: Vec<String> = items(take(&mut f, "flags"))
+        .into_iter()
+        .filter_map(text)
+        .collect();
     let has = |s: &str| flags.iter().any(|f| f == s);
     Arg {
         name: text(take(&mut f, "name")).unwrap_or_default(),
@@ -54,7 +57,10 @@ fn parse_arg(v: Value) -> Arg {
         optional: has("optional"),
         multiple: has("multiple"),
         multiple_token: has("multiple_token"),
-        children: items(take(&mut f, "arguments")).into_iter().map(parse_arg).collect(),
+        children: items(take(&mut f, "arguments"))
+            .into_iter()
+            .map(parse_arg)
+            .collect(),
     }
 }
 
@@ -62,10 +68,24 @@ fn arg_syntax(a: &Arg) -> String {
     let inner = match a.ty.as_str() {
         "pure-token" => a.token.clone().unwrap_or_else(|| a.name.clone()),
         "oneof" => {
-            let j = a.children.iter().map(arg_syntax).collect::<Vec<_>>().join(" | ");
-            if a.optional && (a.token.is_none() || a.multiple) { j } else { format!("<{j}>") }
+            let j = a
+                .children
+                .iter()
+                .map(arg_syntax)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if a.optional && (a.token.is_none() || a.multiple) {
+                j
+            } else {
+                format!("<{j}>")
+            }
         }
-        "block" => a.children.iter().map(arg_syntax).collect::<Vec<_>>().join(" "),
+        "block" => a
+            .children
+            .iter()
+            .map(arg_syntax)
+            .collect::<Vec<_>>()
+            .join(" "),
         _ => a.display.clone().unwrap_or_else(|| a.name.clone()),
     };
     let one = |x: &str| match &a.token {
@@ -74,7 +94,11 @@ fn arg_syntax(a: &Arg) -> String {
     };
     let s = if a.multiple {
         let first = one(&inner);
-        if a.multiple_token { format!("{first} [{first} ...]") } else { format!("{first} [{inner} ...]") }
+        if a.multiple_token {
+            format!("{first} [{first} ...]")
+        } else {
+            format!("{first} [{inner} ...]")
+        }
     } else {
         one(&inner)
     };
@@ -84,7 +108,11 @@ fn arg_syntax(a: &Arg) -> String {
 fn key_args(args: &[Arg]) -> KeyArgs {
     match args.first() {
         Some(a) if a.ty == "key" && a.token.is_none() => {
-            if a.multiple { KeyArgs::All } else { KeyArgs::First }
+            if a.multiple {
+                KeyArgs::All
+            } else {
+                KeyArgs::First
+            }
         }
         _ => KeyArgs::None,
     }
@@ -92,8 +120,14 @@ fn key_args(args: &[Arg]) -> KeyArgs {
 
 fn parse_doc(name: String, v: Value, out: &mut Vec<CommandDoc>) {
     let mut f = named(v);
-    let args: Vec<Arg> = items(take(&mut f, "arguments")).into_iter().map(parse_arg).collect();
-    let flags: Vec<String> = items(take(&mut f, "doc_flags")).into_iter().filter_map(text).collect();
+    let args: Vec<Arg> = items(take(&mut f, "arguments"))
+        .into_iter()
+        .map(parse_arg)
+        .collect();
+    let flags: Vec<String> = items(take(&mut f, "doc_flags"))
+        .into_iter()
+        .filter_map(text)
+        .collect();
     let subs = take(&mut f, "subcommands");
     out.push(CommandDoc {
         name: name.replace('|', " ").to_ascii_uppercase(),
@@ -376,7 +410,11 @@ mod tests {
     }
 
     fn flags(f: &[&str]) -> Value {
-        Value::Array(f.iter().map(|x| Value::SimpleString(x.to_string())).collect())
+        Value::Array(
+            f.iter()
+                .map(|x| Value::SimpleString(x.to_string()))
+                .collect(),
+        )
     }
 
     #[test]
@@ -397,8 +435,16 @@ mod tests {
                         (
                             "arguments",
                             Value::Array(vec![
-                                map(vec![("name", s("nx")), ("type", s("pure-token")), ("token", s("NX"))]),
-                                map(vec![("name", s("xx")), ("type", s("pure-token")), ("token", s("XX"))]),
+                                map(vec![
+                                    ("name", s("nx")),
+                                    ("type", s("pure-token")),
+                                    ("token", s("NX")),
+                                ]),
+                                map(vec![
+                                    ("name", s("xx")),
+                                    ("type", s("pure-token")),
+                                    ("token", s("XX")),
+                                ]),
                             ]),
                         ),
                     ]),
@@ -426,7 +472,14 @@ mod tests {
                 map(vec![("doc_flags", flags(&["deprecated"]))]),
             )]),
         )]);
-        let docs = parse_docs(Value::Array(vec![s("set"), set, s("del"), del, s("client"), client]));
+        let docs = parse_docs(Value::Array(vec![
+            s("set"),
+            set,
+            s("del"),
+            del,
+            s("client"),
+            client,
+        ]));
         let names: Vec<_> = docs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["CLIENT", "CLIENT KILL", "DEL", "SET"]);
         assert!(docs[1].deprecated);
@@ -445,6 +498,9 @@ mod tests {
         assert_eq!(get("GET").keys, KeyArgs::First);
         assert_eq!(get("PING").keys, KeyArgs::None);
         assert_eq!(get("DBSIZE").syntax, "");
-        assert!(b.windows(2).all(|w| w[0].name < w[1].name), "内置列表要按名称排序");
+        assert!(
+            b.windows(2).all(|w| w[0].name < w[1].name),
+            "内置列表要按名称排序"
+        );
     }
 }

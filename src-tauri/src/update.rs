@@ -161,7 +161,10 @@ impl Route {
         let url = Url::parse(&p.url().unwrap_or_default())
             .map_err(|e| error::UPDATE_PROXY_FAILED.cause(e))?;
         info!(proxy = %p.addr(), "经代理访问 GitHub");
-        Ok(Some(Route::Proxy { addr: p.addr(), url }))
+        Ok(Some(Route::Proxy {
+            addr: p.addr(),
+            url,
+        }))
     }
 
     fn url(&self) -> Option<Url> {

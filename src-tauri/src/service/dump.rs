@@ -122,7 +122,13 @@ pub async fn run(
     }
     let p = r?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    info!(objects = p.done, rows = p.rows, elapsed_ms, cancelled, "转储结束");
+    info!(
+        objects = p.done,
+        rows = p.rows,
+        elapsed_ms,
+        cancelled,
+        "转储结束"
+    );
     Ok(DumpResult {
         objects: p.done,
         rows: p.rows,

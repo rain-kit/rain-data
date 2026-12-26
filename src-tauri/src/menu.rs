@@ -77,7 +77,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     )?;
 
     let data_item = |page: &str, text: &str| {
-        MenuItem::with_id(app, format!("{DATA_PREFIX}{page}"), text, true, None::<&str>)
+        MenuItem::with_id(
+            app,
+            format!("{DATA_PREFIX}{page}"),
+            text,
+            true,
+            None::<&str>,
+        )
     };
     let data = Submenu::with_items(
         app,

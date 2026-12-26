@@ -64,7 +64,10 @@ pub enum DmlError {
     KeyTruncated(String),
     NoKey,
     /// 读取要载入的文件失败。
-    File { path: String, message: String },
+    File {
+        path: String,
+        message: String,
+    },
     /// 要载入的文件超过 MAX_FILE_BYTES。
     FileTooLarge(String),
 }
@@ -148,8 +151,15 @@ impl Target<'_> {
     /// 读取一行里的几列。
     pub fn select_row(&self, key: &[KeyPart], columns: &[&str]) -> Result<String, DmlError> {
         let table = self.kind.qualified(self.database, self.schema, self.table);
-        let cols = columns.iter().map(|c| self.ident(c)).collect::<Vec<_>>().join(", ");
-        Ok(format!("SELECT {cols} FROM {table} WHERE {}", self.condition(key)?))
+        let cols = columns
+            .iter()
+            .map(|c| self.ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "SELECT {cols} FROM {table} WHERE {}",
+            self.condition(key)?
+        ))
     }
 
     fn condition(&self, key: &[KeyPart]) -> Result<String, DmlError> {
@@ -472,8 +482,16 @@ mod tests {
             Err(DmlError::File { .. })
         ));
 
-        let v: Value = serde_json::from_value(serde_json::json!({ "t": "file", "v": { "path": "a.bin", "len": 3, "hex": "00" } })).unwrap();
-        assert_eq!(v, Value::File(FileValue { path: "a.bin".into() }));
+        let v: Value = serde_json::from_value(
+            serde_json::json!({ "t": "file", "v": { "path": "a.bin", "len": 3, "hex": "00" } }),
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            Value::File(FileValue {
+                path: "a.bin".into()
+            })
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -481,11 +499,15 @@ mod tests {
     fn select_value() {
         let d = HashMap::new();
         assert_eq!(
-            target(DbKind::Mysql, &d).select_value(&key("7"), "avatar").unwrap(),
+            target(DbKind::Mysql, &d)
+                .select_value(&key("7"), "avatar")
+                .unwrap(),
             "SELECT `avatar` FROM `shop`.`users` WHERE `id` = '7'"
         );
         assert_eq!(
-            target(DbKind::Postgres, &d).select_row(&key("7"), &["id", "na\"me"]).unwrap(),
+            target(DbKind::Postgres, &d)
+                .select_row(&key("7"), &["id", "na\"me"])
+                .unwrap(),
             "SELECT \"id\", \"na\"\"me\" FROM \"public\".\"users\" WHERE \"id\" = '7'"
         );
     }

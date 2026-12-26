@@ -78,6 +78,7 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
 ## 改动后的检查
 
 - 前端：`npx tsc --noEmit`
+- 后端格式：改过 Rust 代码后，提交前在 `src-tauri` 下运行 `cargo fmt`，用默认配置，不加 `rustfmt.toml`，也不要手动调整成别的排版；`cargo fmt --check` 没有输出才算通过。
 - 后端：在 `src-tauri` 下运行 `cargo test`，编译不能有警告。
 - 集成测试 `src-tauri/tests/db.rs` 用 Docker 启动 MySQL、PostgreSQL 和 Redis（`tests/docker/compose.yaml`，含 Redis 5、TLS、Cluster 和 Sentinel）；没有 Docker 时只跑 SQLite，设置环境变量 `RAIN_DATA_SKIP_DOCKER=1` 可以跳过 Docker。Elasticsearch 8、7.17、7.10.2 OSS 和 OpenSearch 2、1 在同一个文件的 `search` profile 里，由 `search_servers` 用单独的项目名启动（`cargo test --test db search_servers` 只跑这一部分），覆盖测试连接、版本和功能、认证和证书、SSH 隧道、类型往返、分页、条件、编辑冲突、控制台、导出导入往返、只读和 SQL / PPL / ES|QL。
 - 性能测试 `src-tauri/tests/perf.rs`（百万行表的数据同步，查询标签十万条 INSERT 逐条执行和批量执行的对比，以及 Redis 百万键扫描和 hash、zset 分页，统计耗时和堆内存峰值）默认跳过。改动数据同步、驱动读取或写入、批量执行、Redis 扫描或分页时，设置 `RAIN_DATA_PERF=1` 用 `cargo test --release --test perf -- --nocapture` 运行；`RAIN_DATA_PERF_ROWS` 可以改行数或键数，`RAIN_DATA_PERF_STMTS` 可以改批量执行的语句条数，`RAIN_DATA_PERF_MEMBERS` 可以改成员数。

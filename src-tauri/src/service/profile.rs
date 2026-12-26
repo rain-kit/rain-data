@@ -71,7 +71,10 @@ fn valid_id(id: &str) -> bool {
 
 impl Profiles {
     pub fn new(dir: PathBuf) -> Self {
-        Profiles { dir, lock: Mutex::new(()) }
+        Profiles {
+            dir,
+            lock: Mutex::new(()),
+        }
     }
 
     fn path(&self, id: &str) -> ApiResult<PathBuf> {
@@ -97,14 +100,17 @@ impl Profiles {
 
     fn read_groups(&self) -> ApiResult<Vec<ProfileGroup>> {
         match std::fs::read(self.groups_path()) {
-            Ok(data) => serde_json::from_slice::<GroupFile>(&data).map(|f| f.groups).map_err(|e| error::PROFILE_IO.cause(e)),
+            Ok(data) => serde_json::from_slice::<GroupFile>(&data)
+                .map(|f| f.groups)
+                .map_err(|e| error::PROFILE_IO.cause(e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(error::PROFILE_IO.cause(e)),
         }
     }
 
     fn write_groups(&self, groups: Vec<ProfileGroup>) -> ApiResult<()> {
-        let data = serde_json::to_vec_pretty(&GroupFile { groups }).map_err(|e| error::PROFILE_IO.cause(e))?;
+        let data = serde_json::to_vec_pretty(&GroupFile { groups })
+            .map_err(|e| error::PROFILE_IO.cause(e))?;
         write_file_atomic(&self.groups_path(), &data).map_err(|e| error::PROFILE_IO.cause(e))
     }
 
@@ -118,7 +124,12 @@ impl Profiles {
         let mut out = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_none_or(|e| e != "json") || !path.file_stem().and_then(|s| s.to_str()).is_some_and(valid_id) {
+            if path.extension().is_none_or(|e| e != "json")
+                || !path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(valid_id)
+            {
                 continue;
             }
             match Self::read(&path) {
@@ -148,8 +159,18 @@ impl Profiles {
                 p.group = old.group;
             }
             None => {
-                p.order = self.list("")?.iter().map(|x| x.order + 1).max().unwrap_or(0);
-                if !p.group.is_empty() && !self.read_groups()?.iter().any(|g| g.id == p.group && g.kind == p.kind) {
+                p.order = self
+                    .list("")?
+                    .iter()
+                    .map(|x| x.order + 1)
+                    .max()
+                    .unwrap_or(0);
+                if !p.group.is_empty()
+                    && !self
+                        .read_groups()?
+                        .iter()
+                        .any(|g| g.id == p.group && g.kind == p.kind)
+                {
                     p.group.clear();
                 }
             }
@@ -168,7 +189,11 @@ impl Profiles {
         for (i, item) in items.iter().enumerate() {
             let path = self.path(&item.id)?;
             let Ok(p) = Self::read(&path) else { continue };
-            if !item.group.is_empty() && !groups.iter().any(|g| g.id == item.group && g.kind == p.kind) {
+            if !item.group.is_empty()
+                && !groups
+                    .iter()
+                    .any(|g| g.id == item.group && g.kind == p.kind)
+            {
                 return Err(error::PROFILE_GROUP_NOT_FOUND.err());
             }
             found.push((i, item, path, p));
@@ -186,14 +211,20 @@ impl Profiles {
     pub fn delete(&self, id: &str) -> ApiResult<()> {
         match std::fs::remove_file(self.path(id)?) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(error::PROFILE_NOT_FOUND.err()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(error::PROFILE_NOT_FOUND.err())
+            }
             Err(e) => Err(error::PROFILE_IO.cause(e)),
         }
     }
 
     /// 某一种的分组（kind 为空时全部），按排好的顺序。
     pub fn groups(&self, kind: &str) -> ApiResult<Vec<ProfileGroup>> {
-        Ok(self.read_groups()?.into_iter().filter(|g| kind.is_empty() || g.kind == kind).collect())
+        Ok(self
+            .read_groups()?
+            .into_iter()
+            .filter(|g| kind.is_empty() || g.kind == kind)
+            .collect())
     }
 
     /// 新建（ID 为空，排到最后）或重命名分组；同一种配置下名称不区分大小写、不能重复。
@@ -205,7 +236,10 @@ impl Profiles {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut groups = self.read_groups()?;
         let lower = name.to_lowercase();
-        if groups.iter().any(|x| x.id != g.id && x.kind == g.kind && x.name.to_lowercase() == lower) {
+        if groups
+            .iter()
+            .any(|x| x.id != g.id && x.kind == g.kind && x.name.to_lowercase() == lower)
+        {
             return Err(error::PROFILE_GROUP_EXISTS.err());
         }
         g.name = name;
@@ -244,9 +278,20 @@ impl Profiles {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let groups = self.read_groups()?;
         let listed: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let mut picked = ids.iter().filter_map(|id| groups.iter().find(|g| &g.id == id)).cloned();
-        let next: Vec<ProfileGroup> =
-            groups.iter().map(|g| if listed.contains(g.id.as_str()) { picked.next().unwrap_or_else(|| g.clone()) } else { g.clone() }).collect();
+        let mut picked = ids
+            .iter()
+            .filter_map(|id| groups.iter().find(|g| &g.id == id))
+            .cloned();
+        let next: Vec<ProfileGroup> = groups
+            .iter()
+            .map(|g| {
+                if listed.contains(g.id.as_str()) {
+                    picked.next().unwrap_or_else(|| g.clone())
+                } else {
+                    g.clone()
+                }
+            })
+            .collect();
         if next != groups {
             self.write_groups(next)?;
         }
@@ -259,15 +304,30 @@ mod tests {
     use super::*;
 
     fn profile(name: &str, kind: &str) -> Profile {
-        Profile { id: String::new(), name: name.into(), kind: kind.into(), updated_at: 0, order: 0, group: String::new(), config: serde_json::json!({}) }
+        Profile {
+            id: String::new(),
+            name: name.into(),
+            kind: kind.into(),
+            updated_at: 0,
+            order: 0,
+            group: String::new(),
+            config: serde_json::json!({}),
+        }
     }
 
     fn group(name: &str, kind: &str) -> ProfileGroup {
-        ProfileGroup { id: String::new(), name: name.into(), kind: kind.into() }
+        ProfileGroup {
+            id: String::new(),
+            name: name.into(),
+            kind: kind.into(),
+        }
     }
 
     fn slot(id: &str, group: &str) -> ProfileSlot {
-        ProfileSlot { id: id.into(), group: group.into() }
+        ProfileSlot {
+            id: id.into(),
+            group: group.into(),
+        }
     }
 
     #[test]
@@ -275,10 +335,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rdata-profiles-{}", new_id()));
         let p = Profiles::new(dir.clone());
         assert!(p.list("transfer").unwrap().is_empty());
-        let saved = p.save(Profile { name: " nightly ".into(), config: serde_json::json!({ "a": 1 }), ..profile("", "transfer") }).unwrap();
+        let saved = p
+            .save(Profile {
+                name: " nightly ".into(),
+                config: serde_json::json!({ "a": 1 }),
+                ..profile("", "transfer")
+            })
+            .unwrap();
         assert!(valid_id(&saved.id));
         assert_eq!(saved.name, "nightly");
-        let again = p.save(Profile { name: "b".into(), ..saved.clone() }).unwrap();
+        let again = p
+            .save(Profile {
+                name: "b".into(),
+                ..saved.clone()
+            })
+            .unwrap();
         assert_eq!(again.id, saved.id);
         let list = p.list("transfer").unwrap();
         assert_eq!(list.len(), 1);
@@ -286,7 +357,10 @@ mod tests {
         assert!(p.list("dataSync").unwrap().is_empty());
         assert_eq!(p.delete("../x").unwrap_err().code, error::PARAM_INVALID.0);
         p.delete(&saved.id).unwrap();
-        assert_eq!(p.delete(&saved.id).unwrap_err().code, error::PROFILE_NOT_FOUND.0);
+        assert_eq!(
+            p.delete(&saved.id).unwrap_err().code,
+            error::PROFILE_NOT_FOUND.0
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -295,7 +369,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rdata-profiles-{}", new_id()));
         let p = Profiles::new(dir.clone());
         let add = |name: &str| p.save(profile(name, "dataSync")).unwrap();
-        let names = |p: &Profiles| p.list("dataSync").unwrap().into_iter().map(|x| x.name).collect::<Vec<_>>();
+        let names = |p: &Profiles| {
+            p.list("dataSync")
+                .unwrap()
+                .into_iter()
+                .map(|x| x.name)
+                .collect::<Vec<_>>()
+        };
         // 新建的排在最后，不按名称。
         let c = add("c");
         let a = add("a");
@@ -303,18 +383,32 @@ mod tests {
         assert_eq!(names(&p), ["c", "a", "b"]);
 
         let before = p.list("dataSync").unwrap();
-        p.reorder(&[slot(&b.id, ""), slot("gone", ""), slot(&c.id, ""), slot(&a.id, "")]).unwrap();
+        p.reorder(&[
+            slot(&b.id, ""),
+            slot("gone", ""),
+            slot(&c.id, ""),
+            slot(&a.id, ""),
+        ])
+        .unwrap();
         assert_eq!(names(&p), ["b", "c", "a"]);
         let after = p.list("dataSync").unwrap();
         let stamp = |l: &[Profile], id: &str| l.iter().find(|x| x.id == id).unwrap().updated_at;
         assert_eq!(stamp(&after, &a.id), stamp(&before, &a.id));
 
         // 保存时不传位置也保留原来的位置。
-        p.save(Profile { name: "a2".into(), order: 0, ..a.clone() }).unwrap();
+        p.save(Profile {
+            name: "a2".into(),
+            order: 0,
+            ..a.clone()
+        })
+        .unwrap();
         assert_eq!(names(&p), ["b", "c", "a2"]);
         add("d");
         assert_eq!(names(&p), ["b", "c", "a2", "d"]);
-        assert_eq!(p.reorder(&[slot("../x", "")]).unwrap_err().code, error::PARAM_INVALID.0);
+        assert_eq!(
+            p.reorder(&[slot("../x", "")]).unwrap_err().code,
+            error::PARAM_INVALID.0
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -324,40 +418,97 @@ mod tests {
         let p = Profiles::new(dir.clone());
         let g1 = p.save_group(group(" daily ", "transfer")).unwrap();
         assert_eq!(g1.name, "daily");
-        assert_eq!(p.save_group(group("DAILY", "transfer")).unwrap_err().code, error::PROFILE_GROUP_EXISTS.0);
+        assert_eq!(
+            p.save_group(group("DAILY", "transfer")).unwrap_err().code,
+            error::PROFILE_GROUP_EXISTS.0
+        );
         let other = p.save_group(group("daily", "dataSync")).unwrap();
         let g2 = p.save_group(group("weekly", "transfer")).unwrap();
-        assert_eq!(p.save_group(group(" ", "transfer")).unwrap_err().code, error::OBJECT_NAME_EMPTY.0);
-        let names = |kind: &str| p.groups(kind).unwrap().into_iter().map(|g| g.name).collect::<Vec<_>>();
+        assert_eq!(
+            p.save_group(group(" ", "transfer")).unwrap_err().code,
+            error::OBJECT_NAME_EMPTY.0
+        );
+        let names = |kind: &str| {
+            p.groups(kind)
+                .unwrap()
+                .into_iter()
+                .map(|g| g.name)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names("transfer"), ["daily", "weekly"]);
         assert_eq!(names(""), ["daily", "daily", "weekly"]);
         // 分组文件不当作配置读取。
         assert!(p.list("").unwrap().is_empty());
 
         // 重命名不改种类，名称不能和同种的其他分组重复。
-        let renamed = p.save_group(ProfileGroup { name: "nightly".into(), kind: "dataSync".into(), ..g1.clone() }).unwrap();
+        let renamed = p
+            .save_group(ProfileGroup {
+                name: "nightly".into(),
+                kind: "dataSync".into(),
+                ..g1.clone()
+            })
+            .unwrap();
         assert_eq!(renamed.kind, "transfer");
-        assert_eq!(p.save_group(ProfileGroup { name: "Weekly".into(), ..g1.clone() }).unwrap_err().code, error::PROFILE_GROUP_EXISTS.0);
         assert_eq!(
-            p.save_group(ProfileGroup { id: "gone".into(), ..group("x", "transfer") }).unwrap_err().code,
+            p.save_group(ProfileGroup {
+                name: "Weekly".into(),
+                ..g1.clone()
+            })
+            .unwrap_err()
+            .code,
+            error::PROFILE_GROUP_EXISTS.0
+        );
+        assert_eq!(
+            p.save_group(ProfileGroup {
+                id: "gone".into(),
+                ..group("x", "transfer")
+            })
+            .unwrap_err()
+            .code,
             error::PROFILE_GROUP_NOT_FOUND.0
         );
 
-        p.reorder_groups(&[g2.id.clone(), "gone".into(), g1.id.clone()]).unwrap();
+        p.reorder_groups(&[g2.id.clone(), "gone".into(), g1.id.clone()])
+            .unwrap();
         assert_eq!(names("transfer"), ["weekly", "nightly"]);
         assert_eq!(names(""), ["weekly", "daily", "nightly"]);
 
         // 新建的配置默认不分组；指定的分组不存在或不是同一种时也不分组。
         let a = p.save(profile("a", "transfer")).unwrap();
         assert_eq!(a.group, "");
-        let b = p.save(Profile { group: g1.id.clone(), ..profile("b", "transfer") }).unwrap();
+        let b = p
+            .save(Profile {
+                group: g1.id.clone(),
+                ..profile("b", "transfer")
+            })
+            .unwrap();
         assert_eq!(b.group, g1.id);
-        assert_eq!(p.save(Profile { group: other.id.clone(), ..profile("c", "transfer") }).unwrap().group, "");
+        assert_eq!(
+            p.save(Profile {
+                group: other.id.clone(),
+                ..profile("c", "transfer")
+            })
+            .unwrap()
+            .group,
+            ""
+        );
 
         // 移动到分组；再次保存时保留分组。
-        p.reorder(&[slot(&b.id, &g1.id), slot(&a.id, &g2.id)]).unwrap();
-        assert_eq!(p.save(Profile { group: String::new(), ..a.clone() }).unwrap().group, g2.id);
-        assert_eq!(p.reorder(&[slot(&a.id, &other.id)]).unwrap_err().code, error::PROFILE_GROUP_NOT_FOUND.0);
+        p.reorder(&[slot(&b.id, &g1.id), slot(&a.id, &g2.id)])
+            .unwrap();
+        assert_eq!(
+            p.save(Profile {
+                group: String::new(),
+                ..a.clone()
+            })
+            .unwrap()
+            .group,
+            g2.id
+        );
+        assert_eq!(
+            p.reorder(&[slot(&a.id, &other.id)]).unwrap_err().code,
+            error::PROFILE_GROUP_NOT_FOUND.0
+        );
 
         // 删除分组后里面的配置改为不分组。
         p.delete_group(&g2.id).unwrap();
@@ -365,7 +516,10 @@ mod tests {
         let list = p.list("transfer").unwrap();
         assert_eq!(list.iter().find(|x| x.id == a.id).unwrap().group, "");
         assert_eq!(list.iter().find(|x| x.id == b.id).unwrap().group, g1.id);
-        assert_eq!(p.delete_group(&g2.id).unwrap_err().code, error::PROFILE_GROUP_NOT_FOUND.0);
+        assert_eq!(
+            p.delete_group(&g2.id).unwrap_err().code,
+            error::PROFILE_GROUP_NOT_FOUND.0
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

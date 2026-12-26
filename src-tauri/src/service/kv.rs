@@ -17,11 +17,13 @@ use super::task::{TaskCtl, Throttle};
 use crate::core::db::{ConnectOptions, DbResult, Grid, Variable};
 use crate::core::redis::analyze::{Analysis, KeySize, TypeStats};
 use crate::core::redis::decode::{self, Codec, DecodeError, Decoded};
-use crate::core::redis::server::{AclEdit, AclLevel, AclUser, Metrics, SlowEntry, acl_setuser_args};
+use crate::core::redis::server::{
+    AclEdit, AclLevel, AclUser, Metrics, SlowEntry, acl_setuser_args,
+};
 use crate::core::redis::watch::{Monitor, MonitorLine, PubMessage, SubSink, Subscriber};
 use crate::core::redis::{
-    Applied, Blob, Bytes, FieldValue, KeyInfo, KvOp, KvSession, Members, NewValue, PendingEntry, Resp,
-    ScanPage, ScoredMember, ServerInfo, StreamConsumer, StreamEntry, StreamGroup, command,
+    Applied, Blob, Bytes, FieldValue, KeyInfo, KvOp, KvSession, Members, NewValue, PendingEntry,
+    Resp, ScanPage, ScoredMember, ServerInfo, StreamConsumer, StreamEntry, StreamGroup, command,
     docs::{self, CommandDoc},
     split,
 };
@@ -81,8 +83,14 @@ pub struct AclUsers {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WatchEvent {
     /// 订阅收到的消息；dropped 是来不及推送而丢弃的条数。
-    Messages { items: Vec<PubMessage>, dropped: u64 },
-    Monitor { items: Vec<MonitorLine>, dropped: u64 },
+    Messages {
+        items: Vec<PubMessage>,
+        dropped: u64,
+    },
+    Monitor {
+        items: Vec<MonitorLine>,
+        dropped: u64,
+    },
     /// 连接断开或出错，订阅或 MONITOR 已结束。
     Closed { error: Option<ApiError> },
 }
@@ -113,7 +121,10 @@ impl<T> Batch<T> {
         if self.items.is_empty() && self.dropped == 0 {
             return None;
         }
-        Some((std::mem::take(&mut self.items), std::mem::take(&mut self.dropped)))
+        Some((
+            std::mem::take(&mut self.items),
+            std::mem::take(&mut self.dropped),
+        ))
     }
 }
 
@@ -345,10 +356,17 @@ impl KvPool {
     }
 
     /// 打开连接：建立默认数据库的连接，返回服务器版本和数据库列表。已经打开时重新读取。
-    pub async fn open(&self, mut conn: Connection, mut opts: ConnectOptions) -> ApiResult<OpenInfo> {
+    pub async fn open(
+        &self,
+        mut conn: Connection,
+        mut opts: ConnectOptions,
+    ) -> ApiResult<OpenInfo> {
         let mut db = kv_db(&conn);
         let mut s = open_kv(&opts, db, conn.kv.command_timeout()).await?;
-        let mut info = s.server_info().await.map_err(|e| error::DB_CONNECT_FAILED.cause(e))?;
+        let mut info = s
+            .server_info()
+            .await
+            .map_err(|e| error::DB_CONNECT_FAILED.cause(e))?;
         if info.mode == "cluster" && !s.is_cluster() && opts.sentinel.is_none() {
             // 没有选 Cluster 但服务器是 Cluster：按 Cluster 重新连接，否则访问别的节点上的键会报 MOVED。
             opts.cluster = Some(Arc::new(vec![(opts.host.clone(), opts.port)]));
@@ -394,7 +412,11 @@ impl KvPool {
     }
 
     pub fn conn(&self, conn_id: &str) -> Option<Connection> {
-        self.opened.lock().unwrap().get(conn_id).map(|o| o.conn.clone())
+        self.opened
+            .lock()
+            .unwrap()
+            .get(conn_id)
+            .map(|o| o.conn.clone())
     }
 
     /// 关闭连接的全部连接，包括命令行标签。
@@ -482,7 +504,9 @@ impl KvPool {
 
     fn opened<T>(&self, conn_id: &str, f: impl FnOnce(&Opened) -> T) -> ApiResult<T> {
         let map = self.opened.lock().unwrap();
-        map.get(conn_id).map(f).ok_or_else(|| error::SESSION_NOT_FOUND.err())
+        map.get(conn_id)
+            .map(f)
+            .ok_or_else(|| error::SESSION_NOT_FOUND.err())
     }
 
     fn default_db(&self, conn_id: &str) -> ApiResult<u32> {
@@ -492,7 +516,11 @@ impl KvPool {
     /// 数据库 db 的连接，没有或已断开时新建。
     async fn meta(&self, conn_id: &str, db: u32) -> ApiResult<Arc<KvSession>> {
         let (opts, timeout, existing) = self.opened(conn_id, |o| {
-            (o.opts.clone(), o.conn.kv.command_timeout(), o.meta.get(&db).cloned())
+            (
+                o.opts.clone(),
+                o.conn.kv.command_timeout(),
+                o.meta.get(&db).cloned(),
+            )
         })?;
         if let Some(s) = existing.filter(|s| !s.is_closed()) {
             return Ok(s);
@@ -542,17 +570,21 @@ impl KvPool {
 
     /// 临时连接：提交修改用（WATCH 需要独占连接）。
     async fn temp(&self, conn_id: &str, db: u32) -> ApiResult<KvSession> {
-        let (opts, timeout) = self.opened(conn_id, |o| (o.opts.clone(), o.conn.kv.command_timeout()))?;
+        let (opts, timeout) =
+            self.opened(conn_id, |o| (o.opts.clone(), o.conn.kv.command_timeout()))?;
         open_kv(&opts, db, timeout).await
     }
 
     pub async fn databases(&self, conn_id: &str) -> ApiResult<Vec<String>> {
-        let (conn, cluster) = self.opened(conn_id, |o| (o.conn.clone(), o.info.mode == "cluster"))?;
+        let (conn, cluster) =
+            self.opened(conn_id, |o| (o.conn.clone(), o.info.mode == "cluster"))?;
         if cluster {
             return Ok(filter_dbs(&conn, 1));
         }
         let count = self
-            .with_db(conn_id, kv_db(&conn), true, |s| async move { Ok(s.database_count().await) })
+            .with_db(conn_id, kv_db(&conn), true, |s| async move {
+                Ok(s.database_count().await)
+            })
             .await?;
         Ok(filter_dbs(&conn, count))
     }
@@ -560,28 +592,53 @@ impl KvPool {
     /// 各数据库的键数（`INFO keyspace`，没有键的数据库不在里面）。
     pub async fn keyspace(&self, conn_id: &str) -> ApiResult<Vec<KvDb>> {
         let db = self.default_db(conn_id)?;
-        let list = self.with_db(conn_id, db, true, |s| async move { s.keyspace().await }).await?;
-        Ok(list.into_iter().map(|(db, keys)| KvDb { db, keys }).collect())
+        let list = self
+            .with_db(conn_id, db, true, |s| async move { s.keyspace().await })
+            .await?;
+        Ok(list
+            .into_iter()
+            .map(|(db, keys)| KvDb { db, keys })
+            .collect())
     }
 
     pub async fn scan(&self, conn_id: &str, db: u32, req: ScanReq) -> ApiResult<ScanPage> {
         let server_type = self.opened(conn_id, |o| o.info.major >= 6)?;
         let req = &req;
         self.with_db(conn_id, db, true, |s| async move {
-            let cursor = if req.cursor.is_empty() { "0" } else { &req.cursor };
-            s.scan(cursor, &req.pattern, req.ty.as_deref(), server_type, req.count, req.target.max(1))
-                .await
+            let cursor = if req.cursor.is_empty() {
+                "0"
+            } else {
+                &req.cursor
+            };
+            s.scan(
+                cursor,
+                &req.pattern,
+                req.ty.as_deref(),
+                server_type,
+                req.count,
+                req.target.max(1),
+            )
+            .await
         })
         .await
     }
 
     pub async fn key_info(&self, conn_id: &str, db: u32, key: &Bytes) -> ApiResult<KeyInfo> {
-        check_key(self.with_db(conn_id, db, true, |s| async move { s.key_info(&key.0).await }).await?)
+        check_key(
+            self.with_db(
+                conn_id,
+                db,
+                true,
+                |s| async move { s.key_info(&key.0).await },
+            )
+            .await?,
+        )
     }
 
     pub async fn string(&self, conn_id: &str, db: u32, key: &Bytes) -> ApiResult<Blob> {
         self.with_db(conn_id, db, true, |s| async move {
-            s.string_value(&key.0, crate::core::redis::STRING_PREVIEW).await
+            s.string_value(&key.0, crate::core::redis::STRING_PREVIEW)
+                .await
         })
         .await
     }
@@ -601,9 +658,18 @@ impl KvPool {
         .await
     }
 
-    pub async fn list(&self, conn_id: &str, db: u32, key: &Bytes, start: i64, stop: i64) -> ApiResult<Vec<Blob>> {
-        self.with_db(conn_id, db, true, |s| async move { s.list_range(&key.0, start, stop).await })
-            .await
+    pub async fn list(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        start: i64,
+        stop: i64,
+    ) -> ApiResult<Vec<Blob>> {
+        self.with_db(conn_id, db, true, |s| async move {
+            s.list_range(&key.0, start, stop).await
+        })
+        .await
     }
 
     pub async fn set(
@@ -621,7 +687,13 @@ impl KvPool {
         .await
     }
 
-    pub async fn zset(&self, conn_id: &str, db: u32, key: &Bytes, q: &ZsetQuery) -> ApiResult<Members<ScoredMember>> {
+    pub async fn zset(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        q: &ZsetQuery,
+    ) -> ApiResult<Members<ScoredMember>> {
         self.with_db(conn_id, db, true, |s| async move {
             Ok(match q {
                 ZsetQuery::Rank { start, stop, rev } => Members {
@@ -636,11 +708,15 @@ impl KvPool {
                     count,
                 } => Members {
                     cursor: None,
-                    items: s.zset_by_score(&key.0, min, max, *rev, *offset, *count).await?,
+                    items: s
+                        .zset_by_score(&key.0, min, max, *rev, *offset, *count)
+                        .await?,
                 },
-                ZsetQuery::Scan { cursor, pattern, count } => {
-                    s.zset_scan(&key.0, cursor, pattern, *count).await?
-                }
+                ZsetQuery::Scan {
+                    cursor,
+                    pattern,
+                    count,
+                } => s.zset_scan(&key.0, cursor, pattern, *count).await?,
             })
         })
         .await
@@ -663,14 +739,29 @@ impl KvPool {
         .await
     }
 
-    pub async fn stream_groups(&self, conn_id: &str, db: u32, key: &Bytes) -> ApiResult<Vec<StreamGroup>> {
-        self.with_db(conn_id, db, true, |s| async move { s.stream_groups(&key.0).await })
-            .await
+    pub async fn stream_groups(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+    ) -> ApiResult<Vec<StreamGroup>> {
+        self.with_db(conn_id, db, true, |s| async move {
+            s.stream_groups(&key.0).await
+        })
+        .await
     }
 
-    pub async fn stream_consumers(&self, conn_id: &str, db: u32, key: &Bytes, group: &str) -> ApiResult<Vec<StreamConsumer>> {
-        self.with_db(conn_id, db, true, |s| async move { s.stream_consumers(&key.0, group).await })
-            .await
+    pub async fn stream_consumers(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        group: &str,
+    ) -> ApiResult<Vec<StreamConsumer>> {
+        self.with_db(conn_id, db, true, |s| async move {
+            s.stream_consumers(&key.0, group).await
+        })
+        .await
     }
 
     pub async fn stream_pending(
@@ -681,8 +772,10 @@ impl KvPool {
         group: &str,
         count: u32,
     ) -> ApiResult<Vec<PendingEntry>> {
-        self.with_db(conn_id, db, true, |s| async move { s.stream_pending(&key.0, group, count).await })
-            .await
+        self.with_db(conn_id, db, true, |s| async move {
+            s.stream_pending(&key.0, group, count).await
+        })
+        .await
     }
 
     pub async fn stream_trim(
@@ -702,7 +795,13 @@ impl KvPool {
     }
 
     /// 值的完整内容。
-    pub async fn member_value(&self, conn_id: &str, db: u32, key: &Bytes, m: &MemberRef) -> ApiResult<Bytes> {
+    pub async fn member_value(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        m: &MemberRef,
+    ) -> ApiResult<Bytes> {
         let v = self
             .with_db(conn_id, db, true, |s| async move {
                 match m {
@@ -722,15 +821,28 @@ impl KvPool {
             .map_err(|e| error::SERVICE_ERROR.cause(e))?;
         r.map_err(|e| {
             error::KV_DECODE_FAILED.msg(match e {
-                DecodeError::Inflate(codec, cause) => msg!("err.kv.decodeInflate", "{codec} 解压失败", codec).with_cause(cause),
+                DecodeError::Inflate(codec, cause) => {
+                    msg!("err.kv.decodeInflate", "{codec} 解压失败", codec).with_cause(cause)
+                }
                 DecodeError::TooLarge => msg!(
                     "err.kv.decodeTooLarge",
                     "解压后超过 {max}，不再显示",
                     max = format!("{} MB", decode::MAX_INFLATED >> 20)
                 ),
-                DecodeError::Msgpack(offset) => msg!("err.kv.decodeMsgpack", "不是有效的 MessagePack（在第 {offset} 字节）", offset),
-                DecodeError::Protobuf(offset) => msg!("err.kv.decodeProtobuf", "不是有效的 Protobuf（在第 {offset} 字节）", offset),
-                DecodeError::Unknown => msg!("err.kv.decodeUnknown", "没有识别出压缩或编码格式，可以手动选择解码方式"),
+                DecodeError::Msgpack(offset) => msg!(
+                    "err.kv.decodeMsgpack",
+                    "不是有效的 MessagePack（在第 {offset} 字节）",
+                    offset
+                ),
+                DecodeError::Protobuf(offset) => msg!(
+                    "err.kv.decodeProtobuf",
+                    "不是有效的 Protobuf（在第 {offset} 字节）",
+                    offset
+                ),
+                DecodeError::Unknown => msg!(
+                    "err.kv.decodeUnknown",
+                    "没有识别出压缩或编码格式，可以手动选择解码方式"
+                ),
             })
         })
     }
@@ -742,10 +854,19 @@ impl KvPool {
     }
 
     /// 重命名，overwrite 为假且目标已存在时报 KV_KEY_EXISTS。
-    pub async fn rename(&self, conn_id: &str, db: u32, key: &Bytes, to: &Bytes, overwrite: bool) -> ApiResult<()> {
+    pub async fn rename(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        to: &Bytes,
+        overwrite: bool,
+    ) -> ApiResult<()> {
         self.writable(conn_id)?;
         let ok = self
-            .with_db(conn_id, db, false, |s| async move { s.rename(&key.0, &to.0, overwrite).await })
+            .with_db(conn_id, db, false, |s| async move {
+                s.rename(&key.0, &to.0, overwrite).await
+            })
             .await?;
         if ok {
             Ok(())
@@ -756,30 +877,55 @@ impl KvPool {
 
     /// 复制或移动没有成功时，按源键是否还在报错：在就是目标已有同名键。
     async fn not_done(&self, conn_id: &str, db: u32, key: &Bytes) -> ApiResult<()> {
-        let exists = self.with_db(conn_id, db, true, |s| async move { s.exists(&key.0).await }).await?;
-        Err(if exists { error::KV_KEY_EXISTS } else { error::KV_KEY_NOT_FOUND }.err())
+        let exists = self
+            .with_db(conn_id, db, true, |s| async move { s.exists(&key.0).await })
+            .await?;
+        Err(if exists {
+            error::KV_KEY_EXISTS
+        } else {
+            error::KV_KEY_NOT_FOUND
+        }
+        .err())
     }
 
     /// 复制键到 to_db 号数据库的 to，保留过期时间。不支持 COPY 的旧版本用 DUMP + RESTORE。
-    pub async fn copy(&self, conn_id: &str, db: u32, key: &Bytes, to_db: u32, to: &Bytes, replace: bool) -> ApiResult<()> {
+    pub async fn copy(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        to_db: u32,
+        to: &Bytes,
+        replace: bool,
+    ) -> ApiResult<()> {
         self.writable(conn_id)?;
         let target = (to_db != db).then_some(to_db);
         let copied = self
-            .with_db(conn_id, db, false, |s| async move { s.copy(&key.0, &to.0, target, replace).await })
+            .with_db(conn_id, db, false, |s| async move {
+                s.copy(&key.0, &to.0, target, replace).await
+            })
             .await?;
         let ok = match copied {
             Some(ok) => ok,
             None => {
-                let dumped = self.with_db(conn_id, db, true, |s| async move { s.dump(&key.0).await }).await?;
+                let dumped = self
+                    .with_db(conn_id, db, true, |s| async move { s.dump(&key.0).await })
+                    .await?;
                 let Some((data, ttl)) = dumped else {
                     return Err(error::KV_KEY_NOT_FOUND.err());
                 };
                 let data = &data;
-                self.with_db(conn_id, to_db, false, |s| async move { s.restore(&to.0, ttl, data, replace).await })
-                    .await?
+                self.with_db(conn_id, to_db, false, |s| async move {
+                    s.restore(&to.0, ttl, data, replace).await
+                })
+                .await?
             }
         };
-        if ok { Ok(()) } else { self.not_done(conn_id, db, key).await }
+        if ok {
+            Ok(())
+        } else {
+            self.not_done(conn_id, db, key).await
+        }
     }
 
     /// 把键移动到 to_db 号数据库，目标已有同名键时报 KV_KEY_EXISTS。
@@ -789,15 +935,29 @@ impl KvPool {
             return Err(error::PARAM_INVALID.err());
         }
         let ok = self
-            .with_db(conn_id, db, false, |s| async move { s.move_to(&key.0, to_db).await })
+            .with_db(conn_id, db, false, |s| async move {
+                s.move_to(&key.0, to_db).await
+            })
             .await?;
-        if ok { Ok(()) } else { self.not_done(conn_id, db, key).await }
+        if ok {
+            Ok(())
+        } else {
+            self.not_done(conn_id, db, key).await
+        }
     }
 
-    pub async fn expire(&self, conn_id: &str, db: u32, key: &Bytes, ttl_ms: Option<i64>) -> ApiResult<()> {
+    pub async fn expire(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        ttl_ms: Option<i64>,
+    ) -> ApiResult<()> {
         self.writable(conn_id)?;
         let ok = self
-            .with_db(conn_id, db, false, |s| async move { s.expire(&key.0, ttl_ms).await })
+            .with_db(conn_id, db, false, |s| async move {
+                s.expire(&key.0, ttl_ms).await
+            })
             .await?;
         if ok {
             Ok(())
@@ -854,7 +1014,13 @@ impl KvPool {
                 break;
             }
             let (next, names) = s
-                .scan_names(&cursor, &req.pattern, req.ty.as_deref(), server_type, BATCH_COUNT)
+                .scan_names(
+                    &cursor,
+                    &req.pattern,
+                    req.ty.as_deref(),
+                    server_type,
+                    BATCH_COUNT,
+                )
                 .await?;
             cursor = next;
             res.matched += names.len() as u64;
@@ -879,7 +1045,13 @@ impl KvPool {
                 });
             }
         }
-        info!(conn = conn_id, db, matched = res.matched, affected = res.affected, "批量处理键");
+        info!(
+            conn = conn_id,
+            db,
+            matched = res.matched,
+            affected = res.affected,
+            "批量处理键"
+        );
         Ok(res)
     }
 
@@ -905,7 +1077,9 @@ impl KvPool {
                 stopped = true;
                 break;
             }
-            let (next, names) = s.scan_names(&cursor, &req.pattern, None, false, ANALYZE_COUNT).await?;
+            let (next, names) = s
+                .scan_names(&cursor, &req.pattern, None, false, ANALYZE_COUNT)
+                .await?;
             cursor = next;
             for k in s.key_sizes(names).await? {
                 a.add(k);
@@ -946,8 +1120,10 @@ impl KvPool {
             Some(d) => d,
             None => self.default_db(conn_id)?,
         };
-        self.with_db(conn_id, on, false, |s| async move { s.flush(db.is_none()).await })
-            .await?;
+        self.with_db(conn_id, on, false, |s| async move {
+            s.flush(db.is_none()).await
+        })
+        .await?;
         info!(conn = conn_id, ?db, "已清空数据库");
         Ok(())
     }
@@ -964,13 +1140,16 @@ impl KvPool {
     }
 
     pub async fn clients(&self, conn_id: &str) -> ApiResult<Grid> {
-        self.on_server(conn_id, true, |s| async move { s.client_list().await }).await
+        self.on_server(conn_id, true, |s| async move { s.client_list().await })
+            .await
     }
 
     pub async fn kill_client(&self, conn_id: &str, id: u64, query_only: bool) -> ApiResult<()> {
         self.writable(conn_id)?;
-        self.on_server(conn_id, false, |s| async move { s.client_kill(id, query_only).await })
-            .await?;
+        self.on_server(conn_id, false, |s| async move {
+            s.client_kill(id, query_only).await
+        })
+        .await?;
         info!(conn = conn_id, id, query_only, "已结束客户端");
         Ok(())
     }
@@ -978,26 +1157,34 @@ impl KvPool {
     /// status 时为 `INFO`（按节分组），否则为 `CONFIG GET *`。
     pub async fn variables(&self, conn_id: &str, status: bool) -> ApiResult<Vec<Variable>> {
         self.on_server(conn_id, true, |s| async move {
-            if status { s.info_sections().await } else { s.config_all().await }
+            if status {
+                s.info_sections().await
+            } else {
+                s.config_all().await
+            }
         })
         .await
     }
 
     pub async fn set_config(&self, conn_id: &str, name: &str, value: &str) -> ApiResult<()> {
         self.writable(conn_id)?;
-        self.on_server(conn_id, false, |s| async move { s.config_set(name, value).await })
-            .await?;
+        self.on_server(conn_id, false, |s| async move {
+            s.config_set(name, value).await
+        })
+        .await?;
         info!(conn = conn_id, name, "已修改配置");
         Ok(())
     }
 
     pub async fn slowlog(&self, conn_id: &str, count: u32) -> ApiResult<Vec<SlowEntry>> {
-        self.on_server(conn_id, true, |s| async move { s.slowlog(count).await }).await
+        self.on_server(conn_id, true, |s| async move { s.slowlog(count).await })
+            .await
     }
 
     pub async fn slowlog_reset(&self, conn_id: &str) -> ApiResult<()> {
         self.writable(conn_id)?;
-        self.on_server(conn_id, false, |s| async move { s.slowlog_reset().await }).await
+        self.on_server(conn_id, false, |s| async move { s.slowlog_reset().await })
+            .await
     }
 
     /// Cluster 的节点列表；不是 Cluster 时返回 None。
@@ -1011,20 +1198,31 @@ impl KvPool {
     }
 
     /// 提交这些修改时会执行的命令，每条一行。
-    pub async fn preview(&self, conn_id: &str, db: u32, key: &Bytes, ops: &[KvOp]) -> ApiResult<Vec<String>> {
+    pub async fn preview(
+        &self,
+        conn_id: &str,
+        db: u32,
+        key: &Bytes,
+        ops: &[KvOp],
+    ) -> ApiResult<Vec<String>> {
         let keep_ttl = self.opened(conn_id, |o| o.info.major >= 6)?;
-        self.with_db(conn_id, db, true, |s| async move { s.preview(&key.0, ops, keep_ttl).await })
-            .await
+        self.with_db(conn_id, db, true, |s| async move {
+            s.preview(&key.0, ops, keep_ttl).await
+        })
+        .await
     }
 
     /// 监控面板的一次采样。
     pub async fn metrics(&self, conn_id: &str) -> ApiResult<Metrics> {
-        self.on_server(conn_id, true, |s| async move { s.metrics().await }).await
+        self.on_server(conn_id, true, |s| async move { s.metrics().await })
+            .await
     }
 
     /// ACL 用户和当前登录的用户。
     pub async fn acl_users(&self, conn_id: &str) -> ApiResult<AclUsers> {
-        let (users, current) = self.on_server(conn_id, true, |s| async move { s.acl_users().await }).await?;
+        let (users, current) = self
+            .on_server(conn_id, true, |s| async move { s.acl_users().await })
+            .await?;
         Ok(AclUsers { users, current })
     }
 
@@ -1034,7 +1232,12 @@ impl KvPool {
     }
 
     /// 保存时要执行的命令，新密码显示成星号。original 是改名前的名称，新建时为空。
-    pub fn acl_preview(&self, conn_id: &str, original: &str, user: &AclEdit) -> ApiResult<Vec<String>> {
+    pub fn acl_preview(
+        &self,
+        conn_id: &str,
+        original: &str,
+        user: &AclEdit,
+    ) -> ApiResult<Vec<String>> {
         let args = self.acl_args(conn_id, user, true)?;
         let line = |cmd: &str, args: &[String]| {
             let quoted: Vec<String> = args.iter().map(|a| split::quote(a.as_bytes())).collect();
@@ -1049,7 +1252,13 @@ impl KvPool {
     }
 
     /// 新建或修改 ACL 用户；改名时建好新用户再删掉原来的。persist 时写进配置文件。
-    pub async fn acl_save(&self, conn_id: &str, original: &str, user: &AclEdit, persist: bool) -> ApiResult<()> {
+    pub async fn acl_save(
+        &self,
+        conn_id: &str,
+        original: &str,
+        user: &AclEdit,
+        persist: bool,
+    ) -> ApiResult<()> {
         self.writable(conn_id)?;
         let args = &self.acl_args(conn_id, user, false)?;
         let original = original.trim();
@@ -1066,7 +1275,12 @@ impl KvPool {
         self.on_server(conn_id, false, |s| async move { s.acl_setuser(args).await })
             .await?;
         if !original.is_empty() && original != args[0] {
-            self.on_server(conn_id, false, |s| async move { s.acl_deluser(original).await }).await?;
+            self.on_server(
+                conn_id,
+                false,
+                |s| async move { s.acl_deluser(original).await },
+            )
+            .await?;
         }
         if persist {
             self.acl_persist(conn_id).await?;
@@ -1076,7 +1290,8 @@ impl KvPool {
 
     pub async fn acl_drop(&self, conn_id: &str, name: &str, persist: bool) -> ApiResult<()> {
         self.writable(conn_id)?;
-        self.on_server(conn_id, false, |s| async move { s.acl_deluser(name).await }).await?;
+        self.on_server(conn_id, false, |s| async move { s.acl_deluser(name).await })
+            .await?;
         if persist {
             self.acl_persist(conn_id).await?;
         }
@@ -1085,7 +1300,9 @@ impl KvPool {
 
     async fn acl_persist(&self, conn_id: &str) -> ApiResult<()> {
         let r = self
-            .on_server(conn_id, false, |s| async move { Ok(s.acl_persist().await.map_err(|e| e.message)) })
+            .on_server(conn_id, false, |s| async move {
+                Ok(s.acl_persist().await.map_err(|e| e.message))
+            })
             .await?;
         r.map_err(|m| error::KV_ACL_PERSIST_FAILED.cause(m))
     }
@@ -1095,14 +1312,18 @@ impl KvPool {
     /// 发布消息，返回收到的客户端数。
     pub async fn publish(&self, conn_id: &str, channel: &Bytes, message: &Bytes) -> ApiResult<u64> {
         self.writable(conn_id)?;
-        self.on_server(conn_id, false, |s| async move { s.publish(&channel.0, &message.0).await })
-            .await
+        self.on_server(conn_id, false, |s| async move {
+            s.publish(&channel.0, &message.0).await
+        })
+        .await
     }
 
     /// 有订阅者的频道和订阅数。
     pub async fn channels(&self, conn_id: &str, pattern: &str) -> ApiResult<Vec<(Bytes, u64)>> {
-        self.on_server(conn_id, true, |s| async move { s.channels(pattern, MAX_CHANNELS).await })
-            .await
+        self.on_server(conn_id, true, |s| async move {
+            s.channels(pattern, MAX_CHANNELS).await
+        })
+        .await
     }
 
     fn add_watch(&self, conn_id: &str, sink: Option<SubSink>) -> (String, Arc<Notify>) {
@@ -1161,13 +1382,29 @@ impl KvPool {
             }
             watches.lock().unwrap().remove(&wid);
         });
-        info!(conn = conn_id, channels = channels.len(), patterns = patterns.len(), "开始订阅");
+        info!(
+            conn = conn_id,
+            channels = channels.len(),
+            patterns = patterns.len(),
+            "开始订阅"
+        );
         Ok(id)
     }
 
     /// 增加（add）或取消订阅的频道和模式。
-    pub async fn watch_update(&self, id: &str, channels: &[Bytes], patterns: &[Bytes], add: bool) -> ApiResult<()> {
-        let sink = self.watches.lock().unwrap().get(id).and_then(|w| w.sink.clone());
+    pub async fn watch_update(
+        &self,
+        id: &str,
+        channels: &[Bytes],
+        patterns: &[Bytes],
+        add: bool,
+    ) -> ApiResult<()> {
+        let sink = self
+            .watches
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|w| w.sink.clone());
         let mut sink = sink.ok_or_else(|| error::SESSION_NOT_FOUND.err())?;
         if add {
             sink.subscribe(channels, patterns).await?;
@@ -1241,8 +1478,9 @@ impl KvPool {
 
     /// 新建命令行标签，db 为 None 时用连接的默认数据库。返回标签 ID 和所在的数据库。
     pub async fn tab_open(&self, conn_id: &str, db: Option<u32>) -> ApiResult<(String, u32)> {
-        let (opts, default, read_only) =
-            self.opened(conn_id, |o| (o.opts.clone(), kv_db(&o.conn), o.conn.read_only))?;
+        let (opts, default, read_only) = self.opened(conn_id, |o| {
+            (o.opts.clone(), kv_db(&o.conn), o.conn.read_only)
+        })?;
         let db = db.unwrap_or(default);
         let tab = Arc::new(KvTab {
             id: new_id(),
@@ -1258,7 +1496,10 @@ impl KvPool {
             running: Mutex::new(None),
         });
         tab.state.lock().await.session(&tab.opts).await?;
-        self.tabs.lock().unwrap().insert(tab.id.clone(), tab.clone());
+        self.tabs
+            .lock()
+            .unwrap()
+            .insert(tab.id.clone(), tab.clone());
         Ok((tab.id.clone(), db))
     }
 
@@ -1281,12 +1522,17 @@ impl KvPool {
     /// 切换命令行标签的数据库。
     pub async fn tab_use(&self, id: &str, db: u32) -> ApiResult<()> {
         let tab = self.tab(id)?;
-        let mut st = tab.state.try_lock().map_err(|_| error::SESSION_BUSY.err())?;
+        let mut st = tab
+            .state
+            .try_lock()
+            .map_err(|_| error::SESSION_BUSY.err())?;
         if st.in_multi() {
             return Err(error::TX_OPEN.err());
         }
         if let Some((s, _)) = st.session.as_ref().filter(|(s, _)| !s.is_closed()) {
-            let r = s.exec(&[b"SELECT".to_vec(), db.to_string().into_bytes()]).await;
+            let r = s
+                .exec(&[b"SELECT".to_vec(), db.to_string().into_bytes()])
+                .await;
             match r {
                 Ok(Resp::Error { value }) => return Err(error::DB_EXEC_FAILED.cause(value)),
                 Ok(_) => {}
@@ -1349,7 +1595,13 @@ impl KvPool {
     }
 
     /// 在命令行标签上执行 Lua 脚本（`EVAL`）。只读连接在 Redis 7 以上用 `EVAL_RO`，更早的版本拒绝。
-    pub async fn eval(&self, id: &str, script: &str, keys: &[Bytes], argv: &[Bytes]) -> ApiResult<ExecResult> {
+    pub async fn eval(
+        &self,
+        id: &str,
+        script: &str,
+        keys: &[Bytes],
+        argv: &[Bytes],
+    ) -> ApiResult<ExecResult> {
         let tab = self.tab(id)?;
         let name = if !tab.read_only {
             "EVAL"
@@ -1358,16 +1610,33 @@ impl KvPool {
         } else {
             return Err(error::READ_ONLY.err());
         };
-        let mut args = vec![name.as_bytes().to_vec(), script.as_bytes().to_vec(), keys.len().to_string().into_bytes()];
+        let mut args = vec![
+            name.as_bytes().to_vec(),
+            script.as_bytes().to_vec(),
+            keys.len().to_string().into_bytes(),
+        ];
         args.extend(keys.iter().map(|k| k.0.clone()));
         args.extend(argv.iter().map(|a| a.0.clone()));
-        let shown = args.iter().map(|a| split::quote(a)).collect::<Vec<_>>().join(" ");
+        let shown = args
+            .iter()
+            .map(|a| split::quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
         self.run(&tab, args, shown, true).await
     }
 
     /// 执行一条命令并记入历史；shown 是记入历史的写法，script 表示停止时要先 `SCRIPT KILL`。
-    async fn run(&self, tab: &KvTab, args: Vec<Vec<u8>>, shown: String, script: bool) -> ApiResult<ExecResult> {
-        let mut st = tab.state.try_lock().map_err(|_| error::SESSION_BUSY.err())?;
+    async fn run(
+        &self,
+        tab: &KvTab,
+        args: Vec<Vec<u8>>,
+        shown: String,
+        script: bool,
+    ) -> ApiResult<ExecResult> {
+        let mut st = tab
+            .state
+            .try_lock()
+            .map_err(|_| error::SESSION_BUSY.err())?;
         let database = st.db;
         let (s, client_id) = st.session(&tab.opts).await?;
         let stop = Arc::new(Notify::new());
@@ -1459,7 +1728,12 @@ impl KvPool {
         let db = self.default_db(&tab.conn_id)?;
         if r.script {
             let killed = self
-                .with_db(&tab.conn_id, db, false, |s| async move { s.script_kill().await })
+                .with_db(
+                    &tab.conn_id,
+                    db,
+                    false,
+                    |s| async move { s.script_kill().await },
+                )
                 .await;
             match killed {
                 Ok(true) => return Ok(()),
@@ -1473,7 +1747,9 @@ impl KvPool {
         let mut unblocked = false;
         if let Some(client_id) = r.client_id {
             unblocked = self
-                .with_db(&tab.conn_id, db, false, |s| async move { s.unblock(client_id).await })
+                .with_db(&tab.conn_id, db, false, |s| async move {
+                    s.unblock(client_id).await
+                })
                 .await
                 .unwrap_or(false);
         }
@@ -1507,7 +1783,11 @@ pub enum ZsetQuery {
         count: i64,
     },
     /// 按成员搜索（ZSCAN MATCH）。
-    Scan { cursor: String, pattern: String, count: u32 },
+    Scan {
+        cursor: String,
+        pattern: String,
+        count: u32,
+    },
 }
 
 /// 只有一个数据库（Cluster）时总是列出它，不按“只显示指定的数据库”过滤。

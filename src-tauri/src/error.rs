@@ -114,11 +114,7 @@ pub const KEY_IN_USE: Code = Code(100014, "err.keyInUse", "还有 SSH 配置在�
 
 // -------------------- SSH 隧道、代理 200000 -------------------- //
 pub const SSH_FAILED: Code = Code(200001, "err.sshFailed", "SSH 隧道连接失败");
-pub const HOST_KEY_EXPIRED: Code = Code(
-    200003,
-    "err.hostKeyExpired",
-    "指纹确认已超时或已取消",
-);
+pub const HOST_KEY_EXPIRED: Code = Code(200003, "err.hostKeyExpired", "指纹确认已超时或已取消");
 pub const TUNNEL_FAILED: Code = Code(200004, "err.tunnelFailed", "经隧道连接数据库失败");
 pub const PROXY_FAILED: Code = Code(200005, "err.proxyFailed", "代理不可用");
 pub const UPDATE_PROXY_FAILED: Code =
@@ -183,7 +179,8 @@ pub const DDL_NOT_FOUND: Code = Code(
     "err.ddlNotFound",
     "对象不存在，或没有权限查看它的定义",
 );
-pub const OBJECT_UNSUPPORTED: Code = Code(600002, "err.objectUnsupported", "这种数据库不支持此操作");
+pub const OBJECT_UNSUPPORTED: Code =
+    Code(600002, "err.objectUnsupported", "这种数据库不支持此操作");
 pub const OBJECT_NAME_EMPTY: Code = Code(600003, "err.objectNameEmpty", "名称不能为空");
 pub const OBJECT_OPTION_INVALID: Code = Code(
     600004,
@@ -204,7 +201,8 @@ pub const EXPORT_TOO_MANY_ROWS: Code = Code(
     "err.exportTooManyRows",
     "Excel 最多 1048575 行，请改用 CSV",
 );
-pub const CONN_FILE_UNKNOWN: Code = Code(700004, "err.connFileUnknown", "不是 Rain Data 导出的文件");
+pub const CONN_FILE_UNKNOWN: Code =
+    Code(700004, "err.connFileUnknown", "不是 Rain Data 导出的文件");
 pub const EXPORT_PASSWORD_REQUIRED: Code =
     Code(700005, "err.exportPasswordRequired", "请设置导出密码");
 pub const CONN_FILE_PASSWORD_WRONG: Code =
@@ -217,10 +215,16 @@ pub const IMPORT_NO_KEY: Code = Code(
     "更新模式需要目标表有主键或唯一键，并且为它们选择了来源字段",
 );
 pub const CONN_IMPORT_FAILED: Code = Code(700010, "err.connImportFailed", "导入失败");
-pub const NAVICAT_FILE_INVALID: Code =
-    Code(700011, "err.navicatFileInvalid", "不是 Navicat 导出的连接文件");
-pub const DBEAVER_FILE_INVALID: Code =
-    Code(700012, "err.dbeaverFileInvalid", "不是 DBeaver 的连接配置文件");
+pub const NAVICAT_FILE_INVALID: Code = Code(
+    700011,
+    "err.navicatFileInvalid",
+    "不是 Navicat 导出的连接文件",
+);
+pub const DBEAVER_FILE_INVALID: Code = Code(
+    700012,
+    "err.dbeaverFileInvalid",
+    "不是 DBeaver 的连接配置文件",
+);
 pub const ARDM_FILE_INVALID: Code = Code(
     700013,
     "err.ardmFileInvalid",
@@ -228,40 +232,80 @@ pub const ARDM_FILE_INVALID: Code = Code(
 );
 
 // -------------------- 数据传输、同步 800000 -------------------- //
-pub const TRANSFER_SAME_TARGET: Code = Code(800001, "err.transferSameTarget", "源表和目标表是同一张表");
+pub const TRANSFER_SAME_TARGET: Code =
+    Code(800001, "err.transferSameTarget", "源表和目标表是同一张表");
 pub const TRANSFER_NO_OBJECTS: Code = Code(800002, "err.transferNoObjects", "没有选择要传输的对象");
 pub const PROFILE_IO: Code = Code(800003, "err.profileIo", "读写配置文件失败");
 pub const PROFILE_NOT_FOUND: Code = Code(800004, "err.profileNotFound", "配置不存在，可能已被删除");
-pub const SYNC_KIND_MISMATCH: Code = Code(800005, "err.syncKindMismatch", "结构同步只支持同类型的数据库");
+pub const SYNC_KIND_MISMATCH: Code = Code(
+    800005,
+    "err.syncKindMismatch",
+    "结构同步只支持同类型的数据库",
+);
 pub const SNAPSHOT_INVALID: Code = Code(800006, "err.snapshotInvalid", "不是有效的结构快照文件");
-pub const DATA_SYNC_KIND_MISMATCH: Code = Code(800007, "err.dataSyncKindMismatch", "数据同步只支持同类型的数据库");
+pub const DATA_SYNC_KIND_MISMATCH: Code = Code(
+    800007,
+    "err.dataSyncKindMismatch",
+    "数据同步只支持同类型的数据库",
+);
 pub const DATA_SYNC_TABLE_MISSING: Code = Code(800008, "err.dataSyncTableMissing", "表不存在");
-pub const DATA_SYNC_NO_KEY: Code = Code(800009, "err.dataSyncNoKey", "表没有主键或唯一键，请指定比较键");
-pub const DATA_SYNC_KEY_MISSING: Code = Code(800010, "err.dataSyncKeyMissing", "比较键的列在源表或目标表中不存在");
-pub const DATA_SYNC_DUPLICATE_KEY: Code = Code(800011, "err.dataSyncDuplicateKey", "比较键的值有重复，不能用它定位行");
-pub const DATA_SYNC_ORDER: Code = Code(800012, "err.dataSyncOrder", "返回的行没有按比较键排序，无法比较");
-pub const DATA_SYNC_EXPIRED: Code = Code(800013, "err.dataSyncExpired", "比较结果已失效，请重新比较");
+pub const DATA_SYNC_NO_KEY: Code = Code(
+    800009,
+    "err.dataSyncNoKey",
+    "表没有主键或唯一键，请指定比较键",
+);
+pub const DATA_SYNC_KEY_MISSING: Code = Code(
+    800010,
+    "err.dataSyncKeyMissing",
+    "比较键的列在源表或目标表中不存在",
+);
+pub const DATA_SYNC_DUPLICATE_KEY: Code = Code(
+    800011,
+    "err.dataSyncDuplicateKey",
+    "比较键的值有重复，不能用它定位行",
+);
+pub const DATA_SYNC_ORDER: Code = Code(
+    800012,
+    "err.dataSyncOrder",
+    "返回的行没有按比较键排序，无法比较",
+);
+pub const DATA_SYNC_EXPIRED: Code =
+    Code(800013, "err.dataSyncExpired", "比较结果已失效，请重新比较");
 pub const RUN_LOG_IO: Code = Code(800014, "err.runLogIo", "读写运行记录失败");
-pub const RUN_LOG_NOT_FOUND: Code = Code(800015, "err.runLogNotFound", "运行记录不存在，可能已被清除");
+pub const RUN_LOG_NOT_FOUND: Code =
+    Code(800015, "err.runLogNotFound", "运行记录不存在，可能已被清除");
 pub const PROFILE_GROUP_EXISTS: Code = Code(800016, "err.profileGroupExists", "已经有同名的分组");
-pub const PROFILE_GROUP_NOT_FOUND: Code = Code(800017, "err.profileGroupNotFound", "分组不存在，可能已被删除");
+pub const PROFILE_GROUP_NOT_FOUND: Code = Code(
+    800017,
+    "err.profileGroupNotFound",
+    "分组不存在，可能已被删除",
+);
 
 // -------------------- Redis 900000 -------------------- //
 pub const KV_KEY_EXISTS: Code = Code(900001, "err.kvKeyExists", "键已存在");
-pub const KV_KEY_NOT_FOUND: Code = Code(900002, "err.kvKeyNotFound", "键不存在，可能已被删除或已过期");
+pub const KV_KEY_NOT_FOUND: Code = Code(
+    900002,
+    "err.kvKeyNotFound",
+    "键不存在，可能已被删除或已过期",
+);
 pub const KV_KEY_CHANGED: Code = Code(
     900003,
     "err.kvKeyChanged",
     "键在打开后被修改过，这次提交已放弃，请刷新后重试",
 );
-pub const KV_COMMAND_INVALID: Code = Code(900004, "err.kvCommandInvalid", "命令格式不正确：引号不配对");
+pub const KV_COMMAND_INVALID: Code =
+    Code(900004, "err.kvCommandInvalid", "命令格式不正确：引号不配对");
 pub const KV_COMMAND_UNSUPPORTED: Code = Code(
     900005,
     "err.kvCommandUnsupported",
     "命令行里不能执行订阅、MONITOR 等会持续推送消息的命令，请在发布订阅页里使用",
 );
 pub const KV_CANCELLED: Code = Code(900006, "err.kvCancelled", "已停止");
-pub const KV_WATCH_CLOSED: Code = Code(900007, "err.kvWatchClosed", "连接已断开，订阅或 MONITOR 已停止");
+pub const KV_WATCH_CLOSED: Code = Code(
+    900007,
+    "err.kvWatchClosed",
+    "连接已断开，订阅或 MONITOR 已停止",
+);
 pub const KV_SCRIPT_UNKILLABLE: Code = Code(
     900008,
     "err.kvScriptUnkillable",

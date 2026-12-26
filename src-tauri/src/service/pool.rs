@@ -13,13 +13,14 @@ use super::kv::KvPool;
 use super::search::SearchPool;
 use crate::core::db::DataModel;
 use crate::core::db::{
-    Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbKind, DbObject, DbResult, Grid,
-    LintInfo, ObjRef, Relation, Session, TableStat, Variable,
+    Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbKind, DbObject,
+    DbResult, Grid, LintInfo, ObjRef, Relation, Session, TableStat, Variable,
 };
 use crate::core::redis::ServerInfo;
 use crate::core::redis::server::SlowEntry;
 use crate::core::schema::{
-    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem, ViewDef,
+    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem,
+    ViewDef,
 };
 use crate::core::search::SearchInfo;
 use crate::error::{self, ApiError, ApiResult};
@@ -62,7 +63,10 @@ struct Opening<'a> {
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
         let mut map = self.pool.opened.lock().unwrap();
-        if let Some(m) = map.get_mut(self.conn_id).and_then(|o| o.meta.get_mut(self.key)) {
+        if let Some(m) = map
+            .get_mut(self.conn_id)
+            .and_then(|o| o.meta.get_mut(self.key))
+        {
             m.opening = m.opening.saturating_sub(1);
         }
     }
@@ -505,7 +509,8 @@ impl DbPool {
                     Err(_) => true,
                 });
                 // 会话都在新建、还没有可等的时候也再新建一个。
-                let open = ready.is_none() && (m.list.len() + m.opening < META_SESSIONS || m.list.is_empty());
+                let open = ready.is_none()
+                    && (m.list.len() + m.opening < META_SESSIONS || m.list.is_empty());
                 if open {
                     m.opening += 1;
                 }
@@ -515,7 +520,11 @@ impl DbPool {
                 return Ok((g, s, key));
             }
             if open {
-                let opening = Opening { pool: self, conn_id, key: &key };
+                let opening = Opening {
+                    pool: self,
+                    conn_id,
+                    key: &key,
+                };
                 match open_session(&opts).await {
                     Ok(s) => {
                         let s: Shared = Arc::new(tokio::sync::Mutex::new(s));
@@ -700,7 +709,10 @@ impl DbPool {
         let mut out = Vec::new();
         if conn.kind.caps().database_per_session {
             for db in filter_databases(&conn, databases.to_vec()) {
-                match self.with_meta(conn_id, &db, |s| Box::pin(s.relations())).await {
+                match self
+                    .with_meta(conn_id, &db, |s| Box::pin(s.relations()))
+                    .await
+                {
                     Ok(list) => out.extend(list.into_iter().map(|r| Relation {
                         database: db.clone(),
                         ..r
@@ -823,14 +835,18 @@ impl DbPool {
     }
 
     pub async fn design_info(&self, conn_id: &str, database: &str) -> ApiResult<DesignInfo> {
-        self.with_meta(conn_id, database, |s| Box::pin(async move { s.design_info().await }))
-            .await
+        self.with_meta(conn_id, database, |s| {
+            Box::pin(async move { s.design_info().await })
+        })
+        .await
     }
 
     /// 新建数据库时可选的字符集和排序规则，在连接的默认库上读取。
     pub async fn database_options(&self, conn_id: &str) -> ApiResult<DatabaseOptions> {
-        self.with_meta(conn_id, "", |s| Box::pin(async move { s.database_options().await }))
-            .await
+        self.with_meta(conn_id, "", |s| {
+            Box::pin(async move { s.database_options().await })
+        })
+        .await
     }
 
     /// 视图编辑器用的视图定义，视图不存在时返回 None。
@@ -868,13 +884,15 @@ impl DbPool {
     /// 服务器上全部可以连接的数据库，不按连接设置里显示哪些库筛选。
     pub async fn all_databases(&self, conn_id: &str) -> ApiResult<Vec<String>> {
         let db = self.server_database(conn_id)?;
-        self.with_meta(conn_id, &db, |s| Box::pin(s.databases())).await
+        self.with_meta(conn_id, &db, |s| Box::pin(s.databases()))
+            .await
     }
 
     /// 用户和权限页的服务器信息。
     pub async fn user_info(&self, conn_id: &str) -> ApiResult<UserInfo> {
         let db = self.server_database(conn_id)?;
-        self.with_meta(conn_id, &db, |s| Box::pin(s.user_info())).await
+        self.with_meta(conn_id, &db, |s| Box::pin(s.user_info()))
+            .await
     }
 
     /// 全部账户和角色。
@@ -891,7 +909,11 @@ impl DbPool {
         name: &str,
         host: &str,
     ) -> ApiResult<Option<UserDef>> {
-        let db = if database.is_empty() { self.server_database(conn_id)? } else { database.to_string() };
+        let db = if database.is_empty() {
+            self.server_database(conn_id)?
+        } else {
+            database.to_string()
+        };
         let (n, h, d) = (name.to_string(), host.to_string(), db.clone());
         self.with_meta(conn_id, &db, move |s| {
             let (n, h, d) = (n.clone(), h.clone(), d.clone());
@@ -908,7 +930,11 @@ impl DbPool {
         name: &str,
         host: &str,
     ) -> ApiResult<Option<Vec<String>>> {
-        let db = if database.is_empty() { self.server_database(conn_id)? } else { database.to_string() };
+        let db = if database.is_empty() {
+            self.server_database(conn_id)?
+        } else {
+            database.to_string()
+        };
         let (n, h, d) = (name.to_string(), host.to_string(), db.clone());
         self.with_meta(conn_id, &db, move |s| {
             let (n, h, d) = (n.clone(), h.clone(), d.clone());
@@ -968,7 +994,8 @@ impl DbPool {
             return self.kv.clients(conn_id).await;
         }
         let db = self.server_database(conn_id)?;
-        self.with_meta(conn_id, &db, |s| Box::pin(s.processes())).await
+        self.with_meta(conn_id, &db, |s| Box::pin(s.processes()))
+            .await
     }
 
     /// 结束进程；Redis 为 `CLIENT KILL`，query_only 时 `CLIENT UNBLOCK`。
@@ -985,7 +1012,12 @@ impl DbPool {
     }
 
     /// 服务器变量或状态；Redis 为 `CONFIG GET *` 或 `INFO`。
-    pub async fn variables(&self, conn_id: &str, status: bool, global: bool) -> ApiResult<Vec<Variable>> {
+    pub async fn variables(
+        &self,
+        conn_id: &str,
+        status: bool,
+        global: bool,
+    ) -> ApiResult<Vec<Variable>> {
         if self.is_kv(conn_id) {
             return self.kv.variables(conn_id, status).await;
         }
@@ -1096,7 +1128,11 @@ impl DbPool {
                         .unwrap_or_default();
                 }
                 let foreign_keys = s.foreign_keys(&db, &sc, &t).await?;
-                Ok(TableMeta { columns, key, foreign_keys })
+                Ok(TableMeta {
+                    columns,
+                    key,
+                    foreign_keys,
+                })
             })
         })
         .await

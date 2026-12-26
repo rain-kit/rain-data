@@ -19,13 +19,25 @@ pub async fn user_list(s: S<'_>, id: String) -> ApiResult<Vec<UserItem>> {
 }
 
 #[tauri::command]
-pub async fn user_load(s: S<'_>, id: String, database: String, name: String, host: String) -> ApiResult<UserDef> {
+pub async fn user_load(
+    s: S<'_>,
+    id: String,
+    database: String,
+    name: String,
+    host: String,
+) -> ApiResult<UserDef> {
     user::load(&s.pool, &id, &database, &name, &host).await
 }
 
 /// 导出成 SQL。
 #[tauri::command]
-pub async fn user_script(s: S<'_>, id: String, database: String, name: String, host: String) -> ApiResult<Vec<String>> {
+pub async fn user_script(
+    s: S<'_>,
+    id: String,
+    database: String,
+    name: String,
+    host: String,
+) -> ApiResult<Vec<String>> {
     user::script(&s.pool, &id, &database, &name, &host).await
 }
 

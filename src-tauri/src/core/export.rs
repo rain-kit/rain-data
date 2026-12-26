@@ -189,8 +189,11 @@ impl TextOut {
             Enc::Utf16 { le } => {
                 self.buf.clear();
                 for u in s.encode_utf16() {
-                    self.buf
-                        .extend_from_slice(&if *le { u.to_le_bytes() } else { u.to_be_bytes() });
+                    self.buf.extend_from_slice(&if *le {
+                        u.to_le_bytes()
+                    } else {
+                        u.to_be_bytes()
+                    });
                 }
                 self.out.write_all(&self.buf)
             }
@@ -292,9 +295,9 @@ impl DateFormat {
         }
         let num = |r: std::ops::Range<usize>| -> Option<u32> {
             let s = &b[r];
-            s.iter().all(u8::is_ascii_digit).then(|| {
-                s.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0'))
-            })
+            s.iter()
+                .all(u8::is_ascii_digit)
+                .then(|| s.iter().fold(0, |n, d| n * 10 + u32::from(d - b'0')))
         };
         let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
         let time = &v[10..];
@@ -419,16 +422,25 @@ impl Writer for Csv {
     fn columns(&mut self, columns: &[Column]) -> Result<()> {
         self.texts.columns(columns);
         if self.header {
-            csv_line(&mut self.out, self.delimiter, columns.iter().map(|c| c.name.as_str()))?;
+            csv_line(
+                &mut self.out,
+                self.delimiter,
+                columns.iter().map(|c| c.name.as_str()),
+            )?;
         }
         Ok(())
     }
 
     fn rows(&mut self, rows: &[Vec<Cell>]) -> Result<()> {
         for r in rows {
-            let texts: Vec<Option<String>> =
-                r.iter().enumerate().map(|(i, c)| self.texts.get(i, c)).collect();
-            let fields = texts.iter().map(|t| t.as_deref().unwrap_or(&self.null_text));
+            let texts: Vec<Option<String>> = r
+                .iter()
+                .enumerate()
+                .map(|(i, c)| self.texts.get(i, c))
+                .collect();
+            let fields = texts
+                .iter()
+                .map(|t| t.as_deref().unwrap_or(&self.null_text));
             csv_line(&mut self.out, self.delimiter, fields)?;
         }
         Ok(())
@@ -862,7 +874,10 @@ mod tests {
             f.apply("2026-01-05 03:04:05.123+08").as_deref(),
             Some("05/01/2026 03:04:05.123+08")
         );
-        assert_eq!(f.apply("2026-01-05T03:04:05").as_deref(), Some("05/01/2026T03:04:05"));
+        assert_eq!(
+            f.apply("2026-01-05T03:04:05").as_deref(),
+            Some("05/01/2026T03:04:05")
+        );
         assert_eq!(f.apply("0000-00-00 00:00:00"), None);
         assert_eq!(f.apply("infinity"), None);
         assert_eq!(f.apply("12026-01-05"), None);

@@ -120,7 +120,12 @@ pub async fn server_variables(
 
 /// 修改服务器变量（Redis 的 `CONFIG SET`）。
 #[tauri::command]
-pub async fn server_set_variable(s: S<'_>, id: String, name: String, value: String) -> ApiResult<()> {
+pub async fn server_set_variable(
+    s: S<'_>,
+    id: String,
+    name: String,
+    value: String,
+) -> ApiResult<()> {
     s.pool.set_variable(&id, &name, &value).await
 }
 
@@ -183,7 +188,8 @@ pub async fn query_run(
 ) -> ApiResult<()> {
     let tab = s.pool.tab(&id)?;
     let max_rows = s.config.lock().unwrap().data.max_rows as usize;
-    s.queries.run(tab, sql, base, manual, bulk, max_rows, channel)
+    s.queries
+        .run(tab, sql, base, manual, bulk, max_rows, channel)
 }
 
 #[tauri::command]
@@ -214,7 +220,12 @@ pub async fn data_page(s: S<'_>, id: String, req: PageReq) -> ApiResult<PageResu
 
 /// 执行一条查询语句，最多返回 limit 行。视图编辑器预览结果用。
 #[tauri::command]
-pub async fn query_preview(s: S<'_>, id: String, sql: String, limit: usize) -> ApiResult<PageResult> {
+pub async fn query_preview(
+    s: S<'_>,
+    id: String,
+    sql: String,
+    limit: usize,
+) -> ApiResult<PageResult> {
     let tab = s.pool.tab(&id)?;
     s.queries.preview(&tab, &sql, limit.clamp(1, 10_000)).await
 }

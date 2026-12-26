@@ -261,7 +261,12 @@ pub fn import(text: &str, password: &str) -> ApiResult<Imported> {
         let s = payload.keys.remove(&key.id).unwrap_or_default();
         keyfile::decode(&s.private_key, &s.passphrase).map_err(|reason| {
             let name = &key.name;
-            error::CONN_IMPORT_FAILED.msg(msg!("err.import.invalidKey", "密钥“{name}”无效：{reason}", name, reason))
+            error::CONN_IMPORT_FAILED.msg(msg!(
+                "err.import.invalidKey",
+                "密钥“{name}”无效：{reason}",
+                name,
+                reason
+            ))
         })?;
         keys.push(KeyMaterial {
             key,
@@ -309,7 +314,10 @@ pub fn import(text: &str, password: &str) -> ApiResult<Imported> {
         };
         c.validate().map_err(invalid)?;
         if !c.ssh_id.is_empty() && !file.ssh.iter().any(|p| p.id == c.ssh_id) {
-            return Err(invalid(msg!("err.sshNotFound", "SSH 配置不存在，可能已被删除")));
+            return Err(invalid(msg!(
+                "err.sshNotFound",
+                "SSH 配置不存在，可能已被删除"
+            )));
         }
     }
     Ok(Imported {
@@ -457,7 +465,16 @@ mod tests {
             assert!(!text.contains(secret), "导出文件里没有明文 {secret}");
         }
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        for k in ["app", "version", "exportedAt", "connections", "ssh", "keys", "settings", "secrets"] {
+        for k in [
+            "app",
+            "version",
+            "exportedAt",
+            "connections",
+            "ssh",
+            "keys",
+            "settings",
+            "secrets",
+        ] {
             assert!(value.get(k).is_some(), "导出文件有 {k}");
         }
 
@@ -473,19 +490,35 @@ mod tests {
         let c = &r.connections[0];
         assert_eq!((c.password.as_str(), c.ssh_id.as_str()), ("pw", "s1"));
         let p = &r.ssh.profiles[0];
-        assert_eq!((p.name.as_str(), p.server.host.as_str(), p.server.password.as_str()), ("bastion", "bastion", "sshpw"));
+        assert_eq!(
+            (
+                p.name.as_str(),
+                p.server.host.as_str(),
+                p.server.password.as_str()
+            ),
+            ("bastion", "bastion", "sshpw")
+        );
         assert_eq!(p.jumps[0].key_id, "k1");
         let k = &r.ssh.keys[0];
-        assert_eq!((k.key.name.as_str(), k.passphrase.as_str()), ("deploy", "kp"));
+        assert_eq!(
+            (k.key.name.as_str(), k.passphrase.as_str()),
+            ("deploy", "kp")
+        );
         assert!(k.private_key.contains("PRIVATE KEY"));
 
         // 连接引用了文件里没有的 SSH 配置，SSH 配置引用了文件里没有的密钥。
         let mut bad = value.clone();
         bad["ssh"] = serde_json::json!([]);
-        assert_eq!(import(&bad.to_string(), "export-pw").unwrap_err().msg.i18n, "err.import.invalidConn");
+        assert_eq!(
+            import(&bad.to_string(), "export-pw").unwrap_err().msg.i18n,
+            "err.import.invalidConn"
+        );
         let mut bad = value.clone();
         bad["keys"] = serde_json::json!([]);
-        assert_eq!(import(&bad.to_string(), "export-pw").unwrap_err().msg.i18n, "err.import.invalidSsh");
+        assert_eq!(
+            import(&bad.to_string(), "export-pw").unwrap_err().msg.i18n,
+            "err.import.invalidSsh"
+        );
         let s = r.settings.unwrap();
         assert_eq!(s.ui.theme, "dark");
         assert_eq!(s.editor.font_size, 16);
@@ -497,7 +530,13 @@ mod tests {
     #[test]
     fn old_file_keeps_current_proxy() {
         let mut value: serde_json::Value = serde_json::from_str(
-            &export(vec![], SshBundle::default(), Some(Settings::from_config(&AppConfig::default(), String::new())), "p").unwrap(),
+            &export(
+                vec![],
+                SshBundle::default(),
+                Some(Settings::from_config(&AppConfig::default(), String::new())),
+                "p",
+            )
+            .unwrap(),
         )
         .unwrap();
         value["settings"].as_object_mut().unwrap().remove("proxy");
@@ -519,7 +558,9 @@ mod tests {
         assert!(value.get("ssh").is_none());
         assert_eq!(import(&text, "p").unwrap().settings, None);
         assert_eq!(
-            export(vec![mysql("a", "")], SshBundle::default(), None, "").unwrap_err().code,
+            export(vec![mysql("a", "")], SshBundle::default(), None, "")
+                .unwrap_err()
+                .code,
             error::EXPORT_PASSWORD_REQUIRED.0
         );
     }
@@ -559,7 +600,11 @@ mod tests {
         let other_app = r#"{"app":"rain-term","version":2,"connections":[]}"#;
         let ncx = r#"<?xml version="1.0"?><Connections Ver="1.5"></Connections>"#;
         for text in [old, other_app, ncx, "{}", "[]"] {
-            assert_eq!(import(text, "p").unwrap_err().code, error::CONN_FILE_UNKNOWN.0, "{text}");
+            assert_eq!(
+                import(text, "p").unwrap_err().code,
+                error::CONN_FILE_UNKNOWN.0,
+                "{text}"
+            );
         }
     }
 }

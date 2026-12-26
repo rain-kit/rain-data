@@ -32,16 +32,20 @@ impl Conv {
                 }
                 .into(),
             ),
-            (Conv::BinToInt, Cell::Bin { hex, len }) if len <= 8 => {
-                Cell::Text(u64::from_str_radix(if hex.is_empty() { "0" } else { &hex }, 16).unwrap_or(0).to_string())
+            (Conv::BinToInt, Cell::Bin { hex, len }) if len <= 8 => Cell::Text(
+                u64::from_str_radix(if hex.is_empty() { "0" } else { &hex }, 16)
+                    .unwrap_or(0)
+                    .to_string(),
+            ),
+            (Conv::PgBytea, Cell::Text(t)) => {
+                match t.strip_prefix("\\x").and_then(crate::core::db::parse_hex) {
+                    Some(b) => Cell::Bin {
+                        hex: hex_upper(&b),
+                        len: b.len(),
+                    },
+                    None => Cell::Text(t),
+                }
             }
-            (Conv::PgBytea, Cell::Text(t)) => match t.strip_prefix("\\x").and_then(crate::core::db::parse_hex) {
-                Some(b) => Cell::Bin {
-                    hex: hex_upper(&b),
-                    len: b.len(),
-                },
-                None => Cell::Text(t),
-            },
             (Conv::StripTz, Cell::Text(t)) => Cell::Text(strip_tz(&t).to_string()),
             (_, c) => c,
         }
@@ -53,7 +57,13 @@ fn strip_tz(s: &str) -> &str {
     let b = s.as_bytes();
     // 时区在最后一个 + 或 -（日期里的 - 在前 10 个字符内）之后，只有数字和冒号。
     match s.rfind(['+', '-']) {
-        Some(i) if i >= 8 && b[i + 1..].iter().all(|c| c.is_ascii_digit() || *c == b':') && i + 1 < b.len() => &s[..i],
+        Some(i)
+            if i >= 8
+                && b[i + 1..].iter().all(|c| c.is_ascii_digit() || *c == b':')
+                && i + 1 < b.len() =>
+        {
+            &s[..i]
+        }
         _ => s,
     }
 }
@@ -215,7 +225,9 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
             "mediumint" => Cat::Int(3, t.unsigned),
             "int" | "integer" => Cat::Int(4, t.unsigned),
             "bigint" => Cat::Int(8, t.unsigned),
-            "decimal" | "numeric" | "dec" | "fixed" => Cat::Decimal(Some(t.decimal().unwrap_or((10, 0)))),
+            "decimal" | "numeric" | "dec" | "fixed" => {
+                Cat::Decimal(Some(t.decimal().unwrap_or((10, 0))))
+            }
             "float" if t.n(0).is_some_and(|p| p > 24) => Cat::Float8,
             "float" => Cat::Float4,
             "double" | "double precision" | "real" => Cat::Float8,
@@ -273,7 +285,9 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
             "int" => Cat::Int(4, false),
             "integer" | "bigint" | "int8" | "big int" | "unsigned big int" => Cat::Int(8, false),
             "char" | "character" | "nchar" | "native character" => Cat::Char(t.n(0).unwrap_or(1)),
-            "varchar" | "nvarchar" | "varying character" | "character varying" => Cat::Varchar(t.n(0)),
+            "varchar" | "nvarchar" | "varying character" | "character varying" => {
+                Cat::Varchar(t.n(0))
+            }
             "text" | "clob" => Cat::Text,
             "blob" => Cat::Blob,
             "real" | "double" | "double precision" | "float" => Cat::Float8,
@@ -321,9 +335,15 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
                     4 => "int",
                     _ => "bigint",
                 };
-                exact(if *u { format!("{base} unsigned") } else { base.into() })
+                exact(if *u {
+                    format!("{base} unsigned")
+                } else {
+                    base.into()
+                })
             }
-            Cat::Decimal(Some((p, s))) if *p <= 65 && *s <= 30 => exact(format!("decimal({p},{s})")),
+            Cat::Decimal(Some((p, s))) if *p <= 65 && *s <= 30 => {
+                exact(format!("decimal({p},{s})"))
+            }
             Cat::Decimal(_) => lossy("decimal(65,30)".into()),
             Cat::Float4 => exact("float".into()),
             Cat::Float8 => exact("double".into()),
@@ -375,14 +395,22 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
             }
             Cat::Timestamp(tz, p) => {
                 let base = with_precision("timestamp", *p);
-                exact(if *tz { format!("{base} with time zone") } else { base })
+                exact(if *tz {
+                    format!("{base} with time zone")
+                } else {
+                    base
+                })
             }
             Cat::Year => exact("smallint".into()),
             Cat::Json => exact("jsonb".into()),
             Cat::Uuid => exact("uuid".into()),
             Cat::Enum(l) => lossy(format!(
                 "character varying({})",
-                l.iter().map(|s| s.chars().count()).max().unwrap_or(1).max(1)
+                l.iter()
+                    .map(|s| s.chars().count())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
             )),
             Cat::Set(_) => lossy("text".into()),
             Cat::Interval => exact("interval".into()),
@@ -398,7 +426,9 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
             Cat::Float4 | Cat::Float8 => exact("REAL".into()),
             Cat::Char(n) => exact(format!("CHAR({n})")),
             Cat::Varchar(Some(n)) => exact(format!("VARCHAR({n})")),
-            Cat::Varchar(None) | Cat::Text | Cat::Json | Cat::Uuid | Cat::Interval => exact("TEXT".into()),
+            Cat::Varchar(None) | Cat::Text | Cat::Json | Cat::Uuid | Cat::Interval => {
+                exact("TEXT".into())
+            }
             Cat::Binary(..) | Cat::Blob => exact("BLOB".into()),
             Cat::Date => exact("DATE".into()),
             Cat::Time(tz, _) => ("TIME".into(), !tz),
@@ -444,7 +474,11 @@ pub fn map_type(from: DbKind, to: DbKind, ty: &str) -> Mapped {
         }
         (c, ..) => c,
     };
-    Mapped { data_type, exact, conv }
+    Mapped {
+        data_type,
+        exact,
+        conv,
+    }
 }
 
 /// 写入目标时值需要的转换：用户手工指定了目标类型时也要按源类型转换。
@@ -470,7 +504,13 @@ pub fn family(kind: DbKind, ty: &str) -> Family {
         Cat::Bool => Family::Bool,
         Cat::Int(..) | Cat::Year => Family::Integer,
         Cat::Decimal(_) | Cat::Float4 | Cat::Float8 => Family::Numeric,
-        Cat::Char(_) | Cat::Varchar(_) | Cat::Text | Cat::Enum(_) | Cat::Set(_) | Cat::Uuid | Cat::Json => Family::Text,
+        Cat::Char(_)
+        | Cat::Varchar(_)
+        | Cat::Text
+        | Cat::Enum(_)
+        | Cat::Set(_)
+        | Cat::Uuid
+        | Cat::Json => Family::Text,
         Cat::Binary(..) | Cat::Blob => Family::Binary,
         Cat::Date | Cat::Time(..) | Cat::Timestamp(..) => Family::DateTime,
         Cat::Interval | Cat::Other => Family::Other,
@@ -482,7 +522,15 @@ pub fn mysql_unindexable(ty: &str) -> bool {
     let b = parse(ty).base;
     matches!(
         b.as_str(),
-        "tinytext" | "text" | "mediumtext" | "longtext" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "json"
+        "tinytext"
+            | "text"
+            | "mediumtext"
+            | "longtext"
+            | "tinyblob"
+            | "blob"
+            | "mediumblob"
+            | "longblob"
+            | "json"
     )
 }
 
@@ -510,28 +558,64 @@ mod tests {
     fn mysql_to_others() {
         assert_eq!(m(Mysql, Postgres, "tinyint(1)"), ("boolean".into(), true));
         assert_eq!(m(Mysql, Postgres, "int unsigned"), ("bigint".into(), true));
-        assert_eq!(m(Mysql, Postgres, "bigint(20) unsigned zerofill"), ("numeric(20)".into(), true));
-        assert_eq!(m(Mysql, Postgres, "decimal(10,2)"), ("numeric(10,2)".into(), true));
-        assert_eq!(m(Mysql, Postgres, "varchar(50)"), ("character varying(50)".into(), true));
+        assert_eq!(
+            m(Mysql, Postgres, "bigint(20) unsigned zerofill"),
+            ("numeric(20)".into(), true)
+        );
+        assert_eq!(
+            m(Mysql, Postgres, "decimal(10,2)"),
+            ("numeric(10,2)".into(), true)
+        );
+        assert_eq!(
+            m(Mysql, Postgres, "varchar(50)"),
+            ("character varying(50)".into(), true)
+        );
         assert_eq!(m(Mysql, Postgres, "longblob"), ("bytea".into(), true));
-        assert_eq!(m(Mysql, Postgres, "datetime(3)"), ("timestamp(3)".into(), true));
-        assert_eq!(m(Mysql, Postgres, "timestamp"), ("timestamp with time zone".into(), true));
+        assert_eq!(
+            m(Mysql, Postgres, "datetime(3)"),
+            ("timestamp(3)".into(), true)
+        );
+        assert_eq!(
+            m(Mysql, Postgres, "timestamp"),
+            ("timestamp with time zone".into(), true)
+        );
         assert_eq!(m(Mysql, Postgres, "json"), ("jsonb".into(), true));
-        assert_eq!(m(Mysql, Postgres, "enum('a','bc','x,y')"), ("character varying(3)".into(), false));
+        assert_eq!(
+            m(Mysql, Postgres, "enum('a','bc','x,y')"),
+            ("character varying(3)".into(), false)
+        );
         assert_eq!(m(Mysql, Postgres, "geometry"), ("text".into(), false));
         assert_eq!(map_type(Mysql, Postgres, "bit(1)").conv, Conv::BinToInt);
         assert_eq!(m(Mysql, Sqlite, "int"), ("INTEGER".into(), true));
-        assert_eq!(m(Mysql, Sqlite, "decimal(30,10)"), ("NUMERIC(30,10)".into(), false));
-        assert_eq!(m(Mysql, Sqlite, "varchar(20)"), ("VARCHAR(20)".into(), true));
+        assert_eq!(
+            m(Mysql, Sqlite, "decimal(30,10)"),
+            ("NUMERIC(30,10)".into(), false)
+        );
+        assert_eq!(
+            m(Mysql, Sqlite, "varchar(20)"),
+            ("VARCHAR(20)".into(), true)
+        );
         assert_eq!(m(Mysql, Mysql, "weird type"), ("weird type".into(), true));
     }
 
     #[test]
     fn binary_types() {
-        for (kind, ty) in [(Mysql, "varbinary(16)"), (Mysql, "LONGBLOB"), (Postgres, "bytea"), (Sqlite, "BLOB"), (Sqlite, "my_blob")] {
+        for (kind, ty) in [
+            (Mysql, "varbinary(16)"),
+            (Mysql, "LONGBLOB"),
+            (Postgres, "bytea"),
+            (Sqlite, "BLOB"),
+            (Sqlite, "my_blob"),
+        ] {
             assert!(is_binary(kind, ty), "{ty}");
         }
-        for (kind, ty) in [(Mysql, "bit(8)"), (Mysql, "text"), (Postgres, "bytea[]"), (Sqlite, ""), (Sqlite, "TEXT")] {
+        for (kind, ty) in [
+            (Mysql, "bit(8)"),
+            (Mysql, "text"),
+            (Postgres, "bytea[]"),
+            (Sqlite, ""),
+            (Sqlite, "TEXT"),
+        ] {
             assert!(!is_binary(kind, ty), "{ty}");
         }
     }
@@ -541,11 +625,23 @@ mod tests {
         assert_eq!(m(Postgres, Mysql, "boolean"), ("tinyint(1)".into(), true));
         assert_eq!(map_type(Postgres, Mysql, "boolean").conv, Conv::BoolToInt);
         assert_eq!(map_type(Postgres, Sqlite, "boolean").conv, Conv::BoolToInt);
-        assert_eq!(m(Postgres, Mysql, "character varying(20)"), ("varchar(20)".into(), true));
-        assert_eq!(m(Postgres, Mysql, "character varying"), ("longtext".into(), true));
+        assert_eq!(
+            m(Postgres, Mysql, "character varying(20)"),
+            ("varchar(20)".into(), true)
+        );
+        assert_eq!(
+            m(Postgres, Mysql, "character varying"),
+            ("longtext".into(), true)
+        );
         assert_eq!(m(Postgres, Mysql, "text"), ("longtext".into(), true));
-        assert_eq!(m(Postgres, Mysql, "numeric"), ("decimal(65,30)".into(), false));
-        assert_eq!(m(Postgres, Mysql, "timestamp(3) without time zone"), ("datetime(3)".into(), true));
+        assert_eq!(
+            m(Postgres, Mysql, "numeric"),
+            ("decimal(65,30)".into(), false)
+        );
+        assert_eq!(
+            m(Postgres, Mysql, "timestamp(3) without time zone"),
+            ("datetime(3)".into(), true)
+        );
         let tz = map_type(Postgres, Mysql, "timestamp with time zone");
         assert_eq!(
             (tz.data_type.as_str(), tz.exact, tz.conv),
@@ -559,7 +655,10 @@ mod tests {
         assert_eq!(m(Postgres, Mysql, "uuid"), ("char(36)".into(), true));
         assert_eq!(m(Postgres, Mysql, "integer[]"), ("longtext".into(), false));
         assert_eq!(map_type(Postgres, Mysql, "bytea").conv, Conv::PgBytea);
-        assert_eq!(m(Postgres, Sqlite, "double precision"), ("REAL".into(), true));
+        assert_eq!(
+            m(Postgres, Sqlite, "double precision"),
+            ("REAL".into(), true)
+        );
         assert_eq!(m(Postgres, Sqlite, "jsonb"), ("TEXT".into(), true));
     }
 
@@ -567,7 +666,10 @@ mod tests {
     fn sqlite_to_others() {
         assert_eq!(m(Sqlite, Mysql, "INTEGER"), ("bigint".into(), true));
         assert_eq!(m(Sqlite, Postgres, "INT"), ("integer".into(), true));
-        assert_eq!(m(Sqlite, Postgres, "NVARCHAR(100)"), ("character varying(100)".into(), true));
+        assert_eq!(
+            m(Sqlite, Postgres, "NVARCHAR(100)"),
+            ("character varying(100)".into(), true)
+        );
         assert_eq!(m(Sqlite, Mysql, "TEXT"), ("longtext".into(), true));
         assert_eq!(m(Sqlite, Postgres, "BLOB"), ("bytea".into(), true));
         assert_eq!(m(Sqlite, Postgres, "DATETIME"), ("timestamp".into(), true));
@@ -578,12 +680,30 @@ mod tests {
 
     #[test]
     fn value_conversion() {
-        assert_eq!(Conv::BoolToInt.apply(Cell::Text("t".into())), Cell::Text("1".into()));
-        assert_eq!(Conv::BinToInt.apply(Cell::bin(&[1, 0])), Cell::Text("256".into()));
-        assert_eq!(Conv::PgBytea.apply(Cell::Text("\\x00ff".into())), Cell::bin(&[0, 255]));
-        assert_eq!(Conv::StripTz.apply(Cell::Text("2024-01-02 03:04:05.5+00".into())), Cell::Text("2024-01-02 03:04:05.5".into()));
-        assert_eq!(Conv::StripTz.apply(Cell::Text("03:04:05+05:30".into())), Cell::Text("03:04:05".into()));
-        assert_eq!(Conv::StripTz.apply(Cell::Text("2024-01-02".into())), Cell::Text("2024-01-02".into()));
+        assert_eq!(
+            Conv::BoolToInt.apply(Cell::Text("t".into())),
+            Cell::Text("1".into())
+        );
+        assert_eq!(
+            Conv::BinToInt.apply(Cell::bin(&[1, 0])),
+            Cell::Text("256".into())
+        );
+        assert_eq!(
+            Conv::PgBytea.apply(Cell::Text("\\x00ff".into())),
+            Cell::bin(&[0, 255])
+        );
+        assert_eq!(
+            Conv::StripTz.apply(Cell::Text("2024-01-02 03:04:05.5+00".into())),
+            Cell::Text("2024-01-02 03:04:05.5".into())
+        );
+        assert_eq!(
+            Conv::StripTz.apply(Cell::Text("03:04:05+05:30".into())),
+            Cell::Text("03:04:05".into())
+        );
+        assert_eq!(
+            Conv::StripTz.apply(Cell::Text("2024-01-02".into())),
+            Cell::Text("2024-01-02".into())
+        );
         assert_eq!(Conv::StripTz.apply(Cell::Null), Cell::Null);
         assert!(mysql_unindexable("longtext"));
         assert!(!mysql_unindexable("varchar(10)"));

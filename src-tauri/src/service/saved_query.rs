@@ -97,7 +97,10 @@ impl SavedQueries {
     }
 
     /// 读出列表交给 `f`，`f` 返回 true 时写回文件。整个过程持有锁。
-    fn with<T>(&self, f: impl FnOnce(&mut Vec<SavedQuery>) -> ApiResult<(T, bool)>) -> ApiResult<T> {
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Vec<SavedQuery>) -> ApiResult<(T, bool)>,
+    ) -> ApiResult<T> {
         let mut g = self.list.lock().unwrap();
         let list = match &mut *g {
             Some(list) => list,
@@ -106,8 +109,10 @@ impl SavedQueries {
         let mut next = list.clone();
         let (out, changed) = f(&mut next)?;
         if changed {
-            let data = serde_json::to_vec_pretty(&QueryFile { queries: next.clone() })
-                .map_err(|e| error::SAVED_QUERY_IO.cause(e))?;
+            let data = serde_json::to_vec_pretty(&QueryFile {
+                queries: next.clone(),
+            })
+            .map_err(|e| error::SAVED_QUERY_IO.cause(e))?;
             write_file_atomic(&self.path, &data).map_err(|e| error::SAVED_QUERY_IO.cause(e))?;
             *list = next;
         }
@@ -129,7 +134,10 @@ impl SavedQueries {
 
     pub fn get(&self, id: &str) -> ApiResult<SavedQuery> {
         self.with(|list| {
-            let q = list.iter().find(|q| q.id == id).ok_or(error::SAVED_QUERY_NOT_FOUND)?;
+            let q = list
+                .iter()
+                .find(|q| q.id == id)
+                .ok_or(error::SAVED_QUERY_NOT_FOUND)?;
             Ok((q.clone(), false))
         })
     }
@@ -141,20 +149,28 @@ impl SavedQueries {
         if q.name.is_empty() {
             return Err(error::OBJECT_NAME_EMPTY.err());
         }
-        if q.name.chars().count() > MAX_NAME_CHARS || q.conn_id.is_empty() || (q.id.is_empty() && q.database.is_empty()) {
+        if q.name.chars().count() > MAX_NAME_CHARS
+            || q.conn_id.is_empty()
+            || (q.id.is_empty() && q.database.is_empty())
+        {
             return Err(error::PARAM_INVALID.err());
         }
         q.updated_at = chrono::Utc::now().timestamp_millis();
         self.with(|list| {
             if !q.id.is_empty() {
-                let old = list.iter().find(|x| x.id == q.id).ok_or(error::SAVED_QUERY_NOT_FOUND)?;
+                let old = list
+                    .iter()
+                    .find(|x| x.id == q.id)
+                    .ok_or(error::SAVED_QUERY_NOT_FOUND)?;
                 q.conn_id = old.conn_id.clone();
                 q.database = old.database.clone();
             }
-            if list
-                .iter()
-                .any(|x| x.id != q.id && x.conn_id == q.conn_id && x.database == q.database && same_name(&x.name, &q.name))
-            {
+            if list.iter().any(|x| {
+                x.id != q.id
+                    && x.conn_id == q.conn_id
+                    && x.database == q.database
+                    && same_name(&x.name, &q.name)
+            }) {
                 return Err(error::SAVED_QUERY_EXISTS.err());
             }
             if q.id.is_empty() {
@@ -248,10 +264,21 @@ mod tests {
         s.save(query("b", "shop", "orders", "select 4")).unwrap();
         let err = s.save(query("a", "shop", "ORDERS", "x")).unwrap_err();
         assert_eq!(err.code, error::SAVED_QUERY_EXISTS.0);
-        assert_eq!(s.save(query("a", "shop", "  ", "x")).unwrap_err().code, error::OBJECT_NAME_EMPTY.0);
-        assert_eq!(s.save(query("a", "", "q", "x")).unwrap_err().code, error::PARAM_INVALID.0);
+        assert_eq!(
+            s.save(query("a", "shop", "  ", "x")).unwrap_err().code,
+            error::OBJECT_NAME_EMPTY.0
+        );
+        assert_eq!(
+            s.save(query("a", "", "q", "x")).unwrap_err().code,
+            error::PARAM_INVALID.0
+        );
 
-        let names: Vec<_> = s.list("a").unwrap().into_iter().map(|q| format!("{}/{}", q.database, q.name)).collect();
+        let names: Vec<_> = s
+            .list("a")
+            .unwrap()
+            .into_iter()
+            .map(|q| format!("{}/{}", q.database, q.name))
+            .collect();
         assert_eq!(names, ["crm/orders", "shop/Archive", "shop/orders"]);
         assert_eq!(s.list("").unwrap().len(), 4);
 
@@ -263,7 +290,10 @@ mod tests {
         let saved = s.save(edit).unwrap();
         assert_eq!(saved.database, "shop");
         assert_eq!(s.get(&q1.id).unwrap().sql, "select 10");
-        assert_eq!(s.rename(&q1.id, "archive").unwrap_err().code, error::SAVED_QUERY_EXISTS.0);
+        assert_eq!(
+            s.rename(&q1.id, "archive").unwrap_err().code,
+            error::SAVED_QUERY_EXISTS.0
+        );
         assert_eq!(s.rename(&q1.id, "recent").unwrap().name, "recent");
 
         let mut es = query("es", "main", "health", "GET /_cluster/health");
@@ -276,8 +306,14 @@ mod tests {
         assert_eq!(again.get(&es.id).unwrap().mode, "rest");
         again.delete(&es.id).unwrap();
         again.delete(&q1.id).unwrap();
-        assert_eq!(again.delete(&q1.id).unwrap_err().code, error::SAVED_QUERY_NOT_FOUND.0);
-        assert_eq!(again.get("zzz").unwrap_err().code, error::SAVED_QUERY_NOT_FOUND.0);
+        assert_eq!(
+            again.delete(&q1.id).unwrap_err().code,
+            error::SAVED_QUERY_NOT_FOUND.0
+        );
+        assert_eq!(
+            again.get("zzz").unwrap_err().code,
+            error::SAVED_QUERY_NOT_FOUND.0
+        );
         again.remove_conn("a").unwrap();
         assert!(again.list("a").unwrap().is_empty());
         assert_eq!(SavedQueries::new(path).list("").unwrap().len(), 1);

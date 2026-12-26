@@ -37,7 +37,13 @@ pub async fn design_save(s: S<'_>, id: String, req: DesignReq) -> ApiResult<RunR
 }
 
 #[tauri::command]
-pub async fn view_load(s: S<'_>, id: String, database: String, schema: String, name: String) -> ApiResult<ViewDef> {
+pub async fn view_load(
+    s: S<'_>,
+    id: String,
+    database: String,
+    schema: String,
+    name: String,
+) -> ApiResult<ViewDef> {
     view::load(&s.pool, &id, &database, &schema, &name).await
 }
 

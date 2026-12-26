@@ -1146,7 +1146,11 @@ async fn bulk_insert_perf(
         let r = query_all(queries, &tab, &setup, 10, None).await;
         assert!(r.error.is_none(), "{kind:?}: {:?}", r.error);
         let m = measure(query_all(queries, &tab, &script, 10, bulk)).await;
-        assert!(m.value.error.is_none(), "{kind:?} {label}: {:?}", m.value.error);
+        assert!(
+            m.value.error.is_none(),
+            "{kind:?} {label}: {:?}",
+            m.value.error
+        );
         report(kind, &format!("{label} {n} 条单行 INSERT"), &m);
         let count = queries
             .count(&tab, &page_req(e, "bulk_perf", 0, &[]))
@@ -1175,7 +1179,8 @@ async fn bulk_inserts() {
     };
     let lite = f.add(sqlite_conn(&f, "bulk.db")).await;
     bulk_insert_perf(&f, &queries, DbKind::Sqlite, end(&lite, "main", ""), "", n).await;
-    f.remove_files(std::slice::from_ref(&lite), &["bulk.db"]).await;
+    f.remove_files(std::slice::from_ref(&lite), &["bulk.db"])
+        .await;
 
     if !docker_available() {
         eprintln!("没有 docker，跳过 MySQL / PostgreSQL");
@@ -1191,7 +1196,15 @@ async fn bulk_inserts() {
             "rootpw",
         ))
         .await;
-    bulk_insert_perf(&f, &queries, DbKind::Mysql, end(&my, "perf_bulk", ""), "shop", n).await;
+    bulk_insert_perf(
+        &f,
+        &queries,
+        DbKind::Mysql,
+        end(&my, "perf_bulk", ""),
+        "shop",
+        n,
+    )
+    .await;
     let pg = f
         .add(server(
             DbKind::Postgres,
@@ -1200,7 +1213,15 @@ async fn bulk_inserts() {
             "pgpw",
         ))
         .await;
-    bulk_insert_perf(&f, &queries, DbKind::Postgres, end(&pg, "shop", "perf_bulk"), "shop", n).await;
+    bulk_insert_perf(
+        &f,
+        &queries,
+        DbKind::Postgres,
+        end(&pg, "shop", "perf_bulk"),
+        "shop",
+        n,
+    )
+    .await;
     f.pool.close_all();
 }
 

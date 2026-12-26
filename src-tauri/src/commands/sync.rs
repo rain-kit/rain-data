@@ -10,11 +10,14 @@ use crate::core::sync::diff::{ObjectSelection, PlanOut, Step};
 use crate::error::{self, ApiResult};
 use crate::i18n::pick;
 use crate::service::data_sync::{self, ExecReq, Op, RowsPage, ScriptPreview, TableProgress};
-use crate::service::data_transfer::{self, Endpoint, MapReq, TableMap, TransferEvent, TransferReq, TransferResult};
+use crate::service::data_transfer::{
+    self, Endpoint, MapReq, TableMap, TransferEvent, TransferReq, TransferResult,
+};
 use crate::service::profile::{Profile, ProfileGroup, ProfileSlot};
 use crate::service::run_log::{RunLog, RunLogInfo};
 use crate::service::schema_sync::{
-    self, CompareReq, CompareResult, ReadProgress, RunEvent, RunReq, RunResult, SnapshotInfo, SnapshotReq,
+    self, CompareReq, CompareResult, ReadProgress, RunEvent, RunReq, RunResult, SnapshotInfo,
+    SnapshotReq,
 };
 use crate::util::write_file_atomic;
 
@@ -53,7 +56,11 @@ pub async fn transfer_pick_file(app: AppHandle, name: String) -> ApiResult<Optio
 
 /// 保存运行日志（前端按当前语言生成的文本），返回保存的路径，取消时返回 None。
 #[tauri::command]
-pub async fn transfer_log_save(app: AppHandle, name: String, content: String) -> ApiResult<Option<String>> {
+pub async fn transfer_log_save(
+    app: AppHandle,
+    name: String,
+    content: String,
+) -> ApiResult<Option<String>> {
     let dlg = app
         .dialog()
         .file()
@@ -80,7 +87,11 @@ pub async fn schema_compare(
 
 /// 按勾选的对象和表内细项生成同步脚本与预览。
 #[tauri::command]
-pub async fn schema_plan(s: S<'_>, id: String, selections: Vec<ObjectSelection>) -> ApiResult<PlanOut> {
+pub async fn schema_plan(
+    s: S<'_>,
+    id: String,
+    selections: Vec<ObjectSelection>,
+) -> ApiResult<PlanOut> {
     schema_sync::plan(&s.schema_syncs, &id, &selections)
 }
 
@@ -115,7 +126,11 @@ pub async fn schema_snapshot_pick_save(app: AppHandle, name: String) -> ApiResul
     let dlg = app
         .dialog()
         .file()
-        .set_title(pick(["保存结构快照", "儲存結構快照", "Save schema snapshot"]))
+        .set_title(pick([
+            "保存结构快照",
+            "儲存結構快照",
+            "Save schema snapshot",
+        ]))
         .add_filter("JSON", &["json"]);
     Ok(pick_save(dlg, &format!("{name}.json"))
         .await
@@ -126,9 +141,11 @@ pub async fn schema_snapshot_pick_save(app: AppHandle, name: String) -> ApiResul
 #[tauri::command]
 pub async fn schema_snapshot_pick_open(app: AppHandle) -> ApiResult<Option<SnapshotInfo>> {
     let dlg = open_filters(
-        app.dialog()
-            .file()
-            .set_title(pick(["打开结构快照", "開啟結構快照", "Open schema snapshot"])),
+        app.dialog().file().set_title(pick([
+            "打开结构快照",
+            "開啟結構快照",
+            "Open schema snapshot",
+        ])),
         "JSON",
         &["json"],
     );
@@ -174,7 +191,14 @@ pub async fn data_sync_compare(
 
 /// 一张表某一种差异的明细，按页读取。
 #[tauri::command]
-pub async fn data_sync_rows(s: S<'_>, id: String, table: usize, op: Op, offset: u64, limit: usize) -> ApiResult<RowsPage> {
+pub async fn data_sync_rows(
+    s: S<'_>,
+    id: String,
+    table: usize,
+    op: Op,
+    offset: u64,
+    limit: usize,
+) -> ApiResult<RowsPage> {
     data_sync::rows(&s.data_syncs, &id, table, op, offset, limit)
 }
 
@@ -198,7 +222,12 @@ pub async fn data_sync_pick_script(app: AppHandle, name: String) -> ApiResult<Op
 }
 
 #[tauri::command]
-pub async fn data_sync_script_save(s: S<'_>, id: String, req: ExecReq, path: String) -> ApiResult<()> {
+pub async fn data_sync_script_save(
+    s: S<'_>,
+    id: String,
+    req: ExecReq,
+    path: String,
+) -> ApiResult<()> {
     data_sync::script_save(&s.data_syncs, &id, &req, std::path::Path::new(&path))
 }
 

@@ -9,7 +9,13 @@ use crate::service::routine::{self, CallReq, RoutineReq, SaveResult};
 type S<'a> = State<'a, AppState>;
 
 #[tauri::command]
-pub async fn routine_load(s: S<'_>, id: String, database: String, schema: String, obj: ObjRef) -> ApiResult<RoutineDef> {
+pub async fn routine_load(
+    s: S<'_>,
+    id: String,
+    database: String,
+    schema: String,
+    obj: ObjRef,
+) -> ApiResult<RoutineDef> {
     routine::load(&s.pool, &id, &database, &schema, &obj).await
 }
 

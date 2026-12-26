@@ -155,10 +155,17 @@ pub async fn proxy_test(s: S<'_>, input: ProxyInput) -> ApiResult<u64> {
 }
 
 /// 保存导入文件里带的设置（含默认代理和它的密码），并通知前端重新读取设置。
-pub(super) fn import_settings(app: &AppHandle, s: &AppState, mut settings: Settings) -> ApiResult<()> {
+pub(super) fn import_settings(
+    app: &AppHandle,
+    s: &AppState,
+    mut settings: Settings,
+) -> ApiResult<()> {
     let old: AppConfig = s.config.lock().unwrap().clone();
     let mut cfg = old.clone();
-    let proxy_password = settings.proxy.is_some().then(|| std::mem::take(&mut settings.proxy_password));
+    let proxy_password = settings
+        .proxy
+        .is_some()
+        .then(|| std::mem::take(&mut settings.proxy_password));
     settings.apply(&mut cfg);
     if let Some(pass) = &proxy_password {
         s.conns.proxy().store_password(pass, true)?;

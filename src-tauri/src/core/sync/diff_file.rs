@@ -49,7 +49,10 @@ fn load(row: Vec<Option<V>>) -> Vec<Cell> {
         .map(|v| match v {
             None => Cell::Null,
             Some(V::T(s)) => Cell::Text(s),
-            Some(V::B { h }) => Cell::Bin { len: h.len() / 2, hex: h },
+            Some(V::B { h }) => Cell::Bin {
+                len: h.len() / 2,
+                hex: h,
+            },
         })
         .collect()
 }
@@ -81,7 +84,11 @@ impl DiffWriter {
 
     /// 追加一条，返回它的序号。
     pub fn push(&mut self, r: &Record) -> io::Result<u64> {
-        let s = Stored { s: store(&r.source), t: store(&r.target), c: r.changed.clone() };
+        let s = Stored {
+            s: store(&r.source),
+            t: store(&r.target),
+            c: r.changed.clone(),
+        };
         let mut line = serde_json::to_vec(&s).map_err(io::Error::other)?;
         line.push(b'\n');
         self.data.write_all(&line)?;
@@ -94,7 +101,10 @@ impl DiffWriter {
     pub fn finish(mut self) -> io::Result<DiffFile> {
         self.data.flush()?;
         self.index.flush()?;
-        Ok(DiffFile { base: self.base, count: self.count })
+        Ok(DiffFile {
+            base: self.base,
+            count: self.count,
+        })
     }
 }
 
@@ -107,7 +117,11 @@ pub struct DiffFile {
 
 fn parse(line: &[u8]) -> io::Result<Record> {
     let s: Stored = serde_json::from_slice(line).map_err(io::Error::other)?;
-    Ok(Record { source: load(s.s), target: load(s.t), changed: s.c })
+    Ok(Record {
+        source: load(s.s),
+        target: load(s.t),
+        changed: s.c,
+    })
 }
 
 impl DiffFile {
@@ -139,7 +153,11 @@ impl DiffFile {
     /// 按顺序读出全部记录。
     pub fn iter(&self) -> io::Result<DiffIter> {
         let (d, _) = paths(&self.base);
-        Ok(DiffIter { data: BufReader::with_capacity(1 << 16, File::open(d)?), next: 0, line: Vec::new() })
+        Ok(DiffIter {
+            data: BufReader::with_capacity(1 << 16, File::open(d)?),
+            next: 0,
+            line: Vec::new(),
+        })
     }
 }
 
@@ -178,7 +196,11 @@ mod tests {
         let mut w = DiffWriter::create(&dir.join("t0-update")).unwrap();
         for i in 0..10 {
             let r = Record {
-                source: vec![Cell::Text(i.to_string()), Cell::Text(format!("新{i}\n\"x\"")), Cell::bin(&[i as u8, 0xff])],
+                source: vec![
+                    Cell::Text(i.to_string()),
+                    Cell::Text(format!("新{i}\n\"x\"")),
+                    Cell::bin(&[i as u8, 0xff]),
+                ],
                 target: vec![Cell::Text(i.to_string()), Cell::Null, Cell::bin(&[])],
                 changed: vec![1, 2],
             };
@@ -200,7 +222,11 @@ mod tests {
         assert_eq!(all[9].1.target[0], Cell::Text("9".into()));
 
         let mut w = DiffWriter::create(&dir.join("t0-insert")).unwrap();
-        w.push(&Record { source: vec![Cell::Text("a".into())], ..Default::default() }).unwrap();
+        w.push(&Record {
+            source: vec![Cell::Text("a".into())],
+            ..Default::default()
+        })
+        .unwrap();
         let f = w.finish().unwrap();
         let r = &f.page(0, 1).unwrap()[0];
         assert!(r.target.is_empty() && r.changed.is_empty());

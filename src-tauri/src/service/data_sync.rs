@@ -21,11 +21,15 @@ use super::export::part_path;
 use super::pool::DbPool;
 use super::sqlfile::{Discard, snippet};
 use super::task::{TaskCtl, Throttle};
-use crate::core::db::{BIN_PREVIEW, Cell, Column, DbError, DbKind, DbResult, ResultSink, Session, query_scalar, query_strings};
+use crate::core::db::{
+    BIN_PREVIEW, Cell, Column, DbError, DbKind, DbResult, ResultSink, Session, query_scalar,
+    query_strings,
+};
 use crate::core::schema::{ColumnDef, TableDef};
 use crate::core::sql::dml::{self, text_literal};
 use crate::core::sync::data_diff::{
-    Diff, MergeError, RowSql, RowStream, Side, Spec, SwapCheck, ValueKind, checksum_sql, key_order, merge, select_sql, value_kind,
+    Diff, MergeError, RowSql, RowStream, Side, Spec, SwapCheck, ValueKind, checksum_sql, key_order,
+    merge, select_sql, value_kind,
 };
 use crate::core::sync::diff_file::{DiffFile, DiffWriter, Record};
 use crate::core::sync::schema::table_order;
@@ -70,7 +74,11 @@ pub struct CompareOps {
 
 impl Default for CompareOps {
     fn default() -> Self {
-        CompareOps { insert: true, update: true, delete: true }
+        CompareOps {
+            insert: true,
+            update: true,
+            delete: true,
+        }
     }
 }
 
@@ -183,11 +191,19 @@ impl DataSyncs {
     /// root 下是各次比较的临时文件，启动时清掉上次留下的。
     pub fn new(root: PathBuf) -> Self {
         let _ = std::fs::remove_dir_all(&root);
-        DataSyncs { root, map: Mutex::new(HashMap::new()) }
+        DataSyncs {
+            root,
+            map: Mutex::new(HashMap::new()),
+        }
     }
 
     fn get(&self, id: &str) -> ApiResult<Arc<SyncData>> {
-        self.map.lock().unwrap().get(id).cloned().ok_or_else(|| error::DATA_SYNC_EXPIRED.err())
+        self.map
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| error::DATA_SYNC_EXPIRED.err())
     }
 
     pub fn close(&self, id: &str) {
@@ -256,7 +272,10 @@ impl ResultSink for KeySink<'_> {
 /// 两边读取时的会话设置：时间按 UTC，浮点数和日期的文本格式固定，两边才能直接比较。
 async fn setup(s: &mut dyn Session, kind: DbKind) -> DbResult<()> {
     let stmts: &[&str] = match kind {
-        DbKind::Mysql => &["SET time_zone = '+00:00'", "SET SESSION net_write_timeout = 3600"],
+        DbKind::Mysql => &[
+            "SET time_zone = '+00:00'",
+            "SET SESSION net_write_timeout = 3600",
+        ],
         DbKind::Postgres => &[
             "SET TIME ZONE 'UTC'",
             "SET extra_float_digits = 3",
@@ -283,9 +302,18 @@ fn snapshot(kind: DbKind) -> &'static str {
 
 /// 有以这些列开头的主键或索引，按范围读取时用得上。
 fn indexed(def: &TableDef, key: &[String]) -> bool {
-    let starts = |cols: Vec<&str>| cols.len() >= key.len() && key.iter().zip(&cols).all(|(k, c)| k.eq_ignore_ascii_case(c));
+    let starts = |cols: Vec<&str>| {
+        cols.len() >= key.len()
+            && key
+                .iter()
+                .zip(&cols)
+                .all(|(k, c)| k.eq_ignore_ascii_case(c))
+    };
     starts(def.primary_key.iter().map(String::as_str).collect())
-        || def.indexes.iter().any(|ix| starts(ix.columns.iter().map(|p| p.column.as_str()).collect()))
+        || def
+            .indexes
+            .iter()
+            .any(|ix| starts(ix.columns.iter().map(|p| p.column.as_str()).collect()))
 }
 
 fn side_msg(side: Side) -> Msg {
@@ -353,7 +381,10 @@ struct TableRun<'a> {
 impl TableRun<'_> {
     fn progress(&mut self) {
         self.summary.elapsed_ms = self.started.elapsed().as_millis() as u64;
-        let _ = self.channel.send(TableProgress { index: self.index, table: self.summary.clone() });
+        let _ = self.channel.send(TableProgress {
+            index: self.index,
+            table: self.summary.clone(),
+        });
     }
 
     fn emit(&mut self, d: Diff) -> bool {
@@ -372,17 +403,37 @@ impl TableRun<'_> {
             Diff::Insert(source) => {
                 s.insert += 1;
                 s.rows += 1;
-                self.writers[Op::Insert.slot()].push(&Record { source, ..Default::default() }).map(drop)
+                self.writers[Op::Insert.slot()]
+                    .push(&Record {
+                        source,
+                        ..Default::default()
+                    })
+                    .map(drop)
             }
             Diff::Delete(target) => {
                 s.delete += 1;
-                self.writers[Op::Delete.slot()].push(&Record { target, ..Default::default() }).map(drop)
+                self.writers[Op::Delete.slot()]
+                    .push(&Record {
+                        target,
+                        ..Default::default()
+                    })
+                    .map(drop)
             }
-            Diff::Update { source, target, changed } => {
+            Diff::Update {
+                source,
+                target,
+                changed,
+            } => {
                 s.update += 1;
                 s.rows += 1;
-                let r = Record { source, target, changed };
-                self.writers[Op::Update.slot()].push(&r).map(|_| self.swap.update(&r.source, &r.target))
+                let r = Record {
+                    source,
+                    target,
+                    changed,
+                };
+                self.writers[Op::Update.slot()]
+                    .push(&r)
+                    .map(|_| self.swap.update(&r.source, &r.target))
             }
         };
         if let Err(e) = r {
@@ -417,20 +468,34 @@ async fn merge_range(
     // 不比较修改时，不比较新增就只读源的比较键，不比较删除就只读目标的比较键。
     let k = r.spec.orders.len();
     let ops = run.ops;
-    let src_cols = if ops.update || ops.insert { &r.src_cols[..] } else { &r.src_cols[..k] };
-    let dst_cols = if ops.update || ops.delete { &r.dst_cols[..] } else { &r.dst_cols[..k] };
+    let src_cols = if ops.update || ops.insert {
+        &r.src_cols[..]
+    } else {
+        &r.src_cols[..k]
+    };
+    let dst_cols = if ops.update || ops.delete {
+        &r.dst_cols[..]
+    } else {
+        &r.dst_cols[..k]
+    };
     let qs = select_sql(kind, &r.src_table, src_cols, &r.spec.orders, conds.0);
     let qt = select_sql(kind, &r.dst_table, dst_cols, &r.spec.orders, conds.1);
     let (stx, srx) = mpsc::channel(4);
     let (ttx, trx) = mpsc::channel(4);
     let read_src = async {
-        let mut sink = RowSink { tx: stx, first: true };
+        let mut sink = RowSink {
+            tx: stx,
+            first: true,
+        };
         let r = src.execute(&qs, &mut sink).await;
         drop(sink);
         r
     };
     let read_dst = async {
-        let mut sink = RowSink { tx: ttx, first: true };
+        let mut sink = RowSink {
+            tx: ttx,
+            first: true,
+        };
         let r = dst.execute(&qt, &mut sink).await;
         drop(sink);
         r
@@ -466,30 +531,52 @@ struct Comparer<'a> {
 
 impl Comparer<'_> {
     fn emit(&self, index: usize, s: &TableSummary) {
-        let _ = self.channel.send(TableProgress { index, table: s.clone() });
+        let _ = self.channel.send(TableProgress {
+            index,
+            table: s.clone(),
+        });
     }
 
-    async fn run(&self, src: &mut dyn Session, dst: &mut dyn Session) -> ApiResult<(Vec<TableData>, Vec<usize>, bool)> {
+    async fn run(
+        &self,
+        src: &mut dyn Session,
+        dst: &mut dyn Session,
+    ) -> ApiResult<(Vec<TableData>, Vec<usize>, bool)> {
         setup(src, self.kind).await?;
         setup(dst, self.kind).await?;
         let backslash = self.kind != DbKind::Mysql
-            || !query_scalar(dst, "SELECT @@SESSION.sql_mode").await?.contains("NO_BACKSLASH_ESCAPES");
+            || !query_scalar(dst, "SELECT @@SESSION.sql_mode")
+                .await?
+                .contains("NO_BACKSLASH_ESCAPES");
         let estimates: HashMap<String, u64> = src
             .table_stats(&self.req.source.database, &self.req.source.schema)
             .await
-            .map(|l| l.into_iter().filter_map(|t| Some((t.name, t.rows?))).collect())
+            .map(|l| {
+                l.into_iter()
+                    .filter_map(|t| Some((t.name, t.rows?)))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut tables = Vec::new();
         let mut defs = Vec::new();
         for (i, pair) in self.req.tables.iter().enumerate() {
-            let (t, def) = self.table(src, dst, i, pair, estimates.get(&pair.source).copied()).await;
+            let (t, def) = self
+                .table(src, dst, i, pair, estimates.get(&pair.source).copied())
+                .await;
             tables.push(t);
             defs.push(def);
         }
         Ok((tables, table_order(&defs), backslash))
     }
 
-    async fn table(&self, src: &mut dyn Session, dst: &mut dyn Session, index: usize, pair: &TablePair, estimate: Option<u64>) -> (TableData, TableDef) {
+    async fn table(
+        &self,
+        src: &mut dyn Session,
+        dst: &mut dyn Session,
+        index: usize,
+        pair: &TablePair,
+        estimate: Option<u64>,
+    ) -> (TableData, TableDef) {
         let started = Instant::now();
         let mut data = TableData {
             summary: TableSummary {
@@ -514,7 +601,10 @@ impl Comparer<'_> {
             files: Vec::new(),
             conflicts: HashSet::new(),
         };
-        let mut def = TableDef { name: pair.target.clone(), ..Default::default() };
+        let mut def = TableDef {
+            name: pair.target.clone(),
+            ..Default::default()
+        };
         if self.ctl.stopped() {
             data.summary.state = TableState::Skipped;
             self.emit(index, &data.summary);
@@ -529,7 +619,9 @@ impl Comparer<'_> {
                 data.values = r.spec.values.clone();
                 data.identity = r.identity.clone();
                 self.emit(index, &data.summary);
-                let res = self.compare_rows(src, dst, index, &r, &mut data, estimate).await;
+                let res = self
+                    .compare_rows(src, dst, index, &r, &mut data, estimate)
+                    .await;
                 def = r.def;
                 res
             }
@@ -543,7 +635,10 @@ impl Comparer<'_> {
             Ok(()) => TableState::Done,
             Err(e) => {
                 data.files.clear();
-                data.summary.error = Some(ApiError { position: None, ..e });
+                data.summary.error = Some(ApiError {
+                    position: None,
+                    ..e
+                });
                 TableState::Failed
             }
         };
@@ -552,7 +647,12 @@ impl Comparer<'_> {
         (data, def)
     }
 
-    async fn resolve(&self, src: &mut dyn Session, dst: &mut dyn Session, pair: &TablePair) -> ApiResult<Resolved> {
+    async fn resolve(
+        &self,
+        src: &mut dyn Session,
+        dst: &mut dyn Session,
+        pair: &TablePair,
+    ) -> ApiResult<Resolved> {
         let (se, te) = (&self.req.source, &self.req.target);
         let kind = self.kind;
         let sdef = src
@@ -564,14 +664,20 @@ impl Comparer<'_> {
             .await?
             .ok_or_else(|| error::DATA_SYNC_TABLE_MISSING.cause(&pair.target))?;
         let find = |cols: &[ColumnDef], name: &str| {
-            cols.iter().position(|c| c.name == name).or_else(|| cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)))
+            cols.iter()
+                .position(|c| c.name == name)
+                .or_else(|| cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)))
         };
         // 两边都有、目标里不是生成列的列，按源表的顺序。
         let common: Vec<(usize, usize)> = sdef
             .columns
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| find(&tdef.columns, &c.name).filter(|&j| tdef.columns[j].generated.is_empty()).map(|j| (i, j)))
+            .filter_map(|(i, c)| {
+                find(&tdef.columns, &c.name)
+                    .filter(|&j| tdef.columns[j].generated.is_empty())
+                    .map(|j| (i, j))
+            })
             .collect();
         let scol = |p: usize| &sdef.columns[common[p].0];
         let tcol = |p: usize| &tdef.columns[common[p].1];
@@ -586,36 +692,61 @@ impl Comparer<'_> {
         } else if all_in(&sdef.primary_key) {
             sdef.primary_key.clone()
         } else {
-            let uniques = src.unique_keys(&se.database, &se.schema, &pair.source).await?;
-            let not_null = |u: &Vec<String>| u.iter().all(|n| sdef.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n) && c.not_null));
+            let uniques = src
+                .unique_keys(&se.database, &se.schema, &pair.source)
+                .await?;
+            let not_null = |u: &Vec<String>| {
+                u.iter().all(|n| {
+                    sdef.columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(n) && c.not_null)
+                })
+            };
             let target_pk: Vec<String> = tdef
                 .primary_key
                 .iter()
-                .filter_map(|n| (0..common.len()).find(|&p| tcol(p).name.eq_ignore_ascii_case(n)).map(|p| scol(p).name.clone()))
+                .filter_map(|n| {
+                    (0..common.len())
+                        .find(|&p| tcol(p).name.eq_ignore_ascii_case(n))
+                        .map(|p| scol(p).name.clone())
+                })
                 .collect();
             uniques
                 .iter()
                 .find(|u| all_in(u) && not_null(u))
                 .or_else(|| uniques.iter().find(|u| all_in(u)))
                 .cloned()
-                .or_else(|| (!target_pk.is_empty() && target_pk.len() == tdef.primary_key.len()).then_some(target_pk))
+                .or_else(|| {
+                    (!target_pk.is_empty() && target_pk.len() == tdef.primary_key.len())
+                        .then_some(target_pk)
+                })
                 .ok_or_else(|| error::DATA_SYNC_NO_KEY.err())?
         };
         let key_pos: Vec<usize> = key.iter().filter_map(|n| pos(n)).collect();
         let excluded = |name: &str| pair.exclude.iter().any(|x| x.eq_ignore_ascii_case(name));
         let mut picked = key_pos.clone();
-        picked.extend((0..common.len()).filter(|p| !key_pos.contains(p) && !excluded(&scol(*p).name)));
+        picked.extend(
+            (0..common.len()).filter(|p| !key_pos.contains(p) && !excluded(&scol(*p).name)),
+        );
         let k = key_pos.len();
         let src_cols: Vec<String> = picked.iter().map(|&p| scol(p).name.clone()).collect();
         let dst_cols: Vec<String> = picked.iter().map(|&p| tcol(p).name.clone()).collect();
         let spec = Spec {
-            orders: picked[..k].iter().map(|&p| key_order(kind, &tcol(p).data_type)).collect(),
-            values: picked.iter().map(|&p| value_kind(kind, &tcol(p).data_type)).collect(),
+            orders: picked[..k]
+                .iter()
+                .map(|&p| key_order(kind, &tcol(p).data_type))
+                .collect(),
+            values: picked
+                .iter()
+                .map(|&p| value_kind(kind, &tcol(p).data_type))
+                .collect(),
             compare_values: self.req.ops.update,
         };
         // 分段的范围条件按数据库自己的顺序比较，只有键的顺序与它一致时才能分段。
         let segmentable = spec.orders.iter().all(|o| o.native())
-            && picked[..k].iter().all(|&p| scol(p).not_null && tcol(p).not_null)
+            && picked[..k]
+                .iter()
+                .all(|&p| scol(p).not_null && tcol(p).not_null)
             && indexed(&sdef, &src_cols[..k])
             && indexed(&tdef, &dst_cols[..k]);
 
@@ -624,7 +755,11 @@ impl Comparer<'_> {
         if !tdef.primary_key.is_empty() {
             uniques.push(tdef.primary_key.clone());
         }
-        for ix in tdef.indexes.iter().filter(|ix| ix.unique && !ix.sql.to_ascii_uppercase().contains(" WHERE ")) {
+        for ix in tdef
+            .indexes
+            .iter()
+            .filter(|ix| ix.unique && !ix.sql.to_ascii_uppercase().contains(" WHERE "))
+        {
             if ix.columns.iter().all(|c| !c.column.is_empty()) {
                 uniques.push(ix.columns.iter().map(|c| c.column.clone()).collect());
             }
@@ -633,7 +768,10 @@ impl Comparer<'_> {
         let swap_sets = uniques
             .iter()
             .filter_map(|u| {
-                let mut ps: Vec<usize> = u.iter().map(|n| dst_cols.iter().position(|c| c.eq_ignore_ascii_case(n))).collect::<Option<_>>()?;
+                let mut ps: Vec<usize> = u
+                    .iter()
+                    .map(|n| dst_cols.iter().position(|c| c.eq_ignore_ascii_case(n)))
+                    .collect::<Option<_>>()?;
                 ps.sort_unstable();
                 (ps != key_set).then_some(ps)
             })
@@ -692,7 +830,10 @@ impl Comparer<'_> {
         let begin = snapshot(self.kind);
         src.execute(begin, &mut Discard).await?;
         let res = match dst.execute(begin, &mut Discard).await {
-            Ok(()) => self.compare_in_snapshot(src, dst, r, &mut run, estimate).await,
+            Ok(()) => {
+                self.compare_in_snapshot(src, dst, r, &mut run, estimate)
+                    .await
+            }
             Err(e) => Err(e.into()),
         };
         let _ = src.execute("ROLLBACK", &mut Discard).await;
@@ -706,7 +847,11 @@ impl Comparer<'_> {
         let updates = files[Op::Update.slot()].clone();
         data.files = files;
         data.conflicts = tokio::task::spawn_blocking(move || {
-            swap.finish(updates.iter()?.map(|r| r.map(|(i, r)| (i, r.source, r.target))))
+            swap.finish(
+                updates
+                    .iter()?
+                    .map(|r| r.map(|(i, r)| (i, r.source, r.target))),
+            )
         })
         .await
         .map_err(|e| error::FILE_IO.cause(e))?
@@ -725,19 +870,45 @@ impl Comparer<'_> {
     ) -> ApiResult<()> {
         let kind = self.kind;
         let k = r.spec.orders.len();
-        if kind != DbKind::Sqlite && r.segmentable && estimate.is_none_or(|n| n >= SEGMENT_MIN_ROWS) {
-            let mut keys = KeySink { ctl: self.ctl, rows: 0, bounds: Vec::new(), first: true };
-            src.execute(&select_sql(kind, &r.src_table, &r.src_cols[..k], &r.spec.orders, ""), &mut keys).await?;
+        if kind != DbKind::Sqlite && r.segmentable && estimate.is_none_or(|n| n >= SEGMENT_MIN_ROWS)
+        {
+            let mut keys = KeySink {
+                ctl: self.ctl,
+                rows: 0,
+                bounds: Vec::new(),
+                first: true,
+            };
+            src.execute(
+                &select_sql(kind, &r.src_table, &r.src_cols[..k], &r.spec.orders, ""),
+                &mut keys,
+            )
+            .await?;
             if self.ctl.stopped() {
                 return Ok(());
             }
             if !keys.bounds.is_empty() {
                 run.summary.total = Some(keys.rows);
-                let sw = RowSql { kind, table: &r.src_table, columns: &r.src_cols, values: &r.spec.values, key: k, backslash: true, overriding: false };
-                let tw = RowSql { table: &r.dst_table, columns: &r.dst_cols, ..sw };
+                let sw = RowSql {
+                    kind,
+                    table: &r.src_table,
+                    columns: &r.src_cols,
+                    values: &r.spec.values,
+                    key: k,
+                    backslash: true,
+                    overriding: false,
+                };
+                let tw = RowSql {
+                    table: &r.dst_table,
+                    columns: &r.dst_cols,
+                    ..sw
+                };
                 let bounds = &keys.bounds;
                 // 不比较修改时只校验比较键，值不同的段也可以跳过。
-                let sum_cols = if self.req.ops.update { r.src_cols.len() } else { k };
+                let sum_cols = if self.req.ops.update {
+                    r.src_cols.len()
+                } else {
+                    k
+                };
                 for seg in 0..=bounds.len() {
                     if self.ctl.stopped() {
                         break;
@@ -745,12 +916,18 @@ impl Comparer<'_> {
                     let lo = seg.checked_sub(1).map(|j| bounds[j].as_slice());
                     let hi = bounds.get(seg).map(Vec::as_slice);
                     let (cs, ct) = (sw.range(lo, hi), tw.range(lo, hi));
-                    let qs = checksum_sql(kind, &r.src_table, &r.src_cols[..sum_cols], &cs).expect("SQLite 不分段");
-                    let qt = checksum_sql(kind, &r.dst_table, &r.dst_cols[..sum_cols], &ct).expect("SQLite 不分段");
+                    let qs = checksum_sql(kind, &r.src_table, &r.src_cols[..sum_cols], &cs)
+                        .expect("SQLite 不分段");
+                    let qt = checksum_sql(kind, &r.dst_table, &r.dst_cols[..sum_cols], &ct)
+                        .expect("SQLite 不分段");
                     let (a, b) = tokio::join!(query_strings(src, &qs), query_strings(dst, &qt));
                     let a = a?;
                     if a == b? {
-                        let n = a.first().and_then(|r| r.first().cloned().flatten()).and_then(|n| n.parse().ok()).unwrap_or(0);
+                        let n = a
+                            .first()
+                            .and_then(|r| r.first().cloned().flatten())
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(0);
                         run.same(n);
                     } else {
                         merge_range(src, dst, kind, r, (&cs, &ct), run).await?;
@@ -774,7 +951,10 @@ pub async fn compare(
 ) -> ApiResult<CompareResult> {
     let started = Instant::now();
     let ops = req.ops;
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || !(ops.insert || ops.update || ops.delete) {
+    if id.is_empty()
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        || !(ops.insert || ops.update || ops.delete)
+    {
         return Err(error::PARAM_INVALID.err());
     }
     let kind = pool.conn(&req.target.conn_id)?.kind;
@@ -785,8 +965,13 @@ pub async fn compare(
     let dir = syncs.root.join(id);
     std::fs::create_dir_all(&dir).map_err(|e| error::FILE_IO.cause(e))?;
     let opened = async {
-        let src = pool.temp_session(&req.source.conn_id, &req.source.database).await?;
-        match pool.temp_session(&req.target.conn_id, &req.target.database).await {
+        let src = pool
+            .temp_session(&req.source.conn_id, &req.source.database)
+            .await?;
+        match pool
+            .temp_session(&req.target.conn_id, &req.target.database)
+            .await
+        {
             Ok(dst) => Ok((src, dst)),
             Err(e) => {
                 src.close().await;
@@ -803,7 +988,13 @@ pub async fn compare(
         }
     };
     ctl.set_canceller(Arc::new(Cancellers(vec![src.canceller(), dst.canceller()])));
-    let c = Comparer { kind, req, ctl, channel: &channel, dir: &dir };
+    let c = Comparer {
+        kind,
+        req,
+        ctl,
+        channel: &channel,
+        dir: &dir,
+    };
     let r = c.run(&mut *src, &mut *dst).await;
     src.close().await;
     dst.close().await;
@@ -816,11 +1007,36 @@ pub async fn compare(
     };
     let cancelled = ctl.stopped();
     let summaries: Vec<TableSummary> = tables.iter().map(|t| t.summary.clone()).collect();
-    let data = SyncData { dir, kind, source: req.source.clone(), target: req.target.clone(), backslash, tables, order };
-    syncs.map.lock().unwrap().insert(id.to_string(), Arc::new(data));
+    let data = SyncData {
+        dir,
+        kind,
+        source: req.source.clone(),
+        target: req.target.clone(),
+        backslash,
+        tables,
+        order,
+    };
+    syncs
+        .map
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), Arc::new(data));
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    info!(tables = summaries.len(), ?ops, elapsed_ms, cancelled, "数据比较结束");
-    Ok(CompareResult { id: id.to_string(), kind, tables: summaries, ops, elapsed_ms, cancelled })
+    info!(
+        tables = summaries.len(),
+        ?ops,
+        elapsed_ms,
+        cancelled,
+        "数据比较结束"
+    );
+    Ok(CompareResult {
+        id: id.to_string(),
+        kind,
+        tables: summaries,
+        ops,
+        elapsed_ms,
+        cancelled,
+    })
 }
 
 // ---------------- 差异明细 ---------------- //
@@ -852,19 +1068,37 @@ fn preview(row: Vec<Cell>) -> Vec<Cell> {
                 Some((i, _)) => Cell::Text(format!("{}…", &s[..i])),
                 None => Cell::Text(s),
             },
-            Cell::Bin { hex, len } if hex.len() > BIN_PREVIEW * 2 => Cell::Bin { hex: hex[..BIN_PREVIEW * 2].to_string(), len },
+            Cell::Bin { hex, len } if hex.len() > BIN_PREVIEW * 2 => Cell::Bin {
+                hex: hex[..BIN_PREVIEW * 2].to_string(),
+                len,
+            },
             c => c,
         })
         .collect()
 }
 
-pub fn rows(syncs: &DataSyncs, id: &str, table: usize, op: Op, offset: u64, limit: usize) -> ApiResult<RowsPage> {
+pub fn rows(
+    syncs: &DataSyncs,
+    id: &str,
+    table: usize,
+    op: Op,
+    offset: u64,
+    limit: usize,
+) -> ApiResult<RowsPage> {
     let data = syncs.get(id)?;
-    let t = data.tables.get(table).ok_or_else(|| error::PARAM_INVALID.err())?;
+    let t = data
+        .tables
+        .get(table)
+        .ok_or_else(|| error::PARAM_INVALID.err())?;
     let Some(f) = t.files.get(op.slot()) else {
-        return Ok(RowsPage { total: 0, rows: Vec::new() });
+        return Ok(RowsPage {
+            total: 0,
+            rows: Vec::new(),
+        });
     };
-    let records = f.page(offset, limit.min(1000)).map_err(|e| error::FILE_IO.cause(e))?;
+    let records = f
+        .page(offset, limit.min(1000))
+        .map_err(|e| error::FILE_IO.cause(e))?;
     let rows = records
         .into_iter()
         .enumerate()
@@ -879,7 +1113,10 @@ pub fn rows(syncs: &DataSyncs, id: &str, table: usize, op: Op, offset: u64, limi
             }
         })
         .collect();
-    Ok(RowsPage { total: f.count, rows })
+    Ok(RowsPage {
+        total: f.count,
+        rows,
+    })
 }
 
 // ---------------- 生成语句 ---------------- //
@@ -912,7 +1149,11 @@ pub struct ExecOptions {
 
 impl Default for ExecOptions {
     fn default() -> Self {
-        ExecOptions { transaction: true, continue_on_error: false, disable_fk_checks: false }
+        ExecOptions {
+            transaction: true,
+            continue_on_error: false,
+            disable_fk_checks: false,
+        }
     }
 }
 
@@ -957,11 +1198,15 @@ struct Planner<'a> {
 }
 
 fn approx_size(r: &Record) -> usize {
-    r.source.iter().chain(&r.target).map(|c| match c {
-        Cell::Null => 4,
-        Cell::Text(s) => s.len() + 3,
-        Cell::Bin { hex, .. } => hex.len() + 3,
-    }).sum()
+    r.source
+        .iter()
+        .chain(&r.target)
+        .map(|c| match c {
+            Cell::Null => 4,
+            Cell::Text(s) => s.len() + 3,
+            Cell::Bin { hex, .. } => hex.len() + 3,
+        })
+        .sum()
 }
 
 impl<'a> Planner<'a> {
@@ -976,20 +1221,55 @@ impl<'a> Planner<'a> {
                     t.index,
                     Sel {
                         on: [t.insert, t.update, t.delete],
-                        rows: [set(&t.skip_insert), set(&t.skip_update), set(&t.skip_delete)],
+                        rows: [
+                            set(&t.skip_insert),
+                            set(&t.skip_update),
+                            set(&t.skip_delete),
+                        ],
                         pick: [t.pick_insert, t.pick_update, t.pick_delete],
                     },
                 )
             })
             .collect();
-        let on = |op: Op, t: usize| sels.get(&t).is_some_and(|s| s.on[op.slot()]) && data.tables[t].files[op.slot()].count > 0;
+        let on = |op: Op, t: usize| {
+            sels.get(&t).is_some_and(|s| s.on[op.slot()])
+                && data.tables[t].files[op.slot()].count > 0
+        };
         let mut steps = Vec::new();
-        steps.extend(data.order.iter().rev().filter(|&&t| on(Op::Delete, t)).map(|&t| (Op::Delete, t)));
-        steps.extend(data.order.iter().filter(|&&t| on(Op::Update, t)).map(|&t| (Op::Update, t)));
-        steps.extend(data.order.iter().filter(|&&t| on(Op::Insert, t)).map(|&t| (Op::Insert, t)));
+        steps.extend(
+            data.order
+                .iter()
+                .rev()
+                .filter(|&&t| on(Op::Delete, t))
+                .map(|&t| (Op::Delete, t)),
+        );
+        steps.extend(
+            data.order
+                .iter()
+                .filter(|&&t| on(Op::Update, t))
+                .map(|&t| (Op::Update, t)),
+        );
+        steps.extend(
+            data.order
+                .iter()
+                .filter(|&&t| on(Op::Insert, t))
+                .map(|&t| (Op::Insert, t)),
+        );
         let opts = &req.options;
-        let update_rows = if data.kind != DbKind::Sqlite && (opts.transaction || opts.continue_on_error) { BATCH_ROWS } else { 1 };
-        Planner { data, sels, steps, step: 0, iter: None, update_rows }
+        let update_rows =
+            if data.kind != DbKind::Sqlite && (opts.transaction || opts.continue_on_error) {
+                BATCH_ROWS
+            } else {
+                1
+            };
+        Planner {
+            data,
+            sels,
+            steps,
+            step: 0,
+            iter: None,
+            update_rows,
+        }
     }
 
     /// 要执行的行数：插入、更新、删除。
@@ -999,14 +1279,22 @@ impl<'a> Planner<'a> {
             let count = self.data.tables[t].files[op.slot()].count;
             let sel = &self.sels[&t];
             let listed = sel.rows[op.slot()].iter().filter(|&&i| i < count).count() as u64;
-            out[op.slot()] += if sel.pick[op.slot()] { listed } else { count - listed };
+            out[op.slot()] += if sel.pick[op.slot()] {
+                listed
+            } else {
+                count - listed
+            };
         }
         out
     }
 
     /// 有插入的表（PostgreSQL 插入后要重设序列）。
     fn inserted(&self) -> Vec<usize> {
-        self.steps.iter().filter(|(op, _)| *op == Op::Insert).map(|&(_, t)| t).collect()
+        self.steps
+            .iter()
+            .filter(|(op, _)| *op == Op::Insert)
+            .map(|&(_, t)| t)
+            .collect()
     }
 
     fn writer(&self, t: usize) -> RowSql<'_> {
@@ -1025,9 +1313,23 @@ impl<'a> Planner<'a> {
     fn sql(&self, t: usize, op: Op, records: &[Record]) -> String {
         let w = self.writer(t);
         match op {
-            Op::Insert => w.insert(&records.iter().map(|r| r.source.as_slice()).collect::<Vec<_>>()),
-            Op::Delete => w.delete(&records.iter().map(|r| r.target.as_slice()).collect::<Vec<_>>()),
-            Op::Update => records.iter().map(|r| w.update(&r.source, &r.target, &r.changed)).collect::<Vec<_>>().join(";\n"),
+            Op::Insert => w.insert(
+                &records
+                    .iter()
+                    .map(|r| r.source.as_slice())
+                    .collect::<Vec<_>>(),
+            ),
+            Op::Delete => w.delete(
+                &records
+                    .iter()
+                    .map(|r| r.target.as_slice())
+                    .collect::<Vec<_>>(),
+            ),
+            Op::Update => records
+                .iter()
+                .map(|r| w.update(&r.source, &r.target, &r.changed))
+                .collect::<Vec<_>>()
+                .join(";\n"),
         }
     }
 
@@ -1050,7 +1352,11 @@ impl<'a> Planner<'a> {
                 }
                 bytes += approx_size(&r);
                 records.push(r);
-                let rows = if op == Op::Update { self.update_rows } else { BATCH_ROWS };
+                let rows = if op == Op::Update {
+                    self.update_rows
+                } else {
+                    BATCH_ROWS
+                };
                 if records.len() >= rows || bytes >= BATCH_BYTES {
                     break;
                 }
@@ -1061,7 +1367,12 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let sql = self.sql(t, op, &records);
-            return Ok(Some(Batch { table: t, op, records, sql }));
+            return Ok(Some(Batch {
+                table: t,
+                op,
+                records,
+                sql,
+            }));
         }
     }
 
@@ -1095,7 +1406,9 @@ fn prelude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
     if opts.disable_fk_checks {
         match kind {
             DbKind::Mysql => v.push("SET FOREIGN_KEY_CHECKS = 0"),
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => v.push("PRAGMA foreign_keys = OFF"),
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+                v.push("PRAGMA foreign_keys = OFF")
+            }
             DbKind::Postgres => {}
         }
     }
@@ -1111,7 +1424,12 @@ fn postlude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
 }
 
 /// 写出脚本，超过 limit 字节时停下并返回 true。
-fn write_script(data: &SyncData, req: &ExecReq, out: &mut dyn Write, limit: usize) -> io::Result<bool> {
+fn write_script(
+    data: &SyncData,
+    req: &ExecReq,
+    out: &mut dyn Write,
+    limit: usize,
+) -> io::Result<bool> {
     let kind = data.kind;
     let opts = &req.options;
     let mut written = 0usize;
@@ -1120,7 +1438,14 @@ fn write_script(data: &SyncData, req: &ExecReq, out: &mut dyn Write, limit: usiz
         written += s.len();
         Ok(written <= limit)
     };
-    let place = |e: &Endpoint| [e.database.as_str(), e.schema.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(".");
+    let place = |e: &Endpoint| {
+        [e.database.as_str(), e.schema.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(".")
+    };
     put(&format!(
         "-- Rain Data Data Sync\n--\n-- Source: {}\n-- Target: {}\n-- Date: {}\n\n",
         place(&data.source),
@@ -1165,8 +1490,12 @@ pub struct ScriptPreview {
 pub fn script(syncs: &DataSyncs, id: &str, req: &ExecReq) -> ApiResult<ScriptPreview> {
     let data = syncs.get(id)?;
     let mut buf = Vec::new();
-    let truncated = write_script(&data, req, &mut buf, PREVIEW_BYTES).map_err(|e| error::FILE_IO.cause(e))?;
-    Ok(ScriptPreview { sql: String::from_utf8_lossy(&buf).into_owned(), truncated })
+    let truncated =
+        write_script(&data, req, &mut buf, PREVIEW_BYTES).map_err(|e| error::FILE_IO.cause(e))?;
+    Ok(ScriptPreview {
+        sql: String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+    })
 }
 
 /// 把完整的脚本写到 path：先写临时文件，写完再改名。
@@ -1190,13 +1519,31 @@ pub fn script_save(syncs: &DataSyncs, id: &str, req: &ExecReq, path: &Path) -> A
 // ---------------- 执行 ---------------- //
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RunEvent {
     /// 要执行的行数。
-    Plan { insert: u64, update: u64, delete: u64 },
+    Plan {
+        insert: u64,
+        update: u64,
+        delete: u64,
+    },
     /// 已执行的行数。
-    Progress { insert: u64, update: u64, delete: u64, errors: u64 },
-    Error { table: String, op: Op, sql: String, error: ApiError },
+    Progress {
+        insert: u64,
+        update: u64,
+        delete: u64,
+        errors: u64,
+    },
+    Error {
+        table: String,
+        op: Op,
+        sql: String,
+        error: ApiError,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1248,7 +1595,10 @@ impl Executor<'_> {
                 table: self.data.tables[t].summary.target.clone(),
                 op,
                 sql: snippet(sql),
-                error: ApiError { position: None, ..ApiError::from(e) },
+                error: ApiError {
+                    position: None,
+                    ..ApiError::from(e)
+                },
             });
         }
     }
@@ -1258,12 +1608,20 @@ impl Executor<'_> {
         if !guarded {
             return self.s.execute(sql, &mut Discard).await;
         }
-        self.s.execute(&format!("SAVEPOINT {SAVEPOINT}"), &mut Discard).await?;
+        self.s
+            .execute(&format!("SAVEPOINT {SAVEPOINT}"), &mut Discard)
+            .await?;
         match self.s.execute(sql, &mut Discard).await {
-            Ok(()) => self.s.execute(&format!("RELEASE SAVEPOINT {SAVEPOINT}"), &mut Discard).await,
+            Ok(()) => {
+                self.s
+                    .execute(&format!("RELEASE SAVEPOINT {SAVEPOINT}"), &mut Discard)
+                    .await
+            }
             Err(e) => {
                 if !e.connection_lost {
-                    self.s.execute(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"), &mut Discard).await?;
+                    self.s
+                        .execute(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"), &mut Discard)
+                        .await?;
                 }
                 Err(e)
             }
@@ -1274,7 +1632,9 @@ impl Executor<'_> {
         let guarded = self.opts.transaction && self.opts.continue_on_error;
         match self.exec(&b.sql, guarded).await {
             Ok(()) => self.done[b.op.slot()] += b.records.len() as u64,
-            Err(e) if !self.opts.continue_on_error || e.connection_lost || b.records.len() == 1 => self.fail(b.table, b.op, &b.sql, e),
+            Err(e) if !self.opts.continue_on_error || e.connection_lost || b.records.len() == 1 => {
+                self.fail(b.table, b.op, &b.sql, e)
+            }
             Err(_) => {
                 for r in &b.records {
                     if self.stopped() {
@@ -1294,7 +1654,11 @@ impl Executor<'_> {
         let kind = self.data.kind;
         let mut planner = Planner::new(self.data, req);
         let [insert, update, delete] = planner.totals();
-        let _ = self.channel.send(RunEvent::Plan { insert, update, delete });
+        let _ = self.channel.send(RunEvent::Plan {
+            insert,
+            update,
+            delete,
+        });
         for sql in prelude(kind, self.opts) {
             self.s.execute(sql, &mut Discard).await?;
         }
@@ -1320,7 +1684,8 @@ impl Executor<'_> {
                 }
             }
         }
-        let mut rolled_back = tx && (self.ctl.stopped() || (self.halted && !self.opts.continue_on_error));
+        let mut rolled_back =
+            tx && (self.ctl.stopped() || (self.halted && !self.opts.continue_on_error));
         if tx {
             let end = if rolled_back { "ROLLBACK" } else { "COMMIT" };
             if let Err(e) = self.s.execute(end, &mut Discard).await
@@ -1357,7 +1722,9 @@ pub async fn run(
     if conn.read_only {
         return Err(error::READ_ONLY.err());
     }
-    let mut s = pool.temp_session(&data.target.conn_id, &data.target.database).await?;
+    let mut s = pool
+        .temp_session(&data.target.conn_id, &data.target.database)
+        .await?;
     ctl.set_canceller(s.canceller());
     let mut ex = Executor {
         s: &mut *s,
@@ -1377,5 +1744,13 @@ pub async fn run(
     let cancelled = ctl.stopped();
     let elapsed_ms = started.elapsed().as_millis() as u64;
     info!(conn = %conn.name, insert = done[0], update = done[1], delete = done[2], errors, elapsed_ms, cancelled, rolled_back, "数据同步执行结束");
-    Ok(RunResult { insert: done[0], update: done[1], delete: done[2], errors, elapsed_ms, cancelled, rolled_back })
+    Ok(RunResult {
+        insert: done[0],
+        update: done[1],
+        delete: done[2],
+        errors,
+        elapsed_ms,
+        cancelled,
+        rolled_back,
+    })
 }

@@ -55,15 +55,34 @@ fn unsupported() -> ApiError {
     error::OBJECT_UNSUPPORTED.err()
 }
 
-pub async fn load(pool: &DbPool, conn_id: &str, database: &str, schema: &str, obj: &ObjRef) -> ApiResult<RoutineDef> {
+pub async fn load(
+    pool: &DbPool,
+    conn_id: &str,
+    database: &str,
+    schema: &str,
+    obj: &ObjRef,
+) -> ApiResult<RoutineDef> {
     pool.routine_def(conn_id, database, schema, obj)
         .await?
         .ok_or_else(|| error::DDL_NOT_FOUND.err())
 }
 
 /// 新建函数、存储过程或事件时编辑器里的模板。
-pub fn template(kind: DbKind, database: &str, schema: &str, obj_kind: ObjectKind) -> ApiResult<String> {
-    routine::template(Scope { kind, database, schema }, obj_kind).ok_or_else(unsupported)
+pub fn template(
+    kind: DbKind,
+    database: &str,
+    schema: &str,
+    obj_kind: ObjectKind,
+) -> ApiResult<String> {
+    routine::template(
+        Scope {
+            kind,
+            database,
+            schema,
+        },
+        obj_kind,
+    )
+    .ok_or_else(unsupported)
 }
 
 pub fn call_sql(kind: DbKind, req: &CallReq) -> ApiResult<String> {
@@ -98,7 +117,11 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &RoutineReq) -> ApiResult<S
             "第一条语句应当是 CREATE FUNCTION、CREATE PROCEDURE 或 CREATE EVENT"
         ))
     })?;
-    if !(if obj_kind == ObjectKind::Event { caps.events } else { caps.routines }) {
+    if !(if obj_kind == ObjectKind::Event {
+        caps.events
+    } else {
+        caps.routines
+    }) {
         return Err(unsupported());
     }
     let scope = Scope {
@@ -167,15 +190,23 @@ async fn save_mysql(
     if obj_kind != ObjectKind::Event {
         let short: String = orig.name.chars().take(48).collect();
         let tmp = scope.kind.quote_ident(&format!("_rd_tmp_{short}"));
-        let tmp_sql = routine::with_name(stmts[0].text(&req.source), &tmp).ok_or_else(unsupported)?;
-        let what = if obj_kind == ObjectKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
+        let tmp_sql =
+            routine::with_name(stmts[0].text(&req.source), &tmp).ok_or_else(unsupported)?;
+        let what = if obj_kind == ObjectKind::Procedure {
+            "PROCEDURE"
+        } else {
+            "FUNCTION"
+        };
         let drop_tmp = format!("DROP {what} IF EXISTS {tmp}");
         exec(s, &drop_tmp).await?;
         exec(s, &tmp_sql).await?;
         exec(s, &drop_tmp).await?;
     }
 
-    let backup = s.routine_def(scope.database, scope.schema, orig).await?.map(|d| d.source);
+    let backup = s
+        .routine_def(scope.database, scope.schema, orig)
+        .await?
+        .map(|d| d.source);
     exec(s, &scope.drop_object(orig).ok_or_else(unsupported)?).await?;
     for stmt in stmts {
         let Err(e) = exec_stmt(s, &req.source, stmt).await else {
@@ -189,8 +220,14 @@ async fn save_mysql(
             warn!(routine = %orig.name, "保存失败，原来的定义没能恢复");
             return Err(e);
         }
-        let cause = e.msg.params.get("cause").map(|p| p.to_string()).unwrap_or_default();
-        let mut err = error::OBJECT_FAILED.msg(msg!("err.routine.restored", "保存失败，已恢复原来的定义").with_cause(cause));
+        let cause = e
+            .msg
+            .params
+            .get("cause")
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let mut err = error::OBJECT_FAILED
+            .msg(msg!("err.routine.restored", "保存失败，已恢复原来的定义").with_cause(cause));
         err.position = e.position;
         return Err(err);
     }
@@ -236,7 +273,11 @@ async fn save_postgres(
         let saved = created
             .first()
             .map(|o| (*o).clone())
-            .or_else(|| req.original.clone().filter(|o| o.name == name && after.contains(o)))
+            .or_else(|| {
+                req.original
+                    .clone()
+                    .filter(|o| o.name == name && after.contains(o))
+            })
             .or_else(|| after.iter().find(|o| o.name == name).cloned())
             .unwrap_or_else(|| ObjRef {
                 kind: ObjectKind::Function,

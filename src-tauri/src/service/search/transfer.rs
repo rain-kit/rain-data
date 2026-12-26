@@ -205,7 +205,11 @@ impl DocWriter {
                 }
             }
         }
-        let names = self.with_id.then_some("_id").into_iter().chain(self.columns.iter().map(String::as_str));
+        let names = self
+            .with_id
+            .then_some("_id")
+            .into_iter()
+            .chain(self.columns.iter().map(String::as_str));
         let columns: Vec<Column> = names
             .map(|name| Column {
                 name: name.to_string(),
@@ -337,7 +341,10 @@ impl Cursor<'_> {
             let body = json!({ "scroll": SCROLL_KEEP_ALIVE, "scroll_id": id });
             self.post("/_search/scroll", &body).await?
         } else {
-            let path = format!("/{}/_search?scroll={SCROLL_KEEP_ALIVE}", encode(&self.req.index));
+            let path = format!(
+                "/{}/_search?scroll={SCROLL_KEEP_ALIVE}",
+                encode(&self.req.index)
+            );
             self.post(&path, &self.body(&Paging::From(0))).await?
         };
         if let Some(id) = v["_scroll_id"].as_str() {
@@ -374,7 +381,11 @@ impl Cursor<'_> {
         if let Some(id) = &self.scroll
             && let Err(e) = self
                 .client
-                .call::<Value>(Method::DELETE, "/_search/scroll", Body::json(&json!({ "scroll_id": [id] })))
+                .call::<Value>(
+                    Method::DELETE,
+                    "/_search/scroll",
+                    Body::json(&json!({ "scroll_id": [id] })),
+                )
                 .await
         {
             warn!(err = %e, "清除 scroll 失败");
@@ -401,7 +412,12 @@ impl RowSink for RowDocs {
     }
 }
 
-fn read_docs(path: &Path, source: &SourceOptions, infer: bool, tx: mpsc::Sender<Item>) -> Result<(), ReadError> {
+fn read_docs(
+    path: &Path,
+    source: &SourceOptions,
+    infer: bool,
+    tx: mpsc::Sender<Item>,
+) -> Result<(), ReadError> {
     if source.format == import::Format::Json {
         return import::read_json_values(path, &mut |v, done, total| {
             let doc = bulk::doc_of_json(v);
@@ -458,7 +474,14 @@ impl Bulk<'_> {
         let r = loop {
             let r = self
                 .client
-                .send(Method::POST, &self.path, Body::Ndjson(body.clone()), None, Some(BULK_TIMEOUT), None)
+                .send(
+                    Method::POST,
+                    &self.path,
+                    Body::Ndjson(body.clone()),
+                    None,
+                    Some(BULK_TIMEOUT),
+                    None,
+                )
                 .await;
             match r {
                 Ok(r) if r.status == 429 && tries < BULK_RETRIES => {
@@ -593,7 +616,11 @@ impl SearchPool {
             return Err(error::PARAM_INVALID.err());
         }
         let started = Instant::now();
-        let size = if req.batch_size == 0 { BULK_DOCS } else { req.batch_size.min(10_000) };
+        let size = if req.batch_size == 0 {
+            BULK_DOCS
+        } else {
+            req.batch_size.min(10_000)
+        };
         let mut im = Bulk {
             client: &client,
             path: format!("/{}/_bulk", encode(index)),
@@ -607,7 +634,8 @@ impl SearchPool {
         let (tx, mut rx) = mpsc::channel::<Item>(size.max(256) * 2);
         let path = PathBuf::from(&req.path);
         let (source, infer) = (req.source.clone(), req.infer);
-        let reader = tauri::async_runtime::spawn_blocking(move || read_docs(&path, &source, infer, tx));
+        let reader =
+            tauri::async_runtime::spawn_blocking(move || read_docs(&path, &source, infer, tx));
         let mut throttle = Throttle::default();
         while let Some(item) = rx.recv().await {
             if ctl.stopped() || im.halted {
@@ -643,11 +671,17 @@ impl SearchPool {
         let file_error = if cancelled || im.halted {
             None
         } else {
-            read_result.err().map(|e| error::IMPORT_FILE_INVALID.cause(e))
+            read_result
+                .err()
+                .map(|e| error::IMPORT_FILE_INVALID.cause(e))
         };
         if im.p.ok > 0 {
             if let Err(e) = client
-                .call::<Value>(Method::POST, &format!("/{}/_refresh", encode(index)), Body::None)
+                .call::<Value>(
+                    Method::POST,
+                    &format!("/{}/_refresh", encode(index)),
+                    Body::None,
+                )
                 .await
             {
                 warn!(err = %e, "导入后刷新索引失败");

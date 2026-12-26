@@ -61,7 +61,9 @@ impl<'a> Scan<'a> {
 
     /// 是名称：单词或带引号的标识符。
     pub fn is_name(&self, i: usize) -> bool {
-        self.toks.get(i).is_some_and(|t| matches!(t.t, T::Word | T::Ident))
+        self.toks
+            .get(i)
+            .is_some_and(|t| matches!(t.t, T::Word | T::Ident))
     }
 
     /// 名称去掉引号后的值，以及是否带引号。
@@ -194,7 +196,10 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                     s.toks.pop();
                 }
                 let backslash = mysql
-                    || (pg && i > 0 && matches!(b[i - 1], b'e' | b'E') && (i < 2 || !is_ident(b[i - 2])));
+                    || (pg
+                        && i > 0
+                        && matches!(b[i - 1], b'e' | b'E')
+                        && (i < 2 || !is_ident(b[i - 2])));
                 match quoted(i, b'\'', backslash) {
                     Some(end) => {
                         push(&mut s, start, end, T::Str);
@@ -207,7 +212,11 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                 }
             }
             b'"' => {
-                let (t, u) = if mysql { (T::Str, Unclosed::Str) } else { (T::Ident, Unclosed::Ident) };
+                let (t, u) = if mysql {
+                    (T::Str, Unclosed::Str)
+                } else {
+                    (T::Ident, Unclosed::Ident)
+                };
                 match quoted(i, b'"', mysql) {
                     Some(end) => {
                         push(&mut s, i, end, t);
@@ -272,7 +281,11 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                 push(&mut s, i, j, T::Param);
                 i = j;
             }
-            b'@' | b'$' | b':' if b.get(i + 1).is_some_and(|&n| is_ident(n) || (c == b'@' && n == b'@')) && (c != b':' || sqlite) => {
+            b'@' | b'$' | b':'
+                if b.get(i + 1)
+                    .is_some_and(|&n| is_ident(n) || (c == b'@' && n == b'@'))
+                    && (c != b':' || sqlite) =>
+            {
                 let mut j = i + 1;
                 while j < b.len() && b[j] == b'@' {
                     j += 1;
@@ -283,7 +296,9 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                 push(&mut s, i, j, T::Param);
                 i = j;
             }
-            c if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) => {
+            c if c.is_ascii_digit()
+                || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) =>
+            {
                 let mut j = i;
                 if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X' | b'b' | b'B')) {
                     j += 2;
@@ -294,7 +309,9 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                         || d == b'.'
                         || (matches!(d, b'+' | b'-')
                             && matches!(b[j - 1], b'e' | b'E')
-                            && b[i..j].iter().all(|x| x.is_ascii_digit() || matches!(x, b'.' | b'e' | b'E')))
+                            && b[i..j]
+                                .iter()
+                                .all(|x| x.is_ascii_digit() || matches!(x, b'.' | b'e' | b'E')))
                     {
                         j += 1;
                     } else {
@@ -328,14 +345,25 @@ mod tests {
 
     fn kinds(sql: &str, kind: DbKind) -> Vec<(String, T)> {
         let s = scan(sql, kind);
-        (0..s.toks.len()).map(|i| (s.text(i).to_string(), s.toks[i].t)).collect()
+        (0..s.toks.len())
+            .map(|i| (s.text(i).to_string(), s.toks[i].t))
+            .collect()
     }
 
     #[test]
     fn basic_tokens() {
-        let k = kinds("select a.b, 'x''y', `c d`, 1.5e-3, ? from t -- tail", DbKind::Mysql);
+        let k = kinds(
+            "select a.b, 'x''y', `c d`, 1.5e-3, ? from t -- tail",
+            DbKind::Mysql,
+        );
         let texts: Vec<&str> = k.iter().map(|(s, _)| s.as_str()).collect();
-        assert_eq!(texts, ["select", "a", ".", "b", ",", "'x''y'", ",", "`c d`", ",", "1.5e-3", ",", "?", "from", "t"]);
+        assert_eq!(
+            texts,
+            [
+                "select", "a", ".", "b", ",", "'x''y'", ",", "`c d`", ",", "1.5e-3", ",", "?",
+                "from", "t"
+            ]
+        );
         assert_eq!(k[5].1, T::Str);
         assert_eq!(k[7].1, T::Ident);
         assert_eq!(k[9].1, T::Num);
@@ -347,10 +375,16 @@ mod tests {
         assert_eq!(kinds(r#""a""#, DbKind::Mysql)[0].1, T::Str);
         assert_eq!(kinds(r#""a""#, DbKind::Postgres)[0].1, T::Ident);
         assert_eq!(kinds("[a b]", DbKind::Sqlite)[0].1, T::Ident);
-        assert_eq!(kinds("E'a\\'b'", DbKind::Postgres), [("E'a\\'b'".to_string(), T::Str)]);
+        assert_eq!(
+            kinds("E'a\\'b'", DbKind::Postgres),
+            [("E'a\\'b'".to_string(), T::Str)]
+        );
         assert_eq!(kinds("$tag$ a ' $tag$", DbKind::Postgres)[0].1, T::Str);
         assert_eq!(kinds("$1", DbKind::Postgres)[0].1, T::Param);
-        assert_eq!(kinds("_utf8mb4'x'", DbKind::Mysql), [("_utf8mb4'x'".to_string(), T::Str)]);
+        assert_eq!(
+            kinds("_utf8mb4'x'", DbKind::Mysql),
+            [("_utf8mb4'x'".to_string(), T::Str)]
+        );
         assert_eq!(kinds("@a := @@session.x", DbKind::Mysql)[0].1, T::Param);
         assert_eq!(kinds(":name", DbKind::Sqlite)[0].1, T::Param);
         assert_eq!(kinds("a::int", DbKind::Postgres).len(), 4);
@@ -358,13 +392,33 @@ mod tests {
 
     #[test]
     fn unclosed() {
-        assert_eq!(scan("select 'abc", DbKind::Mysql).unclosed, Some((7, 8, Unclosed::Str)));
-        assert_eq!(scan("select `a", DbKind::Mysql).unclosed, Some((7, 8, Unclosed::Ident)));
-        assert_eq!(scan("select /* x", DbKind::Sqlite).unclosed, Some((7, 9, Unclosed::Comment)));
-        assert_eq!(scan("select $x$ abc", DbKind::Postgres).unclosed, Some((7, 10, Unclosed::Dollar)));
+        assert_eq!(
+            scan("select 'abc", DbKind::Mysql).unclosed,
+            Some((7, 8, Unclosed::Str))
+        );
+        assert_eq!(
+            scan("select `a", DbKind::Mysql).unclosed,
+            Some((7, 8, Unclosed::Ident))
+        );
+        assert_eq!(
+            scan("select /* x", DbKind::Sqlite).unclosed,
+            Some((7, 9, Unclosed::Comment))
+        );
+        assert_eq!(
+            scan("select $x$ abc", DbKind::Postgres).unclosed,
+            Some((7, 10, Unclosed::Dollar))
+        );
         // PostgreSQL 的块注释可以嵌套。
-        assert!(scan("/* a /* b */ select 1", DbKind::Postgres).unclosed.is_some());
-        assert!(scan("/* a /* b */ select 1", DbKind::Mysql).unclosed.is_none());
+        assert!(
+            scan("/* a /* b */ select 1", DbKind::Postgres)
+                .unclosed
+                .is_some()
+        );
+        assert!(
+            scan("/* a /* b */ select 1", DbKind::Mysql)
+                .unclosed
+                .is_none()
+        );
         assert!(scan("select 'a\\'", DbKind::Postgres).unclosed.is_none());
         assert!(scan("select 'a\\'", DbKind::Mysql).unclosed.is_some());
     }

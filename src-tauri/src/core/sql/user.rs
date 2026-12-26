@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::dml::text_literal;
 use crate::core::db::DbKind;
-use crate::core::schema::{DefaultGrant, DefaultObject, Grant, GrantLevel, RoleGrant, UserDef, UserInfo};
+use crate::core::schema::{
+    DefaultGrant, DefaultObject, Grant, GrantLevel, RoleGrant, UserDef, UserInfo,
+};
 use crate::i18n::Msg;
 
 type R<T> = Result<T, Msg>;
@@ -34,7 +36,11 @@ impl Gen<'_> {
     }
 
     fn password(&self, s: &str) -> String {
-        if self.mask { MASKED.to_string() } else { self.literal(s) }
+        if self.mask {
+            MASKED.to_string()
+        } else {
+            self.literal(s)
+        }
     }
 
     fn ident(&self, s: &str) -> String {
@@ -51,7 +57,11 @@ impl Gen<'_> {
             DbKind::Mysql if role && self.info.mariadb => self.ident(name),
             DbKind::Mysql => {
                 let h = host.trim();
-                format!("{}@{}", self.literal(name), self.literal(if h.is_empty() { "%" } else { h }))
+                format!(
+                    "{}@{}",
+                    self.literal(name),
+                    self.literal(if h.is_empty() { "%" } else { h })
+                )
             }
             _ => self.ident(name),
         }
@@ -64,7 +74,11 @@ impl Gen<'_> {
     /// MySQL 的 IDENTIFIED 子句，插件和密码都没有时为空。
     fn identified(&self, plugin: &str, password: &str) -> R<String> {
         let plugin = plugin.trim();
-        if !plugin.is_empty() && !plugin.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !plugin.is_empty()
+            && !plugin
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             return Err(option_invalid(plugin));
         }
         Ok(match (plugin.is_empty(), password.is_empty()) {
@@ -73,7 +87,10 @@ impl Gen<'_> {
             (false, true) if self.info.mariadb => format!(" IDENTIFIED VIA {plugin}"),
             (false, true) => format!(" IDENTIFIED WITH {plugin}"),
             (false, false) if self.info.mariadb => {
-                format!(" IDENTIFIED VIA {plugin} USING PASSWORD({})", self.password(password))
+                format!(
+                    " IDENTIFIED VIA {plugin} USING PASSWORD({})",
+                    self.password(password)
+                )
             }
             (false, false) => format!(" IDENTIFIED WITH {plugin} BY {}", self.password(password)),
         })
@@ -98,11 +115,27 @@ impl Gen<'_> {
         let items = [
             ("MAX_QUERIES_PER_HOUR", o.max_queries, new.max_queries),
             ("MAX_UPDATES_PER_HOUR", o.max_updates, new.max_updates),
-            ("MAX_CONNECTIONS_PER_HOUR", o.max_connections, new.max_connections),
-            ("MAX_USER_CONNECTIONS", o.max_user_connections, new.max_user_connections),
+            (
+                "MAX_CONNECTIONS_PER_HOUR",
+                o.max_connections,
+                new.max_connections,
+            ),
+            (
+                "MAX_USER_CONNECTIONS",
+                o.max_user_connections,
+                new.max_user_connections,
+            ),
         ];
-        let parts: Vec<String> = items.iter().filter(|(_, a, b)| a != b).map(|(k, _, b)| format!("{k} {b}")).collect();
-        if parts.is_empty() { String::new() } else { format!(" WITH {}", parts.join(" ")) }
+        let parts: Vec<String> = items
+            .iter()
+            .filter(|(_, a, b)| a != b)
+            .map(|(k, _, b)| format!("{k} {b}"))
+            .collect();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" WITH {}", parts.join(" "))
+        }
     }
 
     fn mysql_account(&self, old: Option<&UserDef>, new: &UserDef) -> R<Vec<String>> {
@@ -125,7 +158,11 @@ impl Gen<'_> {
             return Ok(out);
         }
         let Some(old) = old else {
-            let mut s = format!("CREATE USER {acct}{}{}", self.identified(&new.plugin, &new.password)?, self.limits(None, new));
+            let mut s = format!(
+                "CREATE USER {acct}{}{}",
+                self.identified(&new.plugin, &new.password)?,
+                self.limits(None, new)
+            );
             if info.password_expire && !new.expire.is_empty() {
                 s += &self.expire(new)?;
             }
@@ -145,18 +182,30 @@ impl Gen<'_> {
         let mut parts = String::new();
         let plugin_changed = new.plugin.trim() != old.plugin.trim();
         if plugin_changed && new.password.is_empty() {
-            return Err(msg!("err.user.pluginNeedsPassword", "修改认证插件时要同时设置新密码"));
+            return Err(msg!(
+                "err.user.pluginNeedsPassword",
+                "修改认证插件时要同时设置新密码"
+            ));
         }
         if plugin_changed || !new.password.is_empty() {
-            let plugin = if plugin_changed { new.plugin.as_str() } else { "" };
+            let plugin = if plugin_changed {
+                new.plugin.as_str()
+            } else {
+                ""
+            };
             parts += &self.identified(plugin, &new.password)?;
         }
         parts += &self.limits(Some(old), new);
-        if info.password_expire && (old.expire != new.expire || old.expire_days != new.expire_days) {
+        if info.password_expire && (old.expire != new.expire || old.expire_days != new.expire_days)
+        {
             parts += &self.expire(new)?;
         }
         if info.lock && old.locked != new.locked {
-            parts += if new.locked { " ACCOUNT LOCK" } else { " ACCOUNT UNLOCK" };
+            parts += if new.locked {
+                " ACCOUNT LOCK"
+            } else {
+                " ACCOUNT UNLOCK"
+            };
         }
         if !parts.is_empty() {
             out.push(format!("ALTER USER {acct}{parts}"));
@@ -165,7 +214,10 @@ impl Gen<'_> {
             if new.expired {
                 out.push(format!("ALTER USER {acct} PASSWORD EXPIRE"));
             } else if new.password.is_empty() {
-                return Err(msg!("err.user.unexpireNeedsPassword", "要取消密码过期，请设置新密码"));
+                return Err(msg!(
+                    "err.user.unexpireNeedsPassword",
+                    "要取消密码过期，请设置新密码"
+                ));
             }
         }
         Ok(out)
@@ -190,7 +242,11 @@ impl Gen<'_> {
         ];
         for (a, b, name) in flags {
             if a != b {
-                attrs.push(if b { name.to_string() } else { format!("NO{name}") });
+                attrs.push(if b {
+                    name.to_string()
+                } else {
+                    format!("NO{name}")
+                });
             }
         }
         if prev.conn_limit != new.conn_limit {
@@ -201,9 +257,16 @@ impl Gen<'_> {
         }
         if prev.valid_until.trim() != new.valid_until.trim() {
             let v = new.valid_until.trim();
-            attrs.push(format!("VALID UNTIL {}", self.literal(if v.is_empty() { "infinity" } else { v })));
+            attrs.push(format!(
+                "VALID UNTIL {}",
+                self.literal(if v.is_empty() { "infinity" } else { v })
+            ));
         }
-        let with = if attrs.is_empty() { String::new() } else { format!(" WITH {}", attrs.join(" ")) };
+        let with = if attrs.is_empty() {
+            String::new()
+        } else {
+            format!(" WITH {}", attrs.join(" "))
+        };
         let mut out = Vec::new();
         match old {
             None => out.push(format!("CREATE ROLE {role}{with}")),
@@ -218,7 +281,11 @@ impl Gen<'_> {
             }
         }
         if prev.comment != new.comment {
-            let c = if new.comment.is_empty() { "NULL".to_string() } else { self.literal(&new.comment) };
+            let c = if new.comment.is_empty() {
+                "NULL".to_string()
+            } else {
+                self.literal(&new.comment)
+            };
             out.push(format!("COMMENT ON ROLE {role} IS {c}"));
         }
         Ok(out)
@@ -239,10 +306,14 @@ impl Gen<'_> {
         };
         Ok(match (self.mysql(), level) {
             (true, GrantLevel::Database) => format!("{}.*", q(database)),
-            (true, GrantLevel::Table | GrantLevel::Column) => format!("{}.{}", q(database), q(name)),
+            (true, GrantLevel::Table | GrantLevel::Column) => {
+                format!("{}.{}", q(database), q(name))
+            }
             (false, GrantLevel::Database) => format!("DATABASE {}", q(database)),
             (false, GrantLevel::Schema) => format!("SCHEMA {}", q(schema)),
-            (false, GrantLevel::Table | GrantLevel::Column) => format!("TABLE {}.{}", q(schema), q(name)),
+            (false, GrantLevel::Table | GrantLevel::Column) => {
+                format!("TABLE {}.{}", q(schema), q(name))
+            }
             (false, GrantLevel::Sequence) => format!("SEQUENCE {}.{}", q(schema), q(name)),
             (false, GrantLevel::AllTables) => format!("ALL TABLES IN SCHEMA {}", q(schema)),
             (_, GrantLevel::Function) => routine("FUNCTION")?,
@@ -262,7 +333,13 @@ impl Gen<'_> {
         new: (&BTreeSet<String>, bool),
     ) {
         let (level, column) = (key.0, key.4.as_str());
-        let name = |p: &str| if column.is_empty() { p.to_string() } else { format!("{p} ({})", self.ident(column)) };
+        let name = |p: &str| {
+            if column.is_empty() {
+                p.to_string()
+            } else {
+                format!("{p} ({})", self.ident(column))
+            }
+        };
         let list = |v: &[&str]| v.iter().map(|p| name(p)).collect::<Vec<_>>().join(", ");
         let (old_privs, mut old_go) = old;
         let (new_privs, mut new_go) = new;
@@ -270,9 +347,18 @@ impl Gen<'_> {
         if self.mysql() && level == GrantLevel::Column {
             (old_go, new_go) = (false, false);
         }
-        let removed: Vec<&str> = old_privs.difference(new_privs).map(String::as_str).collect();
-        let added: Vec<&str> = new_privs.difference(old_privs).map(String::as_str).collect();
-        let kept: Vec<&str> = new_privs.intersection(old_privs).map(String::as_str).collect();
+        let removed: Vec<&str> = old_privs
+            .difference(new_privs)
+            .map(String::as_str)
+            .collect();
+        let added: Vec<&str> = new_privs
+            .difference(old_privs)
+            .map(String::as_str)
+            .collect();
+        let kept: Vec<&str> = new_privs
+            .intersection(old_privs)
+            .map(String::as_str)
+            .collect();
         let all: Vec<&str> = new_privs.iter().map(String::as_str).collect();
         let go = if new_go { " WITH GRANT OPTION" } else { "" };
         if self.mysql() {
@@ -286,7 +372,11 @@ impl Gen<'_> {
             }
             let usage = matches!(level, GrantLevel::Database | GrantLevel::Table);
             let grant: Vec<&str> = if new_go && !old_go {
-                if all.is_empty() && usage { vec!["USAGE"] } else { all }
+                if all.is_empty() && usage {
+                    vec!["USAGE"]
+                } else {
+                    all
+                }
             } else {
                 added
             };
@@ -299,7 +389,10 @@ impl Gen<'_> {
             out.push(format!("REVOKE {} ON {on} FROM {acct}", list(&removed)));
         }
         if old_go && !new_go && !kept.is_empty() {
-            out.push(format!("REVOKE GRANT OPTION FOR {} ON {on} FROM {acct}", list(&kept)));
+            out.push(format!(
+                "REVOKE GRANT OPTION FOR {} ON {on} FROM {acct}",
+                list(&kept)
+            ));
         }
         let grant = if new_go && !old_go { all } else { added };
         if !grant.is_empty() {
@@ -309,11 +402,22 @@ impl Gen<'_> {
 
     /// 成员关系的选项：没有 INHERIT、SET 选项的数据库里后两项总是 true。
     fn options(&self, r: &RoleGrant) -> Opts {
-        if self.info.role_options { (r.admin, r.inherit, r.set) } else { (r.admin, true, true) }
+        if self.info.role_options {
+            (r.admin, r.inherit, r.set)
+        } else {
+            (r.admin, true, true)
+        }
     }
 
     /// 一个角色授予关系的变化；None 表示没有授予。
-    fn membership(&self, out: &mut Vec<String>, role: &str, to: &str, old: Option<Opts>, new: Option<Opts>) {
+    fn membership(
+        &self,
+        out: &mut Vec<String>,
+        role: &str,
+        to: &str,
+        old: Option<Opts>,
+        new: Option<Opts>,
+    ) {
         match (old, new) {
             (Some(_), None) => out.push(format!("REVOKE {role} FROM {to}")),
             (None, Some((admin, inherit, set))) => {
@@ -322,7 +426,11 @@ impl Gen<'_> {
                     if admin {
                         o.push("ADMIN TRUE");
                     }
-                    o.push(if inherit { "INHERIT TRUE" } else { "INHERIT FALSE" });
+                    o.push(if inherit {
+                        "INHERIT TRUE"
+                    } else {
+                        "INHERIT FALSE"
+                    });
                     if !set {
                         o.push("SET FALSE");
                     }
@@ -343,11 +451,22 @@ impl Gen<'_> {
                 }
             }
             (Some(o), Some(n)) => {
-                let changes = [(o.0, n.0, "ADMIN"), (o.1, n.1, "INHERIT"), (o.2, n.2, "SET")];
-                let on: Vec<&str> = changes.iter().filter(|(a, b, _)| !a && *b).map(|c| c.2).collect();
+                let changes = [
+                    (o.0, n.0, "ADMIN"),
+                    (o.1, n.1, "INHERIT"),
+                    (o.2, n.2, "SET"),
+                ];
+                let on: Vec<&str> = changes
+                    .iter()
+                    .filter(|(a, b, _)| !a && *b)
+                    .map(|c| c.2)
+                    .collect();
                 if !on.is_empty() {
                     let with = if self.info.role_options {
-                        on.iter().map(|k| format!("{k} TRUE")).collect::<Vec<_>>().join(", ")
+                        on.iter()
+                            .map(|k| format!("{k} TRUE"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     } else {
                         "ADMIN OPTION".to_string()
                     };
@@ -361,7 +480,13 @@ impl Gen<'_> {
         }
     }
 
-    fn roles(&self, out: &mut Vec<String>, acct: &str, old: &[RoleGrant], new: &[RoleGrant]) -> R<()> {
+    fn roles(
+        &self,
+        out: &mut Vec<String>,
+        acct: &str,
+        old: &[RoleGrant],
+        new: &[RoleGrant],
+    ) -> R<()> {
         let map = |l: &[RoleGrant]| -> R<BTreeMap<String, Opts>> {
             let mut m = BTreeMap::new();
             for r in l {
@@ -380,12 +505,21 @@ impl Gen<'_> {
         if !self.info.default_roles {
             return Ok(());
         }
-        let defaults = |l: &[RoleGrant]| l.iter().filter(|r| r.default).map(|r| self.role_ref(r)).collect::<BTreeSet<_>>();
+        let defaults = |l: &[RoleGrant]| {
+            l.iter()
+                .filter(|r| r.default)
+                .map(|r| self.role_ref(r))
+                .collect::<BTreeSet<_>>()
+        };
         let (od, nd) = (defaults(old), defaults(new));
         if od == nd {
             return Ok(());
         }
-        let list = if nd.is_empty() { "NONE".to_string() } else { nd.iter().cloned().collect::<Vec<_>>().join(", ") };
+        let list = if nd.is_empty() {
+            "NONE".to_string()
+        } else {
+            nd.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
         if self.info.single_default_role {
             if nd.len() > 1 {
                 return Err(msg!("err.user.singleDefaultRole", "只能选一个默认角色"));
@@ -398,7 +532,11 @@ impl Gen<'_> {
     }
 
     fn members(&self, out: &mut Vec<String>, role: &str, old: &[RoleGrant], new: &[RoleGrant]) {
-        let map = |l: &[RoleGrant]| l.iter().map(|r| (self.ident(r.name.trim()), self.options(r))).collect::<BTreeMap<_, _>>();
+        let map = |l: &[RoleGrant]| {
+            l.iter()
+                .map(|r| (self.ident(r.name.trim()), self.options(r)))
+                .collect::<BTreeMap<_, _>>()
+        };
         let (o, n) = (map(old), map(new));
         let keys: BTreeSet<&String> = o.keys().chain(n.keys()).collect();
         for k in keys {
@@ -415,9 +553,21 @@ fn option_invalid(value: &str) -> Msg {
 fn privileges(list: &[String]) -> R<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     for p in list {
-        let name = p.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c == ' ') {
-            return Err(msg!("err.user.privilegeInvalid", "权限名无效：{name}", name = p));
+        let name = p
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '_' || c == ' ')
+        {
+            return Err(msg!(
+                "err.user.privilegeInvalid",
+                "权限名无效：{name}",
+                name = p
+            ));
         }
         out.insert(name);
     }
@@ -425,13 +575,23 @@ fn privileges(list: &[String]) -> R<BTreeSet<String>> {
 }
 
 fn grant_key(g: &Grant) -> Key {
-    (g.level, g.database.clone(), g.schema.clone(), g.name.clone(), g.column.clone(), g.args.clone())
+    (
+        g.level,
+        g.database.clone(),
+        g.schema.clone(),
+        g.name.clone(),
+        g.column.clone(),
+        g.args.clone(),
+    )
 }
 
 fn grants(list: &[Grant], kind: DbKind) -> R<BTreeMap<Key, (BTreeSet<String>, bool)>> {
     let mut out: BTreeMap<Key, (BTreeSet<String>, bool)> = BTreeMap::new();
     for g in list {
-        let needs_name = !matches!(g.level, GrantLevel::Database | GrantLevel::Schema | GrantLevel::AllTables);
+        let needs_name = !matches!(
+            g.level,
+            GrantLevel::Database | GrantLevel::Schema | GrantLevel::AllTables
+        );
         let needs_schema = kind != DbKind::Mysql && g.level != GrantLevel::Database;
         if g.database.is_empty()
             || (needs_name && g.name.is_empty())
@@ -467,26 +627,56 @@ pub fn user_statements(
     let acct = g.account(new);
     let empty = BTreeSet::new();
     if info.roles {
-        g.roles(&mut out, &acct, old.map(|o| o.roles.as_slice()).unwrap_or_default(), &new.roles)?;
+        g.roles(
+            &mut out,
+            &acct,
+            old.map(|o| o.roles.as_slice()).unwrap_or_default(),
+            &new.roles,
+        )?;
     }
     if info.members {
-        g.members(&mut out, &acct, old.map(|o| o.members.as_slice()).unwrap_or_default(), &new.members);
+        g.members(
+            &mut out,
+            &acct,
+            old.map(|o| o.members.as_slice()).unwrap_or_default(),
+            &new.members,
+        );
     }
     if kind == DbKind::Mysql {
-        let old_global = old.map(|o| privileges(&o.global)).transpose()?.unwrap_or_default();
+        let old_global = old
+            .map(|o| privileges(&o.global))
+            .transpose()?
+            .unwrap_or_default();
         let new_global = privileges(&new.global)?;
         let old_go = old.is_some_and(|o| o.global_grant);
         let key: Key = Default::default();
-        g.level(&mut out, "*.*", &acct, &key, (&old_global, old_go), (&new_global, new.global_grant));
+        g.level(
+            &mut out,
+            "*.*",
+            &acct,
+            &key,
+            (&old_global, old_go),
+            (&new_global, new.global_grant),
+        );
     }
-    let mut old_grants = old.map(|o| grants(&o.grants, kind)).transpose()?.unwrap_or_default();
+    let mut old_grants = old
+        .map(|o| grants(&o.grants, kind))
+        .transpose()?
+        .unwrap_or_default();
     old_grants.retain(|k, _| k.0 != GrantLevel::AllTables);
     let new_grants = grants(&new.grants, kind)?;
     // 撤销表上的权限时数据库会一并撤销各列上的同名权限：列上原来的这些权限当作已经没有，要保留的重新授予。
     let table_revoked: Vec<(Key, BTreeSet<String>)> = old_grants
         .iter()
         .filter(|(k, _)| k.0 == GrantLevel::Table)
-        .map(|(k, (p, _))| (k.clone(), p.difference(new_grants.get(k).map_or(&empty, |v| &v.0)).cloned().collect()))
+        .map(|(k, (p, _))| {
+            (
+                k.clone(),
+                p.difference(new_grants.get(k).map_or(&empty, |v| &v.0))
+                    .cloned()
+                    .collect(),
+            )
+        })
         .collect();
     for (t, revoked) in table_revoked {
         for (k, (p, _)) in old_grants.iter_mut() {
@@ -497,12 +687,23 @@ pub fn user_statements(
     }
     let keys: BTreeSet<&Key> = old_grants.keys().chain(new_grants.keys()).collect();
     for key in keys {
-        let (op, og) = old_grants.get(key).map(|(p, g)| (p, *g)).unwrap_or((&empty, false));
-        let (np, ng) = new_grants.get(key).map(|(p, g)| (p, *g)).unwrap_or((&empty, false));
+        let (op, og) = old_grants
+            .get(key)
+            .map(|(p, g)| (p, *g))
+            .unwrap_or((&empty, false));
+        let (np, ng) = new_grants
+            .get(key)
+            .map(|(p, g)| (p, *g))
+            .unwrap_or((&empty, false));
         g.level(&mut out, &g.on(key)?, &acct, key, (op, og), (np, ng));
     }
     if !info.default_privileges.is_empty() {
-        g.defaults(&mut out, &acct, old.map(|o| o.default_grants.as_slice()).unwrap_or_default(), &new.default_grants)?;
+        g.defaults(
+            &mut out,
+            &acct,
+            old.map(|o| o.default_grants.as_slice()).unwrap_or_default(),
+            &new.default_grants,
+        )?;
     }
     Ok(out)
 }
@@ -517,7 +718,9 @@ fn default_grants(list: &[DefaultGrant]) -> R<BTreeMap<DefaultKey, (BTreeSet<Str
         if owner.is_empty() || (d.object == DefaultObject::Schemas && !schema.is_empty()) {
             return Err(option_invalid(&format!("{owner}.{schema}")));
         }
-        let e = out.entry((owner.to_string(), schema.to_string(), d.object)).or_default();
+        let e = out
+            .entry((owner.to_string(), schema.to_string(), d.object))
+            .or_default();
         e.0.extend(privileges(&d.privileges)?);
         e.1 |= d.grant_option;
     }
@@ -526,7 +729,13 @@ fn default_grants(list: &[DefaultGrant]) -> R<BTreeMap<DefaultKey, (BTreeSet<Str
 
 impl Gen<'_> {
     /// PostgreSQL 默认权限的变化：`ALTER DEFAULT PRIVILEGES FOR ROLE 所有者 [IN SCHEMA 模式]` 加上授予或撤销。
-    fn defaults(&self, out: &mut Vec<String>, acct: &str, old: &[DefaultGrant], new: &[DefaultGrant]) -> R<()> {
+    fn defaults(
+        &self,
+        out: &mut Vec<String>,
+        acct: &str,
+        old: &[DefaultGrant],
+        new: &[DefaultGrant],
+    ) -> R<()> {
         let (o, n) = (default_grants(old)?, default_grants(new)?);
         let empty = BTreeSet::new();
         let keys: BTreeSet<&DefaultKey> = o.keys().chain(n.keys()).collect();
@@ -543,9 +752,16 @@ impl Gen<'_> {
                 DefaultObject::Schemas => "SCHEMAS",
             };
             self.level(&mut stmts, on, acct, &Key::default(), (op, og), (np, ng));
-            let scope = if schema.is_empty() { String::new() } else { format!(" IN SCHEMA {}", self.ident(schema)) };
+            let scope = if schema.is_empty() {
+                String::new()
+            } else {
+                format!(" IN SCHEMA {}", self.ident(schema))
+            };
             for s in stmts {
-                out.push(format!("ALTER DEFAULT PRIVILEGES FOR ROLE {}{scope} {s}", self.ident(owner)));
+                out.push(format!(
+                    "ALTER DEFAULT PRIVILEGES FOR ROLE {}{scope} {s}",
+                    self.ident(owner)
+                ));
             }
         }
         Ok(())
@@ -554,7 +770,11 @@ impl Gen<'_> {
 
 /// 删除账户的语句。
 pub fn drop_user(kind: DbKind, info: &UserInfo, user: &UserDef) -> String {
-    let g = Gen { kind, info, mask: false };
+    let g = Gen {
+        kind,
+        info,
+        mask: false,
+    };
     let acct = g.account(user);
     match kind {
         DbKind::Mysql if user.role => format!("DROP ROLE {acct}"),
@@ -593,18 +813,35 @@ mod tests {
     }
 
     fn pg_info() -> UserInfo {
-        UserInfo { role_attrs: true, comment: true, per_database: true, roles: true, members: true, ..UserInfo::default() }
+        UserInfo {
+            role_attrs: true,
+            comment: true,
+            per_database: true,
+            roles: true,
+            members: true,
+            ..UserInfo::default()
+        }
     }
 
     fn user(name: &str) -> UserDef {
-        UserDef { name: name.into(), host: "%".into(), ..UserDef::default() }
+        UserDef {
+            name: name.into(),
+            host: "%".into(),
+            ..UserDef::default()
+        }
     }
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    fn grant(level: GrantLevel, database: &str, schema: &str, name: &str, privileges: &[&str]) -> Grant {
+    fn grant(
+        level: GrantLevel,
+        database: &str,
+        schema: &str,
+        name: &str,
+        privileges: &[&str],
+    ) -> Grant {
         Grant {
             level,
             database: database.into(),
@@ -616,7 +853,13 @@ mod tests {
     }
 
     fn role(name: &str, host: &str, admin: bool, default: bool) -> RoleGrant {
-        RoleGrant { name: name.into(), host: host.into(), admin, default, ..RoleGrant::default() }
+        RoleGrant {
+            name: name.into(),
+            host: host.into(),
+            admin,
+            default,
+            ..RoleGrant::default()
+        }
     }
 
     #[test]
@@ -632,8 +875,20 @@ mod tests {
         u.global = strs(&["PROCESS"]);
         u.grants = vec![
             grant(GrantLevel::Database, "shop", "", "", &["select", "INSERT"]),
-            Grant { grant_option: true, ..grant(GrantLevel::Table, "shop", "", "item", &["UPDATE"]) },
-            Grant { column: "na`me".into(), ..grant(GrantLevel::Column, "shop", "", "item", &["SELECT", "UPDATE"]) },
+            Grant {
+                grant_option: true,
+                ..grant(GrantLevel::Table, "shop", "", "item", &["UPDATE"])
+            },
+            Grant {
+                column: "na`me".into(),
+                ..grant(
+                    GrantLevel::Column,
+                    "shop",
+                    "",
+                    "item",
+                    &["SELECT", "UPDATE"],
+                )
+            },
             grant(GrantLevel::Procedure, "shop", "", "p1", &["EXECUTE"]),
         ];
         let s = user_statements(DbKind::Mysql, &info, None, &u, false).unwrap();
@@ -668,7 +923,8 @@ mod tests {
         new.max_queries = 100;
         new.global = strs(&["PROCESS"]);
         new.grants[0].grant_option = true;
-        new.grants.push(grant(GrantLevel::Database, "crm", "", "", &["SELECT"]));
+        new.grants
+            .push(grant(GrantLevel::Database, "crm", "", "", &["SELECT"]));
         let s = user_statements(DbKind::Mysql, &info, Some(&old), &new, false).unwrap();
         assert_eq!(
             s,
@@ -693,27 +949,46 @@ mod tests {
         let s = user_statements(DbKind::Mysql, &info, Some(&old), &go, false).unwrap();
         assert_eq!(
             s,
-            ["REVOKE SELECT ON `shop`.* FROM 'app'@'%'", "GRANT USAGE ON `shop`.* TO 'app'@'%' WITH GRANT OPTION"]
+            [
+                "REVOKE SELECT ON `shop`.* FROM 'app'@'%'",
+                "GRANT USAGE ON `shop`.* TO 'app'@'%' WITH GRANT OPTION"
+            ]
         );
         // 通配库名原样写进反引号里。
         let mut wild = old.clone();
         wild.grants = vec![grant(GrantLevel::Database, "test\\_%", "", "", &["SELECT"])];
         let s = user_statements(DbKind::Mysql, &info, Some(&old), &wild, false).unwrap();
         assert_eq!(s[1], "GRANT SELECT ON `test\\_%`.* TO 'app'@'%'");
-        assert!(user_statements(DbKind::Mysql, &info, Some(&old), &old, false).unwrap().is_empty());
+        assert!(
+            user_statements(DbKind::Mysql, &info, Some(&old), &old, false)
+                .unwrap()
+                .is_empty()
+        );
 
         // 撤销表上的 UPDATE 会连带撤销列上的，要保留的列权限重新授予。
         let mut cols = old.clone();
         cols.grants = vec![
             grant(GrantLevel::Table, "shop", "", "item", &["UPDATE"]),
-            Grant { column: "name".into(), ..grant(GrantLevel::Column, "shop", "", "item", &["SELECT", "UPDATE"]) },
+            Grant {
+                column: "name".into(),
+                ..grant(
+                    GrantLevel::Column,
+                    "shop",
+                    "",
+                    "item",
+                    &["SELECT", "UPDATE"],
+                )
+            },
         ];
         let mut only_col = cols.clone();
         only_col.grants.remove(0);
         let s = user_statements(DbKind::Mysql, &info, Some(&cols), &only_col, false).unwrap();
         assert_eq!(
             s,
-            ["REVOKE UPDATE ON `shop`.`item` FROM 'app'@'%'", "GRANT UPDATE (`name`) ON `shop`.`item` TO 'app'@'%'"]
+            [
+                "REVOKE UPDATE ON `shop`.`item` FROM 'app'@'%'",
+                "GRANT UPDATE (`name`) ON `shop`.`item` TO 'app'@'%'"
+            ]
         );
     }
 
@@ -724,11 +999,26 @@ mod tests {
         r.role = true;
         r.grants = vec![grant(GrantLevel::Database, "shop", "", "", &["SELECT"])];
         let s = user_statements(DbKind::Mysql, &info, None, &r, false).unwrap();
-        assert_eq!(s, ["CREATE ROLE 'reader'@'%'", "GRANT SELECT ON `shop`.* TO 'reader'@'%'"]);
+        assert_eq!(
+            s,
+            [
+                "CREATE ROLE 'reader'@'%'",
+                "GRANT SELECT ON `shop`.* TO 'reader'@'%'"
+            ]
+        );
 
-        let old = UserDef { roles: vec![role("reader", "%", true, true), role("ops", "%", false, false)], ..user("app") };
+        let old = UserDef {
+            roles: vec![
+                role("reader", "%", true, true),
+                role("ops", "%", false, false),
+            ],
+            ..user("app")
+        };
         let mut new = old.clone();
-        new.roles = vec![role("reader", "%", false, false), role("writer", "%", false, true)];
+        new.roles = vec![
+            role("reader", "%", false, false),
+            role("writer", "%", false, true),
+        ];
         let s = user_statements(DbKind::Mysql, &info, Some(&old), &new, false).unwrap();
         assert_eq!(
             s,
@@ -740,12 +1030,20 @@ mod tests {
                 "SET DEFAULT ROLE 'writer'@'%' TO 'app'@'%'",
             ]
         );
-        assert_eq!(drop_user(DbKind::Mysql, &info, &r), "DROP ROLE 'reader'@'%'");
+        assert_eq!(
+            drop_user(DbKind::Mysql, &info, &r),
+            "DROP ROLE 'reader'@'%'"
+        );
     }
 
     #[test]
     fn mariadb_roles() {
-        let info = UserInfo { mariadb: true, role_host: false, single_default_role: true, ..mysql_info() };
+        let info = UserInfo {
+            mariadb: true,
+            role_host: false,
+            single_default_role: true,
+            ..mysql_info()
+        };
         let mut u = user("app");
         u.plugin = "ed25519".into();
         u.password = "pw".into();
@@ -765,14 +1063,30 @@ mod tests {
         next.roles[0].admin = false;
         next.roles[0].default = false;
         let s = user_statements(DbKind::Mysql, &info, Some(&off), &next, false).unwrap();
-        assert_eq!(s, ["REVOKE ADMIN OPTION FOR `reader` FROM 'app'@'%'", "SET DEFAULT ROLE NONE FOR 'app'@'%'"]);
+        assert_eq!(
+            s,
+            [
+                "REVOKE ADMIN OPTION FOR `reader` FROM 'app'@'%'",
+                "SET DEFAULT ROLE NONE FOR 'app'@'%'"
+            ]
+        );
         let mut two = off.clone();
         two.roles.push(role("writer", "", false, true));
         assert!(user_statements(DbKind::Mysql, &info, Some(&off), &two, false).is_err());
 
-        let r = UserDef { name: "reader".into(), role: true, ..UserDef::default() };
-        assert_eq!(user_statements(DbKind::Mysql, &info, None, &r, false).unwrap(), ["CREATE ROLE `reader`"]);
-        let renamed = UserDef { name: "r2".into(), ..r.clone() };
+        let r = UserDef {
+            name: "reader".into(),
+            role: true,
+            ..UserDef::default()
+        };
+        assert_eq!(
+            user_statements(DbKind::Mysql, &info, None, &r, false).unwrap(),
+            ["CREATE ROLE `reader`"]
+        );
+        let renamed = UserDef {
+            name: "r2".into(),
+            ..r.clone()
+        };
         assert!(user_statements(DbKind::Mysql, &info, Some(&r), &renamed, false).is_err());
         assert_eq!(drop_user(DbKind::Mysql, &info, &r), "DROP ROLE `reader`");
     }
@@ -802,15 +1116,38 @@ mod tests {
     #[test]
     fn postgres_role() {
         let info = pg_info();
-        let mut u = UserDef { name: "app".into(), login: true, password: "pw".into(), ..UserDef::default() };
+        let mut u = UserDef {
+            name: "app".into(),
+            login: true,
+            password: "pw".into(),
+            ..UserDef::default()
+        };
         u.comment = "应用".into();
         u.grants = vec![
             grant(GrantLevel::Database, "shop", "", "", &["CONNECT"]),
             grant(GrantLevel::Schema, "shop", "public", "", &["USAGE"]),
-            grant(GrantLevel::Table, "shop", "public", "item", &["SELECT", "UPDATE"]),
-            Grant { column: "price".into(), ..grant(GrantLevel::Column, "shop", "public", "item", &["UPDATE"]) },
-            grant(GrantLevel::Sequence, "shop", "public", "item_id_seq", &["USAGE"]),
-            Grant { args: "integer, text".into(), ..grant(GrantLevel::Function, "shop", "public", "f", &["EXECUTE"]) },
+            grant(
+                GrantLevel::Table,
+                "shop",
+                "public",
+                "item",
+                &["SELECT", "UPDATE"],
+            ),
+            Grant {
+                column: "price".into(),
+                ..grant(GrantLevel::Column, "shop", "public", "item", &["UPDATE"])
+            },
+            grant(
+                GrantLevel::Sequence,
+                "shop",
+                "public",
+                "item_id_seq",
+                &["USAGE"],
+            ),
+            Grant {
+                args: "integer, text".into(),
+                ..grant(GrantLevel::Function, "shop", "public", "f", &["EXECUTE"])
+            },
             grant(GrantLevel::AllTables, "shop", "sales", "", &["SELECT"]),
         ];
         u.roles = vec![role("readers", "", false, false)];
@@ -867,11 +1204,26 @@ mod tests {
         let mut off = new.clone();
         off.grants[0].grant_option = false;
         let s = user_statements(DbKind::Postgres, &info, Some(&new), &off, false).unwrap();
-        assert_eq!(s, ["REVOKE GRANT OPTION FOR SELECT ON TABLE \"public\".\"item\" FROM \"web\""]);
-        assert_eq!(drop_user(DbKind::Postgres, &info, &off), "DROP ROLE \"web\"");
-        assert_eq!(release_owned(&off, "postgres"), ["REASSIGN OWNED BY \"web\" TO \"postgres\"", "DROP OWNED BY \"web\""]);
+        assert_eq!(
+            s,
+            ["REVOKE GRANT OPTION FOR SELECT ON TABLE \"public\".\"item\" FROM \"web\""]
+        );
+        assert_eq!(
+            drop_user(DbKind::Postgres, &info, &off),
+            "DROP ROLE \"web\""
+        );
+        assert_eq!(
+            release_owned(&off, "postgres"),
+            [
+                "REASSIGN OWNED BY \"web\" TO \"postgres\"",
+                "DROP OWNED BY \"web\""
+            ]
+        );
         let mut bad = off.clone();
-        bad.grants = vec![Grant { args: "int); DROP TABLE x; --".into(), ..grant(GrantLevel::Function, "shop", "public", "f", &["EXECUTE"]) }];
+        bad.grants = vec![Grant {
+            args: "int); DROP TABLE x; --".into(),
+            ..grant(GrantLevel::Function, "shop", "public", "f", &["EXECUTE"])
+        }];
         assert!(user_statements(DbKind::Postgres, &info, Some(&off), &bad, false).is_err());
     }
 
@@ -879,16 +1231,39 @@ mod tests {
     fn postgres_options_and_defaults() {
         let info = UserInfo {
             role_options: true,
-            default_privileges: vec![crate::core::schema::DefaultInfo { object: DefaultObject::Tables, privileges: strs(&["SELECT"]) }],
+            default_privileges: vec![crate::core::schema::DefaultInfo {
+                object: DefaultObject::Tables,
+                privileges: strs(&["SELECT"]),
+            }],
             ..pg_info()
         };
-        let base = UserDef { name: "app".into(), ..UserDef::default() };
+        let base = UserDef {
+            name: "app".into(),
+            ..UserDef::default()
+        };
         let mut new = base.clone();
-        new.roles = vec![RoleGrant { inherit: false, ..role("readers", "", false, false) }];
-        new.members = vec![RoleGrant { set: false, ..role("bob", "", true, false) }];
+        new.roles = vec![RoleGrant {
+            inherit: false,
+            ..role("readers", "", false, false)
+        }];
+        new.members = vec![RoleGrant {
+            set: false,
+            ..role("bob", "", true, false)
+        }];
         new.default_grants = vec![
-            DefaultGrant { owner: "owner".into(), schema: "public".into(), privileges: strs(&["SELECT"]), ..DefaultGrant::default() },
-            DefaultGrant { owner: "owner".into(), object: DefaultObject::Sequences, privileges: strs(&["USAGE"]), grant_option: true, ..DefaultGrant::default() },
+            DefaultGrant {
+                owner: "owner".into(),
+                schema: "public".into(),
+                privileges: strs(&["SELECT"]),
+                ..DefaultGrant::default()
+            },
+            DefaultGrant {
+                owner: "owner".into(),
+                object: DefaultObject::Sequences,
+                privileges: strs(&["USAGE"]),
+                grant_option: true,
+                ..DefaultGrant::default()
+            },
         ];
         let s = user_statements(DbKind::Postgres, &info, Some(&base), &new, false).unwrap();
         assert_eq!(
@@ -923,11 +1298,30 @@ mod tests {
 
         // 没有选项的版本里 INHERIT、SET 不参与比较。
         let old_pg = pg_info();
-        assert!(user_statements(DbKind::Postgres, &old_pg, Some(&new), &UserDef { default_grants: Vec::new(), ..next.clone() }, false)
+        assert!(
+            user_statements(
+                DbKind::Postgres,
+                &old_pg,
+                Some(&new),
+                &UserDef {
+                    default_grants: Vec::new(),
+                    ..next.clone()
+                },
+                false
+            )
             .unwrap()
             .iter()
-            .all(|s| !s.contains("INHERIT") && !s.contains("SET OPTION")));
-        let bad = UserDef { default_grants: vec![DefaultGrant { owner: "o".into(), schema: "s".into(), object: DefaultObject::Schemas, ..DefaultGrant::default() }], ..base.clone() };
+            .all(|s| !s.contains("INHERIT") && !s.contains("SET OPTION"))
+        );
+        let bad = UserDef {
+            default_grants: vec![DefaultGrant {
+                owner: "o".into(),
+                schema: "s".into(),
+                object: DefaultObject::Schemas,
+                ..DefaultGrant::default()
+            }],
+            ..base.clone()
+        };
         assert!(user_statements(DbKind::Postgres, &info, None, &bad, false).is_err());
     }
 }

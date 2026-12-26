@@ -104,7 +104,8 @@ fn create_main(app: &AppHandle) -> tauri::Result<()> {
         // 直接调 WebviewWindowBuilder::traffic_light_position 只写 wry，首次渲染与退出全屏时容易落回系统默认高度。
         cfg.title_bar_style = tauri::TitleBarStyle::Overlay;
         cfg.hidden_title = true;
-        cfg.traffic_light_position = Some(tauri::utils::config::LogicalPosition { x: 15.0, y: 20.0 });
+        cfg.traffic_light_position =
+            Some(tauri::utils::config::LogicalPosition { x: 15.0, y: 20.0 });
     }
 
     let w = WebviewWindowBuilder::from_config(app, &cfg)?.build()?;

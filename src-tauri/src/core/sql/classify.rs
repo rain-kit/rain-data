@@ -200,7 +200,9 @@ fn has_top_level_where(sql: &str, kind: DbKind) -> bool {
                 match tag_end {
                     Some(e) if b[e] == b'$' && !b[i + 1].is_ascii_digit() => {
                         let tag = &sql[i..=e];
-                        i = sql[e + 1..].find(tag).map_or(b.len(), |p| e + 1 + p + tag.len());
+                        i = sql[e + 1..]
+                            .find(tag)
+                            .map_or(b.len(), |p| e + 1 + p + tag.len());
                     }
                     _ => i += 1,
                 }
@@ -215,7 +217,8 @@ fn has_top_level_where(sql: &str, kind: DbKind) -> bool {
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 0x80) {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 0x80)
+                {
                     i += 1;
                 }
                 if depth == 0 && sql[start..i].eq_ignore_ascii_case("WHERE") {
@@ -302,7 +305,10 @@ mod tests {
     fn dangers() {
         let my = DbKind::Mysql;
         let pg = DbKind::Postgres;
-        assert_eq!(danger("update t set a = 1", my), Some(Danger::UpdateNoWhere));
+        assert_eq!(
+            danger("update t set a = 1", my),
+            Some(Danger::UpdateNoWhere)
+        );
         assert_eq!(danger("UPDATE t SET a = 1 WHERE id = 2", my), None);
         assert_eq!(danger("delete from t", pg), Some(Danger::DeleteNoWhere));
         assert_eq!(danger("delete from t where id in (1)", pg), None);
@@ -326,7 +332,10 @@ mod tests {
         assert_eq!(danger("DROP TABLE t", my), Some(Danger::Drop));
         assert_eq!(danger("truncate t", pg), Some(Danger::Truncate));
         assert_eq!(danger("select * from t", pg), None);
-        assert_eq!(danger("update t set a = 1 where_x = 1", my), Some(Danger::UpdateNoWhere));
+        assert_eq!(
+            danger("update t set a = 1 where_x = 1", my),
+            Some(Danger::UpdateNoWhere)
+        );
     }
 
     #[test]

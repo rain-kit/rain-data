@@ -31,7 +31,11 @@ pub struct TunnelSpec {
 impl TunnelSpec {
     /// ssh 是连接选的 SSH 配置（已填好密码），proxy 是这个连接实际要经过的代理（自定义的或设置里的）。
     /// 不用 SSH 隧道也不经代理时返回 None。
-    pub fn from_conn(c: &Connection, ssh: Option<&SshProfile>, proxy: Option<ProxyConfig>) -> Option<Self> {
+    pub fn from_conn(
+        c: &Connection,
+        ssh: Option<&SshProfile>,
+        proxy: Option<ProxyConfig>,
+    ) -> Option<Self> {
         let proxy = proxy.filter(ProxyConfig::enabled);
         if c.kind.is_file() || !(ssh.is_some() || proxy.is_some()) {
             return None;
@@ -144,7 +148,9 @@ pub struct ConnDialer {
 #[async_trait]
 impl Dialer for ConnDialer {
     async fn dial(&self) -> ApiResult<Arc<Forwarder>> {
-        self.svc.get(&self.conn_id, &self.conn_name, &self.spec).await
+        self.svc
+            .get(&self.conn_id, &self.conn_name, &self.spec)
+            .await
     }
 
     fn retarget(&self, host: &str, port: u16) -> Arc<dyn Dialer> {

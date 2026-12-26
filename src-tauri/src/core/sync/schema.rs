@@ -102,7 +102,8 @@ pub async fn read_schema(
         }
         progress(done, total, &batch[0].name);
         let names: Vec<String> = batch.iter().map(|o| o.name.clone()).collect();
-        out.tables.extend(s.table_defs(database, schema, &names).await?);
+        out.tables
+            .extend(s.table_defs(database, schema, &names).await?);
         done += batch.len();
     }
     for batch in others.chunks(READ_BATCH) {
@@ -152,7 +153,11 @@ pub fn topo_order(deps: &[Vec<usize>]) -> Vec<usize> {
 
 /// 表按外键排序：被引用的表在前。只看引用同一数据库（模式）里、在列表中的表，名称不区分大小写。
 pub fn table_order(tables: &[TableDef]) -> Vec<usize> {
-    let find = |name: &str| tables.iter().position(|r| r.name.eq_ignore_ascii_case(name));
+    let find = |name: &str| {
+        tables
+            .iter()
+            .position(|r| r.name.eq_ignore_ascii_case(name))
+    };
     let deps: Vec<Vec<usize>> = tables
         .iter()
         .map(|t| {
@@ -199,8 +204,14 @@ mod tests {
             table("a", &["b"]),
             table("b", &["a"]),
         ];
-        let names: Vec<&str> = table_order(&tables).into_iter().map(|i| tables[i].name.as_str()).collect();
-        assert_eq!(names, ["product", "Customer", "orders", "order_item", "a", "b"]);
+        let names: Vec<&str> = table_order(&tables)
+            .into_iter()
+            .map(|i| tables[i].name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["product", "Customer", "orders", "order_item", "a", "b"]
+        );
     }
 
     #[test]

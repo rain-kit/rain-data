@@ -43,7 +43,10 @@ pub struct Subscriber {
 impl Subscriber {
     pub async fn connect(o: &ConnectOptions) -> DbResult<Self> {
         let stream = open_stream(o).await?;
-        let (sink, stream) = PubSub::new(&conn_info(o, 0), stream).await.map_err(convert)?.split();
+        let (sink, stream) = PubSub::new(&conn_info(o, 0), stream)
+            .await
+            .map_err(convert)?
+            .split();
         Ok(Subscriber {
             sink,
             stream,
@@ -163,7 +166,9 @@ impl Monitor {
 
     async fn call(&mut self, c: &redis::Cmd) -> DbResult<()> {
         let w = self.reader.get_mut();
-        w.write_all(&c.get_packed_command()).await.map_err(|e| DbError::lost(e.to_string()))?;
+        w.write_all(&c.get_packed_command())
+            .await
+            .map_err(|e| DbError::lost(e.to_string()))?;
         w.flush().await.map_err(|e| DbError::lost(e.to_string()))?;
         match self.line().await? {
             Some(l) if l.starts_with('+') => Ok(()),
@@ -176,7 +181,11 @@ impl Monitor {
     /// 读到一半被取消（tokio::select!）时已读的部分留在 buf 里，下次接着读。
     async fn line(&mut self) -> DbResult<Option<String>> {
         loop {
-            let chunk = self.reader.fill_buf().await.map_err(|e| DbError::lost(e.to_string()))?;
+            let chunk = self
+                .reader
+                .fill_buf()
+                .await
+                .map_err(|e| DbError::lost(e.to_string()))?;
             if chunk.is_empty() {
                 return Ok(None);
             }
@@ -226,7 +235,10 @@ mod tests {
     fn monitor_line() {
         let m = parse_monitor(r#"1339518083.107412 [0 127.0.0.1:60866] "keys" "*""#).unwrap();
         assert_eq!(m.at, 1339518083107);
-        assert_eq!((m.db.as_str(), m.client.as_str(), m.name.as_str()), ("0", "127.0.0.1:60866", "KEYS"));
+        assert_eq!(
+            (m.db.as_str(), m.client.as_str(), m.name.as_str()),
+            ("0", "127.0.0.1:60866", "KEYS")
+        );
         assert_eq!(m.command, r#""keys" "*""#);
         let m = parse_monitor(r#"1339518099.363778 [0 lua] "set" "foo" "bar""#).unwrap();
         assert_eq!((m.client.as_str(), m.name.as_str()), ("lua", "SET"));

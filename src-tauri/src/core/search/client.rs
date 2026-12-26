@@ -328,7 +328,11 @@ impl SearchClient {
         out: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> DbResult<u64> {
         use tokio::io::AsyncWriteExt;
-        let mut resp = self.request(method, path, body)?.send().await.map_err(net_error)?;
+        let mut resp = self
+            .request(method, path, body)?
+            .send()
+            .await
+            .map_err(net_error)?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.bytes().await.map_err(net_error)?;

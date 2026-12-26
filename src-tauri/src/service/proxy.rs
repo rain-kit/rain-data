@@ -75,7 +75,11 @@ pub fn build(cfg: &ProxySettings, password: String) -> Option<ProxyConfig> {
         _ => return None,
     };
     cfg.validate().ok()?;
-    let password = if cfg.user.is_empty() { String::new() } else { password };
+    let password = if cfg.user.is_empty() {
+        String::new()
+    } else {
+        password
+    };
     Some(ProxyConfig {
         kind,
         host: cfg.host.clone(),
@@ -138,7 +142,10 @@ mod tests {
         s.set_config(cfg("socks5"));
         s.store_password("pw", false).unwrap();
         let p = s.current().unwrap().unwrap();
-        assert_eq!((p.kind, p.port, p.password.as_str()), (ProxyKind::Socks5, 7890, "pw"));
+        assert_eq!(
+            (p.kind, p.port, p.password.as_str()),
+            (ProxyKind::Socks5, 7890, "pw")
+        );
 
         s.store_password("", false).unwrap();
         assert!(s.has_password(), "留空表示保持原值");
@@ -154,7 +161,11 @@ mod tests {
         assert!(build(&cfg("http"), String::new()).is_some());
         let mut c = cfg("http");
         c.user.clear();
-        assert_eq!(build(&c, "pw".into()).unwrap().password, "", "不认证时不带密码");
+        assert_eq!(
+            build(&c, "pw".into()).unwrap().password,
+            "",
+            "不认证时不带密码"
+        );
         c.host.clear();
         assert!(build(&c, String::new()).is_none());
         assert!(check_password(&"x".repeat(256)).is_err());
