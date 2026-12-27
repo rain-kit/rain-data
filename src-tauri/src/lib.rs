@@ -74,6 +74,7 @@ pub fn run() {
             commands::db::db_open,
             commands::db::db_close,
             commands::db::db_close_all,
+            commands::db::db_close_database,
             commands::db::db_ping,
             commands::db::db_databases,
             commands::db::db_schemas,

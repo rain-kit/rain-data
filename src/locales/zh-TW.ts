@@ -140,6 +140,8 @@ const zhTW: Messages = {
   "obj.truncateMessage": "確定截斷資料表 {name} 嗎？全部資料會被刪除且無法復原，自動遞增值重新開始。",
   "obj.drop": "刪除{kind}",
   "obj.dropMessage": "確定刪除{kind} {name} 嗎？刪除後無法復原。",
+  "obj.openDatabase": "開啟資料庫",
+  "obj.closeDatabase": "關閉資料庫",
   "obj.createDatabase": "新增資料庫",
   "obj.dropDatabase": "刪除資料庫",
   "obj.dropDatabaseMessage": "確定刪除資料庫 {name} 嗎？其中的全部物件和資料都會被刪除，無法復原。",

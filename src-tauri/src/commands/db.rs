@@ -37,6 +37,13 @@ pub async fn db_close_all(s: S<'_>) -> ApiResult<()> {
     Ok(())
 }
 
+/// 关闭一个数据库：释放连在它上面的会话，连接保持打开。
+#[tauri::command]
+pub async fn db_close_database(s: S<'_>, id: String, database: String) -> ApiResult<()> {
+    s.pool.release_database(&id, &database).await;
+    Ok(())
+}
+
 /// 连接的延迟（微秒），会话都在使用中时返回 null。
 #[tauri::command]
 pub async fn db_ping(s: S<'_>, id: String) -> ApiResult<Option<u64>> {

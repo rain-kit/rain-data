@@ -788,10 +788,10 @@ function AddGrant({
 
   useEffect(() => {
     if (needSchema && objDb) db.loadSchemas(conn.id, objDb);
-  }, [needSchema, objDb]);
+  }, [needSchema, objDb, !db.schemas[cacheKey(conn.id, objDb)]]);
   useEffect(() => {
     if (listReady) db.loadObjects(conn.id, objDb, s, false, true);
-  }, [listReady, objDb, s]);
+  }, [listReady, objDb, s, !db.objects[cacheKey(conn.id, objDb, s)]]);
   const table = name.trim();
   useEffect(() => {
     setColumns([]);
@@ -1132,7 +1132,7 @@ function DefaultPrivileges({
   const schemas = db.schemas[cacheKey(conn.id, database)] ?? [];
   useEffect(() => {
     if (database) db.loadSchemas(conn.id, database);
-  }, [database]);
+  }, [database, !db.schemas[cacheKey(conn.id, database)]]);
 
   const scoped = object !== "schemas";
   const draft: DefaultGrant = { owner: owner.trim(), schema: scoped ? schema.trim() : "", object, privileges: [], grantOption: false };

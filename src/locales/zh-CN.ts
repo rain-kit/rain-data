@@ -138,6 +138,8 @@ const zhCN = {
   "obj.truncateMessage": "确定截断表 {name} 吗？全部数据会被删除且不能回滚，自增值重新开始。",
   "obj.drop": "删除{kind}",
   "obj.dropMessage": "确定删除{kind} {name} 吗？删除后不能恢复。",
+  "obj.openDatabase": "打开数据库",
+  "obj.closeDatabase": "关闭数据库",
   "obj.createDatabase": "新建数据库",
   "obj.dropDatabase": "删除数据库",
   "obj.dropDatabaseMessage": "确定删除数据库 {name} 吗？其中的全部对象和数据都会被删除，不能恢复。",

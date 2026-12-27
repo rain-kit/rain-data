@@ -140,6 +140,8 @@ const en: Messages = {
   "obj.truncateMessage": "Truncate table {name}? All rows will be removed and cannot be rolled back; auto-increment restarts.",
   "obj.drop": "Drop {kind}",
   "obj.dropMessage": "Drop {kind} {name}? This cannot be undone.",
+  "obj.openDatabase": "Open database",
+  "obj.closeDatabase": "Close database",
   "obj.createDatabase": "New database",
   "obj.dropDatabase": "Drop database",
   "obj.dropDatabaseMessage": "Drop database {name}? All objects and data in it will be deleted. This cannot be undone.",

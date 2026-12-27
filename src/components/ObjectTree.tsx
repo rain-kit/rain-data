@@ -46,7 +46,7 @@ import {
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { connApi, connFileApi } from "../lib/api";
-import { cacheKey, systemLast, useDb } from "../lib/db";
+import { cacheKey, hasDatabases, systemLast, useDb } from "../lib/db";
 import { colorClass, connAddress, selectSql } from "../lib/format";
 import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups, sortGroups } from "../lib/groups";
 import { useI18n } from "../lib/i18n";
@@ -228,8 +228,6 @@ function defaultKind(c: ConnView, kind: ObjectKind) {
 /** 菜单里的一组：第一项上方加分隔线。 */
 const grouped = (items: MenuItem[]): MenuItem[] => items.map((x, i) => (i === 0 ? { ...x, divider: true } : x));
 
-/** 能给数据库分组的连接：有多个数据库的关系型数据库。 */
-const groupsDbs = (c: ConnView) => c.caps.model === "sql" && c.caps.databases;
 const dbGroupId = (connId: string, name: string) => nodeId(`h${connId}`, name);
 /** 只记住连接分组和数据库分组的展开状态，连接重启后都是关闭的。 */
 const remembered = (id: string) => id.startsWith("g") || id.startsWith("h");
@@ -332,6 +330,8 @@ export default function ObjectTree({
   /** 默认展开的节点（表、视图分类和打开后的连接）中被手动折叠的。 */
   const [folded, setFolded] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<string | null>(null);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
   const [editor, setEditor] = useState<{ open: boolean; conn: ConnView | null; group?: string }>({ open: false, conn: null });
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; row: Row | null } | null>(null);
   const [deleting, setDeleting] = useState<ConnView | null>(null);
@@ -482,11 +482,33 @@ export default function ObjectTree({
     if (!c.caps.databases) db.loadObjects(c.id, "main", "");
     // 设置了默认数据库时直接展开它。
     if (c.caps.databases && c.database && info.databases.includes(c.database)) {
-      setOpen(nodeId(`d${c.id}`, c.database), true);
-      if (c.caps.schemas) db.loadSchemas(c.id, c.database);
-      else db.loadObjects(c.id, c.database, "");
+      void openDb(c, c.database);
     }
   };
+
+  /** 数据库是不是打开着；不能单独打开、关闭的（Redis）总是打开。 */
+  const isDbOpen = (c: ConnView, database: string) => !hasDatabases(c) || db.openDbs.has(cacheKey(c.id, database));
+
+  /** 打开数据库并展开；list 为 true 时在中间显示它的对象列表。 */
+  const openDb = async (c: ConnView, database: string, list = false) => {
+    const id = nodeId(`d${c.id}`, database);
+    setOpen(id, true);
+    if (!(await db.openDatabase(c.id, database))) return setOpen(id, false);
+    // 等待期间选中了别的行，就不再切换中间和右侧的内容。
+    if (selectedRef.current !== id) return;
+    onFocus({ type: "database", connId: c.id, database, schema: "" });
+    if (list && !c.caps.schemas) onOpenObjects(c, database, "");
+  };
+
+  // 关闭数据库或连接后折叠它下面的节点，再次打开时从头展开。
+  useEffect(() => {
+    const collapse = (id: string, database?: string) => {
+      const prefixes = ["d", "s"].map((k) => (database === undefined ? nodeId(k + id, "") : nodeId(k + id, database, "")));
+      setExpanded((cur) => new Set([...cur].filter((x) => !prefixes.some((p) => (x + "\u0000").startsWith(p)))));
+    };
+    const offs = [db.onDatabaseClosed(collapse), db.onClosed((id) => collapse(id))];
+    return () => offs.forEach((off) => off());
+  }, []);
 
   // 展开的键值连接读取下拉框里选中的数据库的键。
   useEffect(() => {
@@ -518,6 +540,7 @@ export default function ObjectTree({
       openConn(row.conn);
       return;
     }
+    if (row.type === "db" && !isDbOpen(row.conn, row.database)) return void openDb(row.conn, row.database);
     const open = !expanded.has(row.id);
     setOpen(row.id, open);
     if (open) loadChildren(row);
@@ -537,7 +560,7 @@ export default function ObjectTree({
     const matchObj = (o: { name: string }) => match(o.name);
     // Redis 的库名是编号，不按名称匹配。
     const matchDb = (c: ConnView, database: string) => !isKv(c) && match(database);
-    const dbGroups = (c: ConnView) => (groupsDbs(c) ? (c.dbGroups ?? []) : []);
+    const dbGroups = (c: ConnView) => (hasDatabases(c) ? (c.dbGroups ?? []) : []);
 
     /** 已读取的对象、保存的查询或 Redis 键里有匹配项的数据库。 */
     const hitDbs = (c: ConnView) => {
@@ -679,7 +702,7 @@ export default function ObjectTree({
         if (!all && !hit.has(database)) return;
         const did = nodeId(`d${c.id}`, database);
         out.push({ type: "db", id: did, depth, conn: c, database, group });
-        if (!expanded.has(did) && (all || !qn)) return;
+        if (!(expanded.has(did) && isDbOpen(c, database)) && (all || !qn)) return;
         if (isKv(c)) return pushKeys(c, database, depth + 1, all);
         if (!c.caps.schemas) return pushObjects(c, database, "", depth + 1, all);
         const skey = cacheKey(c.id, database);
@@ -734,7 +757,7 @@ export default function ObjectTree({
     }
     for (const c of groups.get("") ?? []) pushConn(c, 0);
     return out;
-  }, [conns, groupNames, usedGroups, db.states, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, words, kvList, kvDb, search, searchHidden]);
+  }, [conns, groupNames, usedGroups, db.states, db.openDbs, db.objects, db.schemas, db.loading, kv.scans, saved, expanded, folded, qn, words, kvList, kvDb, search, searchHidden]);
   /** 下面紧跟着子节点的行：搜索时没展开也会列出匹配的子节点，箭头按展开显示。 */
   const shownParents = useMemo(() => new Set(rows.filter((r, i) => (rows[i + 1]?.depth ?? -1) > r.depth).map((r) => r.id)), [rows]);
 
@@ -760,7 +783,7 @@ export default function ObjectTree({
   useEffect(() => {
     selectRef.current(selTarget);
   }, [selTarget?.connId, selTarget?.database, selTarget?.schema]);
-  /** 连接显示连接信息；数据库、模式和分类显示所在数据库（模式）的信息；没有数据库一层的连接显示它唯一的数据库。Redis 只显示连接信息。 */
+  /** 连接和没打开的数据库显示连接信息；数据库、模式和分类显示所在数据库（模式）的信息；没有数据库一层的连接显示它唯一的数据库。Redis 只显示连接信息。 */
   const infoTarget = (row: Row): InfoTarget | null => {
     if (row.type === "group" || row.type === "loading" || row.type === "empty") return null;
     const connId = row.conn.id;
@@ -771,7 +794,7 @@ export default function ObjectTree({
       if (row.type === "sstream") return { type: "search", connId, kind: "stream", name: row.stream.name };
       return row.type === "conn" ? { type: "conn", connId } : null;
     }
-    if (row.type === "dbgroup") return { type: "conn", connId };
+    if (row.type === "dbgroup" || (row.type === "db" && !isDbOpen(row.conn, row.database))) return { type: "conn", connId };
     if (row.type === "obj") return { type: "object", connId, database: row.database, schema: row.schema, obj: objRef(row.obj) };
     if (row.type === "conn") return row.conn.caps.databases ? { type: "conn", connId } : { type: "database", connId, database: "main", schema: "" };
     if (row.type === "db" || row.type === "schema" || row.type === "cat")
@@ -783,7 +806,7 @@ export default function ObjectTree({
     setSelected(row.id);
     onFocus(infoTarget(row));
   };
-  /** 单击数据库、模式、表和视图分类或表、视图时，像 Navicat 一样在中间的对象列表里显示所在数据库的全部表。 */
+  /** 单击打开着的数据库、模式、表和视图分类或表、视图时，像 Navicat 一样在中间的对象列表里显示所在数据库的全部表。 */
   const browse = (row: Row) => {
     if (row.type === "group" || row.type === "loading" || row.type === "empty" || isKv(row.conn)) return;
     const c = row.conn;
@@ -794,7 +817,7 @@ export default function ObjectTree({
     if (row.type === "conn") {
       if (!c.caps.databases && db.states[c.id]?.status === "open") onOpenObjects(c, "main", "");
     } else if (row.type === "db") {
-      if (!c.caps.schemas) onOpenObjects(c, row.database, "");
+      if (!c.caps.schemas && isDbOpen(c, row.database)) onOpenObjects(c, row.database, "");
     } else if (row.type === "schema") onOpenObjects(c, row.database, row.schema);
     else if (row.type === "cat") {
       if (isRelation(row.kind)) onOpenObjects(c, row.database, row.schema);
@@ -947,7 +970,7 @@ export default function ObjectTree({
     if (row.type === "conn") return { type: "conn", id: row.conn.id };
     if (row.type === "group") return { type: "group", name: row.name };
     if (row.type === "dbgroup") return { type: "dbgroup", connId: row.conn.id, name: row.name };
-    if (row.type === "db" && groupsDbs(row.conn)) return { type: "db", connId: row.conn.id, database: row.database };
+    if (row.type === "db" && hasDatabases(row.conn)) return { type: "db", connId: row.conn.id, database: row.database };
     return null;
   };
   const isDragged = (row: Row) => {
@@ -1072,7 +1095,7 @@ export default function ObjectTree({
         ...(open && !c.caps.databases ? [objects("main", "")] : []),
         ...(open ? [reload] : []),
         ...(open && c.caps.databases && !isKv(c) ? [createDatabase] : []),
-        ...(open && groupsDbs(c) ? [newDbGroup] : []),
+        ...(open && hasDatabases(c) ? [newDbGroup] : []),
         ...(open && isKv(c)
           ? [
               { label: t("server.open"), icon: <Activity size={14} />, divider: true, onClick: () => onOpenServer(c) },
@@ -1118,12 +1141,20 @@ export default function ObjectTree({
           ...(row.group ? [{ label: t("dbgroup.ungroup"), onClick: () => moveDb(c.id, row.database, "") }] : []),
         ],
       };
+      const opened = isDbOpen(c, row.database);
       return [
+        ...(!hasDatabases(c)
+          ? []
+          : [
+              opened
+                ? { label: t("obj.closeDatabase"), icon: <Unplug size={14} />, onClick: () => void db.closeDatabase(c.id, row.database) }
+                : { label: t("obj.openDatabase"), icon: <Plug size={14} />, onClick: () => void openDb(c, row.database, true) },
+            ]),
         query,
-        ...(c.caps.schemas ? [] : [objects(row.database, "")]),
-        reload,
-        ...(groupsDbs(c) ? [moveTo] : []),
-        ...(c.caps.schemas
+        ...(opened && !c.caps.schemas ? [objects(row.database, "")] : []),
+        ...(opened ? [reload] : []),
+        ...(hasDatabases(c) ? [moveTo] : []),
+        ...(opened && c.caps.schemas
           ? [
               {
                 label: t("obj.createSchema"),
@@ -1369,7 +1400,9 @@ export default function ObjectTree({
       case "conn":
         return <KindIcon kind={row.conn.kind} />;
       case "db":
-        return isKv(row.conn) ? null : <Database size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />;
+        return isKv(row.conn) ? null : (
+          <Database size={14} className={cx("shrink-0", isDbOpen(row.conn, row.database) ? "text-amber-600 dark:text-amber-400" : "text-muted opacity-60")} />
+        );
       case "schema":
         return <FolderTree size={14} className="shrink-0 text-muted" />;
       case "cat":
@@ -1423,6 +1456,7 @@ export default function ObjectTree({
     if (row.type === "cat" || row.type === "qcat" || row.type === "scat") return !folded.has(row.id) || !!qn;
     if (row.type === "conn") return db.states[row.conn.id]?.status === "open" && expanded.has(row.id);
     if (row.type === "group" || row.type === "dbgroup") return expanded.has(row.id) || !!qn;
+    if (row.type === "db") return expanded.has(row.id) && isDbOpen(row.conn, row.database);
     return expanded.has(row.id);
   };
 
@@ -1482,17 +1516,26 @@ export default function ObjectTree({
         );
       }
       case "db": {
-        if (!isKv(row.conn))
+        if (!isKv(row.conn)) {
+          const opened = isDbOpen(row.conn, row.database);
+          const system = row.conn.caps.systemDatabases.includes(row.database);
           return (
             <>
-              <span className="truncate">{hl(row.database)}</span>
-              {row.conn.caps.systemDatabases.includes(row.database) && (
+              <span className={cx("truncate", opened ? "font-medium" : "text-muted")}>{hl(row.database)}</span>
+              {system && (
                 <Tag outline className="ml-auto">
                   {t("common.system")}
                 </Tag>
               )}
+              {/* 和连接行右侧的已连接标记对齐。 */}
+              {opened && (
+                <span className={cx("flex size-4 shrink-0 items-center justify-center", !system && "ml-auto")}>
+                  <span className="size-2 rounded-full bg-emerald-500" />
+                </span>
+              )}
             </>
           );
+        }
         const c = row.conn;
         const counts = kv.counts[c.id] ?? {};
         const stop = (e: React.SyntheticEvent) => e.stopPropagation();
@@ -1717,6 +1760,7 @@ export default function ObjectTree({
                 else if (row.type === "sidx") onOpenSearchDocs(row.conn, row.index.name);
                 else if (row.type === "salias") onOpenSearchDocs(row.conn, row.alias.name);
                 else if (row.type === "sstream") onOpenSearchDocs(row.conn, row.stream.name);
+                else if (row.type === "db" && !isDbOpen(row.conn, row.database)) void openDb(row.conn, row.database, true);
                 else if (expandable(row)) toggle(row);
               }}
               onContextMenu={(e) => {

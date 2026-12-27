@@ -25,15 +25,24 @@ interface DbCtx {
   close: (connId: string, force?: boolean) => Promise<void>;
   /** 连接被修改或删除后，后端已经关闭了它的会话，这里清掉界面上的状态；标签保留，下次使用时重新连接。 */
   forget: (connId: string) => void;
+  /** 打开着的数据库，键是 cacheKey(连接, 数据库)；只记录有多个数据库的关系型连接（hasDatabases）。 */
+  openDbs: ReadonlySet<string>;
+  /** 打开数据库并读取它的模式或对象列表；读取失败（已提示）或期间被关闭时返回 false。 */
+  openDatabase: (connId: string, database: string) => Promise<boolean>;
+  /** 只记为打开，不读取：打开了这个数据库的标签时用。 */
+  markDatabase: (connId: string, database: string) => void;
+  /** 关闭数据库，连接保持打开。有标签正在执行或有未提交的修改时先由 onDatabaseClosing 确认；force 时直接关闭。 */
+  closeDatabase: (connId: string, database: string, force?: boolean) => Promise<void>;
   /** 重新读取数据库列表，清掉对象缓存。 */
   refresh: (connId: string) => Promise<void>;
   schemas: Record<string, string[]>;
-  loadSchemas: (connId: string, database: string, force?: boolean) => Promise<void>;
+  /** 失败时返回 false。 */
+  loadSchemas: (connId: string, database: string, force?: boolean) => Promise<boolean>;
   objects: Record<string, DbObject[]>;
   /** objects 里没有带上、在后台补读的表注释：表名 → 注释，键和 objects 相同。 */
   comments: Record<string, Record<string, string>>;
-  /** quiet 时失败不提示（用于补全这类后台读取）。 */
-  loadObjects: (connId: string, database: string, schema: string, force?: boolean, quiet?: boolean) => Promise<void>;
+  /** 失败时返回 false；quiet 时失败不提示（用于补全这类后台读取）。 */
+  loadObjects: (connId: string, database: string, schema: string, force?: boolean, quiet?: boolean) => Promise<boolean>;
   /** 执行 DDL 后重新读取这个连接已经读取过的模式和对象列表。 */
   reloadObjects: (connId: string) => void;
   loading: Record<string, boolean>;
@@ -41,6 +50,9 @@ interface DbCtx {
   onClosed: (fn: (connId: string) => void) => () => void;
   /** 用户关闭连接前询问，返回 false 时不关闭，由它确认后再强制关闭。 */
   onClosing: (fn: (connId: string) => boolean) => () => void;
+  /** 同 onClosed、onClosing，关闭的是一个数据库。 */
+  onDatabaseClosed: (fn: (connId: string, database: string) => void) => () => void;
+  onDatabaseClosing: (fn: (connId: string, database: string) => boolean) => () => void;
   /** 最近一次打开这个连接失败的错误；成功或取消后为空。 */
   openError: (connId: string) => unknown;
   prompt: PasswordPrompt | null;
@@ -51,6 +63,9 @@ export const useDb = () => useContext(DbContext);
 
 /** 缓存的键：连接、数据库、模式。 */
 export const cacheKey = (...parts: string[]) => parts.join("\u0000");
+
+/** 有多个数据库的关系型连接：数据库可以单独打开、关闭和分组。 */
+export const hasDatabases = (c: ConnView) => c.caps.model === "sql" && c.caps.databases;
 
 /** 系统库排到最后，其余保持原来的顺序。 */
 export const systemLast = (caps: Capabilities, databases: string[]) =>
@@ -76,6 +91,19 @@ export function DbProvider({ children }: { children: ReactNode }) {
   const openErrors = useRef(new Map<string, unknown>());
   const closedListeners = useRef(new Set<(id: string) => void>());
   const closingListeners = useRef(new Set<(id: string) => boolean>());
+  const dbClosedListeners = useRef(new Set<(id: string, database: string) => void>());
+  const dbClosingListeners = useRef(new Set<(id: string, database: string) => boolean>());
+  const [openDbs, setOpenDbs] = useState<ReadonlySet<string>>(new Set());
+  /** 和 openDbs 一致，更新后立即可读。 */
+  const openDbsRef = useRef(openDbs);
+  const updateDbs = (next: ReadonlySet<string>) => {
+    openDbsRef.current = next;
+    setOpenDbs(next);
+  };
+  const dropDbs = (gone: (key: string) => boolean) => {
+    const next = new Set([...openDbsRef.current].filter((k) => !gone(k)));
+    if (next.size !== openDbsRef.current.size) updateDbs(next);
+  };
 
   /** 同时更新 ref，紧接着调用 open 时能看到最新状态。 */
   const setState = (id: string, s: ConnState | null) => {
@@ -89,12 +117,14 @@ export function DbProvider({ children }: { children: ReactNode }) {
     setStates(apply);
   };
 
-  const dropCaches = (id: string) => {
-    const keep = <T,>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([k]) => !k.startsWith(id + "\u0000")));
+  /** 清掉连接的缓存；传了 database 时只清这个数据库的。 */
+  const dropCaches = (id: string, database?: string) => {
+    const prefix = database === undefined ? cacheKey(id, "") : cacheKey(id, database, "");
+    const keep = <T,>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([k]) => !(k + "\u0000").startsWith(prefix)));
     setSchemas(keep);
     setObjects(keep);
     setComments(keep);
-    searchStore.forget(id);
+    if (database === undefined) searchStore.forget(id);
   };
 
   const ask = (conn: ConnView, error?: string) =>
@@ -162,20 +192,23 @@ export function DbProvider({ children }: { children: ReactNode }) {
     async (id: string, force?: boolean) => {
       if (!force && ![...closingListeners.current].every((f) => f(id))) return;
       forget(id);
+      dropDbs((k) => k.startsWith(cacheKey(id, "")));
       closedListeners.current.forEach((f) => f(id));
       await dbApi.close(id).catch(toast.error);
     },
     [forget],
   );
 
-  /** 后端已经关闭了这个连接（例如在别处修改了连接）时，界面上也当作关闭，不提示。 */
+  /** 后端已经关闭了这个连接（例如在别处修改了连接）时，界面上也当作关闭，不提示。失败时返回 false。 */
   const track = async (id: string, key: string, fn: () => Promise<void>, quiet?: boolean) => {
     setLoading((l) => ({ ...l, [key]: true }));
     try {
       await fn();
+      return true;
     } catch (e) {
       if (errorCode(e) === ErrorCode.sessionNotFound) forget(id);
       else if (!quiet) toast.error(e);
+      return false;
     } finally {
       setLoading((l) => {
         const next = { ...l };
@@ -199,6 +232,8 @@ export function DbProvider({ children }: { children: ReactNode }) {
       const [schemas, objects] = [read(schemasRef.current), read(objectsRef.current)];
       dropCaches(id);
       setState(id, { status: "open", info: { ...info, databases } });
+      const alive = new Set(databases.map((d) => cacheKey(id, d)));
+      dropDbs((k) => k.startsWith(cacheKey(id, "")) && !alive.has(k));
       // 展开着的数据库重新读取，不然下面是空的。
       for (const [, d] of schemas) void loadSchemas(id, d, true);
       for (const [, d, s] of objects) void loadObjects(id, d, s, true, true);
@@ -209,8 +244,8 @@ export function DbProvider({ children }: { children: ReactNode }) {
   schemasRef.current = schemas;
   const loadSchemas = useCallback(async (id: string, database: string, force?: boolean) => {
     const key = cacheKey(id, database);
-    if (!force && (schemasRef.current[key] || loadingRef.current[key])) return;
-    await track(id, key, async () => {
+    if (!force && (schemasRef.current[key] || loadingRef.current[key])) return true;
+    return track(id, key, async () => {
       const list = await dbApi.schemas(id, database);
       setSchemas((m) => ({ ...m, [key]: list }));
     });
@@ -222,8 +257,8 @@ export function DbProvider({ children }: { children: ReactNode }) {
   loadingRef.current = loading;
   const loadObjects = useCallback(async (id: string, database: string, schema: string, force?: boolean, quiet?: boolean) => {
     const key = cacheKey(id, database, schema);
-    if (!force && (objectsRef.current[key] || loadingRef.current[key])) return;
-    await track(
+    if (!force && (objectsRef.current[key] || loadingRef.current[key])) return true;
+    return track(
       id,
       key,
       async () => {
@@ -247,6 +282,46 @@ export function DbProvider({ children }: { children: ReactNode }) {
     for (const [, database, schema] of mine(objectsRef.current)) loadObjects(id, database, schema, true, true);
   }, []);
 
+  const markDatabase = useCallback((id: string, database: string) => {
+    const key = cacheKey(id, database);
+    if (!openDbsRef.current.has(key)) updateDbs(new Set(openDbsRef.current).add(key));
+  }, []);
+
+  const openDatabase = useCallback(async (id: string, database: string) => {
+    const conn = connsRef.current.find((c) => c.id === id);
+    if (!conn) return false;
+    const key = cacheKey(id, database);
+    const was = openDbsRef.current.has(key);
+    markDatabase(id, database);
+    const ok = await (conn.caps.schemas ? loadSchemas(id, database) : loadObjects(id, database, ""));
+    // 读不出来就不算打开；原来已经打开的（例如有它的标签）不变。
+    if (!ok && !was) dropDbs((k) => k === key);
+    return ok && openDbsRef.current.has(key);
+  }, []);
+
+  const closeDatabase = useCallback(async (id: string, database: string, force?: boolean) => {
+    if (!force && ![...dbClosingListeners.current].every((f) => f(id, database))) return;
+    const key = cacheKey(id, database);
+    dropDbs((k) => k === key);
+    dropCaches(id, database);
+    dbClosedListeners.current.forEach((f) => f(id, database));
+    await dbApi.closeDatabase(id, database).catch(toast.error);
+  }, []);
+
+  const onDatabaseClosed = useCallback((fn: (id: string, database: string) => void) => {
+    dbClosedListeners.current.add(fn);
+    return () => {
+      dbClosedListeners.current.delete(fn);
+    };
+  }, []);
+
+  const onDatabaseClosing = useCallback((fn: (id: string, database: string) => boolean) => {
+    dbClosingListeners.current.add(fn);
+    return () => {
+      dbClosingListeners.current.delete(fn);
+    };
+  }, []);
+
   const onClosed = useCallback((fn: (id: string) => void) => {
     closedListeners.current.add(fn);
     return () => {
@@ -267,6 +342,10 @@ export function DbProvider({ children }: { children: ReactNode }) {
       open,
       close,
       forget,
+      openDbs,
+      openDatabase,
+      markDatabase,
+      closeDatabase,
       refresh,
       schemas,
       loadSchemas,
@@ -277,10 +356,12 @@ export function DbProvider({ children }: { children: ReactNode }) {
       loading,
       onClosed,
       onClosing,
+      onDatabaseClosed,
+      onDatabaseClosing,
       openError: (id: string) => openErrors.current.get(id),
       prompt,
     }),
-    [states, open, close, forget, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, onClosing, prompt],
+    [states, open, close, forget, openDbs, refresh, schemas, loadSchemas, objects, comments, loadObjects, reloadObjects, loading, onClosed, onClosing, prompt],
   );
   return <DbContext.Provider value={value}>{children}</DbContext.Provider>;
 }

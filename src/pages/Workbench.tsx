@@ -13,7 +13,7 @@ import TabBar, { type TabItem } from "../components/TabBar";
 import type { View } from "../components/TopBar";
 import { Confirm, cx } from "../components/ui";
 import { fileApi } from "../lib/api";
-import { cacheKey, useDb } from "../lib/db";
+import { cacheKey, hasDatabases, useDb } from "../lib/db";
 import { fileName, qualified, selectSql } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, isHotkey, useKeymap, type CommandId } from "../lib/keys";
@@ -171,6 +171,8 @@ export default function Workbench({
   const [closing, setClosing] = useState<string[] | null>(null);
   /** 要关闭的连接：它的标签正在执行或有未提交的修改，等待确认。 */
   const [closingConn, setClosingConn] = useState<string | null>(null);
+  /** 同 closingConn，要关闭的是一个数据库。 */
+  const [closingDb, setClosingDb] = useState<{ connId: string; database: string } | null>(null);
   /** 信息面板显示的内容：最近在对象树、对象列表里选中的，或切换到的标签里的表、数据库。 */
   const [info, setInfo] = useState<InfoTarget | null>(null);
   /** 下一次切换标签时信息面板保持不变。 */
@@ -327,6 +329,33 @@ export default function Workbench({
       }),
     [],
   );
+  const inDb = (x: Tab, id: string, database: string) => x.connId === id && x.database === database;
+  useEffect(
+    () =>
+      db.onDatabaseClosing((id, database) => {
+        if (!tabsRef.current.some((x) => inDb(x, id, database) && (busyRef.current[x.key] || dirtyRef.current[x.key]))) return true;
+        setClosingDb({ connId: id, database });
+        return false;
+      }),
+    [],
+  );
+  // 关闭数据库时关掉它的全部标签，信息面板不再显示它的内容。
+  useEffect(
+    () =>
+      db.onDatabaseClosed((id, database) => {
+        const gone = tabsRef.current.filter((x) => inDb(x, id, database)).map((x) => x.key);
+        if (gone.length) remove(gone);
+        setInfo((cur) => (cur && "database" in cur && cur.connId === id && cur.database === database ? { type: "conn", connId: id } : cur));
+      }),
+    [],
+  );
+  // 打开了标签的数据库就算打开，包括启动时恢复的标签和在查询标签里切换过去的数据库。
+  useEffect(() => {
+    for (const x of tabs) {
+      const c = byId.get(x.connId);
+      if (x.database && c && hasDatabases(c)) db.markDatabase(c.id, x.database);
+    }
+  }, [tabs]);
   // 用户关闭连接时关掉它的标签；连接被删除时也一样。
   useEffect(() => db.onClosed((id) => remove(tabsRef.current.filter((x) => x.connId === id).map((x) => x.key))), []);
   useEffect(() => {
@@ -1045,6 +1074,15 @@ export default function Workbench({
         danger
         onConfirm={() => closingConn && void db.close(closingConn, true)}
         onClose={() => setClosingConn(null)}
+      />
+      <Confirm
+        open={!!closingDb}
+        title={t("tab.busyTitle")}
+        message={closingDb && tabs.some((x) => inDb(x, closingDb.connId, closingDb.database) && busy[x.key]) ? t("tab.busyMessage") : t("tab.dirtyMessage")}
+        confirmText={t("obj.closeDatabase")}
+        danger
+        onConfirm={() => closingDb && void db.closeDatabase(closingDb.connId, closingDb.database, true)}
+        onClose={() => setClosingDb(null)}
       />
     </div>
     {view === "data" && (

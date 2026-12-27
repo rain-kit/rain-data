@@ -1056,7 +1056,7 @@ impl DbPool {
         Ok(s)
     }
 
-    /// 删除数据库前关掉连在它上面的元数据会话和标签会话（PostgreSQL 不能删除有连接的数据库）。
+    /// 关闭或删除数据库前关掉连在它上面的元数据会话和标签会话（PostgreSQL 不能删除有连接的数据库）。
     pub async fn release_database(&self, conn_id: &str, database: &str) {
         let meta = {
             let mut map = self.opened.lock().unwrap();
