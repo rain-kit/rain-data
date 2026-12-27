@@ -68,6 +68,8 @@ interface Props {
   database: string;
   schema: string;
   table: string;
+  /** 这个标签正在显示。 */
+  active: boolean;
   /** 从外部设置并应用过滤条件（例如从外键跳转过来），n 变化时应用一次。 */
   filterRequest?: { text: string; n: number };
   onBusy: (busy: boolean) => void;
@@ -93,7 +95,7 @@ const HEX_VIEW_BYTES = 64 * 1024;
 const FILTER_OPEN_KEY = "table.filterOpen";
 
 /** 表数据标签：分页浏览、排序、过滤，有主键或唯一键时可以编辑，修改先暂存，提交时在一个事务里执行。 */
-export default function TableTab({ conn, database, schema, table, filterRequest, onBusy, onDirty, onOpenTable, onStatus, onClose }: Props) {
+export default function TableTab({ conn, database, schema, table, active, filterRequest, onBusy, onDirty, onOpenTable, onStatus, onClose }: Props) {
   const { t } = useI18n();
   const toast = useToast();
   const db = useDb();
@@ -737,6 +739,7 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
 
   /** 当前页里查找，可以编辑时还能替换：没有删除的行里的文本值，生成列不写入。 */
   const find = useGridFind({
+    active,
     rows,
     cols: searchCols,
     grid,
@@ -746,10 +749,10 @@ export default function TableTab({ conn, database, schema, table, filterRequest,
     replace: editable ? { replaceable: (h) => !refreshing && rowMark(h.r) !== "deleted" && !autoCols.gen[h.c], onEdit } : undefined,
   });
 
-  // Ctrl+S 提交。Ctrl+F 打开查找栏，F3 跳到下一个匹配。
+  // Ctrl+S 提交。
   const box = useRef<HTMLDivElement>(null);
   const onKey = (e: React.KeyboardEvent) => {
-    if (e.defaultPrevented || find.onKey(e)) return;
+    if (e.defaultPrevented) return;
     if (isHotkey(e, km, "save")) {
       e.preventDefault();
       requestCommit();

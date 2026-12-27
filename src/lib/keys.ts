@@ -5,7 +5,8 @@ import { useSettings } from "./store";
 
 /**
  * 快捷键生效的范围：global 在主界面任何地方；tab 在当前标签里（编辑器和表格都算）；
- * editor 只在 SQL 编辑器里；grid 只在结果表格里。同一个按键在重叠的范围里只能给一个命令。
+ * editor 只在 SQL 编辑器里；grid 只在结果表格里（页内查找例外：显示表数据或文档标签时焦点在哪里都有效，
+ * 焦点在编辑器里时编辑器优先，所以仍归在 grid，可以和编辑器的查找用同一个按键）。同一个按键在重叠的范围里只能给一个命令。
  */
 export type KeyScope = "global" | "tab" | "editor" | "grid";
 

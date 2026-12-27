@@ -287,7 +287,7 @@ interface Props {
   refreshing?: boolean;
   /** 当前页查找命中的单元格（列下标）。 */
   findHits?: { r: number; c: number }[];
-  /** 正在查看的那一个命中。 */
+  /** 正在查看的那一个命中，没有时为 null；不传表示所在页面不能查找。 */
   findCurrent?: { r: number; c: number } | null;
   /** 选中的单元格内容要比列宽多 LONG_RATIO 倍才显示得下时为 true，选中别的单元格时为 false。 */
   onLongCell?: (long: boolean) => void;
@@ -1041,6 +1041,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
           value={editing.text}
           onChange={(e) => setEditing({ ...editing, text: e.target.value, dirty: true })}
           onKeyDown={(e) => {
+            // 所在页面可以查找时，查找快捷键先结束编辑，再交给页面打开查找栏。
+            if (findCurrent !== undefined && isHotkey(e, km, "findInPage")) return endEdit(true);
             e.stopPropagation();
             // 保存快捷键和失去焦点一样只结束编辑，不提交。
             if (isHotkey(e, km, "save")) {

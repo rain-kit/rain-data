@@ -97,12 +97,15 @@ type LoadOpts = { applied?: Applied; sort?: SortKey[]; source?: string[]; size?:
 export default function SearchDocsTab({
   conn,
   index,
+  active,
   onBusy,
   onDirty,
   onStatus,
 }: {
   conn: ConnView;
   index: string;
+  /** 这个标签正在显示。 */
+  active: boolean;
   onBusy: (busy: boolean) => void;
   /** 有未提交的修改时为 true，标签标题带星号，关闭前确认。 */
   onDirty: (dirty: boolean) => void;
@@ -446,6 +449,7 @@ export default function SearchDocsTab({
     return gridColumns.map((_, i) => i).filter((i) => !hidden.has(i));
   }, [gridColumns, colSig, layout, view]);
   const find = useGridFind({
+    active,
     rows: gridRows,
     cols: findCols,
     grid,
@@ -573,7 +577,7 @@ export default function SearchDocsTab({
   const totalText = page ? (page.exact ? formatNumber(page.total) : `${formatNumber(page.total)}+`) : "";
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col" onKeyDown={find.onKey}>
+    <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
         <span className="max-w-72 truncate font-mono text-[13px] font-medium" title={index}>
           {index}

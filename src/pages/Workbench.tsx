@@ -912,6 +912,7 @@ export default function Workbench({
                     <SearchDocsTab
                       conn={c}
                       index={x.index}
+                      active={visible && x.key === active}
                       onBusy={setTabBusy(x.key)}
                       onDirty={setTabDirty(x.key)}
                       onStatus={(s) => setRunStatus(x.key, s)}
@@ -962,6 +963,7 @@ export default function Workbench({
                       database={x.database}
                       schema={x.schema}
                       table={x.table}
+                      active={visible && x.key === active}
                       filterRequest={x.filter}
                       onBusy={setTabBusy(x.key)}
                       onDirty={setTabDirty(x.key)}

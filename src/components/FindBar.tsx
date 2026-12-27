@@ -15,6 +15,8 @@ const HIGHLIGHT_KEY = "table.findHighlightAll";
 export type FindHit = { r: number; c: number };
 
 interface FindOptions {
+  /** 所在的标签正在显示；只有这时才响应快捷键。 */
+  active: boolean;
   rows: Cell[][];
   /** 参与查找的列（列下标）。 */
   cols: number[];
@@ -32,9 +34,10 @@ interface FindOptions {
 
 /**
  * 表格的页内查找：Ctrl+F 在底部栏上方打开查找栏，只查当前页已经载入的数据，不访问数据库。
- * 返回给表格的高亮、给记录表单的高亮列、要放进标签 onKeyDown 的按键处理、底部栏的开关按钮和查找栏本身。
+ * 标签正在显示时，焦点在主界面任何地方按快捷键都有效。
+ * 返回给表格的高亮、给记录表单的高亮列、底部栏的开关按钮和查找栏本身。
  */
-export function useGridFind({ rows, cols, grid, form, setForm, reload, disabled, replace }: FindOptions) {
+export function useGridFind({ active, rows, cols, grid, form, setForm, reload, disabled, replace }: FindOptions) {
   const { t } = useI18n();
   const toast = useToast();
   const km = useKeymap();
@@ -179,25 +182,27 @@ export function useGridFind({ rows, cols, grid, form, setForm, reload, disabled,
     toast.success(skipped ? t("table.replacedSkip", { n: done, skipped }) : t("table.replaced", { n: done }));
   };
 
-  /** Ctrl+F 打开查找栏，F3、Shift+F3 跳到下一个、上一个匹配；处理了按键时返回 true。 */
-  const onKey = (e: React.KeyboardEvent): boolean => {
-    if (e.defaultPrevented || disabled) return false;
-    const el = e.target as HTMLElement;
-    const inFind = !!el.closest("[data-find]");
+  /** Ctrl+F 打开查找栏，F3、Shift+F3 跳到下一个、上一个匹配。焦点在 SQL 编辑器里时由编辑器先处理，打开着对话框时不处理。 */
+  const onKey = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || disabled || document.querySelector('[role="dialog"]')) return;
     if (isHotkey(e, km, "findInPage")) {
-      if (!inFind && el.closest("input, textarea, select, [contenteditable='true']")) return false;
       e.preventDefault();
       openFind();
-      return true;
-    }
-    if (needle && (isHotkey(e, km, "findNext") || isHotkey(e, km, "findPrev"))) {
-      if (!inFind && el.closest("textarea, [contenteditable='true']")) return false;
+    } else if (needle && (isHotkey(e, km, "findNext") || isHotkey(e, km, "findPrev"))) {
+      if ((e.target as HTMLElement).closest("textarea, [contenteditable='true']")) return;
       e.preventDefault();
       step(isHotkey(e, km, "findPrev") ? -1 : 1);
-      return true;
     }
-    return false;
   };
+  // 监听整个窗口：刚打开标签、焦点在对象树或工具栏上时也能用。
+  const keyRef = useRef(onKey);
+  keyRef.current = onKey;
+  useEffect(() => {
+    if (!active) return;
+    const fn = (e: KeyboardEvent) => keyRef.current(e);
+    window.addEventListener("keydown", fn);
+    return () => window.removeEventListener("keydown", fn);
+  }, [active]);
 
   const button: ReactNode = (
     <IconButton
@@ -244,7 +249,6 @@ export function useGridFind({ rows, cols, grid, form, setForm, reload, disabled,
     grid: { findHits: needle && highlightAll ? hits : undefined, findCurrent: needle ? current : null },
     /** 记录表单里当前匹配所在的列。 */
     formHighlight: form !== null && current?.r === form ? current.c : undefined,
-    onKey,
     button,
     bar,
   };
@@ -333,7 +337,6 @@ function FindBar({ inputRef, query, onQuery, matchCase, onMatchCase, highlightAl
         <div className={box}>
           <input
             id={`${id}-find`}
-            data-find=""
             ref={inputRef}
             value={query}
             onChange={(e) => onQuery(e.target.value)}
@@ -412,7 +415,6 @@ function FindBar({ inputRef, query, onQuery, matchCase, onMatchCase, highlightAl
           <div className={box}>
             <input
               id={`${id}-replace`}
-              data-find=""
               value={replace.text}
               onChange={(e) => replace.onText(e.target.value)}
               onKeyDown={(e) => {
