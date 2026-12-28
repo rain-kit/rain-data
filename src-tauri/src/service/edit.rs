@@ -170,15 +170,43 @@ async fn auto_columns(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<Hash
 
 /// 执行一条 INSERT，带回新行在 returning 列上的值。
 /// PostgreSQL 和 SQLite 用 RETURNING；MySQL 取写入的值，用默认值的自增列取 LAST_INSERT_ID()，其他用默认值的列不知道值。
+#[allow(clippy::too_many_arguments)]
 async fn insert_returning(
     s: &mut dyn Session,
     kind: DbKind,
+    table: &str,
     sql: &str,
     values: &[Assign],
     returning: &[String],
     auto: &HashSet<String>,
     bits: &HashSet<String>,
 ) -> Result<Option<Vec<Cell>>, DbError> {
+    if kind == DbKind::Oracle {
+        // Oracle 的 RETURNING 要用绑定变量接收，先取 ROWID 再按它读回这一行。
+        let mut c = Collect::with_limit(2);
+        let r = s.execute(&format!("{sql} RETURNING ROWID"), &mut c).await;
+        let Err(e) = r else {
+            let Some(Cell::Text(id)) = c.rows.first().and_then(|r| r.first()) else {
+                return Ok(None);
+            };
+            let cols: Vec<String> = returning.iter().map(|c| kind.quote_ident(c)).collect();
+            let sql = format!(
+                "SELECT {} FROM {table} WHERE ROWID = {}",
+                cols.join(", "),
+                dml::text_literal(kind, id, false)
+            );
+            let mut c = Collect::with_limit(2);
+            c.binary = Some(usize::MAX);
+            s.execute(&sql, &mut c).await?;
+            return Ok(c.rows.pop());
+        };
+        // 视图等对象不支持 RETURNING。
+        if !e.message.contains("ORA-22816") {
+            return Err(e);
+        }
+        exec(s, sql).await?;
+        return Ok(None);
+    }
     if kind != DbKind::Mysql {
         let cols = returning
             .iter()
@@ -401,6 +429,7 @@ pub async fn apply(
                 Change::Insert { values } if !req.returning.is_empty() => insert_returning(
                     &mut **s,
                     tab.kind,
+                    &tab.kind.qualified(&req.database, &req.schema, &req.table),
                     sql,
                     values,
                     &req.returning,

@@ -43,17 +43,17 @@ impl Scope<'_> {
 
     /// 删除对象，数据库没有这种对象时返回 None。
     pub fn drop_object(&self, obj: &ObjRef) -> Option<String> {
-        use DbKind::{Mysql, Postgres};
+        use DbKind::{Mysql, Oracle, Postgres};
         use ObjectKind::*;
         let name = self.name(&obj.name);
         Some(match (obj.kind, self.kind) {
             (Table, _) => format!("DROP TABLE {name}"),
             (View, _) => format!("DROP VIEW {name}"),
-            (MaterializedView, Postgres) => format!("DROP MATERIALIZED VIEW {name}"),
+            (MaterializedView, Postgres | Oracle) => format!("DROP MATERIALIZED VIEW {name}"),
             (Function, Postgres) => format!("DROP FUNCTION {name}({})", obj.args),
             (Procedure, Postgres) => format!("DROP PROCEDURE {name}({})", obj.args),
-            (Function, Mysql) => format!("DROP FUNCTION {name}"),
-            (Procedure, Mysql) => format!("DROP PROCEDURE {name}"),
+            (Function, Mysql | Oracle) => format!("DROP FUNCTION {name}"),
+            (Procedure, Mysql | Oracle) => format!("DROP PROCEDURE {name}"),
             (Trigger, Postgres) => format!(
                 "DROP TRIGGER {} ON {}",
                 self.quote(&obj.name),
@@ -61,7 +61,7 @@ impl Scope<'_> {
             ),
             (Trigger, _) => format!("DROP TRIGGER {name}"),
             (Event, Mysql) => format!("DROP EVENT {name}"),
-            (Sequence, Postgres | Mysql) => format!("DROP SEQUENCE {name}"),
+            (Sequence, Postgres | Mysql | Oracle) => format!("DROP SEQUENCE {name}"),
             _ => return None,
         })
     }
@@ -90,6 +90,7 @@ impl Scope<'_> {
 
     /// 复制表的结构，columns 不为空时把这些列的数据也复制过去（生成列不能写入，由调用方去掉）。
     /// SQLite 要传入原表的定义（CREATE TABLE 和 CREATE INDEX），无法改写时返回 None。
+    /// Oracle 的 CREATE TABLE AS SELECT 不带主键、默认值和索引，由 [`super::design::copy_table`] 生成。
     pub fn copy_table(
         &self,
         from: &str,
@@ -120,6 +121,7 @@ impl Scope<'_> {
                     out.push(insert(" OVERRIDING SYSTEM VALUE"));
                 }
             }
+            DbKind::Oracle => return None,
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 let stmts: Vec<&str> = split(sqlite_ddl, DbKind::Sqlite)
                     .iter()
@@ -212,7 +214,11 @@ pub fn create_database(kind: DbKind, name: &str, charset: &str, collation: &str)
                 sql.push_str(" TEMPLATE template0");
             }
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => return None,
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Oracle => return None,
     }
     Some(sql)
 }

@@ -27,6 +27,12 @@ use crate::error::{self, ApiError, ApiResult};
 use crate::model::Connection;
 use crate::util::new_id;
 
+/// 会话建好后还要切换到指定的数据库：同一个会话能访问全部数据库的 MySQL 和 Oracle。
+fn switches_database(kind: DbKind) -> bool {
+    let caps = kind.caps();
+    caps.model == DataModel::Sql && caps.databases && !caps.database_per_session
+}
+
 type Shared = Arc<tokio::sync::Mutex<Box<dyn Session>>>;
 type Guard = tokio::sync::OwnedMutexGuard<Box<dyn Session>>;
 
@@ -139,7 +145,7 @@ impl Tab {
             opts.database = database.to_string();
         }
         let mut s = open_session(&opts).await?;
-        if self.kind == DbKind::Mysql && !database.is_empty() {
+        if switches_database(self.kind) && !database.is_empty() {
             s.use_database(database).await?;
         }
         *self.canceller.lock().unwrap() = Some(s.canceller());
@@ -1046,7 +1052,7 @@ impl DbPool {
             opts.database = database.to_string();
         }
         let mut s = open_session(&opts).await?;
-        if kind == DbKind::Mysql
+        if switches_database(kind)
             && !database.is_empty()
             && let Err(e) = s.use_database(database).await
         {

@@ -214,6 +214,18 @@ impl Gen<'_> {
                     s.push_str(&format!(" DEFAULT {}", c.default.trim()));
                 }
             }
+            DbKind::Oracle => {
+                if c.auto_increment {
+                    s.push_str(&format!(" GENERATED {} AS IDENTITY", identity(c)));
+                } else if generated {
+                    s.push_str(&gen_clause());
+                } else if !c.default.trim().is_empty() {
+                    s.push_str(&format!(" DEFAULT {}", c.default.trim()));
+                }
+                if c.not_null {
+                    s.push_str(" NOT NULL");
+                }
+            }
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 if inline_pk {
                     s.push_str(" PRIMARY KEY AUTOINCREMENT");
@@ -260,7 +272,7 @@ impl Gen<'_> {
     }
 
     fn named(&self, name: &str) -> String {
-        if name.trim().is_empty() {
+        if name.trim().is_empty() || (self.kind() == DbKind::Oracle && generated_name(name)) {
             String::new()
         } else {
             format!("CONSTRAINT {} ", self.q(name.trim()))
@@ -286,7 +298,7 @@ impl Gen<'_> {
                     self.scope.name(&fk.ref_table)
                 }
             }
-            (DbKind::Mysql, s) => self.kind().qualified(s, "", &fk.ref_table),
+            (DbKind::Mysql | DbKind::Oracle, s) => self.kind().qualified(s, "", &fk.ref_table),
             (DbKind::Postgres, s) => self.kind().qualified("", s, &fk.ref_table),
         };
         let mut s = format!(
@@ -324,13 +336,20 @@ impl Gen<'_> {
         s
     }
 
-    /// PostgreSQL、SQLite 单独的 CREATE INDEX。
+    /// PostgreSQL、SQLite、Oracle 单独的 CREATE INDEX。
     fn create_index(&self, table: &str, idx: &IndexDef) -> String {
-        let unique = if idx.unique { "UNIQUE " } else { "" };
+        let unique = if idx.unique {
+            "UNIQUE "
+        } else if self.kind() == DbKind::Oracle && idx.kind == "BITMAP" {
+            "BITMAP "
+        } else {
+            ""
+        };
         let (name, on) = match self.kind() {
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 (self.scope.name(&idx.name), self.q(table))
             }
+            DbKind::Oracle => (self.scope.name(&idx.name), self.scope.name(table)),
             _ => (self.q(&idx.name), self.scope.name(table)),
         };
         let using = if !idx.method.is_empty() && self.kind() == DbKind::Postgres {
@@ -358,7 +377,9 @@ impl Gen<'_> {
 
     /// 要新建的索引（PostgreSQL、SQLite）。
     fn new_index(&self, table: &str, idx: &IndexDef) -> String {
-        if self.index_sql && self.kind() != DbKind::Mysql && !idx.sql.trim().is_empty() {
+        // Oracle 的定义只有全文、空间这类索引才有，都按原来的定义建。
+        let stored = self.index_sql || self.kind() == DbKind::Oracle;
+        if stored && self.kind() != DbKind::Mysql && !idx.sql.trim().is_empty() {
             self.stored_index(table, idx)
         } else {
             // 设计器里不能编辑的部分（WHERE、INCLUDE、WITH）按原来的定义保留。
@@ -534,34 +555,50 @@ impl Gen<'_> {
                 sql.push(' ');
                 sql.push_str(t.options.trim());
             }
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Oracle => {}
         }
         let mut out = vec![sql];
         for idx in self.standalone_indexes(t) {
             out.push(self.new_index(name, idx));
             out.extend(self.attach_index(idx));
         }
-        if self.kind() == DbKind::Postgres {
+        if matches!(self.kind(), DbKind::Postgres | DbKind::Oracle) {
             if !t.comment.is_empty() {
-                out.push(format!(
-                    "COMMENT ON TABLE {table} IS {}",
-                    literal(DbKind::Postgres, &t.comment)
-                ));
+                out.push(self.table_comment(&table, &t.comment));
             }
             for c in t.columns.iter().filter(|c| !c.comment.is_empty()) {
-                out.push(self.pg_column_comment(&table, &c.name, &c.comment));
+                out.push(self.column_comment(&table, &c.name, &c.comment));
             }
         }
         out
     }
 
-    fn pg_column_comment(&self, table: &str, column: &str, comment: &str) -> String {
-        let value = if comment.is_empty() {
+    /// COMMENT ON 的值，为空时去掉注释。
+    fn comment_value(&self, comment: &str) -> String {
+        if comment.is_empty() && self.kind() == DbKind::Postgres {
             "NULL".into()
         } else {
-            literal(DbKind::Postgres, comment)
-        };
-        format!("COMMENT ON COLUMN {table}.{} IS {value}", self.q(column))
+            literal(self.kind(), comment)
+        }
+    }
+
+    fn table_comment(&self, table: &str, comment: &str) -> String {
+        format!(
+            "COMMENT ON TABLE {table} IS {}",
+            self.comment_value(comment)
+        )
+    }
+
+    fn column_comment(&self, table: &str, column: &str, comment: &str) -> String {
+        format!(
+            "COMMENT ON COLUMN {table}.{} IS {}",
+            self.q(column),
+            self.comment_value(comment)
+        )
     }
 }
 
@@ -605,6 +642,7 @@ pub fn alter_table_synced(
     Ok(match scope.kind {
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
+        DbKind::Oracle => alter_oracle(&g, old, &new)?,
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             alter_sqlite(&g, old, &new, sqlite_triggers)
         }
@@ -652,14 +690,11 @@ pub fn column_spec(kind: DbKind, c: &ColumnDef, inline_pk: bool) -> String {
     let full = g.column(c, inline_pk);
     let q = g.q(c.name.trim());
     let mut s = full.strip_prefix(&q).unwrap_or(&full).trim().to_string();
-    if kind == DbKind::Postgres && !c.comment.is_empty() {
+    if matches!(kind, DbKind::Postgres | DbKind::Oracle) && !c.comment.is_empty() {
         if !s.is_empty() {
             s.push(' ');
         }
-        s.push_str(&format!(
-            "COMMENT {}",
-            literal(DbKind::Postgres, &c.comment)
-        ));
+        s.push_str(&format!("COMMENT {}", literal(kind, &c.comment)));
     }
     s
 }
@@ -737,9 +772,85 @@ pub fn exclusion_spec(_kind: DbKind, x: &CheckDef) -> String {
     x.expr.trim().to_string()
 }
 
-/// PostgreSQL 标识列的 GENERATED 后面的写法。
-fn identity(c: &ColumnDef) -> &'static str {
-    if c.always { "ALWAYS" } else { "BY DEFAULT" }
+/// 标识列的 GENERATED 后面的写法。Oracle 的 BY DEFAULT ON NULL 记在默认值里。
+pub(crate) fn identity(c: &ColumnDef) -> &'static str {
+    if c.always {
+        "ALWAYS"
+    } else if c.default.trim() == "ON NULL" {
+        "BY DEFAULT ON NULL"
+    } else {
+        "BY DEFAULT"
+    }
+}
+
+/// Oracle 自动生成的约束名：同一张表在每个库里都不一样，新建时不写。
+pub(crate) fn generated_name(name: &str) -> bool {
+    name.trim()
+        .strip_prefix("SYS_C")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Oracle 往 GENERATED ALWAYS 的标识列写入指定的值之前执行。
+pub fn identity_open(table: &str, column: &str) -> String {
+    format!(
+        "ALTER TABLE {table} MODIFY ({} GENERATED BY DEFAULT AS IDENTITY)",
+        DbKind::Oracle.quote_ident(column)
+    )
+}
+
+/// 写完后恢复标识列原来的写法，并把下一个值设到最大值之后。
+pub fn identity_close(table: &str, c: &ColumnDef) -> String {
+    format!(
+        "ALTER TABLE {table} MODIFY ({} GENERATED {} AS IDENTITY (START WITH LIMIT VALUE))",
+        DbKind::Oracle.quote_ident(&c.name),
+        identity(c)
+    )
+}
+
+/// 复制表（Oracle）：按结构模型建新表，data 为 true 时再复制数据。约束由数据库命名，索引换成新表名开头的名称。
+pub fn copy_table(scope: Scope, t: &TableDef, to: &str, data: bool) -> R<Vec<String>> {
+    let mut n = t.clone();
+    n.name = to.trim().to_string();
+    n.primary_key_name.clear();
+    n.foreign_keys.iter_mut().for_each(|k| k.name.clear());
+    n.checks.iter_mut().for_each(|k| k.name.clear());
+    // 全文、空间索引的定义里写着原来的表名。
+    n.indexes.retain(|i| i.sql.trim().is_empty());
+    for i in &mut n.indexes {
+        i.name = if i.constraint {
+            String::new()
+        } else if i.name.contains(&t.name) {
+            i.name.replacen(&t.name, &n.name, 1)
+        } else {
+            format!("{}_{}", n.name, i.name)
+        };
+    }
+    let identities: Vec<ColumnDef> = t
+        .columns
+        .iter()
+        .filter(|c| data && c.auto_increment)
+        .cloned()
+        .collect();
+    for c in n.columns.iter_mut().filter(|c| data && c.auto_increment) {
+        c.always = false;
+    }
+    let mut out = create_table(scope, &n)?;
+    let cols: Vec<String> = t
+        .columns
+        .iter()
+        .filter(|c| c.generated.trim().is_empty())
+        .map(|c| scope.kind.quote_ident(&c.name))
+        .collect();
+    let table = scope.name(&n.name);
+    if data && !cols.is_empty() {
+        let cols = cols.join(", ");
+        out.push(format!(
+            "INSERT INTO {table} ({cols}) SELECT {cols} FROM {}",
+            scope.name(&t.name)
+        ));
+        out.extend(identities.iter().map(|c| identity_close(&table, c)));
+    }
+    Ok(out)
 }
 
 /// PostgreSQL 读到的索引定义带着原来的模式名和表名：换成 on 指定的表、name 指定的索引名（已加引号），
@@ -784,7 +895,7 @@ fn check_alter(kind: DbKind, old: &TableDef, new: &TableDef) -> R<()> {
 fn index_extra(kind: DbKind, sql: &str) -> &str {
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let list = match kind {
-        DbKind::Mysql => return "",
+        DbKind::Mysql | DbKind::Oracle => return "",
         DbKind::Postgres => sql.split_once(" USING ").map_or("", |(_, t)| t),
         _ => sql,
     };
@@ -844,6 +955,7 @@ pub fn index_tail(kind: DbKind, sql: &str) -> String {
     let sql = sql.trim().trim_end_matches(';');
     let tail = match kind {
         DbKind::Mysql => "",
+        DbKind::Oracle => sql,
         DbKind::Postgres => sql.split_once(" USING ").map_or("", |(_, t)| t),
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             let mut lx = Lexer::new(sql);
@@ -1002,6 +1114,7 @@ pub fn alter_table(
     Ok(match scope.kind {
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
+        DbKind::Oracle => alter_oracle(&g, old, &new)?,
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             alter_sqlite(&g, old, &new, sqlite_triggers)
         }
@@ -1323,13 +1436,13 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
             out.push(alter(clauses.join(",\n  ")));
         }
         if o.comment != c.comment {
-            out.push(g.pg_column_comment(&table, &c.name, &c.comment));
+            out.push(g.column_comment(&table, &c.name, &c.comment));
         }
     }
     for c in &added {
         out.push(alter(format!("ADD COLUMN {}", g.column(c, false))));
         if !c.comment.is_empty() {
-            out.push(g.pg_column_comment(&table, &c.name, &c.comment));
+            out.push(g.column_comment(&table, &c.name, &c.comment));
         }
     }
     if pk_changed && !new.primary_key.is_empty() {
@@ -1370,12 +1483,7 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
         out.push(alter(format!("ADD {}", g.foreign_key(f))));
     }
     if old.comment != new.comment {
-        let value = if new.comment.is_empty() {
-            "NULL".into()
-        } else {
-            literal(DbKind::Postgres, &new.comment)
-        };
-        out.push(format!("COMMENT ON TABLE {table} IS {value}"));
+        out.push(g.table_comment(&table, &new.comment));
     }
     if old.unlogged != new.unlogged {
         out.push(alter(format!(
@@ -1424,6 +1532,181 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
         ));
     }
     out
+}
+
+fn alter_oracle(g: &Gen, old: &TableDef, new: &TableDef) -> R<Vec<String>> {
+    let old = &renamed(old, new);
+    let mut out = Vec::new();
+    if new.name != old.name {
+        out.push(g.scope.rename_table(&old.name, &new.name));
+    }
+    let table = g.scope.name(&new.name);
+    let alter = |clause: String| format!("ALTER TABLE {table} {clause}");
+    let drop_constraint = |name: &str| alter(format!("DROP CONSTRAINT {}", g.q(name)));
+    let simple = |i: &IndexDef| i.constraint && i.columns.iter().all(|p| p.expr.is_empty());
+
+    for f in &old.foreign_keys {
+        if !new.foreign_keys.contains(f) {
+            out.push(drop_constraint(&f.name));
+        }
+    }
+    for ck in old.checks.iter().filter(|c| !new.checks.contains(c)) {
+        out.push(drop_constraint(&ck.name));
+    }
+    for i in &old.indexes {
+        if new.indexes.iter().any(|n| g.same_index(n, i)) {
+            continue;
+        }
+        out.push(if i.constraint {
+            drop_constraint(&i.name)
+        } else {
+            format!("DROP INDEX {}", g.scope.name(&i.name))
+        });
+    }
+    let pk_changed =
+        old.primary_key != new.primary_key || old.primary_key_name != new.primary_key_name;
+    if pk_changed && !old.primary_key.is_empty() {
+        out.push(alter("DROP PRIMARY KEY".into()));
+    }
+
+    // 虚拟列用到的列不能改也不能删，不要的虚拟列先删。
+    let dropped = dropped_columns(old, new);
+    let is_virtual = |c: &ColumnDef| !c.generated.trim().is_empty();
+    let drop_columns = |list: &[&ColumnDef]| {
+        let list: Vec<String> = list.iter().map(|c| g.q(&c.name)).collect();
+        alter(format!("DROP ({})", list.join(", ")))
+    };
+    let (dropped_virtual, dropped): (Vec<&ColumnDef>, Vec<&ColumnDef>) =
+        dropped.into_iter().partition(|c| is_virtual(c));
+    if !dropped_virtual.is_empty() {
+        out.push(drop_columns(&dropped_virtual));
+    }
+    let mut added: Vec<&ColumnDef> = Vec::new();
+    let mut modify = Vec::new();
+    let mut modify_virtual = Vec::new();
+    let mut comments = Vec::new();
+    for c in &new.columns {
+        let Some(o) = existing(old, c) else {
+            added.push(c);
+            continue;
+        };
+        let col = g.q(&c.name);
+        if o.name != c.name {
+            out.push(alter(format!("RENAME COLUMN {} TO {col}", g.q(&o.name))));
+        }
+        // 普通列和虚拟列之间不能直接改，删掉重建。
+        if o.generated.trim().is_empty() != c.generated.trim().is_empty() {
+            out.push(alter(format!("DROP COLUMN {col}")));
+            added.push(c);
+            continue;
+        }
+        if c.auto_increment && !o.auto_increment {
+            return Err(msg!(
+                "err.design.oracleIdentity",
+                "Oracle 不能把已有的列 {name} 改为标识列，要新建一列",
+                name = &c.name
+            ));
+        }
+        if o.auto_increment && !c.auto_increment {
+            out.push(alter(format!("MODIFY ({col} DROP IDENTITY)")));
+        }
+        let mut s = String::new();
+        if !same_text(&o.data_type, &c.data_type) {
+            s.push_str(&format!(" {}", c.data_type.trim()));
+        }
+        if c.auto_increment {
+            if identity(o) != identity(c) {
+                s.push_str(&format!(" GENERATED {} AS IDENTITY", identity(c)));
+            }
+        } else if !c.generated.trim().is_empty() {
+            if !same_text(&o.generated, &c.generated) {
+                s.push_str(&format!(
+                    " GENERATED ALWAYS AS ({}) VIRTUAL",
+                    c.generated.trim()
+                ));
+            }
+        } else if !same_text(&o.default, &c.default) && !o.auto_increment {
+            let value = match c.default.trim() {
+                "" => "NULL",
+                d => d,
+            };
+            s.push_str(&format!(" DEFAULT {value}"));
+        } else if o.auto_increment && !c.default.trim().is_empty() {
+            s.push_str(&format!(" DEFAULT {}", c.default.trim()));
+        }
+        if o.not_null != c.not_null {
+            s.push_str(if c.not_null { " NOT NULL" } else { " NULL" });
+        }
+        if !s.is_empty() {
+            let list = if is_virtual(c) {
+                &mut modify_virtual
+            } else {
+                &mut modify
+            };
+            list.push(format!("{col}{s}"));
+        }
+        if o.comment != c.comment {
+            comments.push(g.column_comment(&table, &c.name, &c.comment));
+        }
+    }
+    // 一张表只能有一个标识列。
+    if added.iter().any(|c| c.auto_increment)
+        && let Some(o) = dropped.iter().find(|c| c.auto_increment)
+    {
+        out.push(alter(format!("MODIFY ({} DROP IDENTITY)", g.q(&o.name))));
+    }
+    if !modify.is_empty() {
+        out.push(alter(format!("MODIFY (\n  {}\n)", modify.join(",\n  "))));
+    }
+    // 不能删掉全部的列，新列先加。
+    if !added.is_empty() {
+        let list: Vec<String> = added.iter().map(|c| g.column(c, false)).collect();
+        out.push(alter(format!("ADD (\n  {}\n)", list.join(",\n  "))));
+        comments.extend(
+            added
+                .iter()
+                .filter(|c| !c.comment.is_empty())
+                .map(|c| g.column_comment(&table, &c.name, &c.comment)),
+        );
+    }
+    if !modify_virtual.is_empty() {
+        let list = modify_virtual.join(",\n  ");
+        out.push(alter(format!("MODIFY (\n  {list}\n)")));
+    }
+    if !dropped.is_empty() {
+        out.push(drop_columns(&dropped));
+    }
+    if pk_changed && !new.primary_key.is_empty() {
+        out.push(alter(format!("ADD {}", g.primary_key(new))));
+    }
+    for i in &new.indexes {
+        if old.indexes.iter().any(|o| g.same_index(i, o)) {
+            continue;
+        }
+        if simple(i) {
+            let cols: Vec<String> = i.columns.iter().map(|p| p.column.clone()).collect();
+            out.push(alter(format!(
+                "ADD {}UNIQUE ({})",
+                g.named(&i.name),
+                g.list(&cols)
+            )));
+        } else {
+            out.push(g.new_index(&new.name, i));
+        }
+    }
+    for ck in new.checks.iter().filter(|c| !old.checks.contains(c)) {
+        out.push(alter(format!("ADD {}", g.check(ck))));
+    }
+    for f in &new.foreign_keys {
+        if !old.foreign_keys.contains(f) {
+            out.push(alter(format!("ADD {}", g.foreign_key(f))));
+        }
+    }
+    if old.comment != new.comment {
+        out.push(g.table_comment(&table, &new.comment));
+    }
+    out.extend(comments);
+    Ok(out)
 }
 
 /// SQLite 的表选项（WITHOUT ROWID、STRICT），不看大小写、空白和顺序。
@@ -1779,6 +2062,67 @@ mod tests {
                  ALTER COLUMN \"title\" DROP DEFAULT,\n  ALTER COLUMN \"title\" SET NOT NULL",
                 "COMMENT ON COLUMN \"public\".\"t2\".\"title\" IS NULL",
                 "ALTER TABLE \"public\".\"t2\" ADD CONSTRAINT \"ck\" CHECK (id > 0)",
+            ]
+        );
+    }
+
+    #[test]
+    fn oracle() {
+        let scope = Scope {
+            kind: DbKind::Oracle,
+            database: "SHOP",
+            schema: "",
+        };
+        let mut t = sample();
+        t.columns[0].data_type = "NUMBER(10)".into();
+        t.columns[1].data_type = "VARCHAR2(20 CHAR)".into();
+        t.columns.push(ColumnDef {
+            generated: "\"id\" * 2".into(),
+            ..col("twice", "NUMBER")
+        });
+        assert_eq!(
+            create_table(scope, &t).unwrap(),
+            vec![
+                "CREATE TABLE \"SHOP\".\"t\" (\n  \"id\" NUMBER(10) GENERATED BY DEFAULT AS IDENTITY NOT NULL,\n  \
+                 \"name\" VARCHAR2(20 CHAR) DEFAULT 'a',\n  \
+                 \"twice\" NUMBER GENERATED ALWAYS AS (\"id\" * 2) VIRTUAL,\n  PRIMARY KEY (\"id\")\n)",
+                "CREATE INDEX \"SHOP\".\"idx_name\" ON \"SHOP\".\"t\" (\"name\")",
+                "COMMENT ON COLUMN \"SHOP\".\"t\".\"name\" IS '名称'",
+            ]
+        );
+        let mut n = t.clone();
+        n.columns[1].name = "title".into();
+        n.columns[1].data_type = "VARCHAR2(50 CHAR)".into();
+        n.columns[1].default.clear();
+        n.columns[1].not_null = true;
+        n.columns[2].generated = "\"id\" * 3".into();
+        n.columns.push(ColumnDef {
+            orig: String::new(),
+            ..col("added", "DATE")
+        });
+        n.indexes[0].columns[0].column = "title".into();
+        assert_eq!(
+            alter_table(scope, &t, &n, &[]).unwrap(),
+            vec![
+                "ALTER TABLE \"SHOP\".\"t\" RENAME COLUMN \"name\" TO \"title\"",
+                "ALTER TABLE \"SHOP\".\"t\" MODIFY (\n  \"title\" VARCHAR2(50 CHAR) DEFAULT NULL NOT NULL\n)",
+                "ALTER TABLE \"SHOP\".\"t\" ADD (\n  \"added\" DATE\n)",
+                "ALTER TABLE \"SHOP\".\"t\" MODIFY (\n  \"twice\" GENERATED ALWAYS AS (\"id\" * 3) VIRTUAL\n)",
+            ]
+        );
+        // 已有的列不能改成标识列。
+        let mut n = t.clone();
+        n.columns[1].auto_increment = true;
+        assert_eq!(
+            alter_table(scope, &t, &n, &[]).unwrap_err().i18n,
+            "err.design.oracleIdentity"
+        );
+        // 复制的数据写进标识列后，下一个值从已有的最大值之后开始。
+        assert_eq!(
+            copy_table(scope, &t, "t2", true).unwrap()[3..],
+            [
+                "INSERT INTO \"SHOP\".\"t2\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM \"SHOP\".\"t\"",
+                "ALTER TABLE \"SHOP\".\"t2\" MODIFY (\"id\" GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))",
             ]
         );
     }

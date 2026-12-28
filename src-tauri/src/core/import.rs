@@ -478,6 +478,11 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
         (DbKind::Postgres, "bigint") => "numeric".into(),
         (DbKind::Postgres, "float") => "double precision".into(),
         (DbKind::Postgres, _) => "text".into(),
+        (DbKind::Oracle, "int") => "NUMBER(19)".into(),
+        (DbKind::Oracle, "bigint") if max <= 38 => "NUMBER".into(),
+        (DbKind::Oracle, "float") => "NUMBER".into(),
+        (DbKind::Oracle, _) if max <= 255 => "VARCHAR2(255 CHAR)".into(),
+        (DbKind::Oracle, _) => "CLOB".into(),
         (DbKind::Sqlite, "int") => "INTEGER".into(),
         (DbKind::Sqlite, "float") => "REAL".into(),
         (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) => {
@@ -551,7 +556,12 @@ impl Target<'_> {
     /// 多行 INSERT；Upsert 模式加上冲突时更新的子句。
     pub fn insert(&self, rows: &[&Row]) -> String {
         let cols: Vec<String> = self.columns.iter().map(|c| self.q(c)).collect();
-        let mut s = format!("INSERT INTO {} ({}) VALUES ", self.table, cols.join(", "));
+        let merge = self.kind == DbKind::Oracle && self.mode == Mode::Upsert;
+        let mut s = if merge {
+            format!("MERGE INTO {} t USING (VALUES ", self.table)
+        } else {
+            format!("INSERT INTO {} ({}) VALUES ", self.table, cols.join(", "))
+        };
         for (i, r) in rows.iter().enumerate() {
             if i > 0 {
                 s.push_str(", ");
@@ -572,6 +582,32 @@ impl Target<'_> {
                 .filter(|c| !self.key.contains(c))
                 .collect();
             match self.kind {
+                // 这种写法在 23ai 以前由驱动改成数组绑定。
+                DbKind::Oracle => {
+                    let on: Vec<String> = self
+                        .key
+                        .iter()
+                        .map(|c| format!("t.{0} = s.{0}", self.q(c)))
+                        .collect();
+                    s.push_str(&format!(
+                        ") s ({}) ON ({})",
+                        cols.join(", "),
+                        on.join(" AND ")
+                    ));
+                    if !rest.is_empty() {
+                        let set: Vec<String> = rest
+                            .iter()
+                            .map(|c| format!("t.{0} = s.{0}", self.q(c)))
+                            .collect();
+                        s.push_str(&format!(" WHEN MATCHED THEN UPDATE SET {}", set.join(", ")));
+                    }
+                    let values: Vec<String> = cols.iter().map(|c| format!("s.{c}")).collect();
+                    s.push_str(&format!(
+                        " WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
+                        cols.join(", "),
+                        values.join(", ")
+                    ));
+                }
                 DbKind::Mysql => {
                     let set: Vec<String> = if rest.is_empty() {
                         vec![format!("{0} = {0}", self.q(&self.key[0]))]
@@ -709,6 +745,14 @@ mod tests {
             "CREATE TABLE `t` (\n  `a` VARCHAR(255)\n)"
         );
         assert!(create_table(DbKind::Mysql, "`t`", &[("a".into(), "int; drop".into())]).is_none());
+        t.kind = DbKind::Oracle;
+        t.table = "\"HR\".\"T\"";
+        assert_eq!(
+            t.insert(&[&row]),
+            "MERGE INTO \"HR\".\"T\" t USING (VALUES ('1', 'a''b')) s (\"id\", \"name\") ON (t.\"id\" = s.\"id\") \
+             WHEN MATCHED THEN UPDATE SET t.\"name\" = s.\"name\" \
+             WHEN NOT MATCHED THEN INSERT (\"id\", \"name\") VALUES (s.\"id\", s.\"name\")"
+        );
     }
 
     fn temp(name: &str, data: &[u8]) -> std::path::PathBuf {

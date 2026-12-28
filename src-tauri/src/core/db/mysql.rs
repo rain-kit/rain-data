@@ -1618,6 +1618,7 @@ impl Session for MysqlSession {
             index_methods: vec!["BTREE".into(), "HASH".into()],
             fk_rules: FK_RULES.iter().map(|s| s.to_string()).collect(),
             sizes: mysql_type_sizes(),
+            ..Default::default()
         })
     }
 

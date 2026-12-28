@@ -7,7 +7,7 @@ export interface I18nMsg {
 }
 
 export type ThemeMode = "system" | "light" | "dark";
-export type DbKind = "mysql" | "postgres" | "sqlite" | "redis" | "elasticsearch" | "opensearch";
+export type DbKind = "mysql" | "postgres" | "sqlite" | "oracle" | "redis" | "elasticsearch" | "opensearch";
 
 /** 数据模型：关系型数据库、键值数据库（Redis）或搜索引擎（Elasticsearch、OpenSearch）。 */
 export type DataModel = "sql" | "keyValue" | "search";
@@ -117,6 +117,12 @@ export interface Capabilities {
   /** 一条连接只能访问一个数据库。 */
   databasePerSession: boolean;
   databases: boolean;
+  /** 数据库这一层是模式（Oracle）：界面上称为模式，不能新建和删除。 */
+  databasesAreSchemas: boolean;
+  /** 有表设计器。 */
+  tableDesign: boolean;
+  /** 可以参与数据传输、数据同步和结构同步。 */
+  transfer: boolean;
   cancel: boolean;
   /** 有 TRUNCATE TABLE。 */
   truncate: boolean;
@@ -132,8 +138,12 @@ export interface Capabilities {
   columnOrder: boolean;
   /** 列可以设置 ON UPDATE。 */
   onUpdate: boolean;
-  /** 可以编辑和执行函数、存储过程。 */
+  /** 有函数、存储过程。 */
   routines: boolean;
+  /** 可以编辑和执行函数、存储过程。 */
+  routineEdit: boolean;
+  /** 有服务器监控页。 */
+  monitor: boolean;
   /** 可以编辑定时执行的事件。 */
   events: boolean;
   /** 视图选项：ALGORITHM、DEFINER、SQL SECURITY。 */
@@ -210,7 +220,22 @@ export interface Connection {
   kv?: KvConfig;
   /** 搜索引擎的选项，都是默认值时不出现。 */
   search?: SearchConfig;
+  /** Oracle 的选项，都是默认值时不出现。 */
+  oracle?: OracleConfig;
   createdAt?: string;
+}
+
+/** 以什么身份登录 Oracle。 */
+export type OracleRole = "default" | "sysdba" | "sysoper";
+
+/** Oracle 连接的选项。 */
+export interface OracleConfig {
+  /** 服务名；sid 为 true 时是 SID。 */
+  service: string;
+  sid: boolean;
+  role: OracleRole;
+  /** Oracle Instant Client 所在目录，为空时由系统查找。 */
+  clientDir: string;
 }
 
 /** 搜索引擎的认证方式；API Key、Bearer 令牌和 IAM 的 Secret Access Key 填在 password 里。 */
@@ -547,6 +572,8 @@ export interface Stmt {
   danger?: Danger;
   /** 增删改语句（INSERT、UPDATE、DELETE、REPLACE）。 */
   dml?: boolean;
+  /** 会隐式提交事务的 DDL（Oracle）。 */
+  commits?: boolean;
 }
 
 export type Danger = "updateNoWhere" | "deleteNoWhere" | "drop" | "truncate";
@@ -682,6 +709,10 @@ export interface DesignInfo {
   fkRules: string[];
   /** 换成这些类型时自动填写的长度和小数位，length 为 null 时清空长度；没列出的类型保留原来的长度。 */
   sizes: { name: string; length: number | null; scale: number | null }[];
+  /** 外键只有 ON DELETE，没有 ON UPDATE。 */
+  fkDeleteOnly: boolean;
+  /** 生成列只能是虚拟列，不能存储。 */
+  virtualOnly: boolean;
 }
 
 export interface DesignReq {
@@ -953,6 +984,8 @@ export type QueryEvent =
   /** repeated：列来自的表在语句里出现了不止一次（自连接、UNION 等），不能编辑。 */
   | { type: "columns"; columns: Column[]; repeated: boolean }
   | { type: "rows"; rows: Cell[][] }
+  /** 语句执行时数据库输出的文字（Oracle 的 DBMS_OUTPUT、编译错误）。 */
+  | { type: "message"; text: string }
   | { type: "done"; affected: number | null; rows: number; truncated: boolean; elapsedMs: number }
   | { type: "error"; error: ApiErrorBody }
   /** 以下三种只在批量执行时出现，见 service/query/bulk.rs。 */

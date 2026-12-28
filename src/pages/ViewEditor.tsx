@@ -136,11 +136,13 @@ export default function ViewEditor({ conn, database, schema, view, onDirty, onSa
   };
   const cancel = () => sid.current && tabApi.cancel(sid.current).catch(toast.error);
 
-  const formatSql = () => {
+  const formatSql = async () => {
     const v = editor.current?.view();
     if (!v) return;
+    const before = v.state.doc;
     try {
-      const out = formatScript(v.state.doc.toString(), conn.kind);
+      const out = await formatScript(before.toString(), conn.kind);
+      if (!v.state.doc.eq(before)) return;
       v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: out } });
     } catch (e) {
       toast.error(t("query.formatFailed", { cause: e instanceof Error ? e.message.split("\n")[0] : String(e) }));

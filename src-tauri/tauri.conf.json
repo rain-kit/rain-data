@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Rain Data",
   "mainBinaryName": "rain-data",
-  "version": "0.1.30",
+  "version": "0.2.0",
   "identifier": "com.rain-data.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -37,7 +37,7 @@
       "icons/icon.ico"
     ],
     "shortDescription": "数据库客户端",
-    "longDescription": "轻量的数据库客户端：MySQL、PostgreSQL、SQLite 的连接管理、SQL 编辑执行、表数据浏览编辑，以及数据传输、数据同步和结构同步。",
+    "longDescription": "轻量的数据库客户端：MySQL、PostgreSQL、SQLite、Oracle 的连接管理、SQL 编辑执行、表数据浏览编辑，以及数据传输、数据同步和结构同步。",
     "category": "DeveloperTool",
     "windows": {
       "nsis": {

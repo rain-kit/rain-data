@@ -184,7 +184,9 @@ fn create(scope: Scope, v: &ViewDef, name: &str, replace: bool) -> String {
         s.push_str(&format!(" WITH ({})", v.options));
     }
     s.push_str(&format!(" AS\n{}", v.definition));
-    if scope.kind != DbKind::Sqlite && !v.check_option.is_empty() {
+    if scope.kind == DbKind::Oracle && !v.check_option.is_empty() {
+        s.push_str("\nWITH CHECK OPTION");
+    } else if scope.kind != DbKind::Sqlite && !v.check_option.is_empty() {
         s.push_str(&format!("\nWITH {} CHECK OPTION", v.check_option));
     }
     s
@@ -222,7 +224,12 @@ pub fn view_statements(
                 out.push(sql);
             }
         }
-        DbKind::Mysql | DbKind::Postgres => {
+        // Oracle 的 RENAME 只能改自己模式里的视图：用新名称建好再删除原来的。
+        DbKind::Oracle if renamed => {
+            out.push(create(scope, &new, &new.name, false));
+            out.push(format!("DROP VIEW {}", scope.name(&old.name)));
+        }
+        DbKind::Mysql | DbKind::Postgres | DbKind::Oracle => {
             // 先在原名上替换，失败时什么都没改；再改名。
             let changed = ViewDef {
                 name: old.name.clone(),

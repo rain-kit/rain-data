@@ -38,7 +38,8 @@ function textLiteral(kind: DbKind, s: string): string {
   return `'${kind === "mysql" ? body.replaceAll("\\", "\\\\") : body}'`;
 }
 
-const binLiteral = (kind: DbKind, hex: string) => (kind === "postgres" ? `'\\x${hex}'` : `X'${hex}'`);
+const binLiteral = (kind: DbKind, hex: string) =>
+  kind === "postgres" ? `'\\x${hex}'` : kind === "oracle" ? `HEXTORAW('${hex}')` : `X'${hex}'`;
 
 /** 生成 SQL 语句。 */
 function sqlStatements(src: CopySource, table: SqlTable, op: "insert" | "update"): CopyResult {

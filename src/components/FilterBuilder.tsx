@@ -21,7 +21,7 @@ import {
 } from "../lib/filter";
 import { sqlDateText } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import type { Column, ColumnChoice } from "../lib/types";
+import type { Column, ColumnChoice, DbKind } from "../lib/types";
 import { MultiSelect } from "./ChoiceList";
 import DatePick from "./DatePick";
 import { Button, ContextMenu, cx, IconButton, Input, Select, type MenuItem } from "./ui";
@@ -112,6 +112,8 @@ const mapLists = (nodes: FilterNode[], f: (list: FilterNode[]) => FilterNode[]):
   f(nodes.map((n) => (n.type === "group" ? { ...n, children: mapLists(n.children, f) } : n)));
 
 interface Props {
+  /** 不传时按通用的 SQL 类型判断列能用的运算符。 */
+  dbKind?: DbKind;
   columns: Column[];
   /** 枚举、SET、布尔列的固定选项，按列名查找；有选项的列用下拉框填值。 */
   choices?: Map<string, ColumnChoice>;
@@ -154,6 +156,7 @@ interface Props {
 
 /** 筛选与排序面板（表数据和搜索引擎的文档共用）：支持可视化 / 文本切换、条件与括号组勾选、多列排序及排序预览。 */
 export default function FilterBuilder({
+  dbKind,
   columns,
   choices,
   sqlMode,
@@ -196,7 +199,7 @@ export default function FilterBuilder({
   const opsOf = (column: string) => {
     if (customOps) return customOps(column);
     const col = colOf(column);
-    return col ? opsFor(col.typeName, col.numeric, choices?.get(column)) : opsFor("", false, undefined);
+    return col ? opsFor(col.typeName, col.numeric, choices?.get(column), dbKind) : opsFor("", false, undefined, dbKind);
   };
   const labelOf = (op: FilterOp) => opLabel?.(op) ?? (isSqlOp(op) ? OP_SQL[op] : t(`filter.op.${op as NamedOp}`));
   const opOptions = (column: string) => opsOf(column).map((op) => ({ value: op, label: labelOf(op) }));
@@ -414,7 +417,7 @@ export default function FilterBuilder({
     const set = (v: string) => update(n.id, second ? { value2: v } : { value: v });
     const choice = choiceInput(n, second ? n.value2 : n.value, set);
     if (choice) return choice;
-    const kind = DATE_OPS.includes(n.op) ? dateKind(typeOf(n.column)) : null;
+    const kind = DATE_OPS.includes(n.op) ? dateKind(typeOf(n.column), dbKind) : null;
     return (
       <Input
         ref={

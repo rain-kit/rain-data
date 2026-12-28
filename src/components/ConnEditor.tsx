@@ -1,12 +1,12 @@
 import { ArrowLeft, Check, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
-import { connApi } from "../lib/api";
+import { connApi, errorMessage, settingsApi } from "../lib/api";
 import { loadGroups } from "../lib/groups";
-import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, type ConnColor } from "../lib/format";
+import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, isLinux, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, type ConnColor } from "../lib/format";
 import { tm, useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
 import { awsRegionOf } from "../lib/search";
-import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type SaveConnReq, type SearchAuth, type SslMode } from "../lib/types";
+import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type OracleRole, type SaveConnReq, type SearchAuth, type SslMode } from "../lib/types";
 import { netFromConn, netToReq, ProxyFields, SecretInput, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
 import KindIcon from "./KindIcon";
 import { SshPanel } from "./SshEditor";
@@ -84,8 +84,18 @@ interface Form {
   awsRegion: string;
   awsTemporary: boolean;
   awsSessionToken: string;
+  /** Oracle 的服务名；oracleSid 为 true 时是 SID。 */
+  oracleService: string;
+  oracleSid: boolean;
+  oracleRole: OracleRole;
+  oracleClientDir: string;
   net: NetForm;
 }
+
+/** 下载 Oracle Instant Client 的页面。 */
+const ORACLE_CLIENT_URL = "https://www.oracle.com/database/technologies/instant-client/downloads.html";
+/** 会写进连接描述符，不能带它的语法字符；规则和后端的 oracle::valid_name 一致。 */
+const ORACLE_NAME_RE = /^[^()='"\\\s]*$/;
 
 const isSearchKind = (k: DbKind) => k === "elasticsearch" || k === "opensearch";
 /** 新建搜索引擎连接时的默认值：Elasticsearch 用 HTTP、不认证；OpenSearch 默认开启安全插件，用 HTTPS 和 admin。 */
@@ -235,6 +245,10 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     awsRegion: c?.search?.aws?.region ?? "",
     awsTemporary: !!c?.search?.aws?.temporary,
     awsSessionToken: "",
+    oracleService: c?.oracle?.service ?? "",
+    oracleSid: !!c?.oracle?.sid,
+    oracleRole: c?.oracle?.role ?? "default",
+    oracleClientDir: c?.oracle?.clientDir ?? "",
     net: withSearchSsl(netFromConn(c), c ? null : k),
   };
   return isSearchKind(k) && form.searchUrlMode ? { ...form, searchUrl: searchUrlOf(form) } : form;
@@ -270,7 +284,8 @@ function toReq(form: Form, id: string): SaveConnReq {
     password: f.password,
     savePassword: f.savePassword,
     clearPassword: f.clearPassword,
-    database: f.database.trim(),
+    // Oracle 没有默认数据库一项，打开后用登录用户的模式。
+    database: f.kind === "oracle" ? "" : f.database.trim(),
     showDatabases: f.showDatabases
       .split(/[\n,]/)
       .map((s) => s.trim())
@@ -307,7 +322,11 @@ function toReq(form: Form, id: string): SaveConnReq {
               : undefined,
         }
       : undefined,
-    ...netToReq(f.net, f.kind),
+    oracle:
+      f.kind === "oracle"
+        ? { service: f.oracleService.trim(), sid: f.oracleSid, role: f.oracleRole, clientDir: f.oracleClientDir.trim() }
+        : undefined,
+    ...netToReq(f.kind === "oracle" ? { ...f.net, ssl: { ...f.net.ssl, mode: "disable" } } : f.net, f.kind),
   };
 }
 
@@ -336,6 +355,8 @@ export default function ConnEditor({
   /** 新建时先选数据库类型，再填写连接信息。 */
   const [step, setStep] = useState<"kind" | "form">(conn ? "form" : "kind");
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
+  /** 检测 Oracle 客户端库的结果。 */
+  const [client, setClient] = useState<{ state: "checking" } | { state: "ok"; version: string; restart: boolean } | { state: "error"; message: string } | null>(null);
   const [kinds, setKinds] = useState<KindInfo[]>([]);
 
   useEffect(() => {
@@ -346,6 +367,7 @@ export default function ConnEditor({
     if (!open) return;
     setF(fromConn(conn, kind, group));
     setErrors({});
+    setClient(null);
     setTab("general");
     setStep(conn ? "form" : "kind");
   }, [open, conn, kind, group]);
@@ -357,6 +379,7 @@ export default function ConnEditor({
   const kv = info?.caps.model === "keyValue";
   const search = isSearchKind(f.kind);
   const sql = !kv && !search;
+  const oracle = f.kind === "oracle";
   const https = isHttps(f.net.ssl.mode);
   const aws = search && f.searchAuth === "aws";
   const detectedRegion = aws ? awsRegionOf(f.searchUrlMode ? (parseFormUrl(f)?.host ?? "") : f.host) : "";
@@ -378,7 +401,7 @@ export default function ConnEditor({
   };
 
   const setKind = (k: DbKind) => {
-    if (k === "sqlite" && (tab === "ssh" || tab === "ssl")) setTab("general");
+    if ((k === "sqlite" && (tab === "ssh" || tab === "ssl")) || (k === "oracle" && tab === "ssl")) setTab("general");
     setF((prev) => {
       const parsed = isSearchKind(prev.kind) && prev.searchUrlMode ? parseFormUrl(prev) : null;
       const cur = parsed ? applySearchUrl(prev, parsed) : prev;
@@ -460,6 +483,12 @@ export default function ConnEditor({
         if (search && !SEARCH_PATH_RE.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
       }
       if (!f.user.trim() && !info?.caps.optionalUser) e.user = t("err.conn.userRequired");
+      if (oracle) {
+        const name = f.oracleService.trim();
+        if (!name) e.oracleService = t("err.conn.oracleServiceRequired");
+        else if (!ORACLE_NAME_RE.test(name)) e.oracleService = t("err.conn.oracleNameInvalid", { value: name });
+        if (!e.host && !ORACLE_NAME_RE.test(f.host.trim())) e.host = t("err.conn.oracleNameInvalid", { value: f.host.trim() });
+      }
       if (aws) {
         const region = f.awsRegion.trim().toLowerCase();
         if (!f.user.trim()) e.user = t("err.conn.awsKeyRequired");
@@ -546,6 +575,26 @@ export default function ConnEditor({
     }
   };
 
+  const checkClient = async (dir = f.oracleClientDir) => {
+    setClient({ state: "checking" });
+    try {
+      setClient({ state: "ok", ...(await connApi.oracleClient(dir)) });
+    } catch (e) {
+      setClient({ state: "error", message: errorMessage(e) });
+    }
+  };
+
+  const pickClient = async () => {
+    try {
+      const p = await connApi.pickOracleClient();
+      if (!p) return;
+      set("oracleClientDir", p);
+      checkClient(p);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
   const onEnter = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") submit();
   };
@@ -581,7 +630,7 @@ export default function ConnEditor({
       >
         <div className="flex flex-col gap-3">
           <span className="text-xs text-muted">{t("editor.pickKind")}</span>
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-4 gap-2.5">
             {KINDS.map((k) => {
               const active = f.kind === k;
               return (
@@ -651,7 +700,7 @@ export default function ConnEditor({
               ? []
               : [
                   { value: "ssh" as EditorTab, label: tabLabel("ssh", <Network size={14} />, "SSH") },
-                  { value: "ssl" as EditorTab, label: tabLabel("ssl", <Lock size={14} />, "SSL") },
+                  ...(oracle ? [] : [{ value: "ssl" as EditorTab, label: tabLabel("ssl", <Lock size={14} />, "SSL") }]),
                 ]),
             { value: "advanced" as EditorTab, label: tabLabel("advanced", <SlidersHorizontal size={14} />, t("editor.tab.advanced")) },
           ]}
@@ -763,6 +812,36 @@ export default function ConnEditor({
                           value={f.port}
                           invalid={!!errors.port}
                           onChange={(e) => set("port", e.target.value)}
+                          onKeyDown={onEnter}
+                        />
+                      </Field>
+                    </div>
+                  )}
+                  {oracle && (
+                    <div className="flex items-start gap-3">
+                      <Field label={t("editor.oracle.by")}>
+                        <Segmented
+                          className="self-start"
+                          value={f.oracleSid ? "sid" : "service"}
+                          options={[
+                            { value: "service", label: t("editor.oracle.service") },
+                            { value: "sid", label: "SID" },
+                          ]}
+                          onChange={(v) => set("oracleSid", v === "sid")}
+                        />
+                      </Field>
+                      <Field
+                        label={t(f.oracleSid ? "editor.oracle.sid" : "editor.oracle.service")}
+                        error={errors.oracleService}
+                        hint={t(f.oracleSid ? "editor.oracle.sidHint" : "editor.oracle.serviceHint")}
+                        className="min-w-0 flex-1"
+                      >
+                        <Input
+                          mono
+                          placeholder={f.oracleSid ? "ORCL" : "ORCLPDB1"}
+                          value={f.oracleService}
+                          invalid={!!errors.oracleService}
+                          onChange={(e) => set("oracleService", e.target.value)}
                           onKeyDown={onEnter}
                         />
                       </Field>
@@ -939,7 +1018,60 @@ export default function ConnEditor({
                       )}
                     </>
                   )}
-                  {search ? null : kv && f.cluster ? null : kv ? (
+                  {oracle && (
+                    <>
+                      <Field label={t("editor.oracle.role")}>
+                        <Segmented<OracleRole>
+                          className="self-start"
+                          value={f.oracleRole}
+                          options={[
+                            { value: "default", label: t("editor.oracle.roleDefault") },
+                            { value: "sysdba", label: "SYSDBA" },
+                            { value: "sysoper", label: "SYSOPER" },
+                          ]}
+                          onChange={(v) => set("oracleRole", v)}
+                        />
+                      </Field>
+                      <Field label={t("editor.oracle.clientDir")} hint={t("editor.oracle.clientDirHint")}>
+                        <div className="flex gap-2">
+                          <Input
+                            mono
+                            className="min-w-0 flex-1"
+                            placeholder={t("editor.oracle.clientDirPlaceholder")}
+                            value={f.oracleClientDir}
+                            onChange={(e) => {
+                              set("oracleClientDir", e.target.value);
+                              setClient(null);
+                            }}
+                            onKeyDown={onEnter}
+                          />
+                          <Button type="button" icon={<FolderOpen size={14} />} onClick={pickClient}>
+                            {t("editor.browse")}
+                          </Button>
+                          <Button type="button" disabled={client?.state === "checking"} onClick={() => checkClient()}>
+                            {t(client?.state === "checking" ? "editor.oracle.checking" : "editor.oracle.check")}
+                          </Button>
+                        </div>
+                      </Field>
+                      <div className="-mt-1.5 flex flex-col gap-1 text-xs">
+                        {isLinux && <span className="text-muted">{t("editor.oracle.clientDirLinux")}</span>}
+                        {client?.state === "ok" && (
+                          <span className={client.restart ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"}>
+                            {t(client.restart ? "editor.oracle.clientRestart" : "editor.oracle.clientOk", { version: client.version })}
+                          </span>
+                        )}
+                        {client?.state === "error" && <span className="whitespace-pre-wrap break-words text-red-600 dark:text-red-400">{client.message}</span>}
+                        <button
+                          type="button"
+                          className="self-start text-accent hover:underline"
+                          onClick={() => settingsApi.openUrl(ORACLE_CLIENT_URL).catch(toast.error)}
+                        >
+                          {t("editor.oracle.download")}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {search || oracle ? null : kv && f.cluster ? null : kv ? (
                     <Field label={t("editor.dbNumber")} error={errors.database} hint={t("editor.dbNumberHint")}>
                       <Input
                         mono
@@ -1105,9 +1237,9 @@ export default function ConnEditor({
             )}
             {!file && !search && (
               <Field
-                label={t("editor.showDatabases")}
+                label={t(oracle ? "editor.showSchemas" : "editor.showDatabases")}
                 error={errors.showDatabases}
-                hint={t(kv ? "editor.showDatabasesHintKv" : "editor.showDatabasesHint")}
+                hint={t(kv ? "editor.showDatabasesHintKv" : oracle ? "editor.showSchemasHint" : "editor.showDatabasesHint")}
               >
                 <textarea
                   rows={4}

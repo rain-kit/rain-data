@@ -26,11 +26,11 @@ use crate::core::db::{
 };
 use crate::core::dump::{self, Content, drop_if_exists, sort_views};
 use crate::core::export::is_number;
-use crate::core::schema::TableDef;
+use crate::core::schema::{ColumnDef, TableDef};
 use crate::core::sql::ddl::Scope;
 use crate::core::sql::design::{self, TableDdl};
 use crate::core::sql::dml::{self, bin_literal, text_literal};
-use crate::core::sql::split::split;
+use crate::core::sql::split::{finish, split};
 use crate::core::sync::convert::{ColumnMap, ConvertOptions, NameCase, convert_table};
 use crate::core::sync::diff::requalify;
 use crate::core::sync::schema::{ObjectDef, read_schema, table_order};
@@ -494,6 +494,11 @@ impl Out {
     async fn exec(&mut self, sql: &str) -> Result<(), DbError> {
         match self {
             Out::Db(s) => s.execute(sql, &mut Discard).await,
+            // Oracle 的删除语句放在匿名块里，见 dump::drop_if_exists。
+            Out::File(w) if sql.starts_with("BEGIN\n") => w
+                .write_all(finish(sql, DbKind::Oracle).as_bytes())
+                .and_then(|_| w.write_all(b"\n"))
+                .map_err(|e| DbError::lost(e.to_string())),
             Out::File(w) => w
                 .write_all(sql.as_bytes())
                 .and_then(|_| w.write_all(b";\n"))
@@ -557,6 +562,11 @@ struct TableWrite {
     errors: u64,
     started: Instant,
     in_tx: bool,
+}
+
+/// 对象名称区分大小写。
+fn exact_names(kind: DbKind) -> bool {
+    matches!(kind, DbKind::Postgres | DbKind::Oracle)
 }
 
 struct Engine<'a> {
@@ -692,13 +702,13 @@ impl Engine<'_> {
         true
     }
 
-    /// 目标里同名的对象：PostgreSQL 区分大小写，其他数据库不区分。
+    /// 目标里同名的对象：PostgreSQL、Oracle 区分大小写，其他数据库不区分。
     fn find_existing(&self, kinds: &[ObjectKind], name: &str) -> Option<String> {
         let list = || self.existing.iter().filter(|o| kinds.contains(&o.kind));
         list()
             .find(|o| o.name == name)
             .or_else(|| {
-                (self.to != DbKind::Postgres)
+                (!exact_names(self.to))
                     .then(|| list().find(|o| o.name.eq_ignore_ascii_case(name)))
                     .flatten()
             })
@@ -712,6 +722,12 @@ impl Engine<'_> {
                 "SET time_zone = '+00:00'",
             ],
             DbKind::Postgres => vec!["SET TIME ZONE 'UTC'", "SET extra_float_digits = 3"],
+            // 时区写成偏移，其他数据库不一定认识地区名。
+            DbKind::Oracle if self.to != DbKind::Oracle => vec![
+                "ALTER SESSION SET TIME_ZONE = '+00:00'",
+                "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'",
+            ],
+            DbKind::Oracle => vec!["ALTER SESSION SET TIME_ZONE = '+00:00'"],
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
         };
         if snapshot {
@@ -721,6 +737,7 @@ impl Engine<'_> {
                     "START TRANSACTION WITH CONSISTENT SNAPSHOT",
                 ][..],
                 DbKind::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"][..],
+                DbKind::Oracle => &["SET TRANSACTION READ ONLY"][..],
                 DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                     &["BEGIN"][..]
                 }
@@ -745,7 +762,7 @@ impl Engine<'_> {
     /// 源的定义原文换成目标的库名（模式名），否则会在源的位置创建对象。
     fn object_ddl(&self, o: &ObjectDef) -> String {
         match self.to {
-            DbKind::Mysql => requalify(
+            DbKind::Mysql | DbKind::Oracle => requalify(
                 self.to,
                 &o.ddl,
                 &self.source.database,
@@ -776,6 +793,11 @@ impl Engine<'_> {
                  LEFT JOIN pg_index i ON i.indexrelid = c.oid LEFT JOIN pg_class t ON t.oid = i.indrelid \
                  WHERE n.nspname = {}",
                 self.lit(&self.target.schema)
+            ),
+            DbKind::Oracle => format!(
+                "SELECT index_name, table_name FROM all_indexes WHERE owner = {0} \
+                 UNION ALL SELECT constraint_name, table_name FROM all_constraints WHERE owner = {0}",
+                self.lit(&self.target.database)
             ),
             _ => {
                 let db = if self.target.database.is_empty() {
@@ -833,6 +855,7 @@ impl Engine<'_> {
                 "SET check_function_bodies = false",
                 "SET client_min_messages = warning",
             ],
+            DbKind::Oracle => vec!["ALTER SESSION SET TIME_ZONE = '+00:00'"],
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
         };
         if self.opts.disable_fk_checks {
@@ -841,7 +864,7 @@ impl Engine<'_> {
                 DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                     stmts.push("PRAGMA foreign_keys = OFF")
                 }
-                DbKind::Postgres => {}
+                DbKind::Postgres | DbKind::Oracle => {}
             }
         }
         let (database, schema) = (self.target.database.clone(), self.target.schema.clone());
@@ -1041,7 +1064,14 @@ impl Engine<'_> {
 
     /// 转换后的建表语句，出错时记录。
     fn table_ddl(&mut self, p: &TablePlan) -> Option<TableDdl> {
-        match design::create_table_parts(self.scope(), &p.target) {
+        // Oracle 的标识列先建成可以写入指定的值，数据写完再恢复，见 copy_data。
+        let open =
+            (self.to == DbKind::Oracle && self.opts.content != Content::Structure).then(|| {
+                let mut t = p.target.clone();
+                t.columns.iter_mut().for_each(|c| c.always = false);
+                t
+            });
+        match design::create_table_parts(self.scope(), open.as_ref().unwrap_or(&p.target)) {
             Ok(d) => Some(d),
             Err(m) => {
                 let name = p.target.name.clone();
@@ -1130,6 +1160,17 @@ impl Engine<'_> {
             return;
         }
         let first = w.read - rows.len() as u64 + 1;
+        if self.file() && !dml::multi_row_files(self.to) {
+            for (i, r) in rows.iter().enumerate() {
+                let sql = format!("{} {r}", w.head);
+                if let Err(e) = self.out.exec(&sql).await {
+                    self.row_failed(w, first + i as u64, &sql, e);
+                    return;
+                }
+                w.rows += 1;
+            }
+            return;
+        }
         let sql = format!("{}\n{}", w.head, rows.join(",\n"));
         let retry = self.opts.continue_on_error && rows.len() > 1 && !self.file();
         match self.exec_guarded(&sql, retry && w.in_tx).await {
@@ -1233,8 +1274,11 @@ impl Engine<'_> {
             for m in p.columns.iter().filter(|m| m.copy) {
                 match info
                     .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(&m.target) && !c.generated)
-                {
+                    .find(|c| c.name == m.target && !c.generated)
+                    .or_else(|| {
+                        info.iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(&m.target) && !c.generated)
+                    }) {
                     Some(c) => cols.push((m, c.name.clone(), family(self.to, &c.type_name))),
                     None => self.entry(
                         Level::Warn,
@@ -1295,6 +1339,7 @@ impl Engine<'_> {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        let cols_named: Vec<String> = cols.iter().map(|(_, n, _)| n.clone()).collect();
         let pg_src = self.from == DbKind::Postgres;
         let mut w = TableWrite {
             index,
@@ -1363,6 +1408,26 @@ impl Engine<'_> {
             }
         }
         self.table_event(&w, TableState::Running);
+
+        // Oracle 往标识列写入指定的值：修改表会提交事务，在事务前后执行。
+        let identities = self.identities(&cols_named, p, existed).await;
+        if existed {
+            for c in identities.iter().filter(|c| c.always) {
+                let sql = design::identity_open(&target, &c.name);
+                if let Err(e) = self.out.exec(&sql).await {
+                    self.fail(
+                        msg!(
+                            "transfer.log.copyFailed",
+                            "复制表 {name} 的数据失败",
+                            name = &name
+                        ),
+                        &sql,
+                        e,
+                    );
+                    return TableState::Failed;
+                }
+            }
+        }
 
         if w.in_tx
             && let Err(e) = self.out.exec(dml::begin(self.to)).await
@@ -1456,6 +1521,21 @@ impl Engine<'_> {
                 }
             }
         }
+        // 停止或出错后也要恢复标识列。
+        for c in &identities {
+            let sql = design::identity_close(&target, c);
+            if let Err(e) = self.out.exec(&sql).await {
+                self.fail(
+                    msg!(
+                        "transfer.log.sequenceFailed",
+                        "设置表 {name} 的自增值失败",
+                        name = &name
+                    ),
+                    &sql,
+                    e,
+                );
+            }
+        }
         self.rows += w.rows;
         let state = if failed || (w.errors > 0 && !self.opts.continue_on_error) {
             TableState::Failed
@@ -1472,6 +1552,36 @@ impl Engine<'_> {
         }
         self.table_event(&w, state);
         state
+    }
+
+    /// 目标是 Oracle 时要写入的标识列。
+    async fn identities(
+        &mut self,
+        columns: &[String],
+        p: &TablePlan,
+        existed: bool,
+    ) -> Vec<ColumnDef> {
+        if self.to != DbKind::Oracle {
+            return Vec::new();
+        }
+        let def = if existed {
+            let (db, schema) = (self.target.database.clone(), self.target.schema.clone());
+            match self.out.session() {
+                Some(s) => s
+                    .table_def(&db, &schema, &p.target.name)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            }
+        } else {
+            Some(p.target.clone())
+        };
+        def.map(|d| d.columns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.auto_increment && columns.contains(&c.name))
+            .collect()
     }
 
     /// PostgreSQL 的标识列：数据写完后把序列设到最大值之后。
@@ -1619,8 +1729,7 @@ impl Engine<'_> {
         if same_place
             && plans.iter().any(|p| {
                 p.target.name == p.source.name
-                    || (self.to != DbKind::Postgres
-                        && p.target.name.eq_ignore_ascii_case(&p.source.name))
+                    || (!exact_names(self.to) && p.target.name.eq_ignore_ascii_case(&p.source.name))
             })
         {
             return Err(error::TRANSFER_SAME_TARGET.err());
@@ -1701,7 +1810,8 @@ impl Engine<'_> {
         }
         // 目标检查外键时，被引用的表要等引用它的表清空后才能清空：写入前从子表开始一起清空。
         // 级联删除的外键不需要这样，仍在每张表的事务里清空，出错时可以回滚。
-        let checked = self.to == DbKind::Postgres || !self.opts.disable_fk_checks;
+        let checked =
+            matches!(self.to, DbKind::Postgres | DbKind::Oracle) || !self.opts.disable_fk_checks;
         if data
             && self.opts.empty
             && !self.file()

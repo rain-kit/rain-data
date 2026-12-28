@@ -2,6 +2,7 @@
 
 pub mod explain;
 pub mod mysql;
+pub mod oracle;
 pub mod postgres;
 pub mod sqlite;
 
@@ -36,16 +37,18 @@ pub enum DbKind {
     Redis,
     Elasticsearch,
     Opensearch,
+    Oracle,
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 6] = [
+    pub const ALL: [DbKind; 7] = [
         DbKind::Mysql,
         DbKind::Postgres,
         DbKind::Sqlite,
         DbKind::Redis,
         DbKind::Elasticsearch,
         DbKind::Opensearch,
+        DbKind::Oracle,
     ];
 
     /// 连接可选的字符集，不支持选择时为空。
@@ -96,6 +99,12 @@ pub struct Capabilities {
     pub database_per_session: bool,
     /// 有多个数据库可选。
     pub databases: bool,
+    /// 数据库这一层其实是模式（Oracle）：界面上称为模式，不能新建和删除。
+    pub databases_are_schemas: bool,
+    /// 有表设计器。
+    pub table_design: bool,
+    /// 可以参与数据传输、数据同步和结构同步。
+    pub transfer: bool,
     /// 能取消正在执行的语句。
     pub cancel: bool,
     /// 有 TRUNCATE TABLE。
@@ -114,6 +123,10 @@ pub struct Capabilities {
     pub on_update: bool,
     /// 有函数和存储过程。
     pub routines: bool,
+    /// 函数和存储过程可以新建、修改和执行，否则只能查看定义。
+    pub routine_edit: bool,
+    /// 有服务器监控页（变量、进程等）。
+    pub monitor: bool,
     /// 有定时执行的事件（MySQL 的 `CREATE EVENT`）。
     pub events: bool,
     /// 视图的 ALGORITHM、DEFINER、SQL SECURITY 选项。
@@ -150,6 +163,7 @@ impl DbKind {
             DbKind::Sqlite => 0,
             DbKind::Redis => 6379,
             DbKind::Elasticsearch | DbKind::Opensearch => 9200,
+            DbKind::Oracle => 1521,
         }
     }
 
@@ -167,6 +181,9 @@ impl DbKind {
                 schemas: false,
                 database_per_session: false,
                 databases: true,
+                databases_are_schemas: false,
+                table_design: true,
+                transfer: true,
                 cancel: true,
                 truncate: true,
                 maintenance: true,
@@ -176,6 +193,8 @@ impl DbKind {
                 column_order: true,
                 on_update: true,
                 routines: true,
+                routine_edit: true,
+                monitor: true,
                 events: true,
                 view_options: true,
                 check_option: true,
@@ -197,6 +216,9 @@ impl DbKind {
                 schemas: true,
                 database_per_session: true,
                 databases: true,
+                databases_are_schemas: false,
+                table_design: true,
+                transfer: true,
                 cancel: true,
                 truncate: true,
                 maintenance: false,
@@ -206,6 +228,8 @@ impl DbKind {
                 column_order: false,
                 on_update: false,
                 routines: true,
+                routine_edit: true,
+                monitor: true,
                 events: false,
                 view_options: false,
                 check_option: true,
@@ -227,6 +251,9 @@ impl DbKind {
                 schemas: false,
                 database_per_session: false,
                 databases: false,
+                databases_are_schemas: false,
+                table_design: true,
+                transfer: true,
                 cancel: true,
                 truncate: false,
                 maintenance: false,
@@ -236,6 +263,8 @@ impl DbKind {
                 column_order: true,
                 on_update: false,
                 routines: false,
+                routine_edit: false,
+                monitor: true,
                 events: false,
                 view_options: false,
                 check_option: false,
@@ -257,6 +286,9 @@ impl DbKind {
                 schemas: false,
                 database_per_session: false,
                 databases: true,
+                databases_are_schemas: false,
+                table_design: false,
+                transfer: false,
                 cancel: true,
                 truncate: false,
                 maintenance: false,
@@ -266,6 +298,8 @@ impl DbKind {
                 column_order: false,
                 on_update: false,
                 routines: false,
+                routine_edit: false,
+                monitor: true,
                 events: false,
                 view_options: false,
                 check_option: false,
@@ -287,6 +321,9 @@ impl DbKind {
                 schemas: false,
                 database_per_session: false,
                 databases: false,
+                databases_are_schemas: false,
+                table_design: false,
+                transfer: false,
                 cancel: true,
                 truncate: false,
                 maintenance: false,
@@ -296,6 +333,8 @@ impl DbKind {
                 column_order: false,
                 on_update: false,
                 routines: false,
+                routine_edit: false,
+                monitor: true,
                 events: false,
                 view_options: false,
                 check_option: false,
@@ -310,6 +349,41 @@ impl DbKind {
                 error_aborts_tx: false,
                 system_databases: &[],
             },
+            DbKind::Oracle => Capabilities {
+                model: DataModel::Sql,
+                optional_user: false,
+                ssl_prefer: false,
+                schemas: false,
+                database_per_session: false,
+                databases: true,
+                databases_are_schemas: true,
+                table_design: true,
+                transfer: true,
+                cancel: true,
+                truncate: true,
+                maintenance: false,
+                comments: true,
+                charset: false,
+                table_options: false,
+                column_order: false,
+                on_update: false,
+                routines: true,
+                routine_edit: false,
+                monitor: false,
+                events: false,
+                view_options: false,
+                check_option: true,
+                processes: false,
+                server_status: false,
+                variable_scope: false,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: true,
+                users: false,
+                batch: Batch::None,
+                error_aborts_tx: false,
+                system_databases: oracle::SYSTEM_SCHEMAS,
+            },
         }
     }
 
@@ -317,7 +391,7 @@ impl DbKind {
         self.caps().model == DataModel::Sql
     }
 
-    /// 给标识符加引号，内部的引号按 SQL 规则重复一次。
+    /// 给标识符加引号，内部的引号按 SQL 规则重复一次（Oracle 的标识符里不能有双引号）。
     pub fn quote_ident(self, name: &str) -> String {
         match self {
             DbKind::Mysql => format!("`{}`", name.replace('`', "``")),
@@ -325,16 +399,17 @@ impl DbKind {
             | DbKind::Sqlite
             | DbKind::Redis
             | DbKind::Elasticsearch
-            | DbKind::Opensearch => {
+            | DbKind::Opensearch
+            | DbKind::Oracle => {
                 format!("\"{}\"", name.replace('"', "\"\""))
             }
         }
     }
 
-    /// 表的完整名称：MySQL 是库名.表名，PostgreSQL 是模式名.表名，SQLite 是库名.表名（main 库省略）。
+    /// 表的完整名称：MySQL 是库名.表名，Oracle 是模式名.表名（模式在 database 里），PostgreSQL 是模式名.表名，SQLite 是库名.表名（main 库省略）。
     pub fn qualified(self, database: &str, schema: &str, table: &str) -> String {
         let prefix = match self {
-            DbKind::Mysql => database,
+            DbKind::Mysql | DbKind::Oracle => database,
             DbKind::Postgres => schema,
             DbKind::Sqlite if database == "main" => "",
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => database,
@@ -418,6 +493,34 @@ pub struct SentinelOptions {
     pub password: String,
 }
 
+/// Oracle 连接特有的设置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OracleOptions {
+    /// 服务名；sid 为 true 时是 SID。
+    pub service: String,
+    pub sid: bool,
+    pub role: OracleRole,
+    /// Oracle Instant Client 所在目录，为空时由系统查找。
+    pub client_dir: String,
+}
+
+impl OracleOptions {
+    pub fn is_default(&self) -> bool {
+        *self == OracleOptions::default()
+    }
+}
+
+/// 以什么身份登录 Oracle。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OracleRole {
+    #[default]
+    Default,
+    Sysdba,
+    Sysoper,
+}
+
 /// 建立会话所需的参数，密码已经填好。
 #[derive(Clone)]
 pub struct ConnectOptions {
@@ -450,6 +553,8 @@ pub struct ConnectOptions {
     pub sentinel: Option<Arc<SentinelOptions>>,
     /// Redis Cluster 的种子节点（第一个是 host 和 port），不为空时按 Cluster 连接。
     pub cluster: Option<Arc<Vec<(String, u16)>>>,
+    /// Oracle 的服务名、角色和客户端库目录。
+    pub oracle: OracleOptions,
 }
 
 impl ConnectOptions {
@@ -478,6 +583,7 @@ impl fmt::Debug for ConnectOptions {
             .field("tunnel", &self.dialer.is_some())
             .field("sentinel", &self.sentinel.as_ref().map(|s| &s.master))
             .field("cluster", &self.cluster.is_some())
+            .field("oracle", &self.oracle)
             .finish_non_exhaustive()
     }
 }
@@ -650,11 +756,17 @@ pub trait ResultSink: Send {
     fn wants_source(&self) -> bool {
         false
     }
+    /// 要接收 [`ResultSink::message`]。Oracle 要多查一次才能拿到输出，只在需要时查。
+    fn wants_messages(&self) -> bool {
+        false
+    }
     async fn columns(&mut self, columns: Vec<Column>);
     /// 返回 false 表示不再需要后面的行，驱动停止读取当前结果集。
     async fn rows(&mut self, rows: Vec<Vec<Cell>>) -> bool;
     /// affected 是不返回行的语句影响的行数。
     async fn done(&mut self, affected: Option<u64>);
+    /// 语句执行时数据库输出的文字（Oracle 的 DBMS_OUTPUT、编译警告），不关心时忽略。
+    async fn message(&mut self, _text: String) {}
 }
 
 /// 在另一个任务里中断会话上正在执行的语句。
@@ -883,6 +995,10 @@ pub trait Session: Send {
         schema: &str,
         table: &str,
     ) -> DbResult<Option<TableDef>>;
+    /// 调用 table_defs 时一批多少张表：一次查询读出这么多，批次之间检查是否停止、报告进度。
+    fn read_batch(&self) -> usize {
+        crate::core::sync::schema::READ_BATCH
+    }
     /// 一次读出多张表的结构（结构比较用），按 tables 的顺序，不存在的表跳过。默认逐张调用 table_def。
     async fn table_defs(
         &mut self,
@@ -951,6 +1067,10 @@ pub trait Session: Send {
     /// 实时语法检查用的信息：版本、表名大小写规则、不带前缀的表名的查找范围，以及同一连接下各库或模式的表。
     async fn lint_info(&mut self, _database: &str) -> DbResult<LintInfo> {
         Ok(LintInfo::default())
+    }
+    /// 一条语句的执行计划，不执行语句本身。返回 None 时由 [`explain::explain`] 用 EXPLAIN 语句读取。
+    async fn explain(&mut self, _sql: &str) -> DbResult<Option<explain::Plan>> {
+        Ok(None)
     }
     /// 用户和权限页的服务器信息：可以编辑的项和各级可以授予的权限。
     async fn user_info(&mut self) -> DbResult<UserInfo> {
@@ -1068,6 +1188,7 @@ pub async fn connect(opts: &ConnectOptions) -> DbResult<Box<dyn Session>> {
         DbKind::Mysql => Box::new(mysql::MysqlSession::connect(opts).await?),
         DbKind::Postgres => Box::new(postgres::PgSession::connect(opts).await?),
         DbKind::Sqlite => Box::new(sqlite::SqliteSession::open(opts).await?),
+        DbKind::Oracle => Box::new(oracle::OracleSession::connect(opts).await?),
         DbKind::Redis => return Err(DbError::new("Redis does not support SQL sessions")),
         DbKind::Elasticsearch | DbKind::Opensearch => {
             return Err(DbError::new(
@@ -1085,6 +1206,7 @@ pub fn init_statements(opts: &ConnectOptions) -> Vec<String> {
         let lit = crate::core::sql::dml::text_literal(opts.kind, tz, true);
         out.push(match opts.kind {
             DbKind::Postgres => format!("SET TIME ZONE {lit}"),
+            DbKind::Oracle => format!("ALTER SESSION SET TIME_ZONE = {lit}"),
             _ => format!("SET time_zone = {lit}"),
         });
     }
@@ -1219,6 +1341,7 @@ mod tests {
             forward: None,
             sentinel: None,
             cluster: None,
+            oracle: Default::default(),
         };
         assert_eq!(
             init_statements(&o),
@@ -1227,6 +1350,8 @@ mod tests {
         o.kind = DbKind::Mysql;
         o.init_sql.clear();
         assert_eq!(init_statements(&o), ["SET time_zone = 'UTC'"]);
+        o.kind = DbKind::Oracle;
+        assert_eq!(init_statements(&o), ["ALTER SESSION SET TIME_ZONE = 'UTC'"]);
         o.kind = DbKind::Sqlite;
         assert!(init_statements(&o).is_empty());
     }

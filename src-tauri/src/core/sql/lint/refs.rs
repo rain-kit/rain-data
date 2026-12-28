@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use super::syntax::keyword_at;
+use super::syntax::{keyword_at, unsupported};
 use super::token::{Scan, T};
 use super::{Diag, LintContext, LintIndex, Script, Severity, cte_list};
 use crate::core::db::DbKind;
@@ -129,6 +129,23 @@ fn implicit_column(kind: DbKind, name: &str) -> bool {
             name,
             "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" | "oid"
         ),
+        // 伪列和不带括号的函数。
+        DbKind::Oracle => matches!(
+            name,
+            "ROWID"
+                | "ROWNUM"
+                | "LEVEL"
+                | "ORA_ROWSCN"
+                | "OBJECT_ID"
+                | "OBJECT_VALUE"
+                | "SYSDATE"
+                | "SYSTIMESTAMP"
+                | "USER"
+                | "UID"
+                | "SESSIONTIMEZONE"
+                | "DBTIMEZONE"
+                | "LOCALTIMESTAMP"
+        ),
         _ => false,
     }
 }
@@ -147,6 +164,9 @@ struct Walker<'s, 'a> {
 }
 
 pub(super) fn check(scan: &Scan, kind: DbKind, ctx: &LintContext, script: &Script) -> Vec<Diag> {
+    if kind == DbKind::Oracle && unsupported(scan, kind) {
+        return Vec::new();
+    }
     let mut w = Walker {
         scan,
         kind,
@@ -610,7 +630,7 @@ impl<'s, 'a> Walker<'s, 'a> {
             return;
         }
         let t = self.scan.toks[tok];
-        let message = if self.kind == DbKind::Postgres {
+        let message = if self.kind != DbKind::Mysql && self.kind != DbKind::Sqlite {
             msg!("lint.unknownSchema", "模式 {schema} 不存在", schema = name)
         } else {
             msg!(

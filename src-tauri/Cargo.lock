@@ -3431,6 +3431,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "odpic-sys"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "920b5474a5128a9f0232df5a0ffc50aaa5b077b29b8b06ab0131985ac82793ed"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4066,7 +4075,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rain-data"
-version = "0.1.30"
+version = "0.2.0"
 dependencies = [
  "aes",
  "async-trait",
@@ -4084,6 +4093,7 @@ dependencies = [
  "hmac",
  "mysql_async",
  "native-tls",
+ "odpic-sys",
  "postgres-native-tls",
  "redis",
  "reqwest",

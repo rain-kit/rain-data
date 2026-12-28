@@ -173,9 +173,10 @@ export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, 
     case "notNull":
       return `${col} IS NOT NULL`;
     case "isEmpty":
-      return `(${col} IS NULL OR ${text} = '')`;
+      // Oracle 的空字符串就是 NULL。
+      return kind === "oracle" ? `${col} IS NULL` : `(${col} IS NULL OR ${text} = '')`;
     case "notEmpty":
-      return `(${col} IS NOT NULL AND ${text} <> '')`;
+      return kind === "oracle" ? `${col} IS NOT NULL` : `(${col} IS NOT NULL AND ${text} <> '')`;
     case "match":
     case "matchPhrase":
     case "queryString":
@@ -187,9 +188,10 @@ export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, 
 
 export type DateKind = "date" | "datetime" | "time";
 
-/** 按列的类型名判断日期时间类型；MySQL、PostgreSQL 是驱动给出的类型，SQLite 是建表时声明的类型。 */
-export function dateKind(typeName: string): DateKind | null {
+/** 按列的类型名判断日期时间类型；SQLite 是建表时声明的类型，其他是驱动给出的类型。Oracle 的 DATE 带时间。 */
+export function dateKind(typeName: string, kind: DbKind | undefined): DateKind | null {
   const t = typeName.trim().toLowerCase();
+  if (kind === "oracle" && t === "date") return "datetime";
   if (/^(datetime|timestamp|smalldatetime)/.test(t)) return "datetime";
   if (/^date\b/.test(t)) return "date";
   if (/^time(tz)?\b/.test(t)) return "time";
@@ -216,15 +218,21 @@ const BINARY_TYPE = /blob|binary|bytea|image/i;
 const NUMBER_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween", "in", "notIn", "isNull", "notNull"];
 const CHOICE_OPS: FilterOp[] = ["eq", "ne", "in", "notIn", "isNull", "notNull"];
 const SET_OPS: FilterOp[] = ["eq", "ne", "contains", "notContains", "isNull", "notNull", "isEmpty", "notEmpty"];
+/** Oracle 的大字段不能用 = 和 IN 比较，LONG 只能判断是否为 NULL。 */
+const LOB_OPS: FilterOp[] = ["contains", "notContains", "startsWith", "endsWith", "isNull", "notNull"];
 const TIME_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween", "isNull", "notNull"];
 
 /** 列能用的运算符：按枚举、SET、日期时间、数值、二进制区分，其余列可以用除日期范围以外的全部。 */
-export function opsFor(typeName: string, numeric: boolean, choice: ColumnChoice | undefined): FilterOp[] {
+export function opsFor(typeName: string, numeric: boolean, choice: ColumnChoice | undefined, kind: DbKind | undefined): FilterOp[] {
   if (choice?.kind === "set") return SET_OPS;
   if (choice) return CHOICE_OPS;
-  const date = dateKind(typeName);
+  const date = dateKind(typeName, kind);
   if (date) return date === "time" ? TIME_OPS : ["dateRange", ...TIME_OPS];
   if (BINARY_TYPE.test(typeName)) return ["isNull", "notNull"];
+  if (kind === "oracle") {
+    if (/^(raw|bfile|long|xmltype|json|vector)\b/i.test(typeName)) return ["isNull", "notNull"];
+    if (/^n?clob\b/i.test(typeName)) return LOB_OPS;
+  }
   if (numeric) return NUMBER_OPS;
   return FILTER_OPS.filter((op) => op !== "dateRange");
 }

@@ -1,6 +1,6 @@
 //! 语法检查：用 sqlparser 按方言解析一条语句，只报第一个错误。
 
-use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{Dialect, MySqlDialect, OracleDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::{Parser, ParserError};
 
 use super::token::{Scan, T};
@@ -10,8 +10,9 @@ use crate::core::db::DbKind;
 /// 检查的语句类型（开头的关键字）。DDL、存储过程等写法 sqlparser 覆盖不全，暂不检查。
 pub(super) fn checked(first: &str, kind: DbKind) -> bool {
     match first {
-        "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" => true,
-        "REPLACE" => kind != DbKind::Postgres,
+        "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" => true,
+        "VALUES" => kind != DbKind::Oracle,
+        "REPLACE" => !matches!(kind, DbKind::Postgres | DbKind::Oracle),
         _ => false,
     }
 }
@@ -183,6 +184,67 @@ const SQLITE_STARTS: &[&str] = &[
     "WITH",
 ];
 
+/// Oracle 可以作为语句开头的关键字（PL/SQL 整段是一条语句）。
+const ORACLE_STARTS: &[&str] = &[
+    "ADMINISTER",
+    "ALTER",
+    "ANALYZE",
+    "ASSOCIATE",
+    "AUDIT",
+    "BEGIN",
+    "CALL",
+    "COMMENT",
+    "COMMIT",
+    "CREATE",
+    "DECLARE",
+    "DELETE",
+    "DISASSOCIATE",
+    "DROP",
+    "EXPLAIN",
+    "FLASHBACK",
+    "GRANT",
+    "INSERT",
+    "LOCK",
+    "MERGE",
+    "NOAUDIT",
+    "PURGE",
+    "RENAME",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "TRUNCATE",
+    "UPDATE",
+    "WITH",
+];
+
+/// 含有这些词的 Oracle 语句不检查：解析器不认识，或者有表里没有的伪列和别名规则。
+const ORACLE_SKIPPED: &[&str] = &[
+    "CONNECT",
+    "PRIOR",
+    "MODEL",
+    "PIVOT",
+    "UNPIVOT",
+    "MINUS",
+    "KEEP",
+    "MATCH_RECOGNIZE",
+    "VERSIONS",
+    "SAMPLE",
+    "MULTISET",
+    "XMLTABLE",
+    "JSON_TABLE",
+    "GRAPH_TABLE",
+    "CONTAINERS",
+    "CYCLE",
+    "UNIQUE",
+    "ERRORS",
+    "CURSOR",
+    "THE",
+    "RETURNING",
+    "RETURN",
+];
+
 /// 拼写建议里同样接近时优先的常用语句。
 const COMMON_STARTS: &[&str] = &[
     "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "WITH", "SHOW", "SET",
@@ -194,6 +256,7 @@ fn statement_starts(kind: DbKind) -> &'static [&'static str] {
         DbKind::Mysql => MYSQL_STARTS,
         DbKind::Postgres => POSTGRES_STARTS,
         DbKind::Sqlite => SQLITE_STARTS,
+        DbKind::Oracle => ORACLE_STARTS,
         DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &[],
     }
 }
@@ -312,7 +375,7 @@ const BEFORE_STRING: &[&str] = &[
 ];
 
 /// sqlparser 不认识但数据库支持的写法，含有它们的语句不检查。
-fn unsupported(scan: &Scan, kind: DbKind) -> bool {
+pub(super) fn unsupported(scan: &Scan, kind: DbKind) -> bool {
     if scan.special_comment {
         return true;
     }
@@ -381,6 +444,17 @@ fn unsupported(scan: &Scan, kind: DbKind) -> bool {
                 || (any(i, &["ISNULL", "NOTNULL"]) && !scan.punct(i + 1, '('))
         }
         DbKind::Sqlite => any(i, &["ISNULL", "NOTNULL"]) && !scan.punct(i + 1, '('),
+        DbKind::Oracle => {
+            any(i, ORACLE_SKIPPED)
+                // 数据库链接 `t@link`、外连接 `a.id = b.id(+)`、闪回查询 `t AS OF …`。
+                || scan.punct(i, '@')
+                || scan.text(i).starts_with('@')
+                || (scan.punct(i, '(') && scan.punct(i + 1, '+') && scan.punct(i + 2, ')'))
+                || (scan.is(i, "AS") && scan.is(i + 1, "OF"))
+                || (scan.is(i, "TABLE") && scan.punct(i + 1, '('))
+                || (scan.is(i, "INSERT") && any(i + 1, &["ALL", "FIRST"]))
+                || (scan.is(i, "WITH") && any(i + 1, &["FUNCTION", "PROCEDURE"]))
+        }
         _ => false,
     })
 }
@@ -394,6 +468,7 @@ pub(super) fn check(text: &str, scan: &Scan, kind: DbKind) -> Result<(), Diag> {
         DbKind::Mysql => &MySqlDialect {},
         DbKind::Postgres => &PostgreSqlDialect {},
         DbKind::Sqlite => &SQLiteDialect {},
+        DbKind::Oracle => &OracleDialect {},
         DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => return Ok(()),
     };
     let msg = match Parser::parse_sql(dialect, text) {

@@ -212,6 +212,8 @@ export default function InfoPanel({
       [t("info.file"), c.kind === "sqlite" ? c.file : ""],
       [t("editor.host"), c.kind === "sqlite" ? "" : c.host],
       [t("editor.port"), c.kind === "sqlite" ? "" : String(c.port || DEFAULT_PORT[c.kind])],
+      [t(c.oracle?.sid ? "editor.oracle.sid" : "editor.oracle.service"), c.oracle?.service],
+      [t("editor.oracle.role"), c.oracle && c.oracle.role !== "default" ? c.oracle.role.toUpperCase() : ""],
       [t("search.editor.path"), c.search?.path],
       [t("search.editor.auth"), c.search && t(`search.auth.${c.search.auth}`)],
       [t("editor.user"), !c.search || c.search.auth === "basic" ? c.user : ""],
@@ -278,9 +280,9 @@ export default function InfoPanel({
     let copyValue: string;
     let kindLabel: string;
     if (target.type === "database") {
-      icon = schema ? <FolderTree size={18} className="text-muted" /> : conn.caps.databases ? <Database size={18} className="text-amber-600 dark:text-amber-400" /> : <KindIcon kind={conn.kind} size={18} />;
+      icon = schema || conn.caps.databasesAreSchemas ? <FolderTree size={18} className="text-muted" /> : conn.caps.databases ? <Database size={18} className="text-amber-600 dark:text-amber-400" /> : <KindIcon kind={conn.kind} size={18} />;
       name = copyValue = schema || (conn.caps.databases ? database : conn.name);
-      kindLabel = t(schema ? "info.kind.schema" : "info.kind.database");
+      kindLabel = t(schema || conn.caps.databasesAreSchemas ? "info.kind.schema" : "info.kind.database");
     } else {
       const kind = ddlKind ?? target.obj.kind;
       icon = <ObjectIcon kind={kind} size={18} />;
@@ -323,7 +325,7 @@ export default function InfoPanel({
     if ("error" in cur) return withHeader(errorText(cur.error));
 
     const where: Item[] = [
-      [t("info.database"), conn.caps.databases ? database : ""],
+      [t(conn.caps.databasesAreSchemas ? "info.schema" : "info.database"), conn.caps.databases ? database : ""],
       [t("info.schema"), schema],
     ];
     let items: Item[];
@@ -350,7 +352,7 @@ export default function InfoPanel({
         <>
           {header}
           {section(t("info.conn"), connItems(conn, true))}
-          {section(t(schema ? "info.kind.schema" : "info.kind.database"), dbItems)}
+          {section(t(schema || conn.caps.databasesAreSchemas ? "info.kind.schema" : "info.kind.database"), dbItems)}
         </>
       );
     } else if (target.type === "object" && isRelation(target.obj.kind)) {

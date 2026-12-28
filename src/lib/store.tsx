@@ -141,7 +141,7 @@ export const useConns = () => useContext(ConnsContext);
 /** 关系型数据库的连接：数据传输、结构同步和数据同步只能选择这些。 */
 export function useSqlConns() {
   const { conns } = useConns();
-  return useMemo(() => conns.filter((c) => c.caps.model === "sql"), [conns]);
+  return useMemo(() => conns.filter((c) => c.caps.transfer), [conns]);
 }
 
 function ConnsProvider({ children }: { children: ReactNode }) {

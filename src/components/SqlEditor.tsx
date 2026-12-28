@@ -8,7 +8,7 @@ import {
   type CompletionContext,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, toggleComment } from "@codemirror/commands";
-import { keywordCompletionSource, MySQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite, type SQLNamespace } from "@codemirror/lang-sql";
+import { keywordCompletionSource, MySQL, PLSQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite, type SQLNamespace } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, indentOnInput, LanguageSupport, StreamLanguage, syntaxHighlighting, type StringStream } from "@codemirror/language";
 import { forceLinting, linter, type Diagnostic } from "@codemirror/lint";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
@@ -92,7 +92,18 @@ const SQLITE = SQLDialect.define({
     "strftime julianday unixepoch last_insert_rowid typeof ifnull iif instr printf unicode hex unhex zeroblob random randomblob substr json_extract json_object json_array json_valid",
 });
 
-const DIALECT: Record<DbKind, SQLDialect> = { mysql: MYSQL, postgres: POSTGRES, sqlite: SQLITE, redis: SQLITE, elasticsearch: SQLITE, opensearch: SQLITE };
+/** 去掉方言里的 SQL*Plus 命令；双引号里是标识符，没加引号的名称不区分大小写。 */
+const ORACLE = SQLDialect.define({
+  ...PLSQL.spec,
+  doubleQuotedStrings: false,
+  caseInsensitiveIdentifiers: true,
+  keywords: `${PLSQL.spec.keywords ?? ""} accessible always apply body bulk byte cascade char_cs collate connect_by_root continue cross cube cycle editionable errors execute explain fetch first flashback following force full generated grouping identity indextype inner invisible join keep last lateral left listagg log materialized matched merge minvalue maxvalue natural nocache nocycle nolog nomaxvalue nominvalue noneditionable nulls offset out over partition percent pipelined pivot plan preceding prebuilt purge query recursive reject respect right rollup sample scn sequence sets siblings skip storage subpartition sysdate systimestamp temporary ties timestamp trigger unbounded unpivot using versions virtual visible within xmltable json_table exception elsif loop raise returning rowtype type`,
+  types: `${PLSQL.spec.types ?? ""} binary_float binary_double bfile blob clob nclob interval json long nchar number nvarchar2 raw rowid timestamp urowid varchar2 vector xmltype zone boolean`,
+  builtin:
+    "abs add_months ascii asciistr bitand cast ceil chr coalesce concat convert count cume_dist current_date current_timestamp dbms_lob dbms_metadata dbms_output dbms_random dbms_scheduler dbms_session dbms_sql dbms_stats decode dense_rank dump empty_blob empty_clob extract first_value floor from_tz greatest hextoraw initcap instr json_arrayagg json_object json_objectagg json_query json_value lag last_day last_value lead least length lengthb listagg ln localtimestamp lower lpad ltrim max min mod months_between nchr new_time next_day ntile nullif numtodsinterval numtoyminterval nvl nvl2 ora_hash power put_line rank ratio_to_report rawtohex regexp_count regexp_instr regexp_like regexp_replace regexp_substr replace round row_number rpad rtrim sign soundex sqlcode sqlerrm sqrt standard_hash substr substrb sum sys_connect_by_path sys_context sys_extract_utc sys_guid to_binary_double to_char to_clob to_date to_dsinterval to_lob to_nclob to_number to_timestamp to_timestamp_tz to_yminterval translate treat trim trunc uid upper user userenv utl_raw vsize xmlagg xmlelement xmlforest xmlserialize",
+});
+
+const DIALECT: Record<DbKind, SQLDialect> = { mysql: MYSQL, postgres: POSTGRES, sqlite: SQLITE, oracle: ORACLE, redis: SQLITE, elasticsearch: SQLITE, opensearch: SQLITE };
 
 /** Redis 命令行：每行第一个词是命令名，引号里是字符串，# 开头的行是注释。 */
 const redisLanguage = StreamLanguage.define<{ first: boolean }>({

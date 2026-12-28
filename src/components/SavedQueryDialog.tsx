@@ -43,6 +43,7 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
 
   const conn = conns.find((c) => c.id === connId);
   const pickDatabase = !!conn?.caps.databases;
+  const asSchema = !!conn?.caps.databasesAreSchemas;
   const databases = db.states[connId]?.info?.databases ?? [];
   /** 只能保存到同一类连接：关系型数据库之间，或搜索引擎之间。 */
   const model = conns.find((c) => c.id === task?.location?.connId)?.caps.model ?? "sql";
@@ -66,7 +67,7 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
     const v = name.trim();
     if (!v) return setError(t("err.objectNameEmpty"));
     const location = task.location && { connId, database: pickDatabase ? database : "main" };
-    if (location && !location.database) return setDbError(t("savedQuery.needDatabase"));
+    if (location && !location.database) return setDbError(t(asSchema ? "savedQuery.needSchema" : "savedQuery.needDatabase"));
     setBusy(true);
     try {
       await task.submit(v, location);
@@ -94,7 +95,7 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
       }
     >
       <div className="flex flex-col gap-3">
-        <Field label={t("savedQuery.name")} error={error} hint={task?.location ? t(model === "search" ? "savedQuery.hintConn" : "savedQuery.hint") : undefined}>
+        <Field label={t("savedQuery.name")} error={error} hint={task?.location ? t(model === "search" ? "savedQuery.hintConn" : asSchema ? "savedQuery.hintSchema" : "savedQuery.hint") : undefined}>
           <Input
             autoFocus
             value={name}
@@ -115,13 +116,13 @@ export default function SavedQueryDialog({ task, onClose }: { task: SavedQueryTa
               <Select value={connId} options={connOptions} onChange={changeConn} />
             </Field>
             {pickDatabase && (
-              <Field label={t("query.database")} error={dbError}>
+              <Field label={t(asSchema ? "query.schema" : "query.database")} error={dbError}>
                 <Select
                   value={database}
                   options={dbOptions}
                   invalid={!!dbError}
-                  placeholder={t("query.noDatabase")}
-                  searchPlaceholder={databases.length > 10 ? t("savedQuery.searchDatabase") : undefined}
+                  placeholder={t(asSchema ? "query.noSchema" : "query.noDatabase")}
+                  searchPlaceholder={databases.length > 10 ? t(asSchema ? "savedQuery.searchSchema" : "savedQuery.searchDatabase") : undefined}
                   onChange={(d) => {
                     setDatabase(d);
                     setDbError("");

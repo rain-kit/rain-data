@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use super::lexer::Lexer;
+use super::split::is_plsql;
 use crate::core::db::DbKind;
 
 /// 语句开头的关键字（大写），没有时为空字符串。
@@ -48,6 +50,15 @@ fn body_start(sql: &str, kind: DbKind) -> usize {
     i
 }
 
+/// 提交事务的语句。
+pub fn is_commit(sql: &str, kind: DbKind) -> bool {
+    match first_keyword(sql, kind).as_str() {
+        "COMMIT" => true,
+        "END" => kind != DbKind::Oracle,
+        _ => false,
+    }
+}
+
 /// 语句对事务的影响。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tx {
@@ -57,6 +68,7 @@ pub enum Tx {
 }
 
 /// 开始、结束事务的语句；MySQL 的 DDL 等语句会隐式提交，也算结束。
+/// Oracle 没有 BEGIN（是 PL/SQL 块），用 SET TRANSACTION 开始事务，DDL 同样会隐式提交。
 pub fn tx_effect(sql: &str, kind: DbKind) -> Option<Tx> {
     let w = keywords(sql, kind, 4);
     let second = w.get(1).map_or("", String::as_str);
@@ -64,6 +76,16 @@ pub fn tx_effect(sql: &str, kind: DbKind) -> Option<Tx> {
     let chain = w.windows(2).any(|p| p[0] == "AND" && p[1] == "CHAIN");
     let to = second == "TO"
         || (matches!(second, "WORK" | "TRANSACTION") && w.get(2).is_some_and(|x| x == "TO"));
+    if kind == DbKind::Oracle {
+        return match w.first().map_or("", String::as_str) {
+            "SET" if second == "TRANSACTION" => Some(Tx::Begin),
+            "COMMIT" => Some(Tx::End),
+            "ROLLBACK" if !to => Some(Tx::End),
+            "ALTER" if matches!(second, "SESSION" | "SYSTEM") => None,
+            _ if is_ddl(sql, kind) => Some(Tx::End),
+            _ => None,
+        };
+    }
     match w.first().map_or("", String::as_str) {
         "BEGIN" | "START" => Some(Tx::Begin),
         "COMMIT" | "END" | "ABORT" | "ROLLBACK" if chain => Some(Tx::Begin),
@@ -76,6 +98,35 @@ pub fn tx_effect(sql: &str, kind: DbKind) -> Option<Tx> {
         }
         _ => None,
     }
+}
+
+/// 修改对象定义或权限的语句，Oracle 执行它们时会先提交当前的事务。
+fn is_ddl(sql: &str, kind: DbKind) -> bool {
+    matches!(
+        first_keyword(sql, kind).as_str(),
+        "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "TRUNCATE"
+            | "RENAME"
+            | "GRANT"
+            | "REVOKE"
+            | "COMMENT"
+            | "ANALYZE"
+            | "AUDIT"
+            | "NOAUDIT"
+            | "FLASHBACK"
+            | "PURGE"
+            | "ASSOCIATE"
+            | "DISASSOCIATE"
+    )
+}
+
+/// 执行前会隐式提交未提交的修改，手动提交时要先提醒。
+pub fn implicit_commit(sql: &str, kind: DbKind) -> bool {
+    kind == DbKind::Oracle
+        && tx_effect(sql, kind) == Some(Tx::End)
+        && !matches!(first_keyword(sql, kind).as_str(), "COMMIT" | "ROLLBACK")
 }
 
 /// 可能返回结果集的语句。
@@ -94,17 +145,23 @@ pub fn returns_rows(sql: &str, kind: DbKind) -> bool {
     )
 }
 
-/// 增删改语句：INSERT、UPDATE、DELETE，以及 MySQL、SQLite 的 REPLACE。
+/// 增删改语句：INSERT、UPDATE、DELETE，MySQL、SQLite 的 REPLACE，以及 Oracle 的 MERGE。
 pub fn is_dml(sql: &str, kind: DbKind) -> bool {
-    matches!(
-        first_keyword(sql, kind).as_str(),
-        "INSERT" | "UPDATE" | "DELETE" | "REPLACE"
-    )
+    let first = first_keyword(sql, kind);
+    matches!(first.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")
+        || (kind == DbKind::Oracle && first == "MERGE")
 }
 
 /// 只读取数据的语句，只读连接只允许执行这些。
 /// 白名单之外的都算写入：SET、BEGIN 等也可能把会话改回可写（数据库层面另有只读设置兜底）。
 pub fn is_read_only(sql: &str, kind: DbKind) -> bool {
+    if kind == DbKind::Oracle {
+        // WITH 里可以定义函数，函数能用自治事务写入；FOR UPDATE 会锁行。
+        return matches!(first_keyword(sql, kind).as_str(), "SELECT" | "WITH")
+            && !is_plsql(sql)
+            && !with_function(sql)
+            && !for_update(sql);
+    }
     matches!(
         first_keyword(sql, kind).as_str(),
         "SELECT"
@@ -118,6 +175,31 @@ pub fn is_read_only(sql: &str, kind: DbKind) -> bool {
             | "USE"
             | "HELP"
     ) || (kind == DbKind::Sqlite && is_query_pragma(sql))
+}
+
+/// Oracle 的 `WITH FUNCTION ...` 和 `WITH PROCEDURE ...`。
+fn with_function(sql: &str) -> bool {
+    let mut lx = Lexer::new(sql);
+    let mut with = false;
+    while let Some((_, _, t)) = lx.next() {
+        if with && (t.is("FUNCTION") || t.is("PROCEDURE")) {
+            return true;
+        }
+        with = t.is("WITH");
+    }
+    false
+}
+
+fn for_update(sql: &str) -> bool {
+    let mut lx = Lexer::new(sql);
+    let mut after_for = false;
+    while let Some((_, _, t)) = lx.next() {
+        if after_for && t.is("UPDATE") {
+            return true;
+        }
+        after_for = t.is("FOR");
+    }
+    false
 }
 
 /// 只读取数据并返回结果集的语句，重新执行没有副作用（导出查询结果时会重新执行）。
@@ -249,6 +331,48 @@ mod tests {
         ));
         assert!(!is_read_only("begin read write", DbKind::Postgres));
         assert!(!is_read_only("", DbKind::Postgres));
+    }
+
+    #[test]
+    fn oracle() {
+        let k = DbKind::Oracle;
+        for sql in [
+            "SELECT * FROM t",
+            "with x as (select 1 a from dual) select * from x",
+            "/* c */ (SELECT 1 FROM dual)",
+        ] {
+            assert!(is_read_only(sql, k), "{sql}");
+            assert_eq!(tx_effect(sql, k), None, "{sql}");
+        }
+        for sql in [
+            "BEGIN p; END;",
+            "DECLARE n NUMBER; BEGIN NULL; END;",
+            "CALL p()",
+            "MERGE INTO t USING u ON (t.a = u.a) WHEN MATCHED THEN UPDATE SET b = 1",
+            "SELECT * FROM t FOR UPDATE",
+            "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual",
+            "WITH PROCEDURE p IS BEGIN NULL; END; SELECT 1 FROM dual",
+            "SET ROLE ALL",
+            "SET TRANSACTION READ WRITE",
+            "ALTER SESSION SET READ_ONLY = FALSE",
+            "EXPLAIN PLAN FOR SELECT 1 FROM dual",
+            "LOCK TABLE t IN EXCLUSIVE MODE",
+            "COMMIT",
+            "",
+        ] {
+            assert!(!is_read_only(sql, k), "{sql}");
+        }
+        assert_eq!(tx_effect("BEGIN NULL; END;", k), None);
+        assert_eq!(tx_effect("set transaction read write", k), Some(Tx::Begin));
+        assert_eq!(tx_effect("commit", k), Some(Tx::End));
+        assert_eq!(tx_effect("rollback to savepoint a", k), None);
+        assert_eq!(tx_effect("alter session set x = 1", k), None);
+        assert!(implicit_commit("comment on table t is 'x'", k));
+        assert!(implicit_commit("CREATE TABLE t (a NUMBER)", k));
+        assert!(!implicit_commit("ROLLBACK", k));
+        assert!(!implicit_commit("CREATE TABLE t (a int)", DbKind::Mysql));
+        assert!(is_dml("merge into t using u on (1 = 1)", k));
+        assert!(!is_dml("merge into t using u on (1 = 1)", DbKind::Postgres));
     }
 
     #[test]

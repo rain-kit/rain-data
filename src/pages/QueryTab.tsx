@@ -64,6 +64,8 @@ interface StmtResult {
   database?: string;
   /** 语句前面注释的最后一行，用作结果标签的名称。 */
   name?: string;
+  /** 执行时数据库输出的文字，按顺序。 */
+  messages?: string[];
 }
 
 interface Summary {
@@ -131,24 +133,28 @@ interface Props {
 /** 一次执行的语句超过这么多条时，底部栏显示进度和条数。 */
 const PROGRESS_MIN = 10;
 
-const unquote = (name: string) => name.trim().replace(/^[`"[]|[`"\]]$/g, "");
+/** 去掉引号；Oracle 里没加引号的名称按大写查找。 */
+const unquote = (name: string, kind: DbKind) => {
+  const s = name.trim();
+  return kind === "oracle" && !s.startsWith('"') ? s.toUpperCase() : s.replace(/^[`"[]|[`"\]]$/g, "");
+};
 
 /** 语句里引用的表（FROM、JOIN、UPDATE、INTO 后面）：[库名或模式名前缀, 表名]，去掉引号，没有前缀时前缀为空。 */
-function tableRefs(sql: string): [string, string][] {
+function tableRefs(sql: string, kind: DbKind): [string, string][] {
   const out = new Map<string, [string, string]>();
-  const re = /\b(?:from|join|update|into)\s+(?:([`"[]?[\w$]+[`"\]]?)\s*\.\s*)?([`"[]?[\w$]+[`"\]]?)/gi;
+  const re = /\b(?:from|join|update|into)\s+(?:([`"[]?[\w$#]+[`"\]]?)\s*\.\s*)?([`"[]?[\w$#]+[`"\]]?)/gi;
   for (const m of sql.matchAll(re)) {
-    const ref: [string, string] = [m[1] ? unquote(m[1]) : "", unquote(m[2])];
+    const ref: [string, string] = [m[1] ? unquote(m[1], kind) : "", unquote(m[2], kind)];
     out.set(ref.join("\u0000"), ref);
   }
   return [...out.values()];
 }
 
 /** 语句里引用的表名，去掉引号和库名前缀。 */
-const referencedTables = (sql: string) => [...new Set(tableRefs(sql).map((r) => r[1]))];
+const referencedTables = (sql: string, kind: DbKind) => [...new Set(tableRefs(sql, kind).map((r) => r[1]))];
 
 /** 带库名或模式名前缀的表。 */
-const prefixedTables = (sql: string) => tableRefs(sql).filter((r) => r[0]);
+const prefixedTables = (sql: string, kind: DbKind) => tableRefs(sql, kind).filter((r) => r[0]);
 
 /** 预览用：去掉多余空白，最多 120 个字符。 */
 const preview = (sql: string) => {
@@ -229,7 +235,7 @@ export default function QueryTab({
   const [summary, setSummary] = useState<Summary | null>(null);
   const [view, setView] = useState<"messages" | "plan" | number>("messages");
   const [plan, setPlan] = useState<Plan | null>(null);
-  const [confirm, setConfirm] = useState<{ sql: string; base: number; writes: number; dangers: Danger[]; bulk: BulkAsk | null } | null>(null);
+  const [confirm, setConfirm] = useState<{ sql: string; base: number; writes: number; dangers: Danger[]; commits: boolean; bulk: BulkAsk | null } | null>(null);
   const [bulkAsk, setBulkAsk] = useState<BulkAsk | null>(null);
   const bulkLive = useRef<BulkState | null>(null);
   const [bulk, setBulk] = useState<BulkState | null>(null);
@@ -465,15 +471,15 @@ export default function QueryTab({
     setDirty(linked && v !== savedDoc.current);
     clearTimeout(scanTimer.current);
     scanTimer.current = window.setTimeout(() => {
-      const next = referencedTables(v);
+      const next = referencedTables(v, conn.kind);
       setReferenced((cur) => (cur.join("\n") === next.join("\n") ? cur : next));
-      const pre = prefixedTables(v);
+      const pre = prefixedTables(v, conn.kind);
       setPrefixed((cur) => (cur.join("\n") === pre.join("\n") ? cur : pre));
     }, 400);
   };
   useEffect(() => {
-    setReferenced(referencedTables(doc.current));
-    setPrefixed(prefixedTables(doc.current));
+    setReferenced(referencedTables(doc.current, conn.kind));
+    setPrefixed(prefixedTables(doc.current, conn.kind));
     return () => clearTimeout(scanTimer.current);
   }, []);
 
@@ -481,15 +487,18 @@ export default function QueryTab({
   const [exporting, setExporting] = useState<{ sql: string; name?: string } | null>(null);
 
   /** 格式化选中部分，没有选中时格式化全部。 */
-  const formatSql = () => {
+  const formatSql = async () => {
     const v = editor.current?.view();
     if (!v) return;
     const sel = v.state.selection.main;
     const [from, to] = sel.empty ? [0, v.state.doc.length] : [sel.from, sel.to];
     const text = v.state.sliceDoc(from, to);
     if (!text.trim()) return;
+    const before = v.state.doc;
     try {
-      const out = formatScript(text, conn.kind, v.state.sliceDoc(0, from));
+      const out = await formatScript(text, conn.kind, v.state.sliceDoc(0, from));
+      // 等待时又改了内容，结果已经对不上。
+      if (!v.state.doc.eq(before)) return;
       v.dispatch({ changes: { from, to, insert: out }, selection: sel.empty ? undefined : { anchor: from, head: from + out.length } });
     } catch (e) {
       toast.error(t("query.formatFailed", { cause: e instanceof Error ? e.message.split("\n")[0] : String(e) }));
@@ -609,6 +618,9 @@ export default function QueryTab({
           case "rows":
             if (cur) for (const r of e.rows) cur.rows.push(r);
             acks.current++;
+            break;
+          case "message":
+            if (cur) (cur.messages ??= []).push(e.text);
             break;
           case "done":
             if (cur) Object.assign(cur, { affected: e.affected, rowCount: e.rows, truncated: e.truncated, elapsedMs: e.elapsedMs });
@@ -747,17 +759,20 @@ export default function QueryTab({
         const dangers = [...new Set(stmts.flatMap((s) => (s.danger ? [s.danger] : [])))];
         const writes = conn.production ? stmts.filter((s) => !s.readOnly).length : 0;
         const dml = stmts.filter((s) => s.dml).length;
+        // 手动提交时，DDL 会把前面没提交的修改一起提交。
+        const ddl = stmts.findIndex((s) => s.commits);
+        const commits = ddl >= 0 && (inTx || (manual && stmts.slice(0, ddl).some((s) => s.dml)));
         const texts = dml > BULK_MIN ? stmts.map((s) => sql.slice(s.start, s.end)) : [];
         const bulkAsk: BulkAsk | null =
           dml > BULK_MIN ? { sql, base, dml, total: stmts.length, ddl: texts.some(isDdl), scope: texts.some(changesScope) } : null;
-        if (dangers.length || writes) return setConfirm({ sql, base, writes, dangers, bulk: bulkAsk });
+        if (dangers.length || writes || commits) return setConfirm({ sql, base, writes, dangers, commits, bulk: bulkAsk });
         if (bulkAsk) return setBulkAsk(bulkAsk);
       } catch (e) {
         return toast.error(e);
       }
       run(sql, base);
     },
-    [run, running, conn.kind, conn.production],
+    [run, running, conn.kind, conn.production, manual, inTx],
   );
 
   const runBulk = (ask: BulkAsk, opts: BulkOpts | null) => {
@@ -890,7 +905,7 @@ export default function QueryTab({
   // 复制为 INSERT / UPDATE 时用语句里的第一个表名，和导出 SQL 的默认表名一致。
   const shownSql = shown?.sql;
   const sqlTable = useMemo(
-    () => (shownSql === undefined ? undefined : { kind: conn.kind, name: quoteIdent(conn.kind, referencedTables(shownSql)[0] ?? "result"), key: [] }),
+    () => (shownSql === undefined ? undefined : { kind: conn.kind, name: quoteIdent(conn.kind, referencedTables(shownSql, conn.kind)[0] ?? "result"), key: [] }),
     [conn.kind, shownSql],
   );
   // 没有注释的结果用保存的查询名称，有多个时从第二个起加序号。
@@ -944,13 +959,13 @@ export default function QueryTab({
           <div className="w-44 min-w-28 shrink" title={t("query.connection")}>
             <Select size="sm" value={conn.id} disabled={running || inTx} options={connOptions} onChange={changeConn} />
           </div>
-          <div className="w-44 min-w-28 shrink" title={t("query.database")}>
+          <div className="w-44 min-w-28 shrink" title={t(conn.caps.databasesAreSchemas ? "query.schema" : "query.database")}>
             <Select
               size="sm"
               value={database}
               disabled={running || inTx || !conn.caps.databases}
               options={dbOptions}
-              placeholder={conn.caps.databases ? t("query.noDatabase") : undefined}
+              placeholder={conn.caps.databases ? t(conn.caps.databasesAreSchemas ? "query.noSchema" : "query.noDatabase") : undefined}
               onChange={changeDatabase}
             />
           </div>
@@ -1153,6 +1168,7 @@ export default function QueryTab({
                             formatDuration(r.elapsedMs),
                           ].join(" · ")}
                   </div>
+                  {r.messages && <div className="mt-1 whitespace-pre-wrap break-words text-ink">{r.messages.join("\n")}</div>}
                 </div>
               </div>
             ))}
@@ -1166,13 +1182,13 @@ export default function QueryTab({
         open={exporting !== null}
         onClose={() => setExporting(null)}
         session={session}
-        name={referencedTables(exporting?.sql ?? "")[0] ?? "result"}
+        name={referencedTables(exporting?.sql ?? "", conn.kind)[0] ?? "result"}
         fileName={exporting?.name}
         source={{ sql: exporting?.sql ?? "" }}
       />
       <Confirm
         open={!!confirm}
-        title={t(confirm?.dangers.length ? "query.dangerTitle" : "conn.productionConfirmTitle")}
+        title={t(confirm?.dangers.length ? "query.dangerTitle" : confirm?.writes ? "conn.productionConfirmTitle" : "query.commitTitle")}
         message={
           <div className="flex flex-col gap-2">
             {!!confirm?.dangers.length && (
@@ -1186,6 +1202,7 @@ export default function QueryTab({
               </>
             )}
             {!!confirm?.writes && <span>{t("conn.productionConfirmRun", { name: conn.name, n: confirm.writes })}</span>}
+            {confirm?.commits && <span>{t("query.commitMessage")}</span>}
             {!!confirm?.dangers.length && !confirm.writes && <span>{t("query.dangerConfirm")}</span>}
           </div>
         }

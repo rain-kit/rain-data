@@ -1377,7 +1377,7 @@ export function SchemaSyncWizard({
 
   let body: ReactNode;
   if (step === 0) {
-    const showPartitions = (srcKind ?? dstConn?.kind) !== "sqlite";
+    const showPartitions = !["sqlite", "oracle"].includes(srcKind ?? dstConn?.kind ?? "");
     const allKindsOn = kinds.length === OBJECT_KINDS.length;
     body = (
       <div className="flex flex-col gap-4">
@@ -1395,7 +1395,7 @@ export function SchemaSyncWizard({
                   value={srcMode}
                   onChange={setSrcMode}
                   options={[
-                    { value: "db", label: t("sync.sourceDb") },
+                    { value: "db", label: t(srcConn?.caps.databasesAreSchemas ? "transfer.schema" : "sync.sourceDb") },
                     { value: "snapshot", label: t("sync.sourceSnapshot") },
                   ]}
                 />

@@ -111,6 +111,7 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
     let mysql = kind == DbKind::Mysql;
     let pg = kind == DbKind::Postgres;
     let sqlite = kind == DbKind::Sqlite;
+    let oracle = kind == DbKind::Oracle;
     let mut s = Scan {
         src,
         toks: Vec::new(),
@@ -200,7 +201,25 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                         && i > 0
                         && matches!(b[i - 1], b'e' | b'E')
                         && (i < 2 || !is_ident(b[i - 2])));
-                match quoted(i, b'\'', backslash) {
+                // Oracle 的 `q'[…]'`、`nq'{…}'`：到对应的结束符加单引号为止。
+                let alternative =
+                    oracle && matches!(b[start..i].to_ascii_lowercase().as_slice(), b"q" | b"nq");
+                let end = match src[i + 1..].chars().next() {
+                    Some(open) if alternative => {
+                        let close = match open {
+                            '[' => ']',
+                            '{' => '}',
+                            '(' => ')',
+                            '<' => '>',
+                            c => c,
+                        };
+                        let from = i + 1 + open.len_utf8();
+                        let tail = format!("{close}'");
+                        src[from..].find(&tail).map(|p| from + p + tail.len())
+                    }
+                    _ => quoted(i, b'\'', backslash),
+                };
+                match end {
                     Some(end) => {
                         push(&mut s, start, end, T::Str);
                         i = end;
@@ -284,7 +303,8 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
             b'@' | b'$' | b':'
                 if b.get(i + 1)
                     .is_some_and(|&n| is_ident(n) || (c == b'@' && n == b'@'))
-                    && (c != b':' || sqlite) =>
+                    && (c != b':' || sqlite || oracle)
+                    && (c != b'@' || !oracle) =>
             {
                 let mut j = i + 1;
                 while j < b.len() && b[j] == b'@' {
@@ -323,7 +343,7 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
             }
             c if is_ident(c) => {
                 let mut j = i;
-                while j < b.len() && (is_ident(b[j]) || b[j] == b'$') {
+                while j < b.len() && (is_ident(b[j]) || b[j] == b'$' || (oracle && b[j] == b'#')) {
                     j += 1;
                 }
                 push(&mut s, i, j, T::Word);

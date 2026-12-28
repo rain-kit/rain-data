@@ -14,7 +14,7 @@ use super::proxy::ProxyService;
 use super::ssh::{SshBundle, SshService};
 use super::tunnel::{ConnDialer, TunnelService, TunnelSpec};
 use crate::core::db::DataModel;
-use crate::core::db::{self, ConnectOptions, Dialer, SentinelOptions, Session};
+use crate::core::db::{self, ConnectOptions, DbKind, Dialer, SentinelOptions, Session};
 use crate::core::proxy::ProxyConfig;
 use crate::core::redis::KvSession;
 use crate::core::redis::cluster::{Connector, format_addr};
@@ -349,6 +349,9 @@ async fn dial(opts: &ConnectOptions) -> ApiResult<Cow<'_, ConnectOptions>> {
 fn connect_error(opts: &ConnectOptions, e: db::DbError) -> ApiError {
     match opts.forward.as_ref().and_then(|f| f.take_error()) {
         Some(m) => error::TUNNEL_FAILED.msg(m),
+        None if opts.kind == DbKind::Oracle && db::oracle::client_missing(&e.message) => {
+            error::ORACLE_CLIENT_MISSING.cause(e)
+        }
         None => error::DB_CONNECT_FAILED.cause(e),
     }
 }
@@ -492,6 +495,7 @@ impl ConnService {
             charset: c.charset.clone(),
             time_zone: c.time_zone.clone(),
             init_sql: c.init_sql.clone(),
+            oracle: c.oracle.clone(),
             ssl: c.ssl.clone(),
             tls_host: String::new(),
             dialer,

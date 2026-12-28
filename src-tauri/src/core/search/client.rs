@@ -503,6 +503,7 @@ mod tests {
             charset: String::new(),
             time_zone: String::new(),
             init_sql: String::new(),
+            oracle: Default::default(),
             ssl: SslConfig {
                 mode: SslMode::Disable,
                 ..Default::default()

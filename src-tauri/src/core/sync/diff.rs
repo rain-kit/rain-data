@@ -15,7 +15,7 @@ use crate::core::schema::{CheckDef, ColumnDef, ForeignKeyDef, IndexDef, IndexPar
 use crate::core::sql::ddl::Scope;
 use crate::core::sql::design;
 use crate::core::sql::lexer::Lexer;
-use crate::core::sql::split::split;
+use crate::core::sql::split::{finish, split};
 use crate::i18n::Msg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +250,7 @@ impl Side<'_> {
     /// 定义里引用本库（模式）对象时的前缀名。
     fn qualifier(&self, kind: DbKind) -> &str {
         match kind {
-            DbKind::Mysql => self.database,
+            DbKind::Mysql | DbKind::Oracle => self.database,
             DbKind::Postgres => self.schema,
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "",
         }
@@ -411,6 +411,10 @@ pub fn plan(
 
 /// 把一条语句收成一行。引号里的换行保留；DELIMITER 脚本的换行是语法的一部分，保持原样。
 fn one_line(sql: &str) -> String {
+    // 单独一行的 / 不能并到前一行。
+    if sql.lines().any(|l| l.trim_end() == "/") {
+        return sql.to_string();
+    }
     if sql.lines().any(|l| {
         l.trim_start()
             .get(..9)
@@ -505,6 +509,10 @@ pub fn script(kind: DbKind, database: &str, schema: &str, steps: &[Step]) -> Str
             ),
             "\n".to_string(),
         ),
+        DbKind::Oracle => (
+            format!("ALTER SESSION SET CURRENT_SCHEMA = {};\n\n", q(database)),
+            "\n".to_string(),
+        ),
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => (
             "PRAGMA foreign_keys = OFF;\n\n".to_string(),
             "\n\nPRAGMA foreign_keys = ON;\n".to_string(),
@@ -533,7 +541,8 @@ fn is_view(k: ObjectKind) -> bool {
 /// 语句末尾补上分号；最后一行有行注释时分号另起一行。
 fn terminate(sql: &str) -> String {
     let s = sql.trim();
-    if s.ends_with(';') {
+    // Oracle 的 PL/SQL 用单独一行的 / 结束，由 split::finish 加上。
+    if s.ends_with(';') || s.ends_with("\n/") {
         s.to_string()
     } else if s.lines().last().is_some_and(|l| l.contains("--")) {
         format!("{s}\n;")
@@ -1275,9 +1284,9 @@ impl Ctx<'_> {
                 .iter()
                 .any(|c| c.name == merged.primary_key[0] && c.auto_increment);
 
-        // 模拟列的相对顺序，找出位置变动的已有列（PostgreSQL 不调整列顺序）。
+        // 模拟列的相对顺序，找出位置变动的已有列（PostgreSQL、Oracle 不能调整列顺序）。
         let mut moved_origs: HashSet<String> = HashSet::new();
-        if !pg {
+        if !pg && self.kind != DbKind::Oracle {
             let mut order: Vec<String> = old
                 .columns
                 .iter()
@@ -2848,17 +2857,21 @@ impl Ctx<'_> {
             self.src.qualifier(self.kind),
             self.tgt.qualifier(self.kind),
         );
-        let sql = if self.kind == DbKind::Mysql {
-            strip_definer(&sql)
-        } else {
-            sql
-        };
-        terminate(&sql)
+        match self.kind {
+            DbKind::Mysql => terminate(&strip_definer(&sql)),
+            DbKind::Oracle => finish(&sql, self.kind),
+            _ => terminate(&sql),
+        }
     }
 
     fn drop_sql(&self, t: &ObjectDef) -> String {
         let ts = self.tscope();
-        drop_if_exists(self.kind, &t.obj_ref(), &|n| ts.name(n), false)
+        let sql = drop_if_exists(self.kind, &t.obj_ref(), &|n| ts.name(n), false);
+        if self.kind == DbKind::Oracle {
+            finish(&sql, self.kind)
+        } else {
+            sql
+        }
     }
 
     fn drop_phase(&self, k: ObjectKind) -> u8 {
@@ -3209,10 +3222,7 @@ fn auto_inc_text(kind: DbKind, c: &ColumnDef) -> String {
         return String::new();
     }
     match kind {
-        DbKind::Postgres => format!(
-            "IDENTITY ({})",
-            if c.always { "ALWAYS" } else { "BY DEFAULT" }
-        ),
+        DbKind::Postgres | DbKind::Oracle => format!("IDENTITY ({})", design::identity(c)),
         DbKind::Sqlite => "AUTOINCREMENT".into(),
         _ => "AUTO_INCREMENT".into(),
     }
@@ -3261,7 +3271,9 @@ fn column_changes(
         ));
     }
     if mc.auto_increment != oc.auto_increment
-        || (mc.auto_increment && kind == DbKind::Postgres && mc.always != oc.always)
+        || (mc.auto_increment
+            && matches!(kind, DbKind::Postgres | DbKind::Oracle)
+            && mc.always != oc.always)
     {
         out.push(chg(
             "autoIncrement",
@@ -3297,7 +3309,7 @@ fn column_changes(
 
 fn pk_changes(kind: DbKind, old: &TableDef, merged: &TableDef) -> Vec<ItemChange> {
     let mut out = Vec::new();
-    if kind == DbKind::Postgres
+    if matches!(kind, DbKind::Postgres | DbKind::Oracle)
         && !merged.primary_key_name.is_empty()
         && !old.primary_key_name.is_empty()
         && merged.primary_key_name != old.primary_key_name
@@ -3714,7 +3726,9 @@ fn split_type(t: &str) -> (String, Vec<String>) {
 }
 
 fn num(p: &[String], i: usize) -> Option<u64> {
-    p.get(i).and_then(|x| x.parse().ok())
+    // Oracle 的长度可以带单位：`20 char`。
+    p.get(i)
+        .and_then(|x| x.split_whitespace().next()?.parse().ok())
 }
 
 /// 整数类型能表示的十进制位数。
@@ -3730,13 +3744,13 @@ fn int_digits(base: &str) -> Option<u64> {
 }
 
 fn is_decimal(base: &str) -> bool {
-    matches!(base, "decimal" | "numeric" | "dec" | "fixed")
+    matches!(base, "decimal" | "numeric" | "dec" | "fixed" | "number")
 }
 
 fn float_rank(base: &str) -> Option<u8> {
     match base {
-        "real" | "float4" | "float" => Some(0),
-        "double" | "double precision" | "float8" => Some(1),
+        "real" | "float4" | "float" | "binary_float" => Some(0),
+        "double" | "double precision" | "float8" | "binary_double" => Some(1),
         _ => None,
     }
 }
@@ -3746,11 +3760,12 @@ fn text_cap(kind: DbKind, base: &str, p: &[String]) -> Option<u64> {
     let n = num(p, 0);
     Some(match base {
         "char" | "character" | "nchar" | "binary" | "bpchar" => n.unwrap_or(1),
-        "varchar" | "character varying" | "nvarchar" | "varbinary" => n.unwrap_or(u64::MAX),
+        "varchar" | "character varying" | "nvarchar" | "varbinary" | "varchar2" | "nvarchar2"
+        | "raw" => n.unwrap_or(u64::MAX),
         "tinytext" | "tinyblob" => 255,
         "text" | "blob" if kind == DbKind::Mysql => 65_535,
         "mediumtext" | "mediumblob" => 16_777_215,
-        "text" | "blob" | "bytea" | "longtext" | "longblob" | "clob" => u64::MAX,
+        "text" | "blob" | "bytea" | "longtext" | "longblob" | "clob" | "nclob" => u64::MAX,
         _ => return None,
     })
 }

@@ -1053,7 +1053,7 @@ export default function ObjectTree({
       ];
     if (row.type === "loading" || row.type === "empty") return [];
     const c = row.conn;
-    const newDbGroup: MenuItem = { label: t("dbgroup.new"), icon: <FolderPlus size={14} />, onClick: () => askGroup({ type: "db", connId: c.id }) };
+    const newDbGroup: MenuItem = { label: t(c.caps.databasesAreSchemas ? "dbgroup.newSchema" : "dbgroup.new"), icon: <FolderPlus size={14} />, onClick: () => askGroup({ type: "db", connId: c.id }) };
     if (row.type === "dbgroup")
       return [
         newDbGroup,
@@ -1094,7 +1094,7 @@ export default function ObjectTree({
         query,
         ...(open && !c.caps.databases ? [objects("main", "")] : []),
         ...(open ? [reload] : []),
-        ...(open && c.caps.databases && !isKv(c) ? [createDatabase] : []),
+        ...(open && c.caps.databases && !c.caps.databasesAreSchemas && !isKv(c) ? [createDatabase] : []),
         ...(open && hasDatabases(c) ? [newDbGroup] : []),
         ...(open && isKv(c)
           ? [
@@ -1114,7 +1114,7 @@ export default function ObjectTree({
           ? grouped([
               ...(c.caps.users ? [{ label: t("users.open"), icon: <UserCog size={14} />, onClick: () => onOpenUsers(c) }] : []),
               ...actions.transferMenu({ conn: c, database: c.caps.databases ? "" : "main", schema: "" }, !c.caps.databases),
-              { label: t("server.open"), icon: <Activity size={14} />, onClick: () => onOpenServer(c) },
+              ...(c.caps.monitor ? [{ label: t("server.open"), icon: <Activity size={14} />, onClick: () => onOpenServer(c) }] : []),
             ])
           : []),
         { label: t("conn.edit"), icon: <Pencil size={14} />, divider: true, onClick: () => setEditor({ open: true, conn: c }) },
@@ -1147,8 +1147,8 @@ export default function ObjectTree({
           ? []
           : [
               opened
-                ? { label: t("obj.closeDatabase"), icon: <Unplug size={14} />, onClick: () => void db.closeDatabase(c.id, row.database) }
-                : { label: t("obj.openDatabase"), icon: <Plug size={14} />, onClick: () => void openDb(c, row.database, true) },
+                ? { label: t(c.caps.databasesAreSchemas ? "obj.closeSchema" : "obj.closeDatabase"), icon: <Unplug size={14} />, onClick: () => void db.closeDatabase(c.id, row.database) }
+                : { label: t(c.caps.databasesAreSchemas ? "obj.openSchema" : "obj.openDatabase"), icon: <Plug size={14} />, onClick: () => void openDb(c, row.database, true) },
             ]),
         query,
         ...(opened && !c.caps.schemas ? [objects(row.database, "")] : []),
@@ -1166,14 +1166,18 @@ export default function ObjectTree({
             ]
           : []),
         ...grouped(actions.transferMenu(target, !c.caps.schemas, false)),
-        createDatabase,
-        {
-          label: t("obj.dropDatabase"),
-          icon: <Trash2 size={14} />,
-          danger: true,
-          disabled: ro,
-          onClick: () => actions.open({ type: "op", target, op: { type: "dropDatabase", name: row.database } }),
-        },
+        ...(c.caps.databasesAreSchemas
+          ? []
+          : [
+              createDatabase,
+              {
+                label: t("obj.dropDatabase"),
+                icon: <Trash2 size={14} />,
+                danger: true,
+                disabled: ro,
+                onClick: () => actions.open({ type: "op", target, op: { type: "dropDatabase", name: row.database } }),
+              },
+            ]),
       ];
     }
     if (row.type === "schema") {
@@ -1831,7 +1835,7 @@ export default function ObjectTree({
       <Confirm
         open={!!droppingGroup}
         title={t("dbgroup.delete")}
-        message={t("dbgroup.deleteMessage", { name: droppingGroup?.name ?? "", count: droppingGroup?.count ?? 0 })}
+        message={t(conns.find((c) => c.id === droppingGroup?.connId)?.caps.databasesAreSchemas ? "dbgroup.deleteSchemaMessage" : "dbgroup.deleteMessage", { name: droppingGroup?.name ?? "", count: droppingGroup?.count ?? 0 })}
         confirmText={t("common.delete")}
         danger
         onConfirm={() => droppingGroup && removeDbGroup(droppingGroup.connId, droppingGroup.name)}
@@ -1840,7 +1844,7 @@ export default function ObjectTree({
       <Dialog
         open={!!naming}
         onClose={() => setNaming(null)}
-        title={t(naming?.type !== "db" ? "conn.newGroup" : naming.rename !== undefined ? "dbgroup.rename" : "dbgroup.new")}
+        title={t(naming?.type !== "db" ? "conn.newGroup" : naming.rename !== undefined ? "dbgroup.rename" : conns.find((c) => c.id === naming.connId)?.caps.databasesAreSchemas ? "dbgroup.newSchema" : "dbgroup.new")}
         width="max-w-sm"
         footer={
           <>

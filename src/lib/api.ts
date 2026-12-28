@@ -197,6 +197,10 @@ export const connApi = {
   kinds: () => invoke<KindInfo[]>("conn_kinds"),
   /** 选择 SQLite 数据库文件，取消时返回 null。 */
   pickSqliteFile: () => invoke<string | null>("pick_sqlite_file"),
+  /** 选择 Oracle Instant Client 所在的目录，取消时返回 null。 */
+  pickOracleClient: () => invoke<string | null>("pick_oracle_client"),
+  /** 加载 Oracle Instant Client 并返回版本；dir 为空时由系统查找。restart 为真时这个目录要重新启动后才生效。 */
+  oracleClient: (dir: string) => invoke<{ version: string; restart: boolean }>("oracle_client", { dir }),
   /** 选择 SSL 证书或证书私钥文件，取消时返回 null。 */
   pickKeyFile: (kind: "cert" | "key") => invoke<string | null>("pick_key_file", { kind }),
 };

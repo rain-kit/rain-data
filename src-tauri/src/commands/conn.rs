@@ -7,7 +7,7 @@ use tracing::info;
 
 use super::file::{open_filters, pick_save};
 use crate::app::AppState;
-use crate::core::db::{Capabilities, DbKind};
+use crate::core::db::{Capabilities, DbKind, oracle};
 use crate::error::{self, ApiResult};
 use crate::i18n::pick;
 use crate::model::{ConnView, Connection, DbGroup, HostKeyPrompt, SaveConnReq, TestResult};
@@ -129,6 +129,47 @@ pub async fn pick_key_file(app: AppHandle, kind: String) -> ApiResult<Option<Str
     };
     let dlg = open_filters(app.dialog().file().set_title(title), "PEM", exts);
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
+}
+
+/// 选择 Oracle Instant Client 所在的目录，取消时返回 None。
+#[tauri::command]
+pub async fn pick_oracle_client(app: AppHandle) -> ApiResult<Option<String>> {
+    let dlg = app.dialog().file().set_title(pick([
+        "选择 Oracle Instant Client 所在的目录",
+        "選擇 Oracle Instant Client 所在的目錄",
+        "Choose the Oracle Instant Client folder",
+    ]));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dlg.pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    let dir = rx.await.ok().flatten().and_then(|p| p.into_path().ok());
+    Ok(dir.map(|p| p.display().to_string()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OracleClient {
+    version: String,
+    /// 之前已经从另一个目录加载过客户端库，这次的目录要重新启动后才生效。
+    restart: bool,
+}
+
+/// 加载 Oracle Instant Client 并返回它的版本。dir 为空时由系统查找。
+#[tauri::command]
+pub async fn oracle_client(dir: String) -> ApiResult<OracleClient> {
+    let dir = dir.trim().to_string();
+    let version = {
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || oracle::client_version(&dir))
+            .await
+            .map_err(|e| error::ORACLE_CLIENT_MISSING.cause(e))?
+            .map_err(|e| error::ORACLE_CLIENT_MISSING.cause(e))?
+    };
+    Ok(OracleClient {
+        version,
+        restart: oracle::client_dir().is_some_and(|d| d != dir),
+    })
 }
 
 #[tauri::command]

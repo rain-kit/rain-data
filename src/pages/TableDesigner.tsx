@@ -107,8 +107,10 @@ const parseList = (s: string) => splitTop(s);
 const formatList = (parts: IndexPart[]) => parts.map((p) => p.column).join(", ");
 const parseListParts = (s: string) => parseList(s).map(columnPart);
 
-/** 引号里的括号（enum 的值）不算长度。 */
-const SIZE = /^([^'"]*?)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)(.*)$/s;
+/** 引号里的括号（enum 的值）不算长度；Oracle 的长度可以带单位：`varchar2(100 char)`。 */
+const SIZE = /^([^'"]*?)\s*\(\s*(\d+(?:\s+(?:byte|char))?)\s*(?:,\s*(\d+)\s*)?\)(.*)$/is;
+/** 带单位的长度，如 `100 CHAR`。 */
+const UNIT_LENGTH = /^\s*(\d+)\s*(byte|char)\s*$/i;
 /** 长度插在这些后缀前面：`int unsigned` → `int(11) unsigned`、`timestamp with time zone`、`varchar[]`。 */
 const SIZE_BEFORE = /\s+(?:unsigned|signed|zerofill|with(?:out)?\s+time\s+zone)\b|\s*\[/i;
 
@@ -706,13 +708,13 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                         />
                       </Td>
                       <Td>
-                        <CellInput
+                        <LiveInput
                           mono
-                          inputMode="numeric"
                           value={ty.length}
                           disabled={!sized}
-                          onChange={(e) => {
-                            const length = e.target.value.replace(/\D/g, "");
+                          onCommit={(v) => {
+                            const unit = conn.kind === "oracle" ? UNIT_LENGTH.exec(v) : null;
+                            const length = unit ? `${unit[1]} ${unit[2].toUpperCase()}` : v.replace(/\D/g, "");
                             setCol(i, { dataType: joinType(ty.name, length, length ? ty.scale : "") });
                           }}
                         />
@@ -781,9 +783,11 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                   />
                 </Field>
               )}
-              <Field label={t("obj.collation")}>
-                <Select value={col.collation} options={opt(collations(col.charset || def.charset).map((c) => c.name))} onChange={(collation) => setCol(sel, { collation })} />
-              </Field>
+              {(!!info?.collations.length || !!col.collation) && (
+                <Field label={t("obj.collation")}>
+                  <Select value={col.collation} options={opt(collations(col.charset || def.charset).map((c) => c.name))} onChange={(collation) => setCol(sel, { collation })} />
+                </Field>
+              )}
               {caps.onUpdate && (
                 <Field label={t("design.onUpdate")}>
                   <Input mono value={col.onUpdate} placeholder="CURRENT_TIMESTAMP" onChange={(e) => setCol(sel, { onUpdate: e.target.value })} />
@@ -793,10 +797,10 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                 <Input
                   mono
                   value={col.generated}
-                  onChange={(e) => setCol(sel, { generated: e.target.value, ...(col.generated ? {} : { stored: true }) })}
+                  onChange={(e) => setCol(sel, { generated: e.target.value, ...(col.generated ? {} : { stored: !info?.virtualOnly }) })}
                 />
               </Field>
-              {!!col.generated && (
+              {!!col.generated && !info?.virtualOnly && (
                 <Field label={t("design.stored")} hint={t("design.storedHint")}>
                   <div className="flex h-8.5 items-center">
                     <Switch checked={col.stored} onChange={(stored) => setCol(sel, { stored })} label={t("design.stored")} />
@@ -889,7 +893,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                 <Th className="min-w-36">{t("design.fk.columns")}</Th>
                 <Th className="min-w-36">{t("design.fk.refTable")}</Th>
                 <Th className="min-w-36">{t("design.fk.refColumns")}</Th>
-                <Th className="w-32">{t("design.fk.onUpdate")}</Th>
+                {!info?.fkDeleteOnly && <Th className="w-32">{t("design.fk.onUpdate")}</Th>}
                 <Th className="w-32">{t("design.fk.onDelete")}</Th>
                 <Th className="w-10" />
               </tr>
@@ -936,7 +940,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                       onChange={(ps) => setFk(i, { refColumns: ps.map((p) => p.column) })}
                     />
                   </Td>
-                  {(["onUpdate", "onDelete"] as const).map((k) => (
+                  {(info?.fkDeleteOnly ? (["onDelete"] as const) : (["onUpdate", "onDelete"] as const)).map((k) => (
                     <Td key={k}>
                       <select className={cellSelect} value={x[k]} onChange={(e) => setFk(i, { [k]: e.target.value })}>
                         <option value="">{t("obj.default")}</option>

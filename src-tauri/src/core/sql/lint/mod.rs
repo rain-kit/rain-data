@@ -107,10 +107,11 @@ impl Names {
         }
     }
 
-    /// 语句里写的表名、库名或别名：PostgreSQL 没加引号的转成小写，MySQL 按 lower_case_table_names，SQLite 不区分大小写。
+    /// 语句里写的表名、库名或别名：PostgreSQL 没加引号的转成小写，MySQL 按 lower_case_table_names，SQLite 不区分大小写，Oracle 没加引号的转成大写。
     fn table(&self, name: &str, quoted: bool) -> String {
         match self.kind {
-            DbKind::Postgres if quoted => name.to_string(),
+            DbKind::Postgres | DbKind::Oracle if quoted => name.to_string(),
+            DbKind::Oracle => name.to_uppercase(),
             DbKind::Mysql if self.case_sensitive => name.to_string(),
             _ => name.to_lowercase(),
         }
@@ -119,7 +120,7 @@ impl Names {
     /// 服务器上的表名。
     fn stored_table(&self, name: &str) -> String {
         match self.kind {
-            DbKind::Postgres => name.to_string(),
+            DbKind::Postgres | DbKind::Oracle => name.to_string(),
             DbKind::Mysql if self.case_sensitive => name.to_string(),
             _ => name.to_lowercase(),
         }
@@ -157,17 +158,18 @@ impl Names {
         (self.stored_scope(schema), table)
     }
 
-    /// 语句里写的列名：只有 PostgreSQL 加了引号时区分大小写。
+    /// 语句里写的列名：只有 PostgreSQL、Oracle 加了引号时区分大小写。
     fn column(&self, name: &str, quoted: bool) -> String {
         match self.kind {
-            DbKind::Postgres if quoted => name.to_string(),
+            DbKind::Postgres | DbKind::Oracle if quoted => name.to_string(),
+            DbKind::Oracle => name.to_uppercase(),
             _ => name.to_lowercase(),
         }
     }
 
     fn stored_column(&self, name: &str) -> String {
         match self.kind {
-            DbKind::Postgres => name.to_string(),
+            DbKind::Postgres | DbKind::Oracle => name.to_string(),
             _ => name.to_lowercase(),
         }
     }
@@ -289,6 +291,9 @@ impl Script {
                     .any(|i| scan.is(i, "search_path") || scan.is(i, "SCHEMA")) =>
             {
                 self.scope_changed = true
+            }
+            "ALTER" if scan.is(1, "SESSION") => {
+                self.scope_changed |= (0..scan.toks.len()).any(|i| scan.is(i, "CURRENT_SCHEMA"))
             }
             "CREATE" => {
                 let n = scan.toks.len().min(12);
@@ -622,6 +627,65 @@ mod tests {
             )),
             [("DESCENDING", "lint.unexpected")]
         );
+    }
+
+    #[test]
+    fn oracle() {
+        let list = |sql: &str| -> Vec<&'static str> {
+            run(sql, DbKind::Oracle).into_iter().map(|d| d.1).collect()
+        };
+        for sql in [
+            "SELECT * FROM t WHERE a = q'[it's]' AND b = :p FETCH FIRST 5 ROWS ONLY",
+            "SELECT a.id FROM a, b WHERE a.id = b.id(+)",
+            "SELECT LEVEL FROM dual CONNECT BY LEVEL <= 3",
+            "SELECT id FROM a MINUS SELECT id FROM b",
+            "SELECT DATE '2024-01-01', SYSDATE, x$y#z FROM dual",
+            "SELECT LISTAGG(a, ',') WITHIN GROUP (ORDER BY a) FROM t",
+            "SELECT * FROM t@link",
+            "SELECT * FROM t OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY",
+            "SELECT * FROM t FOR UPDATE NOWAIT",
+            "DELETE FROM t WHERE ROWNUM < 3",
+            "DELETE t WHERE a = 1",
+            "UPDATE t SET a = 1 WHERE b = 2",
+            "INSERT INTO t (a) VALUES (1)",
+            "INSERT INTO t (a) VALUES (DEFAULT) RETURNING ROWID INTO :id",
+            "BEGIN\n  NULL;\nEND;\n/\nSELECT 1 FROM dual",
+            "MERGE INTO t USING s ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET t.b = s.b",
+        ] {
+            assert!(list(sql).is_empty(), "{sql}: {:?}", list(sql));
+        }
+        assert_eq!(list("SELECT a,, b FROM t"), ["lint.unexpected"]);
+        assert_eq!(list("SELEC 1 FROM dual"), ["lint.unknownStatementHint"]);
+
+        let info = LintInfo {
+            search: vec!["HR".into(), "PUBLIC".into()],
+            all_scopes: true,
+            case_sensitive: true,
+            relations: vec![
+                ("HR".into(), "EMP".into()),
+                ("PUBLIC".into(), "DUAL".into()),
+            ],
+            ..Default::default()
+        };
+        let refs = |sql: &str| -> Vec<&'static str> {
+            let columns: &[(&str, &[&str])] = &[("EMP", &["ID", "NAME"])];
+            run_with(
+                sql,
+                DbKind::Oracle,
+                LintMode::Full,
+                Some(&info),
+                columns,
+                "HR",
+            )
+            .into_iter()
+            .map(|d| d.1)
+            .collect()
+        };
+        assert!(refs("SELECT e.id, rowid, sysdate FROM emp e").is_empty());
+        assert!(refs("SELECT 1 FROM dual").is_empty());
+        assert_eq!(refs("SELECT * FROM \"emp\""), ["lint.unknownTable"]);
+        assert_eq!(refs("SELECT nope FROM hr.emp"), ["lint.unknownColumnBare"]);
+        assert_eq!(refs("SELECT 1 FROM nope.emp"), ["lint.unknownSchema"]);
     }
 
     #[test]

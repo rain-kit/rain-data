@@ -308,7 +308,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
     const byName = new Map(columns.map((c) => [c.name, c]));
     return (name: string): FilterColumn => {
       const col = byName.get(name);
-      return { numeric: !!col?.numeric, date: col ? dateKind(col.typeName) : null, set: choices.get(name)?.kind === "set" };
+      return { numeric: !!col?.numeric, date: col ? dateKind(col.typeName, conn.kind) : null, set: choices.get(name)?.kind === "set" };
     };
   }, [columns, choices]);
   const builderWhere = useMemo(() => filterSql(conn.kind, nodes, filterInfo), [conn.kind, nodes, filterInfo]);
@@ -924,6 +924,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
 
       {panelOpen && (
         <FilterBuilder
+          dbKind={conn.kind}
           columns={columns}
           choices={choices}
           sqlMode={sqlMode}

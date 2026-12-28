@@ -104,7 +104,7 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &RoutineReq) -> ApiResult<S
     }
     let kind = conn.kind;
     let caps = kind.caps();
-    if !caps.routines && !caps.events {
+    if !caps.routine_edit && !caps.events {
         return Err(unsupported());
     }
     let stmts = routine::source_statements(kind, &req.source);
@@ -120,7 +120,7 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &RoutineReq) -> ApiResult<S
     if !(if obj_kind == ObjectKind::Event {
         caps.events
     } else {
-        caps.routines
+        caps.routine_edit
     }) {
         return Err(unsupported());
     }

@@ -302,6 +302,9 @@ pub struct StmtInfo {
     /// 增删改语句，数量很多时执行前让用户选择批量执行的方式。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dml: bool,
+    /// 执行时会隐式提交的 DDL（Oracle），有没提交的修改时执行前要确认。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    commits: bool,
 }
 
 /// 拆分语句，前端用来找光标所在的语句。
@@ -315,6 +318,7 @@ pub async fn sql_split(kind: DbKind, sql: String) -> ApiResult<Vec<StmtInfo>> {
                 read_only: classify::is_read_only(text, kind),
                 danger: classify::danger(text, kind),
                 dml: classify::is_dml(text, kind),
+                commits: classify::implicit_commit(text, kind),
                 stmt,
             }
         })

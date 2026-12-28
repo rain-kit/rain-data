@@ -147,6 +147,10 @@ pub struct DesignInfo {
     pub fk_rules: Vec<String>,
     /// 在类型框里换成这些类型时自动填写的长度和小数位，没列出的类型保留原来的长度。
     pub sizes: Vec<TypeSize>,
+    /// 外键只有 ON DELETE，没有 ON UPDATE。
+    pub fk_delete_only: bool,
+    /// 生成列只能是虚拟列，不能存储。
+    pub virtual_only: bool,
 }
 
 /// 类型的默认长度和小数位，length 为 None 时换成这个类型会清空长度。

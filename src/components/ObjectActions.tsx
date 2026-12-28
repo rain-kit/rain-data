@@ -66,7 +66,7 @@ export const NEW_ROUTINE_TITLE = { function: "routine.newFunction", procedure: "
 export const isCallable = (kind: ObjectKind) => kind === "function" || kind === "procedure";
 
 /** 连接能否编辑这种对象：事件和函数、存储过程分开声明。 */
-export const canEditRoutine = (conn: ConnView, kind: RoutineKind) => (kind === "event" ? conn.caps.events : conn.caps.routines);
+export const canEditRoutine = (conn: ConnView, kind: RoutineKind) => (kind === "event" ? conn.caps.events : conn.caps.routineEdit);
 
 /** 对象所在的连接、数据库和模式。 */
 export interface ObjTarget {
@@ -181,10 +181,12 @@ export function ObjectActionsProvider({
     (target: ObjTarget, kind?: ObjectKind): MenuItem[] => {
       const disabled = !!target.conn.readOnly;
       const items: [ObjectKind, MenuItem][] = [
-        ["table", { label: t("obj.newTable"), icon: <Grid2x2Plus size={14} />, disabled, onClick: () => openDesign(target, "") }],
+        ...(target.conn.caps.tableDesign
+          ? [["table", { label: t("obj.newTable"), icon: <Grid2x2Plus size={14} />, disabled, onClick: () => openDesign(target, "") }] as [ObjectKind, MenuItem]]
+          : []),
         ["view", { label: t("obj.newView"), icon: <Eye size={14} />, disabled, onClick: () => openView(target, "") }],
       ];
-      if (target.conn.caps.routines)
+      if (target.conn.caps.routineEdit)
         items.push(
           ["function", { label: t("obj.newFunction"), icon: <SquareFunction size={14} />, disabled, onClick: () => openRoutine(target, "function", null) }],
           ["procedure", { label: t("obj.newProcedure"), icon: <Workflow size={14} />, disabled, onClick: () => openRoutine(target, "procedure", null) }],
@@ -224,7 +226,7 @@ export function ObjectActionsProvider({
       const op = (o: ObjectOp) => () => setAction({ type: "op", target, op: o });
       const items: MenuItem[] = [];
       if (onOpenTable && isRelation(obj.kind)) items.push({ label: t("table.open"), icon: <Table2 size={14} />, onClick: onOpenTable });
-      if (obj.kind === "table") items.push({ label: t("obj.design"), icon: <PencilRuler size={14} />, onClick: () => openDesign(target, obj.name) });
+      if (obj.kind === "table" && conn.caps.tableDesign) items.push({ label: t("obj.design"), icon: <PencilRuler size={14} />, onClick: () => openDesign(target, obj.name) });
       if (obj.kind === "view") items.push({ label: t("obj.editView"), icon: <PencilRuler size={14} />, onClick: () => openView(target, obj.name) });
       if (isRoutine(obj.kind) && canEditRoutine(conn, obj.kind)) {
         const kind = obj.kind;
@@ -247,7 +249,7 @@ export function ObjectActionsProvider({
         items.push({ label: t("transfer.import"), icon: <FileDown size={14} />, divider: true, disabled: ro, onClick: () => setAction({ type: "import", target, table: obj.name }) });
       }
       items.push({ label: t("transfer.dump"), icon: <FileUp size={14} />, divider: obj.kind !== "table", onClick: () => setAction({ type: "dump", target, objects: [obj] }) });
-      if (obj.kind === "table")
+      if (obj.kind === "table" && conn.caps.transfer)
         items.push({ label: t("transfer.dataTransfer"), icon: <ArrowRightLeft size={14} />, onClick: () => open({ type: "dataTransfer", target, objects: [obj] }) });
       items.push(
         { label: t("table.copyName"), icon: <Copy size={14} />, divider: true, onClick: () => writeText(obj.name).then(() => toast.success(t("common.copied")), toast.error) },
@@ -272,7 +274,7 @@ export function ObjectActionsProvider({
         { label: t("transfer.import"), icon: <FileDown size={14} />, disabled: ro, onClick: () => setAction({ type: "import", target }) },
         { label: t("transfer.dump"), icon: <FileUp size={14} />, onClick: () => setAction({ type: "dump", target }) },
       );
-      if (sync)
+      if (sync && target.conn.caps.transfer)
         items.push(
           { label: t("transfer.dataTransfer"), icon: <ArrowRightLeft size={14} />, onClick: () => open({ type: "dataTransfer", target }) },
           { label: t("sync.title"), icon: <GitCompareArrows size={14} />, onClick: () => open({ type: "schemaSync", target }) },

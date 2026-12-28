@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
-use crate::core::db::{Capabilities, DataModel, DbKind, SslConfig, SslMode};
+use crate::core::db::{Capabilities, DataModel, DbKind, OracleOptions, SslConfig, SslMode, oracle};
 use crate::core::proxy::ProxyConfig;
 use crate::core::ssh::{MAX_JUMPS, SshAuth, SshHost};
 use crate::i18n::Msg;
@@ -106,6 +106,9 @@ pub struct Connection {
     /// 搜索引擎（Elasticsearch、OpenSearch）的选项。
     #[serde(default, skip_serializing_if = "SearchConfig::is_default")]
     pub search: SearchConfig,
+    /// Oracle 的服务名、登录身份和客户端库目录。
+    #[serde(default, skip_serializing_if = "OracleOptions::is_default")]
+    pub oracle: OracleOptions,
     #[serde(default)]
     pub created_at: Option<DateTime<Local>>,
 }
@@ -638,6 +641,15 @@ impl Connection {
         } else {
             self.search = SearchConfig::default();
         }
+        if self.kind == DbKind::Oracle {
+            trim(&mut self.oracle.service);
+            trim(&mut self.oracle.client_dir);
+            // 默认的模式就是登录的用户；加密连接（TCPS）还不支持。
+            self.database.clear();
+            self.ssl = SslConfig::default();
+        } else {
+            self.oracle = OracleOptions::default();
+        }
         if caps.model == DataModel::KeyValue {
             if self.kv.scan_count == 0 {
                 self.kv.scan_count = DEFAULT_SCAN_COUNT;
@@ -759,6 +771,19 @@ impl Connection {
             }
             if self.user.is_empty() && !self.kind.caps().optional_user {
                 return Err(msg!("err.conn.userRequired", "用户名不能为空"));
+            }
+            if self.kind == DbKind::Oracle {
+                if self.oracle.service.is_empty() {
+                    return Err(msg!("err.conn.oracleServiceRequired", "请填写服务名或 SID"));
+                }
+                let names = [&self.host, &self.oracle.service];
+                if let Some(value) = names.into_iter().find(|s| !oracle::valid_name(s)) {
+                    return Err(msg!(
+                        "err.conn.oracleNameInvalid",
+                        "主机和服务名不能包含空格、括号、等号或引号：{value}",
+                        value
+                    ));
+                }
             }
             if self.kind.caps().model == DataModel::KeyValue {
                 let bad = std::iter::once(&self.database)
@@ -1076,6 +1101,36 @@ pub(crate) mod tests {
         assert!(s.host.is_empty());
         assert_eq!(s.name, "app");
         assert!(s.secrets_mut().is_empty());
+    }
+
+    #[test]
+    fn normalize_oracle() {
+        let mut c = Connection {
+            kind: DbKind::Oracle,
+            host: "db.local".into(),
+            port: 1521,
+            user: "hr".into(),
+            oracle: OracleOptions {
+                service: " FREEPDB1 ".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        c.normalize();
+        assert_eq!((c.port, c.oracle.service.as_str()), (0, "FREEPDB1"));
+        assert!(c.validate().is_ok());
+        c.oracle.service = "a)(b".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.oracleNameInvalid");
+        c.oracle.service.clear();
+        assert_eq!(
+            c.validate().unwrap_err().i18n,
+            "err.conn.oracleServiceRequired"
+        );
+        c.kind = DbKind::Mysql;
+        c.oracle.sid = true;
+        c.normalize();
+        assert!(c.oracle.is_default());
+        assert!(!serde_json::to_string(&c).unwrap().contains("oracle"));
     }
 
     #[test]

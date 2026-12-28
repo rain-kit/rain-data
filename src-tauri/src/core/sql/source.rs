@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::lint::token::scan;
-use crate::core::db::DbKind;
+use crate::core::db::{ColumnSource, DbKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Clause {
@@ -107,9 +107,235 @@ pub fn repeats_table(sql: &str, kind: DbKind, table: &str) -> bool {
     repeated(&table.to_lowercase()) || ctes.iter().any(repeated)
 }
 
+/// 只查一张表的 Oracle 查询。驱动不返回列来自哪里，由语句得出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleTable {
+    /// 写了模式名时不为空。
+    pub schema: String,
+    pub table: String,
+    items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Item {
+    /// `*` 或 `t.*`。
+    Star,
+    Column(String),
+    /// 表达式。
+    Other,
+}
+
+impl SingleTable {
+    /// 结果各列的来源。names 是结果的列名，schema 是当前模式。
+    pub fn sources(&self, names: &[&str], schema: &str) -> Vec<Option<ColumnSource>> {
+        let source = |column: &str| {
+            Some(ColumnSource {
+                database: if self.schema.is_empty() {
+                    schema.to_string()
+                } else {
+                    self.schema.clone()
+                },
+                schema: String::new(),
+                table: self.table.clone(),
+                column: column.to_string(),
+            })
+        };
+        let stars = self.items.iter().filter(|i| **i == Item::Star).count();
+        let fixed = self.items.len() - stars;
+        if stars > 1 || names.len() < fixed || (stars == 0 && names.len() != fixed) {
+            return vec![None; names.len()];
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for i in &self.items {
+            match i {
+                Item::Star => {
+                    let end = out.len() + names.len() - fixed;
+                    out.extend(names[out.len()..end].iter().map(|n| source(n)));
+                }
+                Item::Column(c) => out.push(source(c)),
+                Item::Other => out.push(None),
+            }
+        }
+        out
+    }
+}
+
+/// 解析 `SELECT 列 FROM 表 [WHERE ...] [ORDER BY ...]` 这样的 Oracle 查询；
+/// 连接、分组、去重、集合运算和其他认不出的写法返回 None。
+pub fn single_table(sql: &str) -> Option<SingleTable> {
+    const BANNED: [&str; 17] = [
+        "DISTINCT",
+        "UNIQUE",
+        "GROUP",
+        "HAVING",
+        "UNION",
+        "INTERSECT",
+        "MINUS",
+        "EXCEPT",
+        "CONNECT",
+        "START",
+        "JOIN",
+        "MODEL",
+        "PIVOT",
+        "UNPIVOT",
+        "MATCH_RECOGNIZE",
+        "INTO",
+        "APPLY",
+    ];
+    // 不带括号也不是列的名称。
+    const PSEUDO: [&str; 9] = [
+        "ROWNUM",
+        "ROWID",
+        "LEVEL",
+        "SYSDATE",
+        "SYSTIMESTAMP",
+        "USER",
+        "UID",
+        "NULL",
+        "ORA_ROWSCN",
+    ];
+    let s = scan(sql, DbKind::Oracle);
+    let n = s.toks.len();
+    if s.unclosed.is_some() || !s.is(0, "SELECT") {
+        return None;
+    }
+    let name = |i: usize| {
+        let (text, quoted) = s.name(i);
+        if quoted {
+            text.to_string()
+        } else {
+            text.to_uppercase()
+        }
+    };
+    // 括号外面的位置。
+    let mut depth = 0usize;
+    let mut top = Vec::new();
+    for i in 0..n {
+        if s.punct(i, '(') {
+            depth += 1;
+        } else if s.punct(i, ')') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            top.push(i);
+        }
+    }
+    if top.iter().any(|&i| BANNED.iter().any(|w| s.is(i, w))) {
+        return None;
+    }
+    let from = *top.iter().find(|&&i| s.is(i, "FROM"))?;
+    let mut i = from + 1;
+    if !s.is_name(i) {
+        return None;
+    }
+    let (mut schema, mut table) = (String::new(), name(i));
+    i += 1;
+    if s.punct(i, '.') {
+        if !s.is_name(i + 1) {
+            return None;
+        }
+        schema = std::mem::replace(&mut table, name(i + 1));
+        i += 2;
+    }
+    let tail = |i: usize| {
+        i >= n
+            || ["WHERE", "ORDER", "OFFSET", "FETCH", "FOR"]
+                .iter()
+                .any(|w| s.is(i, w))
+            || (s.punct(i, ';') && i + 1 == n)
+    };
+    let mut alias = table.clone();
+    if !tail(i) {
+        if !s.is_name(i) || !tail(i + 1) {
+            return None;
+        }
+        alias = name(i);
+    }
+    let mut items = Vec::new();
+    let mut start = 1;
+    let ends = top.iter().copied().filter(|&i| i < from && s.punct(i, ','));
+    for end in ends.chain([from]) {
+        let mut a = start;
+        start = end + 1;
+        if a >= end {
+            return None;
+        }
+        // 表名或别名前缀。
+        if a + 2 < end && s.is_name(a) && s.punct(a + 1, '.') && name(a) == alias {
+            a += 2;
+        }
+        let rest = end - a;
+        items.push(if rest == 1 && s.punct(a, '*') {
+            Item::Star
+        } else if s.is_name(a)
+            && !PSEUDO.iter().any(|w| s.is(a, w))
+            && (rest == 1
+                || (rest == 2 && s.is_name(a + 1))
+                || (rest == 3 && s.is(a + 1, "AS") && s.is_name(a + 2)))
+        {
+            Item::Column(name(a))
+        } else {
+            Item::Other
+        });
+    }
+    Some(SingleTable {
+        schema,
+        table,
+        items,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oracle_single_table() {
+        let cols = |sql: &str, names: &[&str]| -> Vec<String> {
+            single_table(sql).map_or(vec!["-".into()], |t| {
+                t.sources(names, "ME")
+                    .into_iter()
+                    .map(|s| {
+                        s.map_or("?".into(), |s| {
+                            format!("{}.{}.{}", s.database, s.table, s.column)
+                        })
+                    })
+                    .collect()
+            })
+        };
+        assert_eq!(
+            cols("select * from emp", &["ID", "NAME"]),
+            ["ME.EMP.ID", "ME.EMP.NAME"]
+        );
+        assert_eq!(
+            cols(
+                "SELECT e.*, UPPER(name) u FROM hr.\"emp\" e WHERE id IN (SELECT id FROM x JOIN y ON 1 = 1) ORDER BY 1",
+                &["ID", "NAME", "U"]
+            ),
+            ["HR.emp.ID", "HR.emp.NAME", "?"]
+        );
+        assert_eq!(
+            cols(
+                "SELECT id AS a, e.name b, rownum, 1 FROM emp e FETCH FIRST 5 ROWS ONLY",
+                &["A", "B", "ROWNUM", "1"]
+            ),
+            ["ME.EMP.ID", "ME.EMP.NAME", "?", "?"]
+        );
+        for sql in [
+            "SELECT * FROM a, b",
+            "SELECT * FROM a JOIN b ON a.id = b.id",
+            "SELECT DISTINCT a FROM t",
+            "SELECT a FROM t GROUP BY a",
+            "SELECT a FROM t UNION ALL SELECT a FROM u",
+            "SELECT a FROM t MINUS SELECT a FROM u",
+            "SELECT * FROM (SELECT * FROM t)",
+            "SELECT * FROM t@link",
+            "SELECT * FROM TABLE(f)",
+            "WITH x AS (SELECT 1 a FROM dual) SELECT * FROM x",
+            "SELECT a FROM t PARTITION (p)",
+        ] {
+            assert_eq!(cols(sql, &["A"]), ["-"], "{sql}");
+        }
+    }
 
     #[test]
     fn repeated_tables() {

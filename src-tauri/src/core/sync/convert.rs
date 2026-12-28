@@ -107,6 +107,15 @@ pub fn convert_table(
             }
             None => {}
         }
+        // Oracle 的 DEFAULT ON NULL：写入 NULL 时也用默认值，其他数据库没有。
+        if from == DbKind::Oracle && !same {
+            let d = c.default.trim();
+            if let Some(head) = d.get(..7)
+                && head.eq_ignore_ascii_case("ON NULL")
+            {
+                c.default = d[7..].trim_start().to_string();
+            }
+        }
         if !same {
             if !c.generated.trim().is_empty() {
                 warnings.push(msg!(
@@ -149,6 +158,12 @@ pub fn convert_table(
                         || base_name(&c.data_type) == "numeric" =>
                 {
                     c.data_type = "bigint".into();
+                    exact = false;
+                }
+                DbKind::Oracle
+                    if !matches!(family(to, &c.data_type), Family::Integer | Family::Numeric) =>
+                {
+                    c.data_type = "NUMBER(19)".into();
                     exact = false;
                 }
                 DbKind::Sqlite if !same => {
@@ -306,6 +321,20 @@ pub fn convert_table(
         }
     }
 
+    // Oracle 的主键列和唯一约束已经带索引，再建同样的索引会报错。
+    if to == DbKind::Oracle && !same {
+        let pk = out.primary_key.clone();
+        let mut seen: Vec<Vec<String>> = vec![pk];
+        out.indexes.retain(|i| {
+            let cols: Vec<String> = i.columns.iter().map(|p| p.column.clone()).collect();
+            let fresh = !seen.contains(&cols);
+            if fresh {
+                seen.push(cols);
+            }
+            fresh
+        });
+    }
+
     if !same || target_name != t.name {
         out.primary_key_name.clear();
     } else if !out.primary_key_name.is_empty() && to != DbKind::Mysql {
@@ -331,20 +360,38 @@ pub fn convert_table(
         if fk.ref_schema.is_empty() {
             fk.ref_table = tables(&fk.ref_table);
         }
-        if to == DbKind::Mysql {
-            for rule in [&mut fk.on_update, &mut fk.on_delete] {
-                if rule.eq_ignore_ascii_case("SET DEFAULT") {
+        if !same {
+            for (clause, rule) in [
+                ("ON UPDATE", &mut fk.on_update),
+                ("ON DELETE", &mut fk.on_delete),
+            ] {
+                let r = rule.trim().to_ascii_uppercase();
+                let supported = match to {
+                    DbKind::Mysql => r != "SET DEFAULT",
+                    // 没有 ON UPDATE，删除时只有级联和置空；不写就是拒绝。
+                    DbKind::Oracle => {
+                        clause == "ON DELETE" && matches!(r.as_str(), "CASCADE" | "SET NULL")
+                    }
+                    _ => true,
+                };
+                if r.is_empty() || supported {
+                    continue;
+                }
+                if !matches!(r.as_str(), "NO ACTION" | "RESTRICT") {
                     warnings.push(msg!(
                         "transfer.warn.fkRule",
-                        "外键 {name} 的 SET DEFAULT 规则 MySQL 不支持，已去掉",
-                        name = &fk.name
+                        "外键 {name} 的 {rule} 规则目标数据库不支持，已去掉",
+                        name = &fk.name,
+                        rule = format!("{clause} {r}")
                     ));
-                    rule.clear();
                 }
+                rule.clear();
             }
         }
         fk.name = case.apply(&fk.name);
-        if !fk.name.is_empty() && (to == DbKind::Mysql || (same && target_name != t.name)) {
+        if !fk.name.is_empty()
+            && (matches!(to, DbKind::Mysql | DbKind::Oracle) || (same && target_name != t.name))
+        {
             fk.name = unique_name(&fk.name, used);
         }
         fks.push(fk);
@@ -509,6 +556,7 @@ fn parse_default(from: DbKind, s: &str) -> Option<Lit> {
         | "LOCALTIMESTAMP"
         | "TRANSACTION_TIMESTAMP"
         | "STATEMENT_TIMESTAMP" => Now::Timestamp,
+        "SYSDATE" | "SYSTIMESTAMP" if from == DbKind::Oracle => Now::Timestamp,
         "LOCALTIME" if from == DbKind::Mysql => Now::Timestamp,
         "CURRENT_DATE" | "CURDATE" => Now::Date,
         "CURRENT_TIME" | "CURTIME" | "LOCALTIME" => Now::Time,
@@ -601,6 +649,15 @@ fn render_default(to: DbKind, lit: Lit, ty: &str) -> Option<String> {
             _ => quote(&n),
         },
         Lit::Str(s) => match fam {
+            // 日期的文本格式和会话的设置有关，写成带类型的字面量。
+            Family::DateTime if to == DbKind::Oracle => {
+                let t = s.trim();
+                match t.len() {
+                    10 => format!("DATE {}", quote(t)),
+                    n if n >= 19 => format!("TIMESTAMP {}", quote(t)),
+                    _ => return None,
+                }
+            }
             Family::Bool => match s.to_ascii_lowercase().as_str() {
                 "1" | "t" | "true" | "y" | "yes" | "on" => bool_lit(true),
                 "0" | "f" | "false" | "n" | "no" | "off" => bool_lit(false),
@@ -616,6 +673,10 @@ fn render_default(to: DbKind, lit: Lit, ty: &str) -> Option<String> {
             }
             let base = base_name(ty);
             match to {
+                DbKind::Oracle if now == Now::Time => return None,
+                DbKind::Oracle if base == "date" && now == Now::Timestamp => "SYSDATE".into(),
+                DbKind::Oracle if now == Now::Date => "TRUNC(SYSDATE)".into(),
+                DbKind::Oracle => "SYSTIMESTAMP".into(),
                 DbKind::Mysql => match base.as_str() {
                     "datetime" | "timestamp" => match precision(ty) {
                         Some(p) if p > 0 => format!("CURRENT_TIMESTAMP({p})"),
@@ -751,6 +812,56 @@ mod tests {
             None
         );
         assert_eq!(convert_default(Sqlite, Mysql, "'x'", "int"), None);
+    }
+
+    #[test]
+    fn oracle_rules() {
+        let fk = |on_update: &str, on_delete: &str| TableDef {
+            name: "c".into(),
+            columns: vec![col("pid", "int")],
+            foreign_keys: vec![ForeignKeyDef {
+                name: "fk".into(),
+                columns: vec!["pid".into()],
+                ref_table: "p".into(),
+                ref_columns: vec!["id".into()],
+                on_update: on_update.into(),
+                on_delete: on_delete.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Oracle 没有 ON UPDATE，ON DELETE 只有 CASCADE 和 SET NULL；NO ACTION 本来就是默认行为，不提醒。
+        let r = run(Mysql, Oracle, &fk("CASCADE", "CASCADE"), &opts());
+        let k = &r.table.foreign_keys[0];
+        assert_eq!(
+            (k.on_update.as_str(), k.on_delete.as_str()),
+            ("", "CASCADE")
+        );
+        let rules = |r: &Converted| {
+            r.warnings
+                .iter()
+                .filter(|w| w.i18n == "transfer.warn.fkRule")
+                .count()
+        };
+        assert_eq!(rules(&r), 1);
+        let r = run(Postgres, Oracle, &fk("NO ACTION", "RESTRICT"), &opts());
+        let k = &r.table.foreign_keys[0];
+        assert_eq!((k.on_update.as_str(), k.on_delete.as_str()), ("", ""));
+        assert_eq!(rules(&r), 0);
+
+        // DEFAULT ON NULL 传到其他数据库时只留下默认值。
+        let t = TableDef {
+            name: "T".into(),
+            columns: vec![ColumnDef {
+                default: "ON NULL 'x'".into(),
+                ..col("A", "VARCHAR2(10)")
+            }],
+            ..Default::default()
+        };
+        let r = run(Oracle, Postgres, &t, &opts());
+        assert_eq!(r.table.columns[0].default, "'x'");
+        let r = run(Oracle, Oracle, &t, &opts());
+        assert_eq!(r.table.columns[0].default, "ON NULL 'x'");
     }
 
     fn sample() -> TableDef {

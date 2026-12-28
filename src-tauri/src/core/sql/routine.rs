@@ -125,7 +125,12 @@ pub fn template(scope: Scope, kind: ObjectKind) -> Option<String> {
                 )
             }
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => return None,
+        // Oracle 的例程只能查看。
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Oracle => return None,
     })
 }
 

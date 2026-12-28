@@ -57,6 +57,10 @@ pub enum QueryEvent {
         truncated: bool,
         elapsed_ms: u64,
     },
+    /// 语句执行时数据库输出的文字（Oracle 的 DBMS_OUTPUT、编译错误）。
+    Message {
+        text: String,
+    },
     Error {
         error: ApiError,
     },
@@ -139,6 +143,14 @@ impl ResultSink for ChannelSink {
     /// 查询结果来自一张表并且带着它的键时可以直接编辑，要知道每列来自哪里。
     fn wants_source(&self) -> bool {
         true
+    }
+
+    fn wants_messages(&self) -> bool {
+        true
+    }
+
+    async fn message(&mut self, text: String) {
+        self.send(QueryEvent::Message { text });
     }
 
     async fn columns(&mut self, columns: Vec<Column>) {
@@ -275,6 +287,14 @@ pub fn select_sql(kind: DbKind, t: &TableReq) -> String {
     sql
 }
 
+/// 跳过 offset 行后取 limit 行，写在查询的最后。
+pub fn limit_clause(kind: DbKind, offset: u64, limit: u64) -> String {
+    match kind {
+        DbKind::Oracle => format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
+        _ => format!(" LIMIT {limit} OFFSET {offset}"),
+    }
+}
+
 pub fn page_sql(kind: DbKind, req: &PageReq) -> String {
     let mut sql = select_sql(
         kind,
@@ -288,7 +308,7 @@ pub fn page_sql(kind: DbKind, req: &PageReq) -> String {
     );
     let size = u64::from(req.page_size);
     // 多取一行，用来判断后面还有没有数据。
-    sql.push_str(&format!(" LIMIT {} OFFSET {}", size + 1, req.page * size));
+    sql.push_str(&limit_clause(kind, req.page * size, size + 1));
     sql
 }
 
@@ -393,10 +413,7 @@ impl QueryService {
                         sink.send(QueryEvent::Error { error });
                         break;
                     }
-                    let commit = matches!(
-                        classify::first_keyword(text, tab.kind).as_str(),
-                        "COMMIT" | "END"
-                    );
+                    let commit = classify::is_commit(text, tab.kind);
                     if tx
                         && commit
                         && let Err(error) = st.check_commit(tab.kind).await
@@ -697,6 +714,15 @@ mod tests {
         assert_eq!(
             page_sql(DbKind::Sqlite, &r),
             "SELECT * FROM \"orders\" LIMIT 101 OFFSET 0"
+        );
+        let mut r = req();
+        r.database = "SHOP".into();
+        r.schema.clear();
+        r.page = 1;
+        assert_eq!(
+            page_sql(DbKind::Oracle, &r),
+            "SELECT * FROM \"SHOP\".\"orders\" WHERE status = 1 ORDER BY \"created\" DESC, \"id\" \
+             OFFSET 100 ROWS FETCH NEXT 101 ROWS ONLY"
         );
     }
 

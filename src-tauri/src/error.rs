@@ -124,6 +124,11 @@ pub const UPDATE_PROXY_FAILED: Code =
 pub const DB_CONNECT_FAILED: Code = Code(300001, "err.dbConnectFailed", "连接数据库失败");
 pub const SESSION_NOT_FOUND: Code = Code(300002, "err.sessionNotFound", "会话不存在或已关闭");
 pub const CONN_INIT_FAILED: Code = Code(300003, "err.connInitFailed", "执行连接初始化语句失败");
+pub const ORACLE_CLIENT_MISSING: Code = Code(
+    300004,
+    "err.oracleClientMissing",
+    "没有找到 Oracle Instant Client",
+);
 
 // -------------------- 执行 SQL 400000 -------------------- //
 pub const DB_EXEC_FAILED: Code = Code(400001, "err.dbExecFailed", "执行失败");

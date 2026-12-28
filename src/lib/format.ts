@@ -2,6 +2,7 @@ import type { Cell, Connection, DbKind, ProxySettings, SshHost } from "./types";
 
 export const isMac = navigator.userAgent.includes("Mac");
 export const isWindows = navigator.userAgent.includes("Windows");
+export const isLinux = !isMac && !isWindows && navigator.userAgent.includes("Linux");
 /** 快捷键里的 Ctrl / ⌘。 */
 export const MOD = isMac ? "⌘" : "Ctrl";
 
@@ -9,17 +10,19 @@ export const KIND_LABEL: Record<DbKind, string> = {
   mysql: "MySQL",
   postgres: "PostgreSQL",
   sqlite: "SQLite",
+  oracle: "Oracle",
   redis: "Redis",
   elasticsearch: "Elasticsearch",
   opensearch: "OpenSearch",
 };
-export const KINDS: DbKind[] = ["mysql", "postgres", "sqlite", "redis", "elasticsearch", "opensearch"];
+export const KINDS: DbKind[] = ["mysql", "postgres", "sqlite", "oracle", "redis", "elasticsearch", "opensearch"];
 
 /** 与后端 core/db/mod.rs 的 default_port 一致。 */
 export const DEFAULT_PORT: Record<DbKind, number> = {
   mysql: 3306,
   postgres: 5432,
   sqlite: 0,
+  oracle: 1521,
   redis: 6379,
   elasticsearch: 9200,
   opensearch: 9200,
@@ -28,6 +31,7 @@ export const DEFAULT_USER: Record<DbKind, string> = {
   mysql: "root",
   postgres: "postgres",
   sqlite: "",
+  oracle: "",
   redis: "",
   elasticsearch: "",
   opensearch: "admin",
@@ -237,8 +241,8 @@ export function qualified(kind: DbKind, database: string, schema: string, table:
   return prefix ? `${quoteIdent(kind, prefix)}.${quoteIdent(kind, table)}` : quoteIdent(kind, table);
 }
 
-/** 在表上新建查询时预填的语句。查询标签已经切到表所在的数据库，MySQL 不再带库名。 */
+/** 在表上新建查询时预填的语句。查询标签已经切到表所在的数据库，MySQL 不再带库名，Oracle 不再带模式名。 */
 export function selectSql(kind: DbKind, database: string, schema: string, table: string): string {
-  const name = kind === "mysql" ? quoteIdent(kind, table) : qualified(kind, database, schema, table);
-  return `SELECT * FROM ${name} LIMIT 1;`;
+  const name = kind === "mysql" || kind === "oracle" ? quoteIdent(kind, table) : qualified(kind, database, schema, table);
+  return `SELECT * FROM ${name} ${kind === "oracle" ? "FETCH FIRST 1 ROWS ONLY" : "LIMIT 1"};`;
 }

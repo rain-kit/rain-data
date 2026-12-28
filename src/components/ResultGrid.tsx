@@ -904,9 +904,9 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
 
   const editItems = (r: number, c: number): MenuItem[] => {
     if (!canEdit(r, c)) return binItems(r, c);
-    const dk = dateKind(columns[c]?.typeName ?? "");
+    const dk = dateKind(columns[c]?.typeName ?? "", sqlTable?.kind);
     const targets = editTargets(r, c);
-    const dateOf = (j: number) => dateKind(columns[j]?.typeName ?? "");
+    const dateOf = (j: number) => dateKind(columns[j]?.typeName ?? "", sqlTable?.kind);
     const count = (n: number) => (multi ? t("grid.cellCount", { n }) : undefined);
     const setNow = () => {
       const now = new Date();
@@ -1028,7 +1028,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     if (edit && editing && editing.r === r && editing.c === ci) {
       const choice = edit.choice?.(ci);
       const pickable = !choice && canPick(r, ci);
-      const dk = choice ? null : dateKind(col.typeName);
+      const dk = choice ? null : dateKind(col.typeName, sqlTable?.kind);
       const pick = () => {
         endEdit(false);
         edit!.onPick!(r, ci);

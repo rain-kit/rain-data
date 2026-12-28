@@ -61,6 +61,9 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "oracle/flow.rs"]
+mod oracle;
+
 const COMPOSE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/docker/compose.yaml");
 /// 只用来发现卡住：CI 上 SQLite 逐条提交时每条都要等写盘，同时还在启动容器，一千多条要跑一分钟左右。
 const WAIT: Duration = Duration::from_secs(180);
@@ -587,9 +590,7 @@ async fn edit_result(f: &Fixture, id: &str, tab: &Tab, database: &str, schema: &
     assert!(cols[2].get("source").is_none(), "{cols}");
     match tab.kind {
         DbKind::Postgres => assert_eq!(src["schema"], schema),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            assert_eq!(src["database"], "main")
-        }
+        DbKind::Sqlite => assert_eq!(src["database"], "main"),
         _ => assert_eq!(src["database"], database),
     }
 
@@ -686,9 +687,7 @@ async fn edit_result(f: &Fixture, id: &str, tab: &Tab, database: &str, schema: &
             "CREATE TABLE auto_item (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20))"
         }
         DbKind::Postgres => "CREATE TABLE auto_item (id SERIAL PRIMARY KEY, name VARCHAR(20))",
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            "CREATE TABLE auto_item (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(20))"
-        }
+        _ => "CREATE TABLE auto_item (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(20))",
     };
     let ev = f.run(&tab.id, ddl, 10).await;
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
@@ -1653,7 +1652,7 @@ async fn type_coverage(f: &Fixture, id: &str, kind: DbKind, database: &str, sche
             ("txt", "TEXT", dml::text_literal(kind, text, false), s(text)),
             ("empty", "VARCHAR(10)", "''".into(), s("")),
         ],
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![
+        _ => vec![
             (
                 "i64",
                 "INTEGER",
@@ -1881,7 +1880,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
              CREATE SEQUENCE seq_x START 10;\n\
              INSERT INTO src (id, name) VALUES (1, ' a '), (2, 'bb');"
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+        _ => {
             "DROP TABLE IF EXISTS src; DROP TABLE IF EXISTS src_copy; DROP TABLE IF EXISTS src_new;\n\
              DROP TABLE IF EXISTS src_renamed; DROP VIEW IF EXISTS v_src;\n\
              CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT NOT NULL, \
@@ -1932,7 +1931,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             ]);
             expected.extend(objects.iter().filter(|o| o.name == "f_add").cloned());
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
+        _ => {}
     }
     let obj_ref = |o: &rain_data::core::db::DbObject| ObjRef {
         kind: o.kind,
@@ -2001,7 +2000,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             assert!(src.data_size.is_some());
             assert_eq!(src.owner, "postgres");
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
+        _ => {}
     }
     let one = f
         .pool
@@ -2044,7 +2043,7 @@ async fn objects_and_ddl(f: &Fixture, id: &str, kind: DbKind, database: &str, sc
             assert_eq!(info.charset, "UTF-8");
             assert!(info.size.is_some_and(|n| n > 0), "{info:?}");
         }
-        DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
+        _ => {}
     }
 
     let op = |v: Value| -> ObjectReq {
@@ -2251,9 +2250,7 @@ async fn table_design(f: &Fixture, id: &str, kind: DbKind, database: &str, schem
     let (int, big, text) = match kind {
         DbKind::Mysql => ("int", "bigint", "varchar(20)"),
         DbKind::Postgres => ("integer", "bigint", "varchar(20)"),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            ("INTEGER", "BIGINT", "TEXT")
-        }
+        _ => ("INTEGER", "BIGINT", "TEXT"),
     };
     let col = |name: &str, ty: &str| ColumnDef {
         name: name.into(),
@@ -3343,7 +3340,7 @@ async fn migration(
              CREATE VIEW m_va AS SELECT id FROM m_vb;\n\
              CREATE FUNCTION m_fn(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1; $$;\n"
             .to_string(),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "DROP VIEW IF EXISTS m_va;\nDROP VIEW IF EXISTS m_vb;\n\
+        _ => "DROP VIEW IF EXISTS m_va;\nDROP VIEW IF EXISTS m_vb;\n\
              DROP TABLE IF EXISTS m_child;\nDROP TABLE IF EXISTS m_parent;\n\
              DROP TABLE IF EXISTS m_imp;\nDROP TABLE IF EXISTS m_new;\n\
              CREATE TABLE m_parent (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, note TEXT, \
@@ -3421,7 +3418,7 @@ async fn migration(
     let extra = match kind {
         DbKind::Mysql => 2,
         DbKind::Postgres => 4,
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => 0,
+        _ => 0,
     };
     assert_eq!(d.rows, 4 + extra);
     assert!(!dir.join("dump.sql.part").exists());
@@ -3518,7 +3515,7 @@ async fn migration(
             assert_eq!(idx.len(), 3, "{idx:?}");
             assert_eq!(all_rows(f, &src, sql).await, idx);
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+        _ => {
             let t = all_rows(
                 f,
                 &dst,
@@ -3682,7 +3679,7 @@ async fn transfer_source(f: &Fixture, e: End<'_>) {
              INSERT INTO t_child VALUES (10, 1, 5), (11, 2, 7);\n\
              CREATE VIEW v_parent AS SELECT id, name FROM t_parent;\n"
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+        _ => {
             "DROP VIEW IF EXISTS v_parent;\nDROP TABLE IF EXISTS t_child;\nDROP TABLE IF EXISTS t_parent;\n\
              CREATE TABLE t_parent (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(50) NOT NULL DEFAULT 'x', \
                price NUMERIC(10,2), flag BOOLEAN, created DATETIME, data BLOB, note TEXT);\n\
@@ -3728,7 +3725,7 @@ async fn transfer_check(f: &Fixture, t: End<'_>, same: bool, label: &str) {
     let hex = match t.kind {
         DbKind::Mysql => "HEX(data)",
         DbKind::Postgres => "upper(encode(data, 'hex'))",
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "hex(data)",
+        _ => "hex(data)",
     };
     let rows = all_rows(
         f,
@@ -4002,7 +3999,7 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
              INSERT INTO customer VALUES (1, 'a', 0);\n\
              INSERT INTO orders (customer_id, total, note) VALUES (1, 5, 'x');\n",
         ),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => (
+        _ => (
             "CREATE TABLE customer (id INTEGER PRIMARY KEY, name VARCHAR(50) NOT NULL, email VARCHAR(100));\n\
              CREATE INDEX idx_email ON customer (email);\n\
              CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INT NOT NULL REFERENCES customer (id), \
@@ -4055,7 +4052,7 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
             assert_eq!(status("trg_fn"), DiffStatus::Create);
             assert_eq!(status("seq_a"), DiffStatus::Create);
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
+        _ => {}
     }
 
     let target_end = data_transfer::Endpoint {
@@ -4203,7 +4200,7 @@ async fn schema_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str) 
     let prefix = match kind {
         DbKind::Mysql => "sync_b.",
         DbKind::Postgres => "sync_b.",
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "",
+        _ => "",
     };
     let db = if setup_db.is_empty() {
         t.database
@@ -4325,9 +4322,7 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
     let (blob, ts) = match kind {
         DbKind::Mysql => ("BLOB", "DATETIME"),
         DbKind::Postgres => ("BYTEA", "TIMESTAMP"),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            ("BLOB", "DATETIME")
-        }
+        _ => ("BLOB", "DATETIME"),
     };
     let bin = |hex: &str| match kind {
         DbKind::Postgres => format!("'\\x{hex}'"),
@@ -4389,7 +4384,7 @@ async fn data_sync_check(f: &Fixture, s: End<'_>, t: End<'_>, setup_db: &str, bi
             "DROP SCHEMA IF EXISTS ds_a CASCADE; CREATE SCHEMA ds_a; SET search_path TO ds_a;\n",
             "DROP SCHEMA IF EXISTS ds_b CASCADE; CREATE SCHEMA ds_b; SET search_path TO ds_b;\n",
         ),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => ("", ""),
+        _ => ("", ""),
     };
     let mut scripts = [format!("{src_db}{source}"), format!("{dst_db}{target}")];
     if big {

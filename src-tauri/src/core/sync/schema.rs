@@ -63,7 +63,7 @@ pub struct Snapshot {
     pub def: SchemaDef,
 }
 
-/// 一批读取的对象数：一次查询读出这么多对象的结构，批次之间检查是否停止、报告进度。
+/// 一批读取多少个对象的定义，批次之间检查是否停止、报告进度。表的结构见 [`Session::read_batch`]。
 pub const READ_BATCH: usize = 200;
 
 /// 读取结构模型。only 不为空时只读这些对象；读不到的对象（已被删除或没有权限）跳过。
@@ -96,7 +96,7 @@ pub async fn read_schema(
         list.into_iter().partition(|o| o.kind == ObjectKind::Table);
     let mut out = SchemaDef::default();
     let mut done = 0;
-    for batch in tables.chunks(READ_BATCH) {
+    for batch in tables.chunks(s.read_batch()) {
         if stopped() {
             return Ok(out);
         }

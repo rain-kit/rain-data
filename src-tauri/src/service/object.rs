@@ -9,7 +9,7 @@ use tracing::info;
 use super::pool::DbPool;
 use crate::core::db::{Cell, Collect, Column, DbKind, ObjRef, ObjectKind, Session};
 use crate::core::sql::ddl::{self, Maintain, Scope};
-use crate::core::sql::design::SQLITE_REBUILD;
+use crate::core::sql::design::{self, SQLITE_REBUILD};
 use crate::core::sql::dml;
 use crate::error::{self, ApiError, ApiResult};
 
@@ -112,6 +112,14 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
         ObjectOp::Rename { name, to } => vec![scope.rename_table(name, required(to)?)],
         ObjectOp::Truncate { name } => vec![scope.truncate(name).ok_or_else(unsupported)?],
         ObjectOp::Empty { name } => vec![scope.empty(name)],
+        ObjectOp::Copy { name, to, data } if kind == DbKind::Oracle => {
+            let to = required(to)?;
+            let def = pool
+                .table_def(conn_id, &req.database, &req.schema, name)
+                .await?
+                .ok_or_else(unsupported)?;
+            design::copy_table(scope, &def, to, *data).map_err(|m| error::OBJECT_FAILED.msg(m))?
+        }
         ObjectOp::Copy { name, to, data } => {
             let to = required(to)?;
             let mut identity = Vec::new();
@@ -152,7 +160,7 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
             charset,
             collation,
         } => {
-            if !caps.databases {
+            if !caps.databases || caps.databases_are_schemas {
                 return Err(unsupported());
             }
             vec![
@@ -160,7 +168,9 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
                     .ok_or(error::OBJECT_OPTION_INVALID)?,
             ]
         }
-        ObjectOp::DropDatabase { name } if caps.databases => vec![ddl::drop_database(kind, name)],
+        ObjectOp::DropDatabase { name } if caps.databases && !caps.databases_are_schemas => {
+            vec![ddl::drop_database(kind, name)]
+        }
         ObjectOp::CreateSchema { name } if caps.schemas => {
             vec![ddl::create_schema(kind, required(name)?)]
         }
@@ -262,9 +272,9 @@ async fn exec(s: &mut dyn Session, sql: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// 依次执行。多条语句时放在一个事务里，失败整体回滚；MySQL 的 DDL 会隐式提交，不用事务。
+/// 依次执行。多条语句时放在一个事务里，失败整体回滚；MySQL、Oracle 的 DDL 会隐式提交，不用事务。
 async fn exec_all(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> ApiResult<()> {
-    let tx = stmts.len() > 1 && kind != DbKind::Mysql;
+    let tx = stmts.len() > 1 && !matches!(kind, DbKind::Mysql | DbKind::Oracle);
     // SQLite 重建表时要删除旧表，外键检查打开时会先删除它的行，引用它的子表的行被级联删除或挡住删除。
     // 事务里不能修改这个设置，要在开始前关闭；临时会话用完就关，不用恢复。
     if kind == DbKind::Sqlite && stmts.first().is_some_and(|s| s == SQLITE_REBUILD) {

@@ -1,7 +1,7 @@
 //! 转储：把数据库（或其中选中的对象）写成可以直接执行的 SQL 文件，不依赖 mysqldump、pg_dump。
 //!
 //! 在一个快照事务里读取，保证结构和数据一致。顺序按依赖排好：
-//! PostgreSQL 是序列、函数、表、数据、索引、序列当前值、外键、视图、触发器；外键最后加，避免表之间互相引用。
+//! Oracle 和 PostgreSQL 一样，外键放在数据之后；PostgreSQL 是序列、函数、表、数据、索引、序列当前值、外键、视图、触发器；外键最后加，避免表之间互相引用。
 //! MySQL 关掉外键检查后按序列、表、数据、视图、例程、触发器、事件的顺序写；SQLite 是表、数据、视图、触发器。
 //!
 //! MySQL、PostgreSQL 的表按结构模型（[`TableDef`]）生成，与表设计器、数据传输用同一套生成逻辑；
@@ -18,10 +18,11 @@ use super::db::{
     query_scalar, query_strings, terminate,
 };
 use super::export::is_number;
-use super::schema::TableDef;
+use super::schema::{ColumnDef, TableDef};
 use super::sql::ddl::Scope;
 use super::sql::design;
-use super::sql::dml::{bin_literal, text_literal};
+use super::sql::dml::{bin_literal, multi_row_files, text_literal};
+use super::sql::split::finish;
 use super::sync::schema::{READ_BATCH, table_order, topo_order};
 
 /// 一条 INSERT 最多的行数和字节数。
@@ -140,6 +141,13 @@ pub fn preamble(kind: DbKind, backslash_escapes: bool, schema: &str) -> String {
             }
             h
         }
+        // 值写成文本，靠会话的格式转换成日期和数字。
+        DbKind::Oracle => "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS';\n\
+             ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF';\n\
+             ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZR';\n\
+             ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,';\n\
+             ALTER SESSION SET TIME_ZONE = '+00:00';\n\n"
+            .into(),
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             "PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n".into()
         }
@@ -154,6 +162,7 @@ pub fn postamble(kind: DbKind) -> &'static str {
              SET FOREIGN_KEY_CHECKS = @OLD_FOREIGN_KEY_CHECKS;\n"
         }
         DbKind::Postgres => "",
+        DbKind::Oracle => "\nCOMMIT;\n",
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n"
         }
@@ -170,6 +179,9 @@ pub fn drop_if_exists(
     let pg = kind == DbKind::Postgres;
     let cascade = if cascade && pg { " CASCADE" } else { "" };
     let n = name(&o.name);
+    if kind == DbKind::Oracle {
+        return oracle_drop(o.kind, &n);
+    }
     match o.kind {
         ObjectKind::Table => format!("DROP TABLE IF EXISTS {n}{cascade}"),
         ObjectKind::View => format!("DROP VIEW IF EXISTS {n}{cascade}"),
@@ -189,7 +201,31 @@ pub fn drop_if_exists(
     }
 }
 
-/// 一张表的数据：写成多行 INSERT。
+/// Oracle 23ai 以前没有 IF EXISTS：放在匿名块里执行，忽略对象不存在的错误。
+fn oracle_drop(kind: ObjectKind, name: &str) -> String {
+    let what = match kind {
+        ObjectKind::Table => "TABLE",
+        ObjectKind::View => "VIEW",
+        ObjectKind::MaterializedView => "MATERIALIZED VIEW",
+        ObjectKind::Sequence => "SEQUENCE",
+        ObjectKind::Function => "FUNCTION",
+        ObjectKind::Procedure => "PROCEDURE",
+        ObjectKind::Trigger => "TRIGGER",
+        ObjectKind::Event => "EVENT",
+    };
+    let tail = if kind == ObjectKind::Table {
+        " CASCADE CONSTRAINTS"
+    } else {
+        ""
+    };
+    format!(
+        "BEGIN\n  EXECUTE IMMEDIATE {};\nEXCEPTION WHEN OTHERS THEN\n  \
+         IF SQLCODE NOT IN (-942, -2289, -4043, -4080, -12003) THEN RAISE; END IF;\nEND;",
+        text_literal(DbKind::Oracle, &format!("DROP {what} {name}{tail}"), false)
+    )
+}
+
+/// 一张表的数据：写成多行 INSERT，Oracle 每行一条。
 struct InsertSink<'a, 'o> {
     out: &'a mut Out<'o>,
     mon: &'a mut dyn Monitor,
@@ -216,6 +252,11 @@ impl InsertSink<'_, '_> {
     fn write(&mut self, rows: &[Vec<Cell>]) -> io::Result<()> {
         let mut s = String::new();
         let mut n = 0;
+        let max = if multi_row_files(self.kind) {
+            INSERT_ROWS
+        } else {
+            1
+        };
         for row in rows {
             if n == 0 {
                 s.push_str(&self.head);
@@ -232,7 +273,7 @@ impl InsertSink<'_, '_> {
             }
             s.push(')');
             n += 1;
-            if n >= INSERT_ROWS || s.len() >= INSERT_BYTES {
+            if n >= max || s.len() >= INSERT_BYTES {
                 s.push_str(";\n");
                 self.out.write_all(s.as_bytes())?;
                 s.clear();
@@ -390,7 +431,7 @@ impl Dumper<'_, '_> {
         let spec = self.spec;
         let names: Vec<String> = tables.iter().map(|o| o.name.clone()).collect();
         let mut defs = Vec::new();
-        for chunk in names.chunks(READ_BATCH) {
+        for chunk in names.chunks(self.s.read_batch()) {
             self.check()?;
             defs.extend(self.s.table_defs(spec.database, spec.schema, chunk).await?);
         }
@@ -429,10 +470,8 @@ impl Dumper<'_, '_> {
     fn drop_sql(&self, o: &ObjRef) -> String {
         let spec = self.spec;
         let cascade = spec.kind == DbKind::Postgres;
-        format!(
-            "{};\n",
-            drop_if_exists(spec.kind, o, &|n| file_name(spec, n), cascade)
-        )
+        let sql = drop_if_exists(spec.kind, o, &|n| file_name(spec, n), cascade);
+        format!("{}\n", finish(&sql, spec.kind))
     }
 
     async fn header(&mut self) -> Result<()> {
@@ -441,6 +480,7 @@ impl Dumper<'_, '_> {
         let kind = match spec.kind {
             DbKind::Mysql => "MySQL",
             DbKind::Postgres => "PostgreSQL",
+            DbKind::Oracle => "Oracle",
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "SQLite",
         };
         let mut h = format!(
@@ -471,6 +511,10 @@ impl Dumper<'_, '_> {
                 "START TRANSACTION WITH CONSISTENT SNAPSHOT",
             ],
             DbKind::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"],
+            DbKind::Oracle => &[
+                "ALTER SESSION SET TIME_ZONE = '+00:00'",
+                "SET TRANSACTION READ ONLY",
+            ],
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 &["BEGIN"]
             }
@@ -548,6 +592,7 @@ impl Dumper<'_, '_> {
         let objects = self.objects().await?;
         match spec.kind {
             DbKind::Postgres => self.run_pg(objects).await,
+            DbKind::Oracle => self.run_oracle(objects).await,
             _ => self.run_other(objects).await,
         }
     }
@@ -687,6 +732,100 @@ impl Dumper<'_, '_> {
         self.write_ddls("Views", &views)?;
         self.write_ddls("Triggers", &triggers)?;
         self.write_ddls("Events", &events)?;
+        self.footer().await
+    }
+
+    /// Oracle：外键在数据之后加；标识列先改成可以写入指定的值，数据写完再恢复。
+    async fn run_oracle(&mut self, objects: Vec<ObjRef>) -> Result<()> {
+        let spec = self.spec;
+        let kind = spec.kind;
+        let structure = spec.content.structure();
+        let data = spec.content.data();
+        let (defs, rest) = self
+            .table_models(&Self::by_kind(&objects, &[ObjectKind::Table]))
+            .await?;
+        let mut tables: Vec<(ObjRef, String)> = Vec::new();
+        let (mut indexes, mut fks) = (Vec::new(), Vec::new());
+        let mut fallback = rest;
+        for d in &defs {
+            // 有数据时标识列先建成 BY DEFAULT，恢复见下面。
+            let mut open = d.clone();
+            for c in open.columns.iter_mut().filter(|c| data && c.auto_increment) {
+                c.always = false;
+            }
+            match design::create_table_parts(self.scope(), &open) {
+                Ok(p) => {
+                    tables.push((table_ref(&d.name), join_statements(&p.create)));
+                    indexes.extend(p.indexes);
+                    fks.extend(p.foreign_keys);
+                }
+                Err(_) => fallback.push(table_ref(&d.name)),
+            }
+        }
+        tables.extend(self.ddls(fallback).await?);
+        let (sequences, routines, views, triggers) = if structure {
+            let kinds = [ObjectKind::Function, ObjectKind::Procedure];
+            (
+                self.ddls(Self::by_kind(&objects, &[ObjectKind::Sequence]))
+                    .await?,
+                self.ddls(Self::by_kind(&objects, &kinds)).await?,
+                sort_views(
+                    self.ddls(Self::by_kind(
+                        &objects,
+                        &[ObjectKind::View, ObjectKind::MaterializedView],
+                    ))
+                    .await?,
+                ),
+                self.ddls(Self::by_kind(&objects, &[ObjectKind::Trigger]))
+                    .await?,
+            )
+        } else {
+            Default::default()
+        };
+        self.p.total = if structure {
+            sequences.len() + tables.len() + routines.len() + views.len() + triggers.len()
+        } else {
+            0
+        } + if data { defs.len() } else { 0 };
+
+        self.header().await?;
+        self.write_drops(&[&sequences, &routines, &tables, &views, &triggers])?;
+        self.write_ddls("Sequences", &sequences)?;
+        self.write_ddls("Tables", &tables)?;
+        if data && !defs.is_empty() {
+            self.section("Data")?;
+            for d in &defs {
+                self.step(&d.name)?;
+                let table = file_name(spec, &d.name);
+                let auto: Vec<&ColumnDef> = d.columns.iter().filter(|c| c.auto_increment).collect();
+                if !structure {
+                    for c in auto.iter().filter(|c| c.always) {
+                        self.w(&format!("{};\n", design::identity_open(&table, &c.name)))?;
+                    }
+                }
+                let cols = self.s.columns(spec.database, spec.schema, &d.name).await?;
+                self.data(&d.name, &cols, false).await?;
+                for c in auto {
+                    self.w(&format!("{};\n", design::identity_close(&table, c)))?;
+                }
+                self.p.done += 1;
+            }
+        }
+        if structure && !indexes.is_empty() {
+            self.section("Indexes")?;
+            self.w(&format!("{}\n", join_statements(&indexes)))?;
+        }
+        if structure && !fks.is_empty() {
+            self.section("Foreign keys")?;
+            self.w(&format!("{}\n", join_statements(&fks)))?;
+        }
+        let routines: Vec<_> = routines
+            .into_iter()
+            .map(|(o, d)| (o, finish(&d, kind)))
+            .collect();
+        self.write_ddls("Routines", &routines)?;
+        self.write_ddls("Views", &views)?;
+        self.write_ddls("Triggers", &triggers)?;
         self.footer().await
     }
 

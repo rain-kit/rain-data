@@ -49,7 +49,8 @@ pub enum ValueKind {
 pub fn key_order(kind: DbKind, ty: &str) -> KeyOrder {
     match family(kind, ty) {
         Family::Integer | Family::Numeric => KeyOrder::Number,
-        Family::Bool if kind != DbKind::Postgres => KeyOrder::Number,
+        // Oracle 的 BOOLEAN 读出来是 FALSE、TRUE，文本顺序和它的顺序一致。
+        Family::Bool if !matches!(kind, DbKind::Postgres | DbKind::Oracle) => KeyOrder::Number,
         Family::Binary => KeyOrder::Native,
         _ if kind == DbKind::Sqlite => KeyOrder::Text,
         Family::Bool => KeyOrder::Native,
@@ -63,7 +64,7 @@ pub fn key_order(kind: DbKind, ty: &str) -> KeyOrder {
 pub fn value_kind(kind: DbKind, ty: &str) -> ValueKind {
     match family(kind, ty) {
         Family::Integer | Family::Numeric => ValueKind::Number,
-        Family::Bool if kind != DbKind::Postgres => ValueKind::Number,
+        Family::Bool if !matches!(kind, DbKind::Postgres | DbKind::Oracle) => ValueKind::Number,
         Family::Binary => ValueKind::Binary,
         Family::Text => ValueKind::Other,
         _ if kind == DbKind::Sqlite => ValueKind::Loose,
@@ -77,6 +78,21 @@ pub fn order_expr(kind: DbKind, col: &str, order: KeyOrder) -> String {
         (KeyOrder::Text, DbKind::Mysql) => format!("CAST(CONVERT({col} USING utf8mb4) AS BINARY)"),
         (KeyOrder::Text, DbKind::Postgres) => format!("({col}::text) COLLATE \"C\""),
         (KeyOrder::Text, DbKind::Sqlite) => format!("CAST({col} AS TEXT) COLLATE BINARY"),
+        // 国家字符集的列，或者数据库的字符集不是 UTF-8：转成 UTF-8 的字节再排序。
+        // 函数最多返回 2000 字节，长的文本分段排。
+        (KeyOrder::Text, DbKind::Oracle) => {
+            let part = |from: u32| {
+                format!("UTL_I18N.STRING_TO_RAW(SUBSTR({col}, {from}, 500), 'AL32UTF8')")
+            };
+            let mut s = part(1);
+            for from in (501..4000).step_by(500) {
+                s.push_str(&format!(
+                    " NULLS FIRST, CASE WHEN LENGTH({col}) >= {from} THEN {} END",
+                    part(from)
+                ));
+            }
+            s
+        }
         _ => col.to_string(),
     }
 }
@@ -91,7 +107,7 @@ pub fn select_sql(
 ) -> String {
     let q = |c: &String| kind.quote_ident(c);
     let cols = columns.iter().map(q).collect::<Vec<_>>().join(", ");
-    let nulls = if kind == DbKind::Postgres {
+    let nulls = if matches!(kind, DbKind::Postgres | DbKind::Oracle) {
         " NULLS FIRST"
     } else {
         ""
@@ -158,7 +174,12 @@ pub fn checksum_sql(kind: DbKind, table: &str, columns: &[String], cond: &str) -
                 half(16)
             ))
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => None,
+        // Oracle 拼接后的文本有长度限制，也不分段。
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Oracle => None,
     }
 }
 
@@ -622,11 +643,16 @@ impl RowSql<'_> {
         let cond = if keys.len() == 1 {
             self.cond(keys[0])
         } else if simple {
-            let list = keys
-                .iter()
-                .map(|k| self.literal(&k[0], 0))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let list: Vec<String> = keys.iter().map(|k| self.literal(&k[0], 0)).collect();
+            // Oracle 的 IN 列表最多 1000 项。
+            if self.kind == DbKind::Oracle && list.len() > 1000 {
+                let parts: Vec<String> = list
+                    .chunks(1000)
+                    .map(|c| format!("{} IN ({})", self.ident(0), c.join(", ")))
+                    .collect();
+                return format!("DELETE FROM {} WHERE {}", self.table, parts.join(" OR "));
+            }
+            let list = list.join(", ");
             let exact = keys
                 .iter()
                 .find_map(|k| self.exact(&k[0], 0))

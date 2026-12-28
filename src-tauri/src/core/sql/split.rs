@@ -1,9 +1,10 @@
 //! 把一段 SQL 拆成多条语句：识别字符串、引号标识符、注释、PostgreSQL 的 $$ 字符串、
-//! MySQL 的 DELIMITER 命令、SQLite 触发器里的 BEGIN ... END 和 PostgreSQL 函数的 BEGIN ATOMIC ... END。
+//! MySQL 的 DELIMITER 命令、SQLite 触发器里的 BEGIN ... END、PostgreSQL 函数的 BEGIN ATOMIC ... END，
+//! 以及 Oracle 的 PL/SQL（见 [`PlSql`]）、单独一行的 `/` 和 q'[...]' 字符串。
 
 use serde::Serialize;
 
-use crate::core::db::DbKind;
+use crate::core::db::{DbKind, terminate};
 
 /// 一条语句在原文中的位置，不含结尾的分隔符和前后空白。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -44,8 +45,165 @@ struct Splitter<'a> {
     begin: bool,
     /// 主体内 BEGIN/CASE 与 END 的嵌套深度。
     depth: usize,
+    /// Oracle 的 PL/SQL 主体。
+    plsql: PlSql,
     /// 已经完整处理到的位置：最后一个分隔符或 DELIMITER 命令之后。
     consumed: usize,
+    /// 只判断第一条语句是不是 PL/SQL，见 [`is_plsql`]。
+    stop_at_unit: bool,
+    found_unit: bool,
+}
+
+/// 跟踪 Oracle 语句里 PL/SQL 的嵌套，判断一个分号是不是语句的结尾。
+#[derive(Default)]
+struct PlSql {
+    /// 语句开头的关键字还没有认完。
+    head: Vec<String>,
+    /// 语句是 PL/SQL：匿名块，或 CREATE 函数、过程、包、触发器、类型体。结尾的分号是语句的一部分。
+    unit: bool,
+    /// 语句是 WITH FUNCTION ... SELECT：主查询开始之前的分号不结束语句。
+    with: bool,
+    frames: Vec<Frame>,
+    /// 读到了 FUNCTION、PROCEDURE 等，后面的 IS / AS 开始它的主体。
+    pending: Option<Frame>,
+    parens: usize,
+    /// 上一个单词。
+    last: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    /// 块或子程序：还在声明部分，之后的 BEGIN 属于它。
+    Declare,
+    /// 包、类型体、复合触发器：里面是子程序的声明，可以有 BEGIN 开始的初始化部分。
+    Package,
+    /// BEGIN 之后，以及 IF、LOOP、CASE。
+    Body,
+}
+
+impl PlSql {
+    fn word(&mut self, w: &str) {
+        let w = w.to_ascii_uppercase();
+        let last = std::mem::replace(&mut self.last, w.clone());
+        if self.head.len() < 8 {
+            self.head.push(w.clone());
+            self.classify();
+        }
+        // WITH 的主查询开始。
+        if self.with && self.frames.is_empty() && self.pending.is_none() && w == "SELECT" {
+            self.with = false;
+        }
+        if !self.unit && !self.with {
+            return;
+        }
+        // END 后面是 IF、LOOP、CASE 或名称，不是新的开头。
+        if last == "END" {
+            return;
+        }
+        let top = self.frames.last().copied();
+        match w.as_str() {
+            "IS" | "AS" if self.parens == 0 => {
+                if let Some(f) = self.pending.take() {
+                    self.frames.push(f);
+                }
+            }
+            // AS LANGUAGE JAVA NAME ...、AS MLE ...、IS EXTERNAL 没有主体。
+            "LANGUAGE" | "MLE" | "EXTERNAL"
+                if matches!(last.as_str(), "IS" | "AS") && top == Some(Frame::Declare) =>
+            {
+                self.frames.pop();
+            }
+            "DECLARE" => self.frames.push(Frame::Declare),
+            "BEGIN" => match self.frames.last_mut() {
+                Some(f) if *f != Frame::Body => *f = Frame::Body,
+                _ => self.frames.push(Frame::Body),
+            },
+            "IF" | "LOOP" | "CASE" if top == Some(Frame::Body) => self.frames.push(Frame::Body),
+            // 声明部分的默认值里也可以有 CASE 表达式。
+            "CASE" if top.is_some() => self.frames.push(Frame::Body),
+            "END" => {
+                self.frames.pop();
+            }
+            "FUNCTION" | "PROCEDURE" if matches!(top, Some(Frame::Declare | Frame::Package)) => {
+                self.pending = Some(Frame::Declare);
+            }
+            "TRIGGER" if last == "COMPOUND" => self.frames.push(Frame::Package),
+            "BEFORE" | "AFTER" | "INSTEAD" if top == Some(Frame::Package) => {
+                self.pending = Some(Frame::Declare);
+            }
+            _ => {}
+        }
+    }
+
+    /// 按语句开头的关键字判断是不是 PL/SQL。
+    fn classify(&mut self) {
+        if self.unit || self.with {
+            return;
+        }
+        let head: Vec<&str> = self.head.iter().map(String::as_str).collect();
+        match head.as_slice() {
+            ["BEGIN" | "DECLARE"] => self.unit = true,
+            ["WITH", "FUNCTION" | "PROCEDURE"] => {
+                self.with = true;
+                self.pending = Some(Frame::Declare);
+            }
+            ["CREATE", rest @ ..] => {
+                let mut rest = rest;
+                while let [
+                    "OR" | "REPLACE" | "EDITIONABLE" | "NONEDITIONABLE" | "FORCE" | "NOFORCE",
+                    tail @ ..,
+                ] = rest
+                {
+                    rest = tail;
+                }
+                match rest {
+                    ["FUNCTION" | "PROCEDURE"] => {
+                        self.unit = true;
+                        self.pending = Some(Frame::Declare);
+                    }
+                    ["PACKAGE"] | ["TYPE", "BODY"] => {
+                        self.unit = true;
+                        self.pending = Some(Frame::Package);
+                    }
+                    ["TRIGGER"] => self.unit = true,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 读到分号：语句在这里结束时返回 true。
+    fn semicolon(&mut self) -> bool {
+        // 只有声明没有主体的子程序。
+        if !self.frames.is_empty() {
+            self.pending = None;
+        }
+        self.last.clear();
+        self.frames.is_empty() && !self.with
+    }
+}
+
+/// 写进脚本时给语句加上结尾：分号，Oracle 的 PL/SQL 再加单独一行的 `/`。
+pub fn finish(sql: &str, kind: DbKind) -> String {
+    let s = sql.trim_end();
+    if kind == DbKind::Oracle {
+        if s.ends_with("\n/") {
+            return s.to_string();
+        }
+        // 后面还跟着其他语句的（如启用触发器）已经带了 /。
+        if !s.contains("\n/\n") && is_plsql(s) {
+            return format!("{};\n/", s.trim_end_matches(';'));
+        }
+    }
+    terminate(s)
+}
+
+/// Oracle 的 PL/SQL：匿名块，或主体是 PL/SQL 的 CREATE 语句。执行时要保留结尾的分号。
+pub fn is_plsql(sql: &str) -> bool {
+    let mut s = Splitter::new(sql, DbKind::Oracle, ";");
+    s.stop_at_unit = true;
+    s.run(true).found_unit
 }
 
 fn is_ident(c: u8) -> bool {
@@ -66,7 +224,10 @@ impl<'a> Splitter<'a> {
             body: false,
             begin: false,
             depth: 0,
+            plsql: PlSql::default(),
             consumed: 0,
+            stop_at_unit: false,
+            found_unit: false,
         }
     }
 
@@ -96,6 +257,50 @@ impl<'a> Splitter<'a> {
         self.body = false;
         self.begin = false;
         self.depth = 0;
+        self.plsql = PlSql::default();
+    }
+
+    /// 单独一行的 `/`（前后可以有空白），self.i 指向它。
+    fn slash_line(&self) -> bool {
+        let blank = |s: &str| s.bytes().all(|c| c.is_ascii_whitespace());
+        let line = self.src[..self.i].rfind('\n').map_or(0, |p| p + 1);
+        let end = self.src[self.i..]
+            .find('\n')
+            .map_or(self.src.len(), |p| self.i + p);
+        blank(&self.src[line..self.i]) && blank(&self.src[self.i + 1..end])
+    }
+
+    /// Oracle 的 q'[...]'，self.i 指向引号，前面是 q 或 nq。
+    fn is_q_quote(&self) -> bool {
+        let at = |n: usize| self.i.checked_sub(n).map(|p| self.b[p]);
+        matches!(at(1), Some(b'q' | b'Q'))
+            && match at(2) {
+                Some(b'n' | b'N') => at(3).is_none_or(|c| !is_ident(c)),
+                c => c.is_none_or(|c| !is_ident(c)),
+            }
+            && self.src[self.i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace())
+    }
+
+    fn skip_q_quote(&mut self) {
+        let Some(open) = self.src[self.i + 1..].chars().next() else {
+            self.i = self.b.len();
+            return;
+        };
+        let close = match open {
+            '[' => ']',
+            '(' => ')',
+            '{' => '}',
+            '<' => '>',
+            c => c,
+        };
+        let body = self.i + 1 + open.len_utf8();
+        let end = format!("{close}'");
+        self.i = self.src[body..]
+            .find(&end)
+            .map_or(self.b.len(), |p| body + p + end.len());
     }
 
     fn skip_line(&mut self) {
@@ -198,6 +403,10 @@ impl<'a> Splitter<'a> {
         while self.peek(0).is_some_and(is_ident) {
             self.i += 1;
         }
+        if self.kind == DbKind::Oracle {
+            self.plsql.word(&self.src[s..self.i]);
+            return;
+        }
         if !matches!(self.kind, DbKind::Sqlite | DbKind::Postgres) {
             return;
         }
@@ -244,13 +453,36 @@ impl<'a> Splitter<'a> {
     /// eof 为 false 时，最后一段没有分隔符结尾的内容不算语句，留给调用方和后面的内容一起再拆。
     fn run(mut self, eof: bool) -> Self {
         let mysql = self.kind == DbKind::Mysql;
+        let oracle = self.kind == DbKind::Oracle;
         while self.i < self.b.len() {
             let c = self.b[self.i];
+            if oracle && self.stop_at_unit && (self.plsql.unit || self.plsql.head.len() >= 8) {
+                self.found_unit = self.plsql.unit;
+                return self;
+            }
+            if oracle && c == b'/' && self.slash_line() {
+                let end = self.i;
+                self.i += 1;
+                self.finish(end);
+                self.consumed = self.i;
+                continue;
+            }
+            if oracle && c == b';' {
+                if self.start.is_none() || self.plsql.semicolon() {
+                    let end = self.i;
+                    self.i += 1;
+                    self.finish(if self.plsql.unit { self.i } else { end });
+                    self.consumed = self.i;
+                } else {
+                    self.i += 1;
+                }
+                continue;
+            }
             if self.start.is_none() && mysql && self.try_delimiter_command() {
                 self.consumed = self.i;
                 continue;
             }
-            if self.depth == 0 && self.starts_with(&self.delimiter.clone()) {
+            if !oracle && self.depth == 0 && self.starts_with(&self.delimiter.clone()) {
                 let end = self.i;
                 self.i += self.delimiter.len();
                 self.finish(end);
@@ -268,6 +500,7 @@ impl<'a> Splitter<'a> {
                 b'/' if self.peek(1) == Some(b'*') && !(mysql && self.peek(2) == Some(b'!')) => {
                     self.skip_block_comment()
                 }
+                b'\'' if oracle && self.is_q_quote() => self.skip_q_quote(),
                 b'\'' => {
                     self.mark_content();
                     let backslash = mysql
@@ -281,7 +514,7 @@ impl<'a> Splitter<'a> {
                     self.mark_content();
                     self.skip_quoted(b'"', mysql);
                 }
-                b'`' if self.kind != DbKind::Postgres => {
+                b'`' if !matches!(self.kind, DbKind::Postgres | DbKind::Oracle) => {
                     self.mark_content();
                     self.skip_quoted(b'`', false);
                 }
@@ -302,11 +535,17 @@ impl<'a> Splitter<'a> {
                 }
                 _ => {
                     self.mark_content();
+                    match c {
+                        b'(' => self.plsql.parens += 1,
+                        b')' => self.plsql.parens = self.plsql.parens.saturating_sub(1),
+                        _ => {}
+                    }
                     self.i += 1;
                 }
             }
         }
         if eof {
+            self.found_unit = self.plsql.unit;
             self.finish(self.b.len());
             self.consumed = self.b.len();
         }
@@ -491,6 +730,70 @@ mod tests {
                 "SELECT 2"
             ]
         );
+    }
+
+    #[test]
+    fn oracle_finish() {
+        let f = |s: &str| finish(s, DbKind::Oracle);
+        assert_eq!(f("SELECT 1 FROM dual\n"), "SELECT 1 FROM dual;");
+        assert_eq!(f("SELECT 1 FROM dual;"), "SELECT 1 FROM dual;");
+        assert_eq!(f("BEGIN NULL; END;"), "BEGIN NULL; END;\n/");
+        assert_eq!(f("BEGIN NULL; END"), "BEGIN NULL; END;\n/");
+        assert_eq!(f("BEGIN NULL; END;\n/"), "BEGIN NULL; END;\n/");
+        let trigger =
+            "CREATE OR REPLACE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN NULL; END;";
+        assert_eq!(f(trigger), format!("{trigger}\n/"));
+        let enabled = format!("{trigger}\n/\nALTER TRIGGER t ENABLE");
+        assert_eq!(f(&enabled), format!("{enabled};"));
+        assert_eq!(finish("SELECT 1", DbKind::Mysql), "SELECT 1;");
+    }
+
+    #[test]
+    fn oracle_plsql() {
+        let units = [
+            "BEGIN\n  IF a > 1 THEN NULL; END IF;\n  FOR r IN (SELECT 1 FROM dual) LOOP NULL; END LOOP;\n  x := CASE WHEN a THEN 1 END;\n  CASE a WHEN 1 THEN NULL; END CASE;\nEND;",
+            "DECLARE\n  n NUMBER := 1;\n  PROCEDURE p;\n  PROCEDURE p IS BEGIN NULL; END p;\n  FUNCTION f(a NUMBER DEFAULT CAST(1 AS NUMBER)) RETURN NUMBER IS BEGIN RETURN a; END;\nBEGIN\n  p;\n  DECLARE m NUMBER; BEGIN NULL; END;\nEND;",
+            "CREATE OR REPLACE FUNCTION f(a IN NUMBER) RETURN NUMBER IS\n  n NUMBER;\nBEGIN\n  RETURN a; -- ;\nEND f;",
+            "create or replace editionable package pk as\n  c constant number := 1;\n  procedure p(a number);\n  function f return number;\nend pk;",
+            "CREATE OR REPLACE PACKAGE BODY pk AS\n  n NUMBER;\n  PROCEDURE p(a NUMBER) IS BEGIN NULL; END;\n  FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;\nBEGIN\n  n := 1;\nEND pk;",
+            "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW WHEN (new.a IS NULL)\nDECLARE n NUMBER;\nBEGIN\n  :new.a := 1;\nEND;",
+            "CREATE TRIGGER tr FOR UPDATE ON t COMPOUND TRIGGER\n  n NUMBER;\n  BEFORE STATEMENT IS BEGIN n := 0; END BEFORE STATEMENT;\n  AFTER EACH ROW IS BEGIN n := n + 1; END AFTER EACH ROW;\nEND tr;",
+            "CREATE TYPE BODY ty AS\n  MEMBER FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;\nEND;",
+            "CREATE FUNCTION j(a VARCHAR2) RETURN VARCHAR2 AS LANGUAGE JAVA NAME 'A.b(java.lang.String) return java.lang.String';",
+        ];
+        let plain = [
+            "SELECT q'[it's; ]', nq'!a;b!', 'x;' FROM dual",
+            "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;\nSELECT f FROM dual",
+            "CREATE TYPE ty AS OBJECT (a NUMBER, MEMBER FUNCTION f RETURN NUMBER)",
+            "CREATE TABLE t (a NUMBER)",
+            "SELECT 1 / 2 FROM dual",
+        ];
+        let mut sql = String::new();
+        let mut want = Vec::new();
+        // 单元之间有没有单独一行的 / 都要能拆开。
+        for (i, u) in units.iter().enumerate() {
+            sql.push_str(u);
+            sql.push_str(if i % 2 == 0 { "\n/\n" } else { "\n" });
+            want.push(u.to_string());
+        }
+        for p in plain {
+            sql.push_str(p);
+            sql.push_str(";\n");
+            want.push(p.to_string());
+        }
+        sql.push_str("SELECT 2 FROM dual\n / \nSELECT 3 FROM dual");
+        want.extend(["SELECT 2 FROM dual".into(), "SELECT 3 FROM dual".into()]);
+        assert_eq!(texts(&sql, DbKind::Oracle), want);
+        for cut in [1, 2, 3, 5, 7, 11, 40] {
+            assert_eq!(streamed(&sql, DbKind::Oracle, cut), want, "cut = {cut}");
+        }
+        for u in units {
+            assert!(is_plsql(u), "{u}");
+        }
+        for p in plain {
+            assert!(!is_plsql(p), "{p}");
+        }
+        assert!(is_plsql("/* c */ BEGIN NULL; END;"));
     }
 
     /// 按任意位置切成几段依次拆分，结果应与一次拆完相同。

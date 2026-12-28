@@ -60,6 +60,8 @@ pub fn run() {
             commands::conn::conn_import_ardm,
             commands::conn::pick_sqlite_file,
             commands::conn::pick_key_file,
+            commands::conn::pick_oracle_client,
+            commands::conn::oracle_client,
             commands::conn::hostkey_pending,
             commands::conn::hostkey_answer,
             commands::ssh::ssh_list,

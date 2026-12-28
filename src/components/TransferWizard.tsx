@@ -199,11 +199,13 @@ export function EndPicker({
         />
       </Field>
       {conn?.caps.databases && (
-        <Field label={t("transfer.database")}>
+        <Field label={t(conn.caps.databasesAreSchemas ? "transfer.schema" : "transfer.database")}>
           <Select
             value={value.database}
             options={databaseOptions(dbOptions, value.database, sameName, {
-              idle: opened && !databases.length ? t("transfer.noDb") : t("transfer.pickDb"),
+              idle: conn.caps.databasesAreSchemas
+                ? t(opened && !databases.length ? "transfer.noSchema" : "transfer.pickSchema")
+                : t(opened && !databases.length ? "transfer.noDb" : "transfer.pickDb"),
               same: t("transfer.sameDb"),
             })}
             onChange={(database) => onChange({ database, schema: "" })}
@@ -416,6 +418,13 @@ export function TransferWizard({
     if (dest.connId && p.connId !== undefined && conns.find((c) => c.id === p.connId)?.kind !== conns.find((c) => c.id === dest.connId)?.kind)
       setTableOpts((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { ...v, types: {} }])));
     setDest((d) => ({ ...d, ...p }));
+    // Oracle 里没加引号的名称按大写查找，从其他数据库传过去时默认转成大写。
+    const next = p.connId === undefined ? null : conns.find((c) => c.id === p.connId)?.kind;
+    if (next && (next === "oracle") !== (targetKind === "oracle"))
+      setOptions((o) => {
+        const from = targetKind === "oracle" ? "upper" : DEFAULT_OPTIONS.nameCase;
+        return o.nameCase === from ? { ...o, nameCase: next === "oracle" && srcConn?.kind !== "oracle" ? "upper" : DEFAULT_OPTIONS.nameCase } : o;
+      });
   };
   const setType = (table: string, column: string, type: string) => {
     const types = { ...opt(table).types };

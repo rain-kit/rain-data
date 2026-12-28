@@ -1,7 +1,8 @@
 //! 性能测试，统计每一步的耗时和堆内存峰值：
 //! - `data_sync_million_rows`：百万行表的数据同步；
 //! - `large_workloads`：十万行的查询结果、百万行表的分页 / 计数 / 导出、千张表的库、上 GB 的 SQL 文件；
-//! - `bulk_inserts`：查询标签里十万条单行 INSERT 逐条执行和批量执行的耗时。
+//! - `bulk_inserts`：查询标签里十万条单行 INSERT 逐条执行和批量执行的耗时；
+//! - `oracle_workloads`：以上几项在 Oracle 上的耗时。
 //!
 //! 耗时较长，设置环境变量 RAIN_DATA_PERF 时才运行，建议用 release 编译：
 //! `RAIN_DATA_PERF=1 cargo test --release --test perf -- --nocapture`，只跑一项时在后面加测试名。
@@ -12,6 +13,7 @@
 //! - RAIN_DATA_PERF_DIR：SQLite 文件、SQL 文件和导出文件放在哪里（默认系统临时目录）。
 //!
 //! MySQL 和 PostgreSQL 用 tests/docker 里的容器，没有 docker 或设置了 RAIN_DATA_SKIP_DOCKER 时只测 SQLite。
+//! Oracle 需要 Instant Client，环境变量和 tests/oracle/flow.rs 一样，找不到客户端库时跳过；堆内存不含客户端库自己占用的。
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
@@ -20,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rain_data::core::db::{Collect, DbKind, ObjectKind};
+use rain_data::core::db::{Collect, DbKind, ObjectKind, OracleOptions, oracle};
 use rain_data::core::redis::Bytes;
 use rain_data::core::ssh::known_hosts::HostKeyStore;
 use rain_data::core::sync::diff::DiffStatus;
@@ -248,7 +250,20 @@ fn create_sql(kind: DbKind, table: &str, n: u64) -> Vec<String> {
                  FROM generate_series(1, {n}) n"
             ),
         ],
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![
+        DbKind::Oracle => vec![
+            format!(
+                "CREATE TABLE {table} (id NUMBER(19) PRIMARY KEY, code VARCHAR2(20) NOT NULL UNIQUE, qty NUMBER(10) NOT NULL, \
+                 price NUMBER(12,2), created DATE, note VARCHAR2(200))"
+            ),
+            format!(
+                "INSERT INTO {table} SELECT n, 'C' || LPAD(n, 9, '0'), MOD(n, 1000), MOD(n, 100000) / 100, \
+                 DATE '2024-01-01' + n / 86400, 'note ' || n || ' ' || RPAD('x', 50, 'x') \
+                 FROM (SELECT (a.l - 1) * 1000 + b.l n FROM (SELECT LEVEL l FROM dual CONNECT BY LEVEL <= {}) a, \
+                 (SELECT LEVEL l FROM dual CONNECT BY LEVEL <= 1000) b) WHERE n <= {n}",
+                n.div_ceil(1000)
+            ),
+        ],
+        _ => vec![
             format!(
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, code VARCHAR(20) NOT NULL UNIQUE, qty INT NOT NULL, \
                  price DECIMAL(12,2), created DATETIME, note VARCHAR(200))"
@@ -268,12 +283,19 @@ fn diverge_sql(kind: DbKind, table: &str, n: u64) -> Vec<String> {
         DbKind::Mysql => "CONCAT('X', id)",
         _ => "'X' || id",
     };
+    let rem = |d: u32| match kind {
+        DbKind::Oracle => format!("MOD(id, {d})"),
+        _ => format!("id % {d}"),
+    };
     vec![
         format!(
             "INSERT INTO {table} SELECT id + {n}, {code}, qty, price, created, note FROM {table} WHERE id <= 5000"
         ),
-        format!("DELETE FROM {table} WHERE id <= {n} AND id % 200 = 0"),
-        format!("UPDATE {table} SET note = 'changed' WHERE id <= {n} AND id % 100 = 1"),
+        format!("DELETE FROM {table} WHERE id <= {n} AND {} = 0", rem(200)),
+        format!(
+            "UPDATE {table} SET note = 'changed' WHERE id <= {n} AND {} = 1",
+            rem(100)
+        ),
     ]
 }
 
@@ -281,7 +303,13 @@ fn analyze_sql(kind: DbKind, table: &str) -> Vec<String> {
     match kind {
         DbKind::Mysql => vec![format!("ANALYZE TABLE {table}")],
         DbKind::Postgres => vec![format!("ANALYZE {table}")],
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
+        DbKind::Oracle => {
+            let (owner, name) = table.split_once('.').unwrap();
+            vec![format!(
+                "BEGIN DBMS_STATS.GATHER_TABLE_STATS('{owner}', '{name}'); END;"
+            )]
+        }
+        _ => vec![],
     }
 }
 
@@ -388,25 +416,15 @@ async fn data_sync_perf(f: &Fixture, kind: DbKind, s: End<'_>, t: End<'_>, setup
     let qualified = |e: End| match kind {
         DbKind::Mysql => format!("{}.big", e.database),
         DbKind::Postgres => format!("{}.big", e.schema),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            "big".to_string()
-        }
+        DbKind::Oracle => kind.qualified(e.database, "", "big"),
+        _ => "big".to_string(),
     };
     let (st, tt) = (qualified(s), qualified(t));
     let started = Instant::now();
     for (e, table, extra) in [(s, &st, false), (t, &tt, true)] {
         let mut stmts = match kind {
-            DbKind::Mysql => vec![
-                format!("DROP DATABASE IF EXISTS {0}", e.database),
-                format!("CREATE DATABASE {0}", e.database),
-            ],
-            DbKind::Postgres => vec![
-                format!("DROP SCHEMA IF EXISTS {0} CASCADE", e.schema),
-                format!("CREATE SCHEMA {0}", e.schema),
-            ],
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-                vec!["DROP TABLE IF EXISTS big".into()]
-            }
+            DbKind::Sqlite => vec!["DROP TABLE IF EXISTS big".into()],
+            _ => reset_sql(kind, e),
         };
         stmts.extend(create_sql(kind, table, n));
         if extra {
@@ -490,8 +508,8 @@ fn docker_available() -> bool {
         && ok(&["compose", "version"])
 }
 
-/// 离开作用域时（包括测试失败）删除容器。
-struct Containers;
+/// 离开作用域时（包括测试失败）删除容器。里面是项目名、profile 等放在子命令前面的参数。
+struct Containers(&'static [&'static str]);
 
 impl Containers {
     fn up() -> Containers {
@@ -499,7 +517,11 @@ impl Containers {
     }
 
     fn up_services(services: &[&str]) -> Containers {
-        let mut args = vec!["up", "-d", "--wait"];
+        Self::up_in(&[], services)
+    }
+
+    fn up_in(project: &'static [&'static str], services: &[&str]) -> Containers {
+        let mut args = [project, &["up", "-d", "--wait"]].concat();
         args.extend_from_slice(services);
         let out = compose(&args).output().expect("无法运行 docker compose");
         assert!(
@@ -507,11 +529,13 @@ impl Containers {
             "docker compose up 失败：{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        Containers
+        Containers(project)
     }
 
     fn port(&self, service: &str, port: &str) -> u16 {
-        let out = compose(&["port", service, port]).output().unwrap();
+        let out = compose(&[self.0, &["port", service, port]].concat())
+            .output()
+            .unwrap();
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         s.rsplit(':')
             .next()
@@ -522,7 +546,7 @@ impl Containers {
 
 impl Drop for Containers {
     fn drop(&mut self) {
-        let _ = compose(&["down", "--timeout", "1"]).output();
+        let _ = compose(&[self.0, &["down", "--timeout", "1"]].concat()).output();
     }
 }
 
@@ -637,7 +661,14 @@ fn reset_sql(kind: DbKind, e: End<'_>) -> Vec<String> {
             format!("DROP SCHEMA IF EXISTS {0} CASCADE", e.schema),
             format!("CREATE SCHEMA {0}", e.schema),
         ],
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
+        DbKind::Oracle => vec![
+            format!("DROP USER IF EXISTS {0} CASCADE", e.database),
+            format!(
+                "CREATE USER {0} NO AUTHENTICATION QUOTA UNLIMITED ON USERS",
+                e.database
+            ),
+        ],
+        _ => vec![],
     }
 }
 
@@ -646,7 +677,8 @@ fn drop_sql(kind: DbKind, e: End<'_>) -> Vec<String> {
     match kind {
         DbKind::Mysql => vec![format!("DROP DATABASE IF EXISTS {0}", e.database)],
         DbKind::Postgres => vec![format!("DROP SCHEMA IF EXISTS {0} CASCADE", e.schema)],
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
+        DbKind::Oracle => vec![format!("DROP USER IF EXISTS {0} CASCADE", e.database)],
+        _ => vec![],
     }
 }
 
@@ -760,6 +792,10 @@ async fn big_table_perf(
     report(kind, &format!("查询结果 {limit} 行"), &m);
 
     let last = n.div_ceil(1000) - 1;
+    let by_qty: &[(&str, bool)] = match kind {
+        DbKind::Oracle => &[("QTY", true), ("ID", false)],
+        _ => &[("qty", true), ("id", false)],
+    };
     for (step, req, rows, more) in [
         ("第一页", page_req(e, "wl_big", 0, &[]), 1000, true),
         (
@@ -770,7 +806,7 @@ async fn big_table_perf(
         ),
         (
             "按 qty 倒序的第一页",
-            page_req(e, "wl_big", 0, &[("qty", true), ("id", false)]),
+            page_req(e, "wl_big", 0, by_qty),
             1000,
             true,
         ),
@@ -912,12 +948,12 @@ async fn many_tables_perf(f: &Fixture, kind: DbKind, e: End<'_>, setup_db: &str,
 /// 每条语句前有块注释。返回总行数和语句数。
 fn write_sql_file(path: &std::path::Path, kind: DbKind, table: &str, bytes: u64) -> (u64, u64) {
     let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).unwrap());
-    let id = if kind == DbKind::Sqlite {
-        "INTEGER"
-    } else {
-        "BIGINT"
+    let (id, text) = match kind {
+        DbKind::Sqlite => ("INTEGER", "TEXT"),
+        DbKind::Oracle => ("NUMBER(19)", "CLOB"),
+        _ => ("BIGINT", "TEXT"),
     };
-    writeln!(w, "-- Rain Data 性能测试生成的 SQL 文件\nCREATE TABLE {table} (id {id} PRIMARY KEY, name VARCHAR(80) NOT NULL, note TEXT);").unwrap();
+    writeln!(w, "-- Rain Data 性能测试生成的 SQL 文件\nCREATE TABLE {table} (id {id} PRIMARY KEY, name VARCHAR(80) NOT NULL, note {text});").unwrap();
     let filler = "x".repeat(300);
     let (mut written, mut rows, mut statements) = (0u64, 0u64, 1u64);
     let mut s = String::new();
@@ -1222,6 +1258,66 @@ async fn bulk_inserts() {
         n,
     )
     .await;
+    f.pool.close_all();
+}
+
+/// Oracle：数据同步、大表、多表、大文件和逐条执行。批量执行没有合并发送，只是关掉自动提交。
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_workloads() {
+    if !perf_enabled() {
+        return;
+    }
+    let client_dir = std::env::var("RAIN_DATA_ORACLE_CLIENT").unwrap_or_default();
+    if let Err(e) = oracle::client_version(&client_dir) {
+        eprintln!("没有 Oracle Instant Client，跳过 Oracle：{}", e.message);
+        return;
+    }
+    let given = std::env::var("RAIN_DATA_ORACLE").ok();
+    if given.is_none() && !docker_available() {
+        eprintln!("没有 docker，跳过 Oracle");
+        return;
+    }
+    let _docker = DOCKER.lock().await;
+    let containers = given.is_none().then(|| {
+        Containers::up_in(
+            &["-p", "rain-data-perf-oracle", "--profile", "oracle"],
+            &["oracle"],
+        )
+    });
+    let addr = given.unwrap_or_else(|| {
+        let port = containers.as_ref().unwrap().port("oracle", "1521");
+        format!("127.0.0.1:{port}/FREEPDB1")
+    });
+    let (addr, service) = addr.split_once('/').expect("主机:端口/服务名");
+    let (host, port) = addr.rsplit_once(':').expect("主机:端口/服务名");
+    let password = std::env::var("RAIN_DATA_ORACLE_PASSWORD").unwrap_or_else(|_| "Rain_123".into());
+    let f = Fixture::new();
+    let queries = Arc::new(QueryService::default());
+    let id = f
+        .add(Connection {
+            host: host.into(),
+            database: String::new(),
+            oracle: OracleOptions {
+                service: service.into(),
+                client_dir,
+                ..Default::default()
+            },
+            ..server(DbKind::Oracle, port.parse().unwrap(), "system", &password)
+        })
+        .await;
+    let end = |database| End {
+        id: &id,
+        database,
+        schema: "",
+    };
+    let (a, b) = (end("PERF_A"), end("PERF_B"));
+    data_sync_perf(&f, DbKind::Oracle, a, b, "SYSTEM", rows_setting()).await;
+    for e in [a, b] {
+        f.exec(&id, "SYSTEM", &drop_sql(DbKind::Oracle, e)).await;
+    }
+    workloads(&f, &queries, DbKind::Oracle, [a; 3], "SYSTEM").await;
+    let n = env_num("RAIN_DATA_PERF_STMTS", 100_000).max(1000);
+    bulk_insert_perf(&f, &queries, DbKind::Oracle, a, "SYSTEM", n).await;
     f.pool.close_all();
 }
 

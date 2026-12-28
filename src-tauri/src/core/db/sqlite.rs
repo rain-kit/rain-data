@@ -1107,6 +1107,7 @@ mod tests {
             charset: String::new(),
             time_zone: String::new(),
             init_sql: String::new(),
+            oracle: Default::default(),
             ssl: Default::default(),
             tls_host: String::new(),
             dialer: None,

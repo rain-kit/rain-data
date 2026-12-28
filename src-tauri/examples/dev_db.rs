@@ -658,6 +658,7 @@ fn redis_options(host: String, port: u16, password: String) -> ConnectOptions {
         forward: None,
         sentinel: None,
         cluster: None,
+        oracle: Default::default(),
     }
 }
 

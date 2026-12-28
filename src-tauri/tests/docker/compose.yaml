@@ -102,6 +102,18 @@ services:
       interval: 3s
       retries: 80
 
+  # Oracle Database 23ai Free，只在 oracle profile 里（tests/oracle/flow.rs 用单独的项目名启动）。system / Rain_123，服务名 FREEPDB1。
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    profiles: [oracle]
+    environment:
+      ORACLE_PASSWORD: Rain_123
+    ports: ["127.0.0.1::1521"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 3s
+      retries: 100
+
   mysql:
     image: mysql:8.4
     environment:

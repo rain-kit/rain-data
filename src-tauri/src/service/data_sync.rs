@@ -26,13 +26,15 @@ use crate::core::db::{
     query_strings,
 };
 use crate::core::schema::{ColumnDef, TableDef};
+use crate::core::sql::design;
 use crate::core::sql::dml::{self, text_literal};
 use crate::core::sync::data_diff::{
-    Diff, MergeError, RowSql, RowStream, Side, Spec, SwapCheck, ValueKind, checksum_sql, key_order,
-    merge, select_sql, value_kind,
+    Diff, KeyOrder, MergeError, RowSql, RowStream, Side, Spec, SwapCheck, ValueKind, checksum_sql,
+    key_order, merge, select_sql, value_kind,
 };
 use crate::core::sync::diff_file::{DiffFile, DiffWriter, Record};
 use crate::core::sync::schema::table_order;
+use crate::core::sync::type_map::base_name;
 use crate::error::{self, ApiError, ApiResult};
 use crate::i18n::Msg;
 
@@ -158,6 +160,8 @@ struct TableData {
     values: Vec<ValueKind>,
     /// PostgreSQL 的自增列：插入指定的值，插入后重设序列。
     identity: Vec<String>,
+    /// Oracle 要写入的标识列：写入前放开，写完恢复。
+    identity_defs: Vec<ColumnDef>,
     /// 插入、更新、删除三个差异文件，比较失败的表为空。
     files: Vec<DiffFile>,
     conflicts: HashSet<u64>,
@@ -283,6 +287,7 @@ async fn setup(s: &mut dyn Session, kind: DbKind) -> DbResult<()> {
             "SET IntervalStyle = 'postgres'",
             "SET bytea_output = 'hex'",
         ],
+        DbKind::Oracle => &["ALTER SESSION SET TIME_ZONE = '+00:00'"],
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &[],
     };
     for sql in stmts {
@@ -296,6 +301,7 @@ fn snapshot(kind: DbKind) -> &'static str {
     match kind {
         DbKind::Mysql => "START TRANSACTION WITH CONSISTENT SNAPSHOT",
         DbKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        DbKind::Oracle => "SET TRANSACTION READ ONLY",
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "BEGIN",
     }
 }
@@ -361,6 +367,8 @@ struct Resolved {
     segmentable: bool,
     swap_sets: Vec<Vec<usize>>,
     identity: Vec<String>,
+    /// Oracle 要写入的标识列。
+    identity_defs: Vec<ColumnDef>,
     def: TableDef,
 }
 
@@ -598,6 +606,7 @@ impl Comparer<'_> {
             table: String::new(),
             values: Vec::new(),
             identity: Vec::new(),
+            identity_defs: Vec::new(),
             files: Vec::new(),
             conflicts: HashSet::new(),
         };
@@ -618,6 +627,7 @@ impl Comparer<'_> {
                 data.table = r.dst_table.clone();
                 data.values = r.spec.values.clone();
                 data.identity = r.identity.clone();
+                data.identity_defs = r.identity_defs.clone();
                 self.emit(index, &data.summary);
                 let res = self
                     .compare_rows(src, dst, index, &r, &mut data, estimate)
@@ -731,11 +741,27 @@ impl Comparer<'_> {
         let k = key_pos.len();
         let src_cols: Vec<String> = picked.iter().map(|&p| scol(p).name.clone()).collect();
         let dst_cols: Vec<String> = picked.iter().map(|&p| tcol(p).name.clone()).collect();
+        let mut orders: Vec<KeyOrder> = picked[..k]
+            .iter()
+            .map(|&p| key_order(kind, &tcol(p).data_type))
+            .collect();
+        // 数据库字符集是 UTF-8 时，文本列自己的顺序就是字节的顺序，能用上索引。
+        if kind == DbKind::Oracle && orders.contains(&KeyOrder::Text) {
+            let sql =
+                "SELECT value FROM nls_database_parameters WHERE parameter = 'NLS_CHARACTERSET'";
+            if query_scalar(src, sql).await? == "AL32UTF8"
+                && query_scalar(dst, sql).await? == "AL32UTF8"
+            {
+                let plain = |ty: &str| matches!(base_name(ty).as_str(), "varchar2" | "char");
+                for (o, &p) in orders.iter_mut().zip(&picked[..k]) {
+                    if plain(&scol(p).data_type) && plain(&tcol(p).data_type) {
+                        *o = KeyOrder::Native;
+                    }
+                }
+            }
+        }
         let spec = Spec {
-            orders: picked[..k]
-                .iter()
-                .map(|&p| key_order(kind, &tcol(p).data_type))
-                .collect(),
+            orders,
             values: picked
                 .iter()
                 .map(|&p| value_kind(kind, &tcol(p).data_type))
@@ -786,6 +812,12 @@ impl Comparer<'_> {
         } else {
             Vec::new()
         };
+        let identity_defs = tdef
+            .columns
+            .iter()
+            .filter(|c| kind == DbKind::Oracle && c.auto_increment && dst_cols.contains(&c.name))
+            .cloned()
+            .collect();
         Ok(Resolved {
             src_table: kind.qualified(&se.database, &se.schema, &sdef.name),
             dst_table: kind.qualified(&te.database, &te.schema, &tdef.name),
@@ -795,6 +827,7 @@ impl Comparer<'_> {
             segmentable,
             swap_sets,
             identity,
+            identity_defs,
             def: tdef,
         })
     }
@@ -870,7 +903,9 @@ impl Comparer<'_> {
     ) -> ApiResult<()> {
         let kind = self.kind;
         let k = r.spec.orders.len();
-        if kind != DbKind::Sqlite && r.segmentable && estimate.is_none_or(|n| n >= SEGMENT_MIN_ROWS)
+        if !matches!(kind, DbKind::Sqlite | DbKind::Oracle)
+            && r.segmentable
+            && estimate.is_none_or(|n| n >= SEGMENT_MIN_ROWS)
         {
             let mut keys = KeySink {
                 ctl: self.ctl,
@@ -917,9 +952,9 @@ impl Comparer<'_> {
                     let hi = bounds.get(seg).map(Vec::as_slice);
                     let (cs, ct) = (sw.range(lo, hi), tw.range(lo, hi));
                     let qs = checksum_sql(kind, &r.src_table, &r.src_cols[..sum_cols], &cs)
-                        .expect("SQLite 不分段");
+                        .expect("SQLite、Oracle 不分段");
                     let qt = checksum_sql(kind, &r.dst_table, &r.dst_cols[..sum_cols], &ct)
-                        .expect("SQLite 不分段");
+                        .expect("SQLite、Oracle 不分段");
                     let (a, b) = tokio::join!(query_strings(src, &qs), query_strings(dst, &qt));
                     let a = a?;
                     if a == b? {
@@ -1193,7 +1228,7 @@ struct Planner<'a> {
     step: usize,
     iter: Option<crate::core::sync::diff_file::DiffIter>,
     /// 一次发送的 UPDATE 条数。SQLite 一次只能执行一条；不在事务里又出错停止时，
-    /// MySQL 一批里出错之前的语句已经生效，逐条执行才能准确统计。
+    /// MySQL 一批里出错之前的语句已经生效，逐条执行才能准确统计。Oracle 由驱动改成数组绑定，出错时整批撤销。
     update_rows: usize,
 }
 
@@ -1256,12 +1291,13 @@ impl<'a> Planner<'a> {
                 .map(|&t| (Op::Insert, t)),
         );
         let opts = &req.options;
-        let update_rows =
-            if data.kind != DbKind::Sqlite && (opts.transaction || opts.continue_on_error) {
-                BATCH_ROWS
-            } else {
-                1
-            };
+        let update_rows = if data.kind == DbKind::Oracle
+            || (data.kind != DbKind::Sqlite && (opts.transaction || opts.continue_on_error))
+        {
+            BATCH_ROWS
+        } else {
+            1
+        };
         Planner {
             data,
             sels,
@@ -1394,6 +1430,28 @@ fn identity_sql(data: &SyncData, t: usize) -> Vec<String> {
         .collect()
 }
 
+/// Oracle 写入指定的标识列值之前执行。是 DDL，会提交事务，要放在事务外面。
+fn identity_open(data: &SyncData, tables: &[usize]) -> Vec<String> {
+    let tables = tables.iter().map(|&t| &data.tables[t]);
+    tables
+        .flat_map(|d| {
+            let always = d.identity_defs.iter().filter(|c| c.always);
+            always.map(|c| design::identity_open(&d.table, &c.name))
+        })
+        .collect()
+}
+
+/// 写完后恢复标识列原来的写法，并设好下一个值。
+fn identity_close(data: &SyncData, tables: &[usize]) -> Vec<String> {
+    let tables = tables.iter().map(|&t| &data.tables[t]);
+    tables
+        .flat_map(|d| {
+            let cols = d.identity_defs.iter();
+            cols.map(|c| design::identity_close(&d.table, c))
+        })
+        .collect()
+}
+
 fn prelude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
     let mut v = match kind {
         DbKind::Mysql => vec![
@@ -1401,6 +1459,14 @@ fn prelude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
             "SET SESSION sql_mode = TRIM(BOTH ',' FROM CONCAT(@@SESSION.sql_mode, ',NO_AUTO_VALUE_ON_ZERO'))",
         ],
         DbKind::Postgres => vec!["SET TIME ZONE 'UTC'"],
+        // 后面几句和会话的默认设置一样，写进脚本后在别处执行也能认出时间的格式。
+        DbKind::Oracle => vec![
+            "ALTER SESSION SET TIME_ZONE = '+00:00'",
+            "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'",
+            "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF'",
+            "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZR'",
+            "ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'",
+        ],
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
     };
     if opts.disable_fk_checks {
@@ -1409,7 +1475,7 @@ fn prelude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 v.push("PRAGMA foreign_keys = OFF")
             }
-            DbKind::Postgres => {}
+            DbKind::Postgres | DbKind::Oracle => {}
         }
     }
     v
@@ -1455,12 +1521,24 @@ fn write_script(
     for s in prelude(kind, opts) {
         put(&format!("{s};\n"))?;
     }
+    let mut planner = Planner::new(data, req);
+    let inserted = planner.inserted();
+    for s in identity_open(data, &inserted) {
+        put(&format!("{s};\n"))?;
+    }
     if opts.transaction {
         put(&format!("{};\n", dml::begin(kind)))?;
     }
     put("\n")?;
-    let mut planner = Planner::new(data, req);
     while let Some(b) = planner.next()? {
+        if b.op == Op::Insert && !dml::multi_row_files(kind) {
+            for r in &b.records {
+                if !put(&format!("{};\n", planner.single(&b, r)))? {
+                    return Ok(true);
+                }
+            }
+            continue;
+        }
         if !put(&format!("{};\n", b.sql))? {
             return Ok(true);
         }
@@ -1472,6 +1550,9 @@ fn write_script(
     }
     if opts.transaction {
         put("COMMIT;\n")?;
+    }
+    for s in identity_close(data, &inserted) {
+        put(&format!("{s};\n"))?;
     }
     for s in postlude(kind, opts) {
         put(&format!("{s};\n"))?;
@@ -1662,6 +1743,10 @@ impl Executor<'_> {
         for sql in prelude(kind, self.opts) {
             self.s.execute(sql, &mut Discard).await?;
         }
+        let inserted = planner.inserted();
+        for sql in identity_open(self.data, &inserted) {
+            self.s.execute(&sql, &mut Discard).await?;
+        }
         let tx = self.opts.transaction;
         if tx {
             self.s.execute(dml::begin(kind), &mut Discard).await?;
@@ -1694,6 +1779,12 @@ impl Executor<'_> {
                 rolled_back = true;
                 let t = planner.steps.first().map_or(0, |s| s.1);
                 self.fail(t, Op::Insert, end, e);
+            }
+        }
+        // 回滚或停止后也要恢复。
+        for sql in identity_close(self.data, &inserted) {
+            if let Err(e) = self.s.execute(&sql, &mut Discard).await {
+                self.fail(inserted[0], Op::Insert, &sql, e);
             }
         }
         for sql in postlude(kind, self.opts) {

@@ -1,4 +1,4 @@
-//! 执行计划：MySQL 用 EXPLAIN 的表格，PostgreSQL 用 EXPLAIN (FORMAT JSON)、SQLite 用 EXPLAIN QUERY PLAN 组成树。
+//! 执行计划：Oracle 由驱动用 EXPLAIN PLAN 读取（见 [`Session::explain`]），MySQL 用 EXPLAIN 的表格，PostgreSQL 用 EXPLAIN (FORMAT JSON)、SQLite 用 EXPLAIN QUERY PLAN 组成树。
 
 use std::collections::HashMap;
 
@@ -35,14 +35,19 @@ fn prefix(kind: DbKind) -> &'static str {
     match kind {
         DbKind::Mysql => "EXPLAIN ",
         DbKind::Postgres => "EXPLAIN (FORMAT JSON) ",
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            "EXPLAIN QUERY PLAN "
-        }
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Oracle => "EXPLAIN QUERY PLAN ",
     }
 }
 
 /// 查看一条语句的执行计划，不会执行语句本身。出错位置换算成在 sql 里的位置。
 pub async fn explain(s: &mut dyn Session, kind: DbKind, sql: &str) -> DbResult<Plan> {
+    if let Some(plan) = s.explain(sql).await? {
+        return Ok(plan);
+    }
     let p = prefix(kind);
     let full = format!("{p}{sql}");
     let mut c = Collect::default();
@@ -70,9 +75,11 @@ pub async fn explain(s: &mut dyn Session, kind: DbKind, sql: &str) -> DbResult<P
             plan.nodes =
                 pg_nodes(text).ok_or_else(|| DbError::new(format!("无法解析执行计划：{text}")))?;
         }
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            plan.nodes = sqlite_nodes(&c.rows)
-        }
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Oracle => plan.nodes = sqlite_nodes(&c.rows),
     }
     Ok(plan)
 }

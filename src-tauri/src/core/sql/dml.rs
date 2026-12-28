@@ -172,6 +172,10 @@ impl Target<'_> {
                 let col = self.ident(&k.column);
                 Ok(match &k.value {
                     None => format!("{col} IS NULL"),
+                    // Oracle 的空字符串就是 NULL，等号永远不成立。
+                    Some(Original::Text(s)) if s.is_empty() && self.kind == DbKind::Oracle => {
+                        format!("{col} IS NULL")
+                    }
                     Some(Original::Text(s)) => format!("{col} = {}", self.text(s)),
                     Some(Original::Bin { hex, len }) if hex.len() == len * 2 => {
                         format!("{col} = {}", self.bin(hex))
@@ -205,6 +209,13 @@ impl Target<'_> {
                 if given.is_empty() {
                     return Ok(match self.kind {
                         DbKind::Mysql => format!("INSERT INTO {table} () VALUES ()"),
+                        DbKind::Oracle => match values.first() {
+                            Some(a) => format!(
+                                "INSERT INTO {table} ({}) VALUES (DEFAULT)",
+                                self.ident(&a.column)
+                            ),
+                            None => format!("INSERT INTO {table} VALUES (DEFAULT)"),
+                        },
                         _ => format!("INSERT INTO {table} DEFAULT VALUES"),
                     });
                 }
@@ -262,6 +273,7 @@ pub fn bit_literal(s: &str) -> Option<String> {
 pub fn bin_literal(kind: DbKind, hex: &str) -> String {
     match kind {
         DbKind::Postgres => format!("'\\x{hex}'"),
+        DbKind::Oracle => format!("HEXTORAW('{hex}')"),
         _ => format!("X'{hex}'"),
     }
 }
@@ -275,7 +287,14 @@ pub fn begin(kind: DbKind) -> &'static str {
         | DbKind::Redis
         | DbKind::Elasticsearch
         | DbKind::Opensearch => "BEGIN",
+        DbKind::Oracle => "SET TRANSACTION READ WRITE",
     }
+}
+
+/// 写进 SQL 文件的 INSERT 能不能一条写多行。Oracle 23ai 以前不支持，
+/// 在本程序里执行时由驱动改成数组绑定，不受这个限制。
+pub fn multi_row_files(kind: DbKind) -> bool {
+    kind != DbKind::Oracle
 }
 
 /// 执行顺序：先删除、再修改、最后新增，避免唯一索引冲突。
