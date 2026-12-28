@@ -31,7 +31,7 @@ use crate::core::sql::ddl::Scope;
 use crate::core::sql::design::{self, TableDdl};
 use crate::core::sql::dml::{self, bin_literal, text_literal};
 use crate::core::sql::split::{finish, split};
-use crate::core::sync::convert::{ColumnMap, ConvertOptions, NameCase, convert_table};
+use crate::core::sync::convert::{ColumnMap, ConvertOptions, NameCase, convert_table, drop_spaces};
 use crate::core::sync::diff::requalify;
 use crate::core::sync::schema::{ObjectDef, read_schema, table_order};
 use crate::core::sync::type_map::{Conv, Family, family, value_conv};
@@ -141,6 +141,9 @@ pub struct TransferReq {
 pub struct MapReq {
     pub source: Endpoint,
     pub target_kind: DbKind,
+    /// 目标连接，写成文件时为空。
+    #[serde(default)]
+    pub target_conn_id: String,
     #[serde(default)]
     pub target_schema: String,
     /// 要预览的表，target 和 types 为当前的设置。
@@ -257,6 +260,7 @@ fn kind_msg(kind: ObjectKind) -> Msg {
         ObjectKind::Package => msg!("obj.kind.package", "包"),
         ObjectKind::Type => msg!("obj.kind.type", "类型"),
         ObjectKind::Synonym => msg!("obj.kind.synonym", "同义词"),
+        ObjectKind::Dictionary => msg!("obj.kind.dictionary", "字典"),
     }
 }
 
@@ -316,6 +320,7 @@ fn plan(
     opts: &TransferOptions,
     table_opts: &[TableOpt],
     keep_index_sql: bool,
+    char_length: bool,
     mut used: HashSet<String>,
 ) -> Vec<TablePlan> {
     let opt = |name: &str| table_opts.iter().find(|t| t.name == name);
@@ -336,6 +341,7 @@ fn plan(
         indexes: opts.indexes,
         foreign_keys: opts.foreign_keys,
         keep_index_sql,
+        char_length,
     };
     let empty = HashMap::new();
     let mut plans: Vec<TablePlan> = defs
@@ -444,19 +450,38 @@ pub async fn map(pool: &DbPool, req: &MapReq) -> ApiResult<Vec<TableMap>> {
                 defs.push(d);
             }
         }
-        Ok::<_, DbError>(defs)
+        let source = match (from, req.target_kind) {
+            (DbKind::Dameng, DbKind::Dameng) => Some(dm_flags(&mut *s).await?),
+            _ => None,
+        };
+        Ok::<_, DbError>((defs, source))
     }
     .await;
     s.close().await;
+    let (defs, source) = r?;
+    let mut char_length = false;
+    if let Some(source) = source {
+        let target = if req.target_conn_id.is_empty() {
+            None
+        } else {
+            let mut t = pool.temp_session(&req.target_conn_id, "").await?;
+            let r = dm_flags(&mut *t).await;
+            t.close().await;
+            Some(r?)
+        };
+        char_length = by_chars(&source, target.as_ref());
+    }
     let keep = from == req.target_kind
-        && (from == DbKind::Postgres || req.source.schema == req.target_schema);
+        && (matches!(from, DbKind::Postgres | DbKind::Mssql)
+            || req.source.schema == req.target_schema);
     Ok(plan(
         from,
         req.target_kind,
-        r?,
+        defs,
         &req.options,
         &req.tables,
         keep,
+        char_length,
         HashSet::new(),
     )
     .into_iter()
@@ -467,6 +492,18 @@ pub async fn map(pool: &DbPool, req: &MapReq) -> ApiResult<Vec<TableMap>> {
         warnings: p.warnings,
     })
     .collect())
+}
+
+/// SQL Server 表定义里带模式名的部分（别名类型、表达式、按原文建的索引）换成目标的模式。
+fn requalify_table(t: &mut TableDef, from: &str, to: &str) {
+    let change = |s: &mut String| *s = requalify(DbKind::Mssql, s, from, to);
+    for c in &mut t.columns {
+        change(&mut c.data_type);
+        change(&mut c.default);
+        change(&mut c.generated);
+    }
+    t.checks.iter_mut().for_each(|c| change(&mut c.expr));
+    t.indexes.iter_mut().for_each(|i| change(&mut i.sql));
 }
 
 /// 取消时同时中断源和目标上正在执行的语句。
@@ -490,7 +527,7 @@ impl Canceller for Cancellers {
 /// 写入的目标。写文件出错按连接断开处理，后面不再写入。
 enum Out {
     Db(Box<dyn Session>),
-    File(BufWriter<std::fs::File>),
+    File(BufWriter<std::fs::File>, DbKind),
 }
 
 impl Out {
@@ -498,11 +535,16 @@ impl Out {
         match self {
             Out::Db(s) => s.execute(sql, &mut Discard).await,
             // Oracle 的删除语句放在匿名块里，见 dump::drop_if_exists。
-            Out::File(w) if sql.starts_with("BEGIN\n") => w
+            Out::File(w, _) if sql.starts_with("BEGIN\n") => w
                 .write_all(finish(sql, DbKind::Oracle).as_bytes())
                 .and_then(|_| w.write_all(b"\n"))
                 .map_err(|e| DbError::lost(e.to_string())),
-            Out::File(w) => w
+            // 每条语句单独一个批次，否则整个文件会作为一个批次编译。
+            Out::File(w, DbKind::Mssql) => w
+                .write_all(sql.as_bytes())
+                .and_then(|_| w.write_all(b";\nGO\n"))
+                .map_err(|e| DbError::lost(e.to_string())),
+            Out::File(w, _) => w
                 .write_all(sql.as_bytes())
                 .and_then(|_| w.write_all(b";\n"))
                 .map_err(|e| DbError::lost(e.to_string())),
@@ -511,7 +553,7 @@ impl Out {
 
     fn write_raw(&mut self, text: &str) -> Result<(), DbError> {
         match self {
-            Out::File(w) => w
+            Out::File(w, _) => w
                 .write_all(text.as_bytes())
                 .map_err(|e| DbError::lost(e.to_string())),
             Out::Db(_) => Ok(()),
@@ -521,7 +563,7 @@ impl Out {
     fn session(&mut self) -> Option<&mut dyn Session> {
         match self {
             Out::Db(s) => Some(&mut **s),
-            Out::File(_) => None,
+            Out::File(..) => None,
         }
     }
 }
@@ -567,9 +609,37 @@ struct TableWrite {
     in_tx: bool,
 }
 
-/// 对象名称区分大小写。
+/// 对象名称区分大小写。达梦要看实例的设置，连上目标后再确定。
 fn exact_names(kind: DbKind) -> bool {
-    matches!(kind, DbKind::Postgres | DbKind::Oracle)
+    kind == DbKind::Postgres || kind.plsql()
+}
+
+/// 达梦实例建库时定下的设置。
+struct DmFlags {
+    case_sensitive: bool,
+    /// 0 是 GB18030，1 是 UTF-8，2 是 EUC-KR。
+    charset: String,
+}
+
+async fn dm_flags(s: &mut dyn Session) -> DbResult<DmFlags> {
+    let rows = query_strings(
+        s,
+        "SELECT SF_GET_CASE_SENSITIVE_FLAG(), SF_GET_UNICODE_FLAG()",
+    )
+    .await?;
+    let get = |i: usize| rows.first()?.get(i)?.clone();
+    Ok(DmFlags {
+        case_sensitive: get(0).is_none_or(|v| v != "0"),
+        charset: get(1).unwrap_or_default(),
+    })
+}
+
+/// 字符集不同时，同样的字节长度放不下同样的文本，要按字符数建列。写成文件时不知道目标的字符集。
+fn by_chars(source: &DmFlags, target: Option<&DmFlags>) -> bool {
+    match target {
+        Some(t) => source.charset != t.charset,
+        None => source.charset != "1",
+    }
 }
 
 struct Engine<'a> {
@@ -583,6 +653,8 @@ struct Engine<'a> {
     channel: Channel<TransferEvent>,
     throttle: Throttle,
     backslash: bool,
+    /// 目标的对象名称区分大小写。
+    exact: bool,
     existing: Vec<DbObject>,
     log: Vec<LogEntry>,
     errors: u64,
@@ -598,7 +670,7 @@ struct Engine<'a> {
 
 impl Engine<'_> {
     fn file(&self) -> bool {
-        matches!(self.out, Out::File(_))
+        matches!(self.out, Out::File(..))
     }
 
     fn scope(&self) -> Scope<'_> {
@@ -705,13 +777,13 @@ impl Engine<'_> {
         true
     }
 
-    /// 目标里同名的对象：PostgreSQL、Oracle 区分大小写，其他数据库不区分。
+    /// 目标里同名的对象：PostgreSQL、Oracle 区分大小写，达梦看实例的设置，其他数据库不区分。
     fn find_existing(&self, kinds: &[ObjectKind], name: &str) -> Option<String> {
         let list = || self.existing.iter().filter(|o| kinds.contains(&o.kind));
         list()
             .find(|o| o.name == name)
             .or_else(|| {
-                (!exact_names(self.to))
+                (!self.exact)
                     .then(|| list().find(|o| o.name.eq_ignore_ascii_case(name)))
                     .flatten()
             })
@@ -731,7 +803,13 @@ impl Engine<'_> {
                 "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM'",
             ],
             DbKind::Oracle => vec!["ALTER SESSION SET TIME_ZONE = '+00:00'"],
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
+            DbKind::Dameng => vec!["SET TIME ZONE '+00:00'"],
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Clickhouse
+            | DbKind::Mssql => vec![],
         };
         if snapshot {
             stmts.extend_from_slice(match self.from {
@@ -741,9 +819,13 @@ impl Engine<'_> {
                 ][..],
                 DbKind::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"][..],
                 DbKind::Oracle => &["SET TRANSACTION READ ONLY"][..],
-                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-                    &["BEGIN"][..]
-                }
+                DbKind::Dameng => &["SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"][..],
+                DbKind::Mssql => &[crate::core::sql::dml::MSSQL_SNAPSHOT][..],
+                DbKind::Sqlite
+                | DbKind::Redis
+                | DbKind::Elasticsearch
+                | DbKind::Opensearch
+                | DbKind::Clickhouse => &["BEGIN"][..],
             });
         }
         for sql in stmts {
@@ -765,7 +847,7 @@ impl Engine<'_> {
     /// 源的定义原文换成目标的库名（模式名），否则会在源的位置创建对象。
     fn object_ddl(&self, o: &ObjectDef) -> String {
         match self.to {
-            DbKind::Mysql | DbKind::Oracle => requalify(
+            DbKind::Mysql | DbKind::Oracle | DbKind::Dameng => requalify(
                 self.to,
                 &o.ddl,
                 &self.source.database,
@@ -775,7 +857,7 @@ impl Engine<'_> {
                     &self.target.database
                 },
             ),
-            DbKind::Postgres => {
+            DbKind::Postgres | DbKind::Mssql => {
                 requalify(self.to, &o.ddl, &self.source.schema, &self.target.schema)
             }
             _ => o.ddl.clone(),
@@ -797,10 +879,16 @@ impl Engine<'_> {
                  WHERE n.nspname = {}",
                 self.lit(&self.target.schema)
             ),
-            DbKind::Oracle => format!(
+            DbKind::Oracle | DbKind::Dameng => format!(
                 "SELECT index_name, table_name FROM all_indexes WHERE owner = {0} \
                  UNION ALL SELECT constraint_name, table_name FROM all_constraints WHERE owner = {0}",
                 self.lit(&self.target.database)
+            ),
+            // 约束和表、视图等共用一套名称。
+            DbKind::Mssql => format!(
+                "SELECT o.name, COALESCE(OBJECT_NAME(o.parent_object_id), o.name) FROM sys.objects o \
+                 WHERE o.schema_id = SCHEMA_ID({})",
+                self.lit(&self.target.schema)
             ),
             _ => {
                 let db = if self.target.database.is_empty() {
@@ -859,15 +947,23 @@ impl Engine<'_> {
                 "SET client_min_messages = warning",
             ],
             DbKind::Oracle => vec!["ALTER SESSION SET TIME_ZONE = '+00:00'"],
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
+            DbKind::Dameng => vec!["SET TIME ZONE '+00:00'"],
+            DbKind::Mssql => vec!["SET DATEFORMAT ymd"],
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Clickhouse => vec![],
         };
         if self.opts.disable_fk_checks {
             match to {
                 DbKind::Mysql => stmts.push("SET FOREIGN_KEY_CHECKS = 0"),
-                DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-                    stmts.push("PRAGMA foreign_keys = OFF")
-                }
-                DbKind::Postgres | DbKind::Oracle => {}
+                DbKind::Sqlite
+                | DbKind::Redis
+                | DbKind::Elasticsearch
+                | DbKind::Opensearch
+                | DbKind::Clickhouse => stmts.push("PRAGMA foreign_keys = OFF"),
+                DbKind::Postgres | DbKind::Oracle | DbKind::Dameng | DbKind::Mssql => {}
             }
         }
         let (database, schema) = (self.target.database.clone(), self.target.schema.clone());
@@ -1063,7 +1159,12 @@ impl Engine<'_> {
         ));
         let ddl = self.object_ddl(o);
         if self.file() {
-            if let Err(e) = self.out.write_raw(&format!("{}\n\n", ddl.trim_end())) {
+            let ddl = if self.to == DbKind::Mssql {
+                finish(&ddl, self.to)
+            } else {
+                ddl.trim_end().to_string()
+            };
+            if let Err(e) = self.out.write_raw(&format!("{ddl}\n\n")) {
                 self.fail(
                     msg!(
                         "transfer.log.objectFailed",
@@ -1147,18 +1248,15 @@ impl Engine<'_> {
         if !savepoint {
             return self.out.exec(sql).await;
         }
-        self.out.exec(&format!("SAVEPOINT {SAVEPOINT}")).await?;
+        self.out.exec(&dml::savepoint(self.to, SAVEPOINT)).await?;
         match self.out.exec(sql).await {
-            Ok(()) => {
-                self.out
-                    .exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}"))
-                    .await
-            }
+            Ok(()) => match dml::release(self.to, SAVEPOINT) {
+                Some(sql) => self.out.exec(&sql).await,
+                None => Ok(()),
+            },
             Err(e) => {
                 if !e.connection_lost {
-                    self.out
-                        .exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
-                        .await?;
+                    self.out.exec(&dml::rollback_to(self.to, SAVEPOINT)).await?;
                 }
                 Err(e)
             }
@@ -1235,6 +1333,13 @@ impl Engine<'_> {
     }
 
     async fn write_rows(&mut self, mut rx: mpsc::Receiver<Vec<Vec<Cell>>>, w: &mut TableWrite) {
+        // SQL Server 的一条 INSERT 最多 1000 行。
+        let max = if self.to == DbKind::Mssql {
+            1000
+        } else {
+            usize::MAX
+        };
+        let batch_rows = self.opts.batch_rows.clamp(1, max);
         while let Some(rows) = rx.recv().await {
             if self.stopped() {
                 break;
@@ -1256,7 +1361,7 @@ impl Engine<'_> {
                 w.read += 1;
                 w.bytes += s.len();
                 w.batch.push(s);
-                if w.batch.len() >= self.opts.batch_rows.max(1) || w.bytes >= BATCH_BYTES {
+                if w.batch.len() >= batch_rows || w.bytes >= BATCH_BYTES {
                     self.flush(w).await;
                     if self.stopped() {
                         return;
@@ -1399,7 +1504,10 @@ impl Engine<'_> {
             total: None,
             errors: 0,
             started: Instant::now(),
-            in_tx: self.opts.transaction && !self.file(),
+            // SQL Server 的类型转换错误会回滚整个事务，保存点也撤销不了：出错继续时每条语句各自提交。
+            in_tx: self.opts.transaction
+                && !self.file()
+                && !(self.to == DbKind::Mssql && self.opts.continue_on_error),
         };
 
         // PostgreSQL 的读取在事务里，语句出错（例如条件写错）会让整个事务不可用，用保存点隔开。
@@ -1446,10 +1554,22 @@ impl Engine<'_> {
         self.table_event(&w, TableState::Running);
 
         // Oracle 往标识列写入指定的值：修改表会提交事务，在事务前后执行。
+        // 达梦、SQL Server 的开关只影响当前会话，同时只能对一张表打开。
         let identities = self.identities(&cols_named, p, existed).await;
-        if existed {
-            for c in identities.iter().filter(|c| c.always) {
-                let sql = design::identity_open(&target, &c.name);
+        let switch = matches!(self.to, DbKind::Dameng | DbKind::Mssql) && !identities.is_empty();
+        let opens: Vec<String> = if switch {
+            vec![design::identity_insert(&target, true)]
+        } else if existed {
+            identities
+                .iter()
+                .filter(|c| c.always)
+                .map(|c| design::identity_open(&target, &c.name))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        {
+            for sql in opens {
                 if let Err(e) = self.out.exec(&sql).await {
                     self.fail(
                         msg!(
@@ -1558,8 +1678,15 @@ impl Engine<'_> {
             }
         }
         // 停止或出错后也要恢复标识列。
-        for c in &identities {
-            let sql = design::identity_close(&target, c);
+        let closes: Vec<String> = if switch {
+            vec![design::identity_insert(&target, false)]
+        } else {
+            identities
+                .iter()
+                .map(|c| design::identity_close(&target, c))
+                .collect()
+        };
+        for sql in closes {
             if let Err(e) = self.out.exec(&sql).await {
                 self.fail(
                     msg!(
@@ -1590,14 +1717,14 @@ impl Engine<'_> {
         state
     }
 
-    /// 目标是 Oracle 时要写入的标识列。
+    /// 目标是 Oracle、达梦、SQL Server 时要写入的标识列。
     async fn identities(
         &mut self,
         columns: &[String],
         p: &TablePlan,
         existed: bool,
     ) -> Vec<ColumnDef> {
-        if self.to != DbKind::Oracle {
+        if !self.to.plsql() && self.to != DbKind::Mssql {
             return Vec::new();
         }
         let def = if existed {
@@ -1718,6 +1845,19 @@ impl Engine<'_> {
     ) -> ApiResult<()> {
         self.setup_source(src, snapshot).await?;
         self.setup_target().await?;
+        let mut char_length = false;
+        if self.to == DbKind::Dameng {
+            let target = match self.out.session() {
+                Some(s) => Some(dm_flags(s).await?),
+                None => None,
+            };
+            if let Some(t) = &target {
+                self.exact = t.case_sensitive;
+            }
+            if self.from == DbKind::Dameng {
+                char_length = by_chars(&dm_flags(src).await?, target.as_ref());
+            }
+        }
         let ctl = self.ctl;
         let mut schema = read_schema(
             src,
@@ -1740,7 +1880,8 @@ impl Engine<'_> {
             }
         }
         let keep_sql = self.from == self.to
-            && (self.to == DbKind::Postgres || req.source.schema == self.target.schema)
+            && (matches!(self.to, DbKind::Postgres | DbKind::Mssql)
+                || req.source.schema == self.target.schema)
             && (self.to != DbKind::Sqlite || matches!(self.target.database.as_str(), "" | "main"));
         let structure = self.opts.content != Content::Data;
         let recreated: HashSet<String> = if structure && self.opts.drop {
@@ -1753,19 +1894,37 @@ impl Engine<'_> {
             HashSet::new()
         };
         let used = self.used_names(&recreated).await?;
-        let plans = plan(
+        let mut moved = Vec::new();
+        if self.from == DbKind::Mssql && self.to == DbKind::Mssql {
+            let same_database = req.source.conn_id == self.target.conn_id
+                && req.source.database == self.target.database;
+            for t in schema.tables.iter_mut() {
+                if !same_database && drop_spaces(t) {
+                    moved.push(t.name.clone());
+                }
+                requalify_table(t, &req.source.schema, &self.target.schema);
+            }
+        }
+        let mut plans = plan(
             self.from,
             self.to,
             ordered(std::mem::take(&mut schema.tables)),
             self.opts,
             &req.tables,
             keep_sql,
+            char_length,
             used,
         );
+        for p in plans.iter_mut().filter(|p| moved.contains(&p.source.name)) {
+            p.warnings.push(msg!(
+                "transfer.warn.space",
+                "所在的文件组或分区方案没有带过去，建在目标默认的文件组里"
+            ));
+        }
         if same_place
             && plans.iter().any(|p| {
                 p.target.name == p.source.name
-                    || (!exact_names(self.to) && p.target.name.eq_ignore_ascii_case(&p.source.name))
+                    || (!self.exact && p.target.name.eq_ignore_ascii_case(&p.source.name))
             })
         {
             return Err(error::TRANSFER_SAME_TARGET.err());
@@ -1857,8 +2016,9 @@ impl Engine<'_> {
         }
         // 目标检查外键时，被引用的表要等引用它的表清空后才能清空：写入前从子表开始一起清空。
         // 级联删除的外键不需要这样，仍在每张表的事务里清空，出错时可以回滚。
-        let checked =
-            matches!(self.to, DbKind::Postgres | DbKind::Oracle) || !self.opts.disable_fk_checks;
+        let checked = matches!(self.to, DbKind::Postgres | DbKind::Mssql)
+            || self.to.plsql()
+            || !self.opts.disable_fk_checks;
         if data
             && self.opts.empty
             && !self.file()
@@ -2098,7 +2258,7 @@ pub async fn run(
     let part = part_path(&path);
     let out = if file {
         match std::fs::File::create(&part) {
-            Ok(f) => Out::File(BufWriter::with_capacity(1 << 20, f)),
+            Ok(f) => Out::File(BufWriter::with_capacity(1 << 20, f), to),
             Err(e) => {
                 src.close().await;
                 return Err(error::FILE_IO.cause(e));
@@ -2133,6 +2293,7 @@ pub async fn run(
         channel,
         throttle: Throttle::default(),
         backslash: true,
+        exact: exact_names(to),
         existing: Vec::new(),
         log: Vec::new(),
         errors: 0,
@@ -2165,7 +2326,7 @@ pub async fn run(
             s.close().await;
             r
         }
-        Out::File(w) => {
+        Out::File(w, _) => {
             let flushed = w.into_inner().map_err(|e| error::FILE_IO.cause(e.error()));
             let ok = r.is_ok() && flushed.is_ok() && !cancelled;
             let r = r.and(flushed.map(|_| ())).and_then(|_| {

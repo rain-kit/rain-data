@@ -1,4 +1,4 @@
-//! 执行计划：Oracle 由驱动用 EXPLAIN PLAN 读取（见 [`Session::explain`]），MySQL 用 EXPLAIN 的表格，PostgreSQL 用 EXPLAIN (FORMAT JSON)、SQLite 用 EXPLAIN QUERY PLAN 组成树。
+//! 执行计划：Oracle、达梦、SQL Server 由驱动读取（见 [`Session::explain`]），MySQL 用 EXPLAIN 的表格，PostgreSQL 用 EXPLAIN (FORMAT JSON)、SQLite 用 EXPLAIN QUERY PLAN 组成树。
 
 use std::collections::HashMap;
 
@@ -39,7 +39,10 @@ fn prefix(kind: DbKind) -> &'static str {
         | DbKind::Redis
         | DbKind::Elasticsearch
         | DbKind::Opensearch
-        | DbKind::Oracle => "EXPLAIN QUERY PLAN ",
+        | DbKind::Clickhouse
+        | DbKind::Oracle
+        | DbKind::Dameng
+        | DbKind::Mssql => "EXPLAIN QUERY PLAN ",
     }
 }
 
@@ -79,7 +82,10 @@ pub async fn explain(s: &mut dyn Session, kind: DbKind, sql: &str) -> DbResult<P
         | DbKind::Redis
         | DbKind::Elasticsearch
         | DbKind::Opensearch
-        | DbKind::Oracle => plan.nodes = sqlite_nodes(&c.rows),
+        | DbKind::Clickhouse
+        | DbKind::Oracle
+        | DbKind::Dameng
+        | DbKind::Mssql => plan.nodes = sqlite_nodes(&c.rows),
     }
     Ok(plan)
 }

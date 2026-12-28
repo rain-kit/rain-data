@@ -9,11 +9,11 @@ import { Button, Confirm, ContextMenu, cx, Dialog, Field, IconButton, Input, Seg
 import { dbApi, designApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { clipText, DESIGN_PARTS, makeClip, newColumn, parseClip, pasteClip, type DesignClip, type DesignPart } from "../lib/designClip";
-import { formatDuration, isMac, MOD } from "../lib/format";
+import { formatDuration, isMac, MOD, upperNames } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { eventKey, isHotkey, useKeymap } from "../lib/keys";
 import { useToast } from "../lib/store";
-import type { CheckDef, ColumnDef, ConnView, DesignInfo, ForeignKeyDef, IndexDef, IndexPart, TableDef } from "../lib/types";
+import type { CheckDef, ColumnDef, ConnView, DesignInfo, ForeignKeyDef, IndexDef, IndexPart, MergeTree, TableDef } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
 
 interface Props {
@@ -107,7 +107,7 @@ const parseList = (s: string) => splitTop(s);
 const formatList = (parts: IndexPart[]) => parts.map((p) => p.column).join(", ");
 const parseListParts = (s: string) => parseList(s).map(columnPart);
 
-/** 引号里的括号（enum 的值）不算长度；Oracle 的长度可以带单位：`varchar2(100 char)`。 */
+/** 引号里的括号（enum 的值）不算长度；Oracle 和达梦的长度可以带单位：`varchar2(100 char)`。 */
 const SIZE = /^([^'"]*?)\s*\(\s*(\d+(?:\s+(?:byte|char))?)\s*(?:,\s*(\d+)\s*)?\)(.*)$/is;
 /** 带单位的长度，如 `100 CHAR`。 */
 const UNIT_LENGTH = /^\s*(\d+)\s*(byte|char)\s*$/i;
@@ -135,6 +135,36 @@ function joinType(name: string, length: string, scale: string) {
   const m = SIZE_BEFORE.exec(n);
   return m ? n.slice(0, m.index) + size + n.slice(m.index) : n + size;
 }
+
+/** ClickHouse 的 Nullable 写在类型里，LowCardinality 时写在它里面。 */
+const NULLABLE = /^(LowCardinality\(\s*)?Nullable\(/i;
+/** 这些类型不能放进 Nullable。 */
+const NEVER_NULL = /^(Array|Map|Tuple|Nested|AggregateFunction|SimpleAggregateFunction|Variant|Dynamic|JSON|Point|Ring|LineString|MultiLineString|Polygon|MultiPolygon)\b/i;
+
+function setNullable(type: string, on: boolean): string {
+  const s = type.trim();
+  if (on === NULLABLE.test(s)) return s;
+  const low = /^LowCardinality\((.*)\)$/is.exec(s);
+  const inner = (low ? low[1] : s).trim();
+  const next = on ? `Nullable(${inner})` : inner.slice(inner.indexOf("(") + 1, -1).trim();
+  return low ? `LowCardinality(${next})` : next;
+}
+
+type DefaultKind = "DEFAULT" | "MATERIALIZED" | "ALIAS" | "EPHEMERAL";
+const DEFAULT_KINDS: DefaultKind[] = ["DEFAULT", "MATERIALIZED", "ALIAS", "EPHEMERAL"];
+const defaultKindOf = (c: ColumnDef): DefaultKind => (c.generated ? (c.stored ? "MATERIALIZED" : "ALIAS") : c.ephemeral ? "EPHEMERAL" : "DEFAULT");
+/** MATERIALIZED、ALIAS 的表达式放在 generated 里，还没填时用一个空格记住选了这一种，生成语句时会去掉。 */
+function withDefault(kind: DefaultKind, expr: string): Partial<ColumnDef> {
+  const generated = kind === "MATERIALIZED" || kind === "ALIAS";
+  return {
+    generated: generated ? expr || " " : "",
+    stored: kind === "MATERIALIZED",
+    ephemeral: kind === "EPHEMERAL",
+    default: generated ? "" : expr,
+  };
+}
+
+const NO_MERGE_TREE: MergeTree = { orderBy: "", primaryKey: "", sampleBy: "", ttl: "", settings: "", projections: [] };
 
 /** 列改名时，主键、索引和外键里的引用跟着改。 */
 function renameRefs(d: TableDef, from: string, to: string): TableDef {
@@ -371,6 +401,11 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
 
   const setIndex = (i: number, patch: Partial<IndexDef>) => update((d) => ({ ...d, indexes: d.indexes.map((x, j) => (j === i ? { ...x, ...patch } : x)) }));
   const setFk = (i: number, patch: Partial<ForeignKeyDef>) => update((d) => ({ ...d, foreignKeys: d.foreignKeys.map((x, j) => (j === i ? { ...x, ...patch } : x)) }));
+  /** 有排序键、TTL 和设置的表（ClickHouse）。 */
+  const mt = !!info?.mergeTree;
+  const tree = def?.mergeTree ?? NO_MERGE_TREE;
+  const setTree = (patch: Partial<MergeTree>) => update((d) => ({ ...d, mergeTree: { ...(d.mergeTree ?? NO_MERGE_TREE), ...patch } }));
+  const setProjection = (i: number, patch: Partial<CheckDef>) => setTree({ projections: tree.projections.map((x, j) => (j === i ? { ...x, ...patch } : x)) });
   const setCheck = (i: number, patch: Partial<CheckDef>) => update((d) => ({ ...d, checks: d.checks.map((x, j) => (j === i ? { ...x, ...patch } : x)) }));
   const tableName = def?.name.trim() || "t";
   const columnNames = (def?.columns ?? []).map((c) => c.name.trim()).filter(Boolean);
@@ -389,7 +424,7 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
     if (sub === "indexes")
       return update((d) => ({
         ...d,
-        indexes: [...d.indexes, { name: `idx_${tableName}_${d.indexes.length + 1}`, columns: [], unique: false, kind: "", method: "", constraint: false, sql: "" }],
+        indexes: [...d.indexes, { name: `idx_${tableName}_${d.indexes.length + 1}`, columns: [], unique: false, kind: mt ? "minmax" : "", method: "", constraint: false, sql: "", ...(mt ? { granularity: 1 } : {}) }],
       }));
     if (sub === "foreignKeys")
       return update((d) => ({
@@ -561,16 +596,20 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
       </div>
     );
 
-  const hasOptions = caps.comments || caps.tableOptions || caps.charset;
+  const hasOptions = mt || caps.comments || caps.tableOptions || caps.charset;
   const subs: { value: Sub; label: string }[] = [
     { value: "columns", label: t("design.tab.columns") },
     { value: "indexes", label: t("design.tab.indexes") },
-    { value: "foreignKeys", label: t("design.tab.foreignKeys") },
+    ...(mt ? [] : [{ value: "foreignKeys" as const, label: t("design.tab.foreignKeys") }]),
     { value: "checks", label: t("design.tab.checks") },
     ...(hasOptions ? [{ value: "options" as const, label: t("design.tab.options") }] : []),
     { value: "sql", label: t("design.tab.sql") },
   ];
   const col = def.columns[sel];
+  const sortKey = new Set(mt ? tree.orderBy.replace(/[()`]/g, " ").split(/[\s,]+/) : []);
+  /** 建好后不能改的表选项。 */
+  const fixed = mt && !!original;
+  const treeEngine = /MergeTree/i.test(def.engine.trim() || "MergeTree");
   const collations = (charset: string) => (info?.collations ?? []).filter((c) => !charset || !c.charset || c.charset === charset);
   const opt = (values: string[]) => [{ value: "", label: t("obj.default") }, ...values.map((v) => ({ value: v, label: v }))];
   const rules = info?.fkRules ?? [];
@@ -668,6 +707,16 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
       <datalist id={`${listId}-tables`}>
         {tables.map((n) => <option key={n} value={n} />)}
       </datalist>
+      {mt && (
+        <>
+          <datalist id={`${listId}-engines`}>
+            {info?.engines.map((x) => <option key={x} value={x} />)}
+          </datalist>
+          <datalist id={`${listId}-kinds`}>
+            {info?.indexKinds.map((x) => <option key={x} value={x} />)}
+          </datalist>
+        </>
+      )}
 
       {sub === "columns" ? (
         <div className="flex min-h-0 flex-1 flex-col">
@@ -678,18 +727,18 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                   <Th className="w-7" />
                   <Th className="min-w-36">{t("design.col.name")}</Th>
                   <Th className="min-w-36">{t("design.col.type")}</Th>
-                  <Th className="w-20 min-w-20">{t("design.col.length")}</Th>
-                  <Th className="w-20 min-w-20">{t("design.col.scale")}</Th>
+                  {!mt && <Th className="w-20 min-w-20">{t("design.col.length")}</Th>}
+                  {!mt && <Th className="w-20 min-w-20">{t("design.col.scale")}</Th>}
                   <Th className="w-16 text-center">{t("design.col.notNull")}</Th>
-                  <Th className="w-14 text-center">{t("design.col.primaryKey")}</Th>
-                  <Th className="w-14 text-center">{t("design.col.autoIncrement")}</Th>
+                  {!mt && <Th className="w-14 text-center">{t("design.col.primaryKey")}</Th>}
+                  {!mt && <Th className="w-14 text-center">{t("design.col.autoIncrement")}</Th>}
                   <Th className="min-w-32">{t("design.col.default")}</Th>
                   {caps.comments && <Th className="w-72 min-w-72">{t("design.col.comment")}</Th>}
                 </tr>
               </thead>
               <tbody>
                 {def.columns.map((c, i) => {
-                  const pk = !!c.name && def.primaryKey.includes(c.name);
+                  const pk = !!c.name && (mt ? sortKey.has(c.name) : def.primaryKey.includes(c.name));
                   const ty = splitType(c.dataType);
                   const sized = !ty.name.includes("(");
                   return (
@@ -702,43 +751,59 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                         <LiveInput
                           mono
                           list={`${listId}-types`}
-                          value={ty.name}
+                          value={mt ? c.dataType : ty.name}
                           onFocus={() => (typeStart.current = { row: i, type: c.dataType })}
-                          onCommit={(name) => setType(i, name)}
+                          onCommit={(name) => (mt ? setCol(i, { dataType: name.trim(), notNull: !NULLABLE.test(name.trim()) }) : setType(i, name))}
                         />
                       </Td>
-                      <Td>
-                        <LiveInput
-                          mono
-                          value={ty.length}
-                          disabled={!sized}
-                          onCommit={(v) => {
-                            const unit = conn.kind === "oracle" ? UNIT_LENGTH.exec(v) : null;
-                            const length = unit ? `${unit[1]} ${unit[2].toUpperCase()}` : v.replace(/\D/g, "");
-                            setCol(i, { dataType: joinType(ty.name, length, length ? ty.scale : "") });
-                          }}
-                        />
-                      </Td>
-                      <Td>
-                        <CellInput
-                          mono
-                          inputMode="numeric"
-                          value={ty.scale}
-                          disabled={!sized || !ty.length}
-                          onChange={(e) => setCol(i, { dataType: joinType(ty.name, ty.length, e.target.value.replace(/\D/g, "")) })}
-                        />
-                      </Td>
+                      {!mt && (
+                        <Td>
+                          <LiveInput
+                            mono
+                            value={ty.length}
+                            disabled={!sized}
+                            onCommit={(v) => {
+                              const unit = upperNames(conn.kind) ? UNIT_LENGTH.exec(v) : null;
+                              const length = unit ? `${unit[1]} ${unit[2].toUpperCase()}` : v.replace(/\D/g, "");
+                              setCol(i, { dataType: joinType(ty.name, length, length ? ty.scale : "") });
+                            }}
+                          />
+                        </Td>
+                      )}
+                      {!mt && (
+                        <Td>
+                          <CellInput
+                            mono
+                            inputMode="numeric"
+                            value={ty.scale}
+                            disabled={!sized || !ty.length}
+                            onChange={(e) => setCol(i, { dataType: joinType(ty.name, ty.length, e.target.value.replace(/\D/g, "")) })}
+                          />
+                        </Td>
+                      )}
                       <Td className="text-center">
-                        <Checkbox checked={c.notNull} onChange={(v) => setCol(i, { notNull: v })} />
+                        {mt ? (
+                          <Checkbox
+                            checked={!NULLABLE.test(c.dataType)}
+                            disabled={!c.dataType || NEVER_NULL.test(c.dataType)}
+                            onChange={(v) => setCol(i, { dataType: setNullable(c.dataType, !v), notNull: v })}
+                          />
+                        ) : (
+                          <Checkbox checked={c.notNull} onChange={(v) => setCol(i, { notNull: v })} />
+                        )}
                       </Td>
-                      <Td className="text-center">
-                        <Checkbox checked={pk} disabled={!c.name} onChange={() => togglePk(i)} />
-                      </Td>
-                      <Td className="text-center">
-                        <Checkbox checked={c.autoIncrement} onChange={(v) => setCol(i, { autoIncrement: v })} />
-                      </Td>
+                      {!mt && (
+                        <Td className="text-center">
+                          <Checkbox checked={pk} disabled={!c.name} onChange={() => togglePk(i)} />
+                        </Td>
+                      )}
+                      {!mt && (
+                        <Td className="text-center">
+                          <Checkbox checked={c.autoIncrement} onChange={(v) => setCol(i, { autoIncrement: v })} />
+                        </Td>
+                      )}
                       <Td>
-                        <CellInput mono value={c.default} disabled={!!c.generated} onChange={(e) => setCol(i, { default: e.target.value })} />
+                        <CellInput mono value={mt && c.generated ? c.generated.trim() : c.default} disabled={!!c.generated} onChange={(e) => setCol(i, { default: e.target.value })} />
                       </Td>
                       {caps.comments && (
                         <Td>
@@ -793,14 +858,41 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                   <Input mono value={col.onUpdate} placeholder="CURRENT_TIMESTAMP" onChange={(e) => setCol(sel, { onUpdate: e.target.value })} />
                 </Field>
               )}
-              <Field label={t("design.generated")} hint={t("design.generatedHint")}>
-                <Input
-                  mono
-                  value={col.generated}
-                  onChange={(e) => setCol(sel, { generated: e.target.value, ...(col.generated ? {} : { stored: !info?.virtualOnly }) })}
-                />
-              </Field>
-              {!!col.generated && !info?.virtualOnly && (
+              {!!info?.identityOptions && col.autoIncrement && (
+                <Field label={t("design.identity")} hint={t("design.identityHint")}>
+                  <Input mono value={col.identity} placeholder="1, 1" onChange={(e) => setCol(sel, { identity: e.target.value })} />
+                </Field>
+              )}
+              {mt && (
+                <>
+                  <Field label={t("design.defaultKind")} hint={t(`design.defaultKind.${defaultKindOf(col)}`)}>
+                    <Select<DefaultKind>
+                      value={defaultKindOf(col)}
+                      options={DEFAULT_KINDS.map((k) => ({ value: k, label: k }))}
+                      onChange={(k) => setCol(sel, withDefault(k, col.generated.trim() || col.default))}
+                    />
+                  </Field>
+                  <Field label={t("design.defaultExpr")}>
+                    <Input mono value={col.generated ? col.generated.trimStart() : col.default} onChange={(e) => setCol(sel, withDefault(defaultKindOf(col), e.target.value))} />
+                  </Field>
+                  <Field label="CODEC" hint={t("design.codecHint")}>
+                    <Input mono value={col.codec ?? ""} placeholder="ZSTD(3)" onChange={(e) => setCol(sel, { codec: e.target.value })} />
+                  </Field>
+                  <Field label="TTL" hint={t("design.columnTtlHint")}>
+                    <Input mono value={col.ttl ?? ""} placeholder="created_at + INTERVAL 1 MONTH" onChange={(e) => setCol(sel, { ttl: e.target.value })} />
+                  </Field>
+                </>
+              )}
+              {!mt && (
+                <Field label={t("design.generated")} hint={t("design.generatedHint")}>
+                  <Input
+                    mono
+                    value={col.generated}
+                    onChange={(e) => setCol(sel, { generated: e.target.value, ...(col.generated ? {} : { stored: !info?.virtualOnly }) })}
+                  />
+                </Field>
+              )}
+              {!mt && !!col.generated && !info?.virtualOnly && (
                 <Field label={t("design.stored")} hint={t("design.storedHint")}>
                   <div className="flex h-8.5 items-center">
                     <Switch checked={col.stored} onChange={(stored) => setCol(sel, { stored })} label={t("design.stored")} />
@@ -816,8 +908,9 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
             <thead>
               <tr>
                 <Th className="min-w-44">{t("design.index.name")}</Th>
-                <Th className="min-w-56">{t("design.index.columns")}</Th>
-                <Th className="w-32">{t("design.index.type")}</Th>
+                <Th className="min-w-56">{t(mt ? "design.index.expr" : "design.index.columns")}</Th>
+                <Th className={mt ? "w-56" : "w-32"}>{t("design.index.type")}</Th>
+                {mt && <Th className="w-28">GRANULARITY</Th>}
                 {!!info?.indexMethods.length && <Th className="w-28">{t("design.index.method")}</Th>}
                 <Th className="w-10" />
               </tr>
@@ -831,36 +924,66 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                       {x.constraint && <Tag>{t("design.index.constraint")}</Tag>}
                     </div>
                   </Td>
-                  <Td>
-                    <PartsPicker
-                      className={cellPicker}
-                      parts={x.columns}
-                      columns={columnNames}
-                      order
-                      format={formatParts}
-                      parse={parseParts}
-                      placeholder={t("design.index.columnsHint")}
-                      onChange={(columns) => setIndex(i, { columns })}
-                    />
-                  </Td>
-                  <Td>
-                    <select
-                      className={cellSelect}
-                      value={x.kind || (x.unique ? "UNIQUE" : "")}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        setIndex(i, v === "UNIQUE" ? { unique: true, kind: "" } : v ? { unique: false, kind: v, method: "" } : { unique: false, kind: "" });
-                      }}
-                    >
-                      <option value="">{t("design.index.normal")}</option>
-                      <option value="UNIQUE">{t("design.index.unique")}</option>
-                      {info?.indexKinds.map((k) => (
-                        <option key={k} value={k}>
-                          {k}
-                        </option>
-                      ))}
-                    </select>
-                  </Td>
+                  {mt ? (
+                    <>
+                      <Td>
+                        <CellInput
+                          mono
+                          value={x.columns.map((p) => p.expr || p.column).join(", ")}
+                          placeholder="lower(name)"
+                          onChange={(e) => setIndex(i, { columns: e.target.value ? [{ column: "", expr: e.target.value, length: null, desc: false }] : [] })}
+                        />
+                      </Td>
+                      <Td>
+                        <CellInput mono list={`${listId}-kinds`} value={x.kind} onChange={(e) => setIndex(i, { kind: e.target.value })} />
+                      </Td>
+                      <Td>
+                        <CellInput
+                          mono
+                          inputMode="numeric"
+                          value={x.granularity ?? ""}
+                          placeholder="1"
+                          onChange={(e) => {
+                            const v = e.target.value.replace(/\D/g, "");
+                            setIndex(i, { granularity: v ? Number(v) : null });
+                          }}
+                        />
+                      </Td>
+                    </>
+                  ) : (
+                    <>
+                      <Td>
+                        <PartsPicker
+                          className={cellPicker}
+                          parts={x.columns}
+                          columns={columnNames}
+                          order
+                          format={formatParts}
+                          parse={parseParts}
+                          placeholder={t("design.index.columnsHint")}
+                          onChange={(columns) => setIndex(i, { columns })}
+                        />
+                      </Td>
+                      <Td>
+                        <select
+                          className={cellSelect}
+                          value={x.kind || (x.unique ? "UNIQUE" : "")}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setIndex(i, v === "UNIQUE" ? { unique: true, kind: "" } : v ? { unique: false, kind: v, method: "" } : { unique: false, kind: "" });
+                          }}
+                        >
+                          <option value="">{t("design.index.normal")}</option>
+                          <option value="UNIQUE">{t("design.index.unique")}</option>
+                          {info?.indexKinds.map((k) => (
+                            <option key={k} value={k}>
+                              {k}
+                            </option>
+                          ))}
+                        </select>
+                      </Td>
+                    </>
+                  )}
                   {!!info?.indexMethods.length && (
                     <Td>
                       <select className={cellSelect} value={x.method} disabled={!!x.kind || x.constraint} onChange={(e) => setIndex(i, { method: e.target.value })}>
@@ -1001,12 +1124,75 @@ export default function TableDesigner({ conn, database, schema, table, reload, o
                 <Input value={def.comment} onChange={(e) => setTable({ comment: e.target.value })} />
               </Field>
             )}
-            {caps.tableOptions && (
+            {mt && (
+              <>
+                {fixed && <p className="col-span-2 text-xs text-muted">{t("design.mt.fixed")}</p>}
+                <Field label={t("design.engine")} hint={t("design.mt.engineHint")} className="col-span-2">
+                  <Input mono list={`${listId}-engines`} value={def.engine} placeholder="MergeTree" disabled={fixed} onChange={(e) => setTable({ engine: e.target.value })} />
+                </Field>
+                <Field label="ORDER BY" hint={t("design.mt.orderByHint")} className="col-span-2">
+                  <Input mono value={tree.orderBy} placeholder="(user_id, created_at)" disabled={fixed || (!treeEngine && !tree.orderBy)} onChange={(e) => setTree({ orderBy: e.target.value })} />
+                </Field>
+                <Field label="PARTITION BY" hint={t("design.mt.partitionByHint")}>
+                  <Input
+                    mono
+                    value={def.partitionBy ?? ""}
+                    placeholder="toYYYYMM(created_at)"
+                    disabled={fixed || (!treeEngine && !def.partitionBy)}
+                    onChange={(e) => setTable({ partitionBy: e.target.value })}
+                  />
+                </Field>
+                <Field label="PRIMARY KEY" hint={t("design.mt.primaryKeyHint")}>
+                  <Input mono value={tree.primaryKey} disabled={fixed || (!treeEngine && !tree.primaryKey)} onChange={(e) => setTree({ primaryKey: e.target.value })} />
+                </Field>
+                <Field label="SAMPLE BY" hint={t("design.mt.sampleByHint")}>
+                  <Input mono value={tree.sampleBy} placeholder="intHash32(user_id)" disabled={fixed || (!treeEngine && !tree.sampleBy)} onChange={(e) => setTree({ sampleBy: e.target.value })} />
+                </Field>
+                <Field label="TTL" hint={t("design.mt.ttlHint")}>
+                  <Input mono value={tree.ttl} placeholder="created_at + INTERVAL 90 DAY" disabled={!treeEngine && !tree.ttl} onChange={(e) => setTree({ ttl: e.target.value })} />
+                </Field>
+                <Field label="SETTINGS" hint={t("design.mt.settingsHint")} className="col-span-2">
+                  <Input mono value={tree.settings} placeholder="index_granularity = 8192" onChange={(e) => setTree({ settings: e.target.value })} />
+                </Field>
+                {(treeEngine || tree.projections.length > 0) && (
+                  <div className="col-span-2 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-muted">{t("design.mt.projections")}</span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Plus size={14} />}
+                        onClick={() => setTree({ projections: [...tree.projections, { name: `prj_${tree.projections.length + 1}`, expr: "" }] })}
+                      >
+                        {t("design.add")}
+                      </Button>
+                    </div>
+                    {tree.projections.map((p, i) => (
+                      <div key={i} className="flex items-center gap-2">
+                        <Input className="w-40 shrink-0" value={p.name} onChange={(e) => setProjection(i, { name: e.target.value })} />
+                        <Input
+                          mono
+                          className="min-w-0 flex-1"
+                          value={p.expr}
+                          placeholder="SELECT user_id, count() GROUP BY user_id"
+                          onChange={(e) => setProjection(i, { expr: e.target.value })}
+                        />
+                        <IconButton label={t("design.delete")} size="sm" tone="danger" onClick={() => setTree({ projections: tree.projections.filter((_, j) => j !== i) })}>
+                          <Trash2 size={13} />
+                        </IconButton>
+                      </div>
+                    ))}
+                    <p className="text-xs text-muted">{t("design.mt.projectionsHint")}</p>
+                  </div>
+                )}
+              </>
+            )}
+            {!mt && caps.tableOptions && (
               <Field label={t("design.engine")}>
                 <Select value={def.engine} options={opt(info?.engines ?? [])} onChange={(engine) => setTable({ engine })} />
               </Field>
             )}
-            {caps.tableOptions && (
+            {!mt && caps.tableOptions && (
               <Field label={t("design.autoIncrementStart")}>
                 <Input
                   mono

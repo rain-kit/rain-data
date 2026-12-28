@@ -231,7 +231,7 @@ function defaultKind(c: ConnView, kind: ObjectKind) {
   if (kind === "trigger") return c.caps.triggerEdit;
   if (kind === "sequence") return c.caps.sequenceEdit;
   if (kind === "event") return c.caps.events;
-  return kind !== "materializedView" && kindSupported(c.caps, kind);
+  return kind !== "materializedView" && kind !== "dictionary" && kindSupported(c.caps, kind);
 }
 
 /** 菜单里的一组：第一项上方加分隔线。 */
@@ -1135,7 +1135,7 @@ export default function ObjectTree({
         ...(open && !isKv(c)
           ? grouped([
               ...(c.caps.users ? [{ label: t("users.open"), icon: <UserCog size={14} />, onClick: () => onOpenUsers(c) }] : []),
-              ...(c.caps.jobs ? [{ label: t("jobs.open"), icon: <CalendarClock size={14} />, onClick: () => onOpenJobs(c) }] : []),
+              ...((db.states[c.id]?.info?.caps ?? c.caps).jobs ? [{ label: t("jobs.open"), icon: <CalendarClock size={14} />, onClick: () => onOpenJobs(c) }] : []),
               ...(c.caps.containers ? [{ label: t("pdb.menu"), icon: <Boxes size={14} />, onClick: () => setPdbConn(c) }] : []),
               ...actions.transferMenu({ conn: c, database: c.caps.databases ? "" : "main", schema: "" }, !c.caps.databases),
               ...(c.caps.monitor ? [{ label: t("server.open"), icon: <Activity size={14} />, onClick: () => onOpenServer(c) }] : []),

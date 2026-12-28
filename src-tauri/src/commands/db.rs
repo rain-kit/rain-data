@@ -286,7 +286,7 @@ pub async fn data_apply(
 #[tauri::command]
 pub async fn data_rows(s: S<'_>, id: String, req: RowsReq) -> ApiResult<Vec<Option<Vec<Cell>>>> {
     let tab = s.pool.tab(&id)?;
-    edit::read_rows(&s.queries, &tab, &req).await
+    edit::read_rows(&s.pool, &s.queries, &tab, &req).await
 }
 
 #[derive(Serialize)]

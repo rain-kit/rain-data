@@ -76,7 +76,7 @@ impl<'a> Scan<'a> {
         let (open, close) = (s.as_bytes()[0], s.as_bytes()[s.len() - 1]);
         let inner = &s[1..s.len() - 1];
         let unescaped = if open == b'[' {
-            inner.to_string()
+            inner.replace("]]", "]")
         } else {
             let q = close as char;
             inner.replace(&format!("{q}{q}"), &q.to_string())
@@ -111,7 +111,13 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
     let mysql = kind == DbKind::Mysql;
     let pg = kind == DbKind::Postgres;
     let sqlite = kind == DbKind::Sqlite;
-    let oracle = kind == DbKind::Oracle;
+    let oracle = kind.plsql();
+    let mssql = kind == DbKind::Mssql;
+    let clickhouse = kind == DbKind::Clickhouse;
+    // 临时表和名称里的 #、@。
+    let part = |c: u8| {
+        is_ident(c) || c == b'$' || (oracle && c == b'#') || (mssql && matches!(c, b'#' | b'@'))
+    };
     let mut s = Scan {
         src,
         toks: Vec::new(),
@@ -132,7 +138,7 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
             }
             j += 1;
             if c == close {
-                if b.get(j) == Some(&close) && close != b']' {
+                if b.get(j) == Some(&close) && (close != b']' || mssql) {
                     j += 1;
                     continue;
                 }
@@ -157,7 +163,12 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                     i += 1;
                 }
             }
-            b'#' if mysql => i = src[i..].find('\n').map_or(b.len(), |p| i + p + 1),
+            b'/' if kind == DbKind::Dameng && b.get(i + 1) == Some(&b'/') => {
+                i = src[i..].find('\n').map_or(b.len(), |p| i + p + 1)
+            }
+            b'#' if mysql || (clickhouse && matches!(b.get(i + 1), Some(b' ' | b'!'))) => {
+                i = src[i..].find('\n').map_or(b.len(), |p| i + p + 1)
+            }
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 if mysql && matches!(b.get(i + 2), Some(b'!' | b'+')) {
                     s.special_comment = true;
@@ -167,7 +178,11 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                 let mut closed = false;
                 while j < b.len() {
                     if b[j..].starts_with(b"/*") {
-                        level = if pg { level + 1 } else { 1 };
+                        level = if pg || mssql || clickhouse {
+                            level + 1
+                        } else {
+                            1
+                        };
                         j += 2;
                     } else if b[j..].starts_with(b"*/") {
                         j += 2;
@@ -197,6 +212,7 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                     s.toks.pop();
                 }
                 let backslash = mysql
+                    || clickhouse
                     || (pg
                         && i > 0
                         && matches!(b[i - 1], b'e' | b'E')
@@ -236,7 +252,7 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                 } else {
                     (T::Ident, Unclosed::Ident)
                 };
-                match quoted(i, b'"', mysql) {
+                match quoted(i, b'"', mysql || clickhouse) {
                     Some(end) => {
                         push(&mut s, i, end, t);
                         i = end;
@@ -247,9 +263,9 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                     }
                 }
             }
-            b'`' | b'[' if (c == b'`' && !pg) || (c == b'[' && sqlite) => {
+            b'`' | b'[' if (c == b'`' && !pg && !mssql) || (c == b'[' && (sqlite || mssql)) => {
                 let close = if c == b'[' { b']' } else { b'`' };
-                match quoted(i, close, false) {
+                match quoted(i, close, clickhouse) {
                     Some(end) => {
                         push(&mut s, i, end, T::Ident);
                         i = end;
@@ -260,7 +276,7 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                     }
                 }
             }
-            b'$' if pg => {
+            b'$' if pg || clickhouse => {
                 let mut j = i + 1;
                 if b.get(j).is_some_and(u8::is_ascii_digit) {
                     while j < b.len() && b[j].is_ascii_digit() {
@@ -341,9 +357,9 @@ pub(crate) fn scan(src: &str, kind: DbKind) -> Scan<'_> {
                 push(&mut s, i, j, T::Num);
                 i = j;
             }
-            c if is_ident(c) => {
+            c if is_ident(c) || (mssql && c == b'#') => {
                 let mut j = i;
-                while j < b.len() && (is_ident(b[j]) || b[j] == b'$' || (oracle && b[j] == b'#')) {
+                while j < b.len() && part(b[j]) {
                     j += 1;
                 }
                 push(&mut s, i, j, T::Word);
@@ -408,6 +424,24 @@ mod tests {
         assert_eq!(kinds("@a := @@session.x", DbKind::Mysql)[0].1, T::Param);
         assert_eq!(kinds(":name", DbKind::Sqlite)[0].1, T::Param);
         assert_eq!(kinds("a::int", DbKind::Postgres).len(), 4);
+    }
+
+    #[test]
+    fn mssql() {
+        let k = kinds(
+            "select [a]]b], N'x', @v from #t /* /* */ */ x",
+            DbKind::Mssql,
+        );
+        let texts: Vec<&str> = k.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "select", "[a]]b]", ",", "N'x'", ",", "@v", "from", "#t", "x"
+            ]
+        );
+        assert_eq!((k[1].1, k[5].1, k[7].1), (T::Ident, T::Param, T::Word));
+        let s = scan("[a]]b]", DbKind::Mssql);
+        assert_eq!(s.name(0), ("a]b".to_string(), true));
     }
 
     #[test]

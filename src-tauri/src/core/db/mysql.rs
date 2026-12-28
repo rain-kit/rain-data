@@ -794,7 +794,7 @@ fn show_create(kind: ObjectKind) -> Option<(&'static str, usize)> {
         ObjectKind::Trigger => ("TRIGGER", 2),
         ObjectKind::Event => ("EVENT", 3),
         ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => return None,
-        ObjectKind::MaterializedView => return None,
+        ObjectKind::MaterializedView | ObjectKind::Dictionary => return None,
     })
 }
 

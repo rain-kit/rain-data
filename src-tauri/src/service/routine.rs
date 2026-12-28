@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::pool::DbPool;
-use crate::core::db::{Cell, Collect, DbKind, ObjRef, ObjectKind, Session};
+use crate::core::db::{Cell, Collect, DbKind, ObjRef, ObjectKind, Session, query_strings};
 use crate::core::schema::{RoutineDef, RoutineParam, UnitError};
 use crate::core::sql::ddl::Scope;
 use crate::core::sql::split::Stmt;
-use crate::core::sql::{char_to_utf16, dml, plsql, routine, utf16_len};
+use crate::core::sql::{char_to_utf16, dml, plsql, routine, tsql_objects, utf16_len};
 use crate::error::{self, ApiError, ApiResult};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -85,8 +85,10 @@ pub fn template(
         database,
         schema,
     };
-    if kind == DbKind::Oracle {
+    if kind.plsql() {
         plsql::template(scope, obj_kind, table)
+    } else if kind == DbKind::Mssql {
+        tsql_objects::template(scope, obj_kind, table)
     } else {
         routine::template(scope, obj_kind)
     }
@@ -99,7 +101,7 @@ pub fn call_sql(kind: DbKind, req: &CallReq) -> ApiResult<String> {
         database: &req.database,
         schema: &req.schema,
     };
-    if kind == DbKind::Oracle {
+    if kind.plsql() {
         let callee = plsql::Callee {
             package: &req.package,
             name: &req.name,
@@ -123,14 +125,24 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &RoutineReq) -> ApiResult<S
     if !caps.routine_edit && !caps.events {
         return Err(unsupported());
     }
-    if kind == DbKind::Oracle {
+    if kind.plsql() {
         let started = Instant::now();
         let mut s = pool.temp_session(conn_id, &req.database).await?;
-        let r = save_oracle(&mut *s, req).await;
+        let r = save_plsql(&mut *s, kind, req).await;
         s.close().await;
         let obj = r?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         info!(conn = %conn.name, unit = %obj.name, elapsed_ms, "定义已保存");
+        return Ok(SaveResult { obj, elapsed_ms });
+    }
+    if kind == DbKind::Mssql {
+        let started = Instant::now();
+        let mut s = pool.temp_session(conn_id, &req.database).await?;
+        let r = save_mssql(&mut *s, req).await;
+        s.close().await;
+        let obj = r?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        info!(conn = %conn.name, module = %obj.name, elapsed_ms, "定义已保存");
         return Ok(SaveResult { obj, elapsed_ms });
     }
     let stmts = routine::source_statements(kind, &req.source);
@@ -284,7 +296,7 @@ fn compile_failure(
 /// Oracle 的 `CREATE OR REPLACE` 有编译错误时也会替换掉原来的定义，留下不能用的对象：
 /// 执行后读编译错误，有错误时恢复原来的定义，新建的则删掉。包和类型只执行改过的头或体。
 /// 改了名称时先建新的，再删除原来的。
-async fn save_oracle(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef> {
+async fn save_plsql(s: &mut dyn Session, kind: DbKind, req: &RoutineReq) -> ApiResult<ObjRef> {
     let src = req.source.as_str();
     if src.trim().is_empty() {
         return Err(error::DEF_INVALID.msg(msg!("err.routine.empty", "定义不能为空")));
@@ -297,7 +309,7 @@ async fn save_oracle(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef>
     })?;
     units.sort_by_key(|(_, u)| u.body);
     let scope = Scope {
-        kind: DbKind::Oracle,
+        kind,
         database: &req.database,
         schema: &req.schema,
     };
@@ -351,6 +363,12 @@ async fn save_oracle(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef>
         "PACKAGE"
     };
     let name = scope.name(&target.name);
+    // 达梦的头和体只能一起编译。
+    let compile = if kind == DbKind::Dameng {
+        format!("ALTER {what} {name} COMPILE")
+    } else {
+        format!("ALTER {what} {name} COMPILE BODY")
+    };
     if old_part(true).is_some() && !units.iter().any(|(_, u)| u.body) {
         return Err(error::DEF_INVALID.msg(msg!(
             "err.unit.bodyMissing",
@@ -390,7 +408,7 @@ async fn save_oracle(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef>
         let touched = |body: bool| changed.iter().any(|(_, u)| u.body == body);
         if !touched(true) && old_part(true).is_some() {
             // 只改了头：体要重新编译才知道还能不能用。
-            let _ = exec(s, &format!("ALTER {what} {name} COMPILE BODY")).await;
+            let _ = exec(s, &compile).await;
         }
         let errors = s.unit_errors(&req.database, &target).await?;
         let new: Vec<&UnitError> = errors
@@ -427,7 +445,7 @@ async fn save_oracle(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef>
             restored &= exec(s, &disable).await.is_ok();
         }
         if old_part(true).is_some() {
-            let _ = exec(s, &format!("ALTER {what} {name} COMPILE BODY")).await;
+            let _ = exec(s, &compile).await;
         }
     }
     let msg = if !restored {
@@ -445,6 +463,144 @@ async fn save_oracle(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef>
     let mut err = error::OBJECT_FAILED.msg(msg.with_cause(text));
     err.position = position;
     Err(err)
+}
+
+/// SQL Server 的过程、函数、触发器和类型：全部批次在一个事务里执行，失败时回滚。
+/// 修改原来的对象时用 ALTER，保留它的权限；新建时用 CREATE，不会覆盖已有的同名对象。
+/// 改了名称时先建新的，再删除原来的。类型不能修改，先删除再建。
+async fn save_mssql(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef> {
+    let src = req.source.as_str();
+    if src.trim().is_empty() {
+        return Err(error::DEF_INVALID.msg(msg!("err.routine.empty", "定义不能为空")));
+    }
+    let scope = Scope {
+        kind: DbKind::Mssql,
+        database: &req.database,
+        schema: &req.schema,
+    };
+    let stmts = routine::source_statements(scope.kind, src);
+    let mut found = stmts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, st)| Some((i, tsql_objects::parse_module(st.text(src))?)))
+        .filter(|(_, m)| m.kind != ObjectKind::View);
+    let (Some((at, module)), None) = (found.next(), found.next()) else {
+        return Err(error::DEF_INVALID.msg(msg!(
+            "err.unit.parseMssql",
+            "只能包含一个过程、函数、表触发器或类型的 CREATE 语句，其他语句用单独一行的 GO 隔开"
+        )));
+    };
+    if !module.schema.is_empty() && !module.schema.eq_ignore_ascii_case(&req.schema) {
+        return Err(error::DEF_INVALID.msg(msg!(
+            "err.unit.schema",
+            "名称里的模式 {owner} 和当前模式 {schema} 不同",
+            owner = &module.schema,
+            schema = &req.schema
+        )));
+    }
+    let same = |o: &&ObjRef| o.kind == module.kind && o.name.eq_ignore_ascii_case(&module.name);
+    let replaced = req.original.as_ref().filter(same);
+    let target = replaced.cloned().unwrap_or_else(|| ObjRef {
+        kind: module.kind,
+        name: module.name.clone(),
+        table: module.table.clone(),
+        args: String::new(),
+    });
+    let is_type = module.kind == ObjectKind::Type;
+    let verb = if replaced.is_some() && !is_type {
+        "ALTER"
+    } else {
+        "CREATE"
+    };
+    let state = match &req.original {
+        Some(o) if !is_type => module_state(s, scope, &o.name).await?,
+        _ => ModuleState::default(),
+    };
+
+    // 建过程时的这两项设置和它一起保存，保持原来的；源码里写了 SET 时以源码为准。
+    if state.ansi_nulls_off {
+        exec(s, "SET ANSI_NULLS OFF").await?;
+    }
+    if state.quoted_off {
+        exec(s, "SET QUOTED_IDENTIFIER OFF").await?;
+    }
+    exec(s, dml::begin(scope.kind)).await?;
+    let r = async {
+        if is_type && let Some(o) = replaced {
+            exec(s, &scope.drop_object(o).ok_or_else(unsupported)?).await?;
+        }
+        for (i, st) in stmts.iter().enumerate() {
+            if i != at {
+                exec_stmt(s, src, st).await?;
+                continue;
+            }
+            let text = st.text(src);
+            let sql = module.rewrite(text, verb, &scope.name(&target.name));
+            if let Err(e) = s.execute(&sql.sql, &mut Collect::with_limit(1)).await {
+                let position = e.position.map(|p| {
+                    let byte = sql
+                        .sql
+                        .char_indices()
+                        .nth(p)
+                        .map_or(sql.sql.len(), |(b, _)| b);
+                    let byte = sql.original(byte).min(text.len());
+                    st.start16 + utf16_len(text.get(..byte).unwrap_or(text))
+                });
+                let mut err = ApiError::from(e);
+                err.position = position;
+                return Err(err);
+            }
+        }
+        if state.disabled {
+            // 修改或重新创建触发器会把它启用。
+            let off = tsql_objects::set_trigger(scope, &module.table, &target.name, false);
+            exec(s, &off).await?;
+        }
+        if replaced.is_none()
+            && let Some(o) = &req.original
+        {
+            exec(s, &scope.drop_object(o).ok_or_else(unsupported)?).await?;
+        }
+        exec(s, "COMMIT").await
+    }
+    .await;
+    if let Err(e) = r {
+        let _ = exec(s, "ROLLBACK").await;
+        return Err(e);
+    }
+    Ok(target)
+}
+
+/// 重新保存时要保持的状态。
+#[derive(Default)]
+struct ModuleState {
+    ansi_nulls_off: bool,
+    quoted_off: bool,
+    /// 触发器停用了。
+    disabled: bool,
+}
+
+async fn module_state(s: &mut dyn Session, scope: Scope<'_>, name: &str) -> ApiResult<ModuleState> {
+    let rows = query_strings(
+        s,
+        &format!(
+            "SELECT CAST(m.uses_ansi_nulls AS int), CAST(m.uses_quoted_identifier AS int), \
+             CAST(t.is_disabled AS int) FROM sys.sql_modules m \
+             LEFT JOIN sys.triggers t ON t.object_id = m.object_id WHERE m.object_id = OBJECT_ID({})",
+            dml::text_literal(scope.kind, &scope.name(name), false)
+        ),
+    )
+    .await?;
+    let is = |i: usize, v: &str| {
+        rows.first()
+            .and_then(|r| r.get(i)?.as_deref())
+            .is_some_and(|x| x == v)
+    };
+    Ok(ModuleState {
+        ansi_nulls_off: is(0, "0"),
+        quoted_off: is(1, "0"),
+        disabled: is(2, "1"),
+    })
 }
 
 /// 错误里数据库返回的原文。
@@ -471,7 +627,7 @@ async fn trigger_disabled(s: &mut dyn Session, owner: &str, o: &ObjRef) -> ApiRe
     Ok(c.rows
         .first()
         .and_then(|r| r.first())
-        .is_some_and(|v| matches!(v, Cell::Text(t) if t == "DISABLED")))
+        .is_some_and(|v| matches!(v, Cell::Text(t) if t == "DISABLED" || t == "N")))
 }
 
 /// 模式下的全部函数和存储过程。

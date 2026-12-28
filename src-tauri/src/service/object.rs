@@ -11,7 +11,7 @@ use crate::core::db::{Cell, Collect, Column, DbKind, ObjRef, ObjectKind, Session
 use crate::core::schema::SequenceDef;
 use crate::core::sql::ddl::{self, Maintain, Scope};
 use crate::core::sql::design::{self, SQLITE_REBUILD};
-use crate::core::sql::{dml, plsql};
+use crate::core::sql::{dml, plsql, tsql_objects};
 use crate::error::{self, ApiError, ApiResult};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +63,9 @@ pub enum ObjectOp {
     /// 启用或停用触发器。
     SetTrigger {
         name: String,
+        /// 触发器所在的表，SQL Server 要用。
+        #[serde(default)]
+        table: String,
         enable: bool,
     },
     CreateSequence {
@@ -80,7 +83,7 @@ pub enum ObjectOp {
         #[serde(default)]
         owner: String,
         target: String,
-        /// 数据库链接的名称。
+        /// 数据库链接的名称；SQL Server 是目标所在的 `数据库` 或 `服务器.数据库`。
         #[serde(default)]
         link: String,
     },
@@ -137,7 +140,7 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
         ObjectOp::Rename { name, to } => vec![scope.rename_table(name, required(to)?)],
         ObjectOp::Truncate { name } => vec![scope.truncate(name).ok_or_else(unsupported)?],
         ObjectOp::Empty { name } => vec![scope.empty(name)],
-        ObjectOp::Copy { name, to, data } if kind == DbKind::Oracle => {
+        ObjectOp::Copy { name, to, data } if kind.plsql() || kind == DbKind::Mssql => {
             let to = required(to)?;
             let def = pool
                 .table_def(conn_id, &req.database, &req.schema, name)
@@ -202,17 +205,50 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
         ObjectOp::DropSchema { name, cascade } if caps.schemas => {
             vec![ddl::drop_schema(kind, name, *cascade)]
         }
-        ObjectOp::SetTrigger { name, enable } if caps.trigger_edit => {
-            vec![plsql::set_trigger(scope, name, *enable)]
+        ObjectOp::SetTrigger {
+            name,
+            table,
+            enable,
+        } if caps.trigger_edit => {
+            vec![if kind == DbKind::Mssql {
+                tsql_objects::set_trigger(scope, table, name, *enable)
+            } else {
+                plsql::set_trigger(scope, name, *enable)
+            }]
         }
         ObjectOp::CreateSequence { def } if caps.sequence_edit => {
             required(&def.name)?;
-            vec![plsql::create_sequence(scope, def).ok_or_else(sequence_number)?]
+            let sql = if kind == DbKind::Mssql {
+                tsql_objects::create_sequence(scope, def)
+            } else {
+                plsql::create_sequence(scope, def)
+            };
+            vec![sql.ok_or_else(sequence_number)?]
         }
         ObjectOp::AlterSequence { name, def } if caps.sequence_edit => {
             let old = sequence(pool, conn_id, &req.database, &req.schema, name).await?;
-            plsql::alter_sequence(scope, &old, def).ok_or_else(sequence_number)?
+            if kind == DbKind::Mssql {
+                tsql_objects::alter_sequence(scope, &old, def)
+            } else {
+                plsql::alter_sequence(scope, &old, def)
+            }
+            .ok_or_else(sequence_number)?
         }
+        ObjectOp::CreateSynonym {
+            name,
+            owner,
+            target,
+            link,
+            ..
+        } if kind == DbKind::Mssql => vec![
+            tsql_objects::create_synonym(scope, required(name)?, owner, required(target)?, link)
+                .ok_or_else(|| {
+                    error::OBJECT_OPTION_INVALID.msg(msg!(
+                        "err.synonym.location",
+                        "目标所在的位置要写成 数据库 或 服务器.数据库"
+                    ))
+                })?,
+        ],
         ObjectOp::CreateSynonym {
             name,
             public,
@@ -277,7 +313,7 @@ pub async fn run(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiResult<Run
         ObjectOp::CreateDatabase { .. } | ObjectOp::DropDatabase { .. }
             if conn.kind.caps().database_per_session =>
         {
-            // PostgreSQL 不能删除当前连接所在的数据库，换到另一个库上执行。
+            // PostgreSQL 不能删除当前连接所在的数据库，换到另一个库上执行；SQL Server 固定用 master。
             let target = match &req.op {
                 ObjectOp::DropDatabase { name } => name.as_str(),
                 _ => "",
@@ -285,7 +321,9 @@ pub async fn run(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiResult<Run
             let mut db = Some(conn.database.clone())
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "postgres".into());
-            if db == target {
+            if conn.kind == DbKind::Mssql {
+                db = "master".into();
+            } else if db == target {
                 db = if target == "postgres" {
                     "template1"
                 } else {
@@ -356,7 +394,7 @@ async fn exec(s: &mut dyn Session, sql: &str) -> ApiResult<()> {
 
 /// 依次执行。多条语句时放在一个事务里，失败整体回滚；MySQL、Oracle 的 DDL 会隐式提交，不用事务。
 async fn exec_all(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> ApiResult<()> {
-    let tx = stmts.len() > 1 && !matches!(kind, DbKind::Mysql | DbKind::Oracle);
+    let tx = stmts.len() > 1 && kind != DbKind::Mysql && !kind.plsql() && kind.caps().transactions;
     // SQLite 重建表时要删除旧表，外键检查打开时会先删除它的行，引用它的子表的行被级联删除或挡住删除。
     // 事务里不能修改这个设置，要在开始前关闭；临时会话用完就关，不用恢复。
     if kind == DbKind::Sqlite && stmts.first().is_some_and(|s| s == SQLITE_REBUILD) {

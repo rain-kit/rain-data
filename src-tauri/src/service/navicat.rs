@@ -7,7 +7,7 @@ use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use blowfish::Blowfish;
 use sha1::{Digest, Sha1};
 
-use crate::core::db::{DbKind, OracleRole, SslMode, oracle::net, parse_hex};
+use crate::core::db::{DbKind, OracleRole, SslMode, mssql::MssqlAuth, oracle::net, parse_hex};
 use crate::core::ssh::SshAuth;
 use crate::model::{Connection, MAX_KEEPALIVE, SshProfile};
 
@@ -130,6 +130,8 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
             "REDIS" if a("Type").eq_ignore_ascii_case("Sentinel") => continue,
             "REDIS" => DbKind::Redis,
             "ORACLE" => DbKind::Oracle,
+            "DM" | "DAMENG" => DbKind::Dameng,
+            "SQLSERVER" | "MSSQL" => DbKind::Mssql,
             _ => continue,
         };
         let mut c = Connection {
@@ -189,6 +191,18 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
                     true => tns,
                     false => net::resolve_alias(&tns, "").unwrap_or(tns),
                 };
+            }
+        }
+        if kind == DbKind::Mssql {
+            // 命名实例的端口由 SQL Server Browser 告知，文件里写的是默认端口。
+            if c.host.contains('\\') && c.port == kind.default_port() {
+                c.port = 0;
+            }
+            if a("MSSQLAuthenMode")
+                .to_ascii_uppercase()
+                .contains("WINDOWS")
+            {
+                c.mssql.auth = MssqlAuth::Windows;
             }
         }
         if yes("KeepAlive") {
@@ -297,10 +311,24 @@ mod tests {
   <Connection ConnectionName="tns" ConnType="ORACLE" OraConnType="TNS" Host="" Database=""
     OraServiceNameType="SERVICENAME" TNS="(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1))(CONNECT_DATA=(SERVICE_NAME=s)))"
     UserName="app" OraRole="DEFAULT"/>
+  <Connection ConnectionName="dm" ConnType="DM" Host="d" Port="5237" UserName="SYSDBA" Database="APP"/>
+  <Connection ConnectionName="ms" ConnType="SQLSERVER" Host="m\EXPRESS" Port="1433" MSSQLAuthenMode="mamWindows" InitialDatabase="app"/>
   <Connection ConnectionName="mongo" ConnType="MONGODB" Host="x"/>
 </Connections>"#;
         let mut list = parse(xml).unwrap();
-        assert_eq!(list.len(), 5);
+        assert_eq!(list.len(), 7);
+        let mut ms = list.pop().unwrap();
+        ms.normalize();
+        ms.validate().unwrap();
+        assert_eq!((ms.kind, ms.port), (DbKind::Mssql, 0));
+        assert_eq!(
+            (ms.host.as_str(), ms.mssql.instance.as_str()),
+            ("m", "EXPRESS")
+        );
+        assert_eq!(ms.mssql.auth, MssqlAuth::Windows);
+        let dm = list.pop().unwrap();
+        assert_eq!((dm.kind, dm.port), (DbKind::Dameng, 5237));
+        assert_eq!(dm.database, "APP");
         let mut tns = list.pop().unwrap();
         tns.normalize();
         tns.validate().unwrap();

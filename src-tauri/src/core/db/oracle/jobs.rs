@@ -66,6 +66,7 @@ pub fn info(c: &Conn) -> Result<JobInfo> {
         credentials: names(
             "SELECT owner, credential_name FROM all_credentials ORDER BY owner, credential_name",
         )?,
+        ..Default::default()
     })
 }
 
@@ -225,6 +226,7 @@ pub fn load(c: &Conn, owner: &str, name: &str) -> Result<Option<JobDetail>> {
             max_duration: count(24),
             logging: text(r, 25),
             credential: joined(&text(r, 26), &text(r, 27)),
+            agent: None,
         },
         status: JobStatus {
             schedule_type: text(r, 8),
@@ -269,6 +271,7 @@ pub fn runs(c: &Conn, owner: &str, name: &str) -> Result<Vec<JobRun>> {
             cpu: text(r, 5),
             info: text(r, 6),
             output: text(r, 7),
+            step: String::new(),
         })
         .collect())
 }

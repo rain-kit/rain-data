@@ -1,4 +1,4 @@
-//! 定时作业（Oracle 的 `DBMS_SCHEDULER`）：读取列表、定义和运行记录，按修改生成 PL/SQL 给界面预览，
+//! 定时作业（Oracle 的 `DBMS_SCHEDULER`、SQL Server 代理）：读取列表、定义和运行记录，按修改生成语句给界面预览，
 //! 确认后在临时会话上执行。
 
 use std::time::Instant;
@@ -103,7 +103,8 @@ pub async fn run_op(
     name: &str,
     op: JobOp,
 ) -> ApiResult<()> {
-    let sql = job::op(owner, name, op).map_err(|m| error::DEF_INVALID.msg(m))?;
+    let kind = pool.conn(conn_id)?.kind;
+    let sql = job::op(kind, owner, name, op).map_err(|m| error::DEF_INVALID.msg(m))?;
     run(pool, conn_id, sql).await?;
     info!(conn_id, owner, job = name, ?op, "已操作作业");
     Ok(())

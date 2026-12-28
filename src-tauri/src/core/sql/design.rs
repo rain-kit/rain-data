@@ -1,6 +1,9 @@
 //! 表设计器生成的语句：按表结构模型生成 CREATE TABLE，比较修改前后的模型生成 ALTER TABLE。
 //! SQLite 的 ALTER TABLE 能力有限，改了列或约束时“建新表 → 复制数据 → 删旧表 → 改名”。
 
+pub mod mssql;
+
+use super::clickhouse;
 use super::ddl::Scope;
 use super::lexer::{Lexer, Tok};
 use super::lint::token::{T, scan};
@@ -175,6 +178,7 @@ impl Gen<'_> {
             )
         };
         match self.kind() {
+            DbKind::Mssql => return mssql::column(self, c),
             DbKind::Mysql => {
                 if !c.charset.is_empty() {
                     s.push_str(&format!(" CHARACTER SET {}", c.charset));
@@ -227,7 +231,23 @@ impl Gen<'_> {
                     s.push_str(" NOT NULL");
                 }
             }
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+            DbKind::Dameng => {
+                if c.auto_increment {
+                    s.push_str(&format!(" {}", dm_identity(c)));
+                } else if generated {
+                    s.push_str(&gen_clause());
+                } else if !c.default.trim().is_empty() {
+                    s.push_str(&format!(" DEFAULT {}", c.default.trim()));
+                }
+                if c.not_null {
+                    s.push_str(" NOT NULL");
+                }
+            }
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Clickhouse => {
                 if inline_pk {
                     s.push_str(" PRIMARY KEY AUTOINCREMENT");
                 }
@@ -273,7 +293,10 @@ impl Gen<'_> {
     }
 
     fn named(&self, name: &str) -> String {
-        if name.trim().is_empty() || (self.kind() == DbKind::Oracle && generated_name(name)) {
+        if name.trim().is_empty()
+            || (self.kind().plsql() && generated_name(name))
+            || (self.kind() == DbKind::Mssql && mssql::generated_name(name))
+        {
             String::new()
         } else {
             format!("CONSTRAINT {} ", self.q(name.trim()))
@@ -286,10 +309,48 @@ impl Gen<'_> {
         } else {
             self.named(&t.primary_key_name)
         };
+        let cluster = if self.kind() == DbKind::Dameng && t.primary_key_cluster {
+            "CLUSTER "
+        } else {
+            ""
+        };
+        // SQL Server 的主键默认是聚集的，不是时记在 primary_key_partition 里。
+        if self.kind() == DbKind::Mssql {
+            let sep = if t.primary_key_partition.is_empty() {
+                ""
+            } else {
+                " "
+            };
+            return format!(
+                "{name}PRIMARY KEY{sep}{} ({})",
+                t.primary_key_partition,
+                self.list(&t.primary_key)
+            );
+        }
         format!(
-            "{name}PRIMARY KEY ({}){}",
+            "{name}{cluster}PRIMARY KEY ({}){}",
             self.list(&t.primary_key),
             self.using_index(&t.primary_key_partition)
+        )
+    }
+
+    /// 达梦的唯一约束也可以是聚集的。
+    fn unique(&self, idx: &IndexDef) -> &'static str {
+        if self.kind() == DbKind::Dameng && idx.kind == "CLUSTER" {
+            "CLUSTER UNIQUE"
+        } else {
+            "UNIQUE"
+        }
+    }
+
+    /// SQL Server 的唯一约束，列可以倒序。
+    fn unique_constraint(&self, idx: &IndexDef) -> String {
+        let sep = if idx.kind.is_empty() { "" } else { " " };
+        format!(
+            "{}UNIQUE{sep}{} ({})",
+            self.named(&idx.name),
+            idx.kind,
+            self.parts(idx)
         )
     }
 
@@ -304,7 +365,14 @@ impl Gen<'_> {
 
     fn foreign_key(&self, fk: &ForeignKeyDef) -> String {
         let table = match (self.kind(), fk.ref_schema.trim()) {
-            (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _)
+            (
+                DbKind::Sqlite
+                | DbKind::Redis
+                | DbKind::Elasticsearch
+                | DbKind::Opensearch
+                | DbKind::Clickhouse,
+                _,
+            )
             | (_, "") => {
                 if self.kind() == DbKind::Sqlite {
                     self.q(&fk.ref_table)
@@ -312,8 +380,10 @@ impl Gen<'_> {
                     self.scope.name(&fk.ref_table)
                 }
             }
-            (DbKind::Mysql | DbKind::Oracle, s) => self.kind().qualified(s, "", &fk.ref_table),
-            (DbKind::Postgres, s) => self.kind().qualified("", s, &fk.ref_table),
+            (DbKind::Mysql | DbKind::Oracle | DbKind::Dameng, s) => {
+                self.kind().qualified(s, "", &fk.ref_table)
+            }
+            (DbKind::Postgres | DbKind::Mssql, s) => self.kind().qualified("", s, &fk.ref_table),
         };
         let mut s = format!(
             "{}FOREIGN KEY ({}) REFERENCES {table} ({})",
@@ -352,18 +422,28 @@ impl Gen<'_> {
 
     /// PostgreSQL、SQLite、Oracle 单独的 CREATE INDEX。
     fn create_index(&self, table: &str, idx: &IndexDef) -> String {
-        let unique = if idx.unique {
+        let unique = if self.kind() == DbKind::Mssql && idx.kind == "CLUSTERED" {
+            if idx.unique {
+                "UNIQUE CLUSTERED "
+            } else {
+                "CLUSTERED "
+            }
+        } else if idx.unique {
             "UNIQUE "
-        } else if self.kind() == DbKind::Oracle && idx.kind == "BITMAP" {
+        } else if self.kind().plsql() && idx.kind == "BITMAP" {
             "BITMAP "
+        } else if self.kind() == DbKind::Dameng && idx.kind == "CLUSTER" {
+            "CLUSTER "
         } else {
             ""
         };
         let (name, on) = match self.kind() {
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-                (self.scope.name(&idx.name), self.q(table))
-            }
-            DbKind::Oracle => (self.scope.name(&idx.name), self.scope.name(table)),
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Clickhouse => (self.scope.name(&idx.name), self.q(table)),
+            DbKind::Oracle | DbKind::Dameng => (self.scope.name(&idx.name), self.scope.name(table)),
             _ => (self.q(&idx.name), self.scope.name(table)),
         };
         let using = if !idx.method.is_empty() && self.kind() == DbKind::Postgres {
@@ -371,7 +451,7 @@ impl Gen<'_> {
         } else {
             String::new()
         };
-        let partition = if self.kind() == DbKind::Oracle && !idx.partition.trim().is_empty() {
+        let partition = if self.kind().plsql() && !idx.partition.trim().is_empty() {
             format!(" {}", idx.partition.trim())
         } else {
             String::new()
@@ -390,6 +470,8 @@ impl Gen<'_> {
                 pg_index_sql(sql, idx.unique, &self.q(&idx.name), &self.scope.name(table))
                     .unwrap_or_else(|| sql.to_string())
             }
+            // 换成这个范围里的表名和索引名，列以外的部分照原来的。
+            DbKind::Mssql if !mssql::verbatim(idx) => self.with_extra(table, idx),
             _ => sql.to_string(),
         }
     }
@@ -397,15 +479,21 @@ impl Gen<'_> {
     /// 要新建的索引（PostgreSQL、SQLite）。
     fn new_index(&self, table: &str, idx: &IndexDef) -> String {
         // Oracle 的定义只有全文、空间这类索引才有，都按原来的定义建。
-        let stored = self.index_sql || self.kind() == DbKind::Oracle;
+        let stored = self.index_sql || self.kind().plsql();
         if stored && self.kind() != DbKind::Mysql && !idx.sql.trim().is_empty() {
             self.stored_index(table, idx)
+        } else if self.kind() == DbKind::Mssql && mssql::verbatim(idx) {
+            idx.sql.trim().to_string()
         } else {
-            // 设计器里不能编辑的部分（WHERE、INCLUDE、WITH）按原来的定义保留。
-            let extra = index_extra(self.kind(), &idx.sql);
-            let sep = if extra.is_empty() { "" } else { " " };
-            format!("{}{sep}{extra}", self.create_index(table, idx))
+            self.with_extra(table, idx)
         }
+    }
+
+    /// 设计器里不能编辑的部分（WHERE、INCLUDE、WITH）按原来的定义保留。
+    fn with_extra(&self, table: &str, idx: &IndexDef) -> String {
+        let extra = index_extra(self.kind(), &idx.sql);
+        let sep = if extra.is_empty() { "" } else { " " };
+        format!("{}{sep}{extra}", self.create_index(table, idx))
     }
 
     /// PostgreSQL 分区上的索引建好后挂到父表的索引下面。
@@ -463,11 +551,13 @@ impl Gen<'_> {
         for idx in &t.indexes {
             match self.kind() {
                 DbKind::Mysql => lines.push(self.mysql_index(idx)),
+                DbKind::Mssql if idx.constraint => lines.push(self.unique_constraint(idx)),
                 _ if idx.constraint && idx.columns.iter().all(|p| p.expr.is_empty() && !p.desc) => {
                     let cols: Vec<String> = idx.columns.iter().map(|p| p.column.clone()).collect();
                     lines.push(format!(
-                        "{}UNIQUE ({}){}",
+                        "{}{} ({}){}",
                         self.named(&idx.name),
+                        self.unique(idx),
                         self.list(&cols),
                         self.using_index(&idx.partition)
                     ));
@@ -490,8 +580,11 @@ impl Gen<'_> {
     /// 写在 CREATE TABLE 外面的索引（PostgreSQL、SQLite）。
     fn standalone_indexes<'t>(&self, t: &'t TableDef) -> impl Iterator<Item = &'t IndexDef> {
         let mysql = self.kind() == DbKind::Mysql;
+        let mssql = self.kind() == DbKind::Mssql;
         t.indexes.iter().filter(move |i| {
-            !mysql && !(i.constraint && i.columns.iter().all(|p| p.expr.is_empty() && !p.desc))
+            !mysql
+                && !(i.constraint
+                    && (mssql || i.columns.iter().all(|p| p.expr.is_empty() && !p.desc)))
         })
     }
 
@@ -549,7 +642,7 @@ impl Gen<'_> {
         let lines = self.body(t);
         let head = if pg && t.unlogged {
             "CREATE UNLOGGED TABLE"
-        } else if self.kind() == DbKind::Oracle && !t.temporary.is_empty() {
+        } else if self.kind().plsql() && !t.temporary.is_empty() {
             "CREATE GLOBAL TEMPORARY TABLE"
         } else {
             "CREATE TABLE"
@@ -578,13 +671,29 @@ impl Gen<'_> {
                 sql.push(' ');
                 sql.push_str(t.options.trim());
             }
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
-            DbKind::Oracle => {
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Clickhouse => {}
+            DbKind::Mssql => {
+                if !t.tablespace.is_empty() {
+                    sql.push_str(&format!("\nON {}", t.tablespace));
+                }
+                if !t.storage.is_empty() {
+                    sql.push_str(&format!("\nWITH ({})", t.storage.join(", ")));
+                }
+            }
+            DbKind::Oracle | DbKind::Dameng => {
                 if !t.temporary.is_empty() {
                     sql.push_str(&format!("\nON COMMIT {}", t.temporary));
                 }
                 if !t.partition_by.trim().is_empty() {
                     sql.push_str(&format!("\nPARTITION BY {}", t.partition_by.trim()));
+                }
+                if self.kind() == DbKind::Dameng && !t.storage.is_empty() && t.temporary.is_empty()
+                {
+                    sql.push_str(&format!("\nSTORAGE({})", t.storage.join(", ")));
                 }
             }
         }
@@ -593,12 +702,30 @@ impl Gen<'_> {
             out.push(self.new_index(name, idx));
             out.extend(self.attach_index(idx));
         }
-        if matches!(self.kind(), DbKind::Postgres | DbKind::Oracle) {
+        if self.kind() == DbKind::Postgres || self.kind().plsql() {
             if !t.comment.is_empty() {
                 out.push(self.table_comment(&table, &t.comment));
             }
             for c in t.columns.iter().filter(|c| !c.comment.is_empty()) {
                 out.push(self.column_comment(&table, &c.name, &c.comment));
+            }
+        }
+        if self.kind() == DbKind::Mssql {
+            let schema = self.scope.schema;
+            if !t.comment.is_empty() {
+                out.push(mssql::comment(
+                    schema, "TABLE", name, None, &t.comment, true,
+                ));
+            }
+            for c in t.columns.iter().filter(|c| !c.comment.is_empty()) {
+                out.push(mssql::comment(
+                    schema,
+                    "TABLE",
+                    name,
+                    Some(&c.name),
+                    &c.comment,
+                    true,
+                ));
             }
         }
         out
@@ -632,6 +759,9 @@ impl Gen<'_> {
 /// 新建表的语句。
 pub fn create_table(scope: Scope, t: &TableDef) -> R<Vec<String>> {
     validate(scope.kind, t)?;
+    if scope.kind == DbKind::Clickhouse {
+        return Ok(vec![clickhouse::create_table(scope.database, t)]);
+    }
     let t = normalized(t);
     Ok(Gen {
         scope,
@@ -670,9 +800,13 @@ pub fn alter_table_synced(
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
         DbKind::Oracle => alter_oracle(&g, old, &new)?,
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            alter_sqlite(&g, old, &new, sqlite_triggers)
-        }
+        DbKind::Dameng => alter_dameng(&g, old, &new),
+        DbKind::Mssql => mssql::alter(&g, old, &new),
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => alter_sqlite(&g, old, &new, sqlite_triggers),
     })
 }
 
@@ -717,7 +851,8 @@ pub fn column_spec(kind: DbKind, c: &ColumnDef, inline_pk: bool) -> String {
     let full = g.column(c, inline_pk);
     let q = g.q(c.name.trim());
     let mut s = full.strip_prefix(&q).unwrap_or(&full).trim().to_string();
-    if matches!(kind, DbKind::Postgres | DbKind::Oracle) && !c.comment.is_empty() {
+    if (kind == DbKind::Postgres || kind == DbKind::Mssql || kind.plsql()) && !c.comment.is_empty()
+    {
         if !s.is_empty() {
             s.push(' ');
         }
@@ -727,7 +862,7 @@ pub fn column_spec(kind: DbKind, c: &ColumnDef, inline_pk: bool) -> String {
 }
 
 /// 用于结构同步明细显示的主键定义片段（不含约束名）。
-pub fn pk_spec(_kind: DbKind, t: &TableDef) -> String {
+pub fn pk_spec(kind: DbKind, t: &TableDef) -> String {
     if t.primary_key.is_empty() {
         return String::new();
     }
@@ -736,8 +871,13 @@ pub fn pk_spec(_kind: DbKind, t: &TableDef) -> String {
     } else {
         " "
     };
+    let cluster = if kind == DbKind::Dameng && t.primary_key_cluster {
+        "CLUSTER "
+    } else {
+        ""
+    };
     format!(
-        "({}){sep}{}",
+        "{cluster}({}){sep}{}",
         t.primary_key.join(", "),
         t.primary_key_partition
     )
@@ -822,11 +962,26 @@ pub(crate) fn identity(c: &ColumnDef) -> &'static str {
     }
 }
 
-/// Oracle 自动生成的约束名：同一张表在每个库里都不一样，新建时不写。
+/// 达梦建表时允许一行超过半页。
+pub const LONG_ROW: &str = "USING LONG ROW";
+
+/// 达梦的自增列。
+pub fn dm_identity(c: &ColumnDef) -> String {
+    match c.identity.trim() {
+        "" => "IDENTITY(1, 1)".into(),
+        v => format!("IDENTITY({v})"),
+    }
+}
+
+/// Oracle（`SYS_C` 加数字）和达梦（`CONS` 加对象 ID）自动生成的约束名：
+/// 同一张表在每个库里都不一样，新建时不写。
 pub(crate) fn generated_name(name: &str) -> bool {
-    name.trim()
-        .strip_prefix("SYS_C")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let digits = |prefix: &str, min: usize| {
+        name.trim()
+            .strip_prefix(prefix)
+            .is_some_and(|n| n.len() >= min && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    digits("SYS_C", 1) || digits("CONS", 9)
 }
 
 /// Oracle 往 GENERATED ALWAYS 的标识列写入指定的值之前执行。
@@ -846,7 +1001,35 @@ pub fn identity_close(table: &str, c: &ColumnDef) -> String {
     )
 }
 
-/// 复制表（Oracle）：按结构模型建新表，data 为 true 时再复制数据。约束由数据库命名，索引换成新表名开头的名称。
+/// 达梦、SQL Server 允许或不再允许往自增列写入指定的值，只影响当前会话，同时只能对一张表打开。
+/// 写入后下一个自动生成的值会接在最大值后面。
+pub fn identity_insert(table: &str, on: bool) -> String {
+    format!(
+        "SET IDENTITY_INSERT {table} {}",
+        if on { "ON" } else { "OFF" }
+    )
+}
+
+/// SQL Server 自动取的约束名，如 `PK__orders__3213E83F1A14E395`。
+pub fn mssql_generated_name(name: &str) -> bool {
+    mssql::generated_name(name)
+}
+
+/// SQL Server 的列存储、XML、空间索引，只能照读取时的定义建。
+pub fn verbatim_index(idx: &IndexDef) -> bool {
+    mssql::verbatim(idx)
+}
+
+/// SQL Server 的 rowversion（旧名 timestamp）：值由服务器生成，不能写入。
+pub fn row_version(kind: DbKind, data_type: &str) -> bool {
+    kind == DbKind::Mssql
+        && matches!(
+            data_type.trim().to_ascii_lowercase().as_str(),
+            "rowversion" | "timestamp"
+        )
+}
+
+/// 复制表（Oracle、达梦、SQL Server）：按结构模型建新表，data 为 true 时再复制数据。约束由数据库命名，索引换成新表名开头的名称。
 pub fn copy_table(scope: Scope, t: &TableDef, to: &str, data: bool) -> R<Vec<String>> {
     let mut n = t.clone();
     n.name = to.trim().to_string();
@@ -884,7 +1067,7 @@ pub fn copy_table(scope: Scope, t: &TableDef, to: &str, data: bool) -> R<Vec<Str
     let cols: Vec<String> = t
         .columns
         .iter()
-        .filter(|c| c.generated.trim().is_empty())
+        .filter(|c| c.generated.trim().is_empty() && !row_version(scope.kind, &c.data_type))
         .map(|c| scope.kind.quote_ident(&c.name))
         .collect();
     let table = scope.name(&n.name);
@@ -892,11 +1075,22 @@ pub fn copy_table(scope: Scope, t: &TableDef, to: &str, data: bool) -> R<Vec<Str
     let data = data && t.temporary.is_empty();
     if data && !cols.is_empty() {
         let cols = cols.join(", ");
-        out.push(format!(
+        let insert = format!(
             "INSERT INTO {table} ({cols}) SELECT {cols} FROM {}",
             scope.name(&t.name)
-        ));
-        out.extend(identities.iter().map(|c| identity_close(&table, c)));
+        );
+        if matches!(scope.kind, DbKind::Dameng | DbKind::Mssql) {
+            if identities.is_empty() {
+                out.push(insert);
+                return Ok(out);
+            }
+            out.push(identity_insert(&table, true));
+            out.push(insert);
+            out.push(identity_insert(&table, false));
+        } else {
+            out.push(insert);
+            out.extend(identities.iter().map(|c| identity_close(&table, c)));
+        }
     }
     Ok(out)
 }
@@ -929,6 +1123,9 @@ pub(crate) fn same_text(a: &str, b: &str) -> bool {
 
 /// ALTER 做不到的修改。
 fn check_alter(kind: DbKind, old: &TableDef, new: &TableDef) -> R<()> {
+    if kind == DbKind::Mssql {
+        return mssql::check(old, new);
+    }
     if kind == DbKind::Postgres && !same_text(&old.partition_by, &new.partition_by) {
         return Err(msg!(
             "err.design.partitionKey",
@@ -936,7 +1133,25 @@ fn check_alter(kind: DbKind, old: &TableDef, new: &TableDef) -> R<()> {
             name = &new.name
         ));
     }
-    if kind == DbKind::Oracle {
+    if kind == DbKind::Dameng && !same_text(&old.partition_by, &new.partition_by) {
+        return Err(msg!(
+            "err.design.oraclePartition",
+            "表 {name} 的分区不能直接改成这样，要重建表；取消勾选分区这一项可以先修改其他内容",
+            name = &new.name
+        ));
+    }
+    if kind == DbKind::Dameng
+        && old.primary_key_cluster
+        && !old.primary_key.is_empty()
+        && dm_key_changed(&renamed(old, new), new)
+    {
+        return Err(msg!(
+            "err.design.clusterKey",
+            "表 {name} 的主键是聚集主键，不能修改或删除，要重建表",
+            name = &new.name
+        ));
+    }
+    if kind.plsql() {
         if old.temporary != new.temporary {
             return Err(msg!(
                 "err.design.oracleTemporary",
@@ -944,7 +1159,9 @@ fn check_alter(kind: DbKind, old: &TableDef, new: &TableDef) -> R<()> {
                 name = &new.name
             ));
         }
-        if partition::alter(&old.partition_by, &new.partition_by).is_none() {
+        if kind == DbKind::Oracle
+            && partition::alter(&old.partition_by, &new.partition_by).is_none()
+        {
             return Err(msg!(
                 "err.design.oraclePartition",
                 "表 {name} 的分区不能直接改成这样，要重建表；取消勾选分区这一项可以先修改其他内容",
@@ -973,7 +1190,7 @@ pub(crate) fn rename_reference(partition_by: &str, from: &str, to: &str) -> Stri
 fn index_extra(kind: DbKind, sql: &str) -> &str {
     let sql = sql.trim().trim_end_matches(';').trim_end();
     let list = match kind {
-        DbKind::Mysql | DbKind::Oracle => return "",
+        DbKind::Mysql | DbKind::Oracle | DbKind::Dameng => return "",
         DbKind::Postgres => sql.split_once(" USING ").map_or("", |(_, t)| t),
         _ => sql,
     };
@@ -1033,9 +1250,14 @@ pub fn index_tail(kind: DbKind, sql: &str) -> String {
     let sql = sql.trim().trim_end_matches(';');
     let tail = match kind {
         DbKind::Mysql => "",
-        DbKind::Oracle => sql,
+        DbKind::Oracle | DbKind::Dameng => sql,
+        DbKind::Mssql => index_extra(kind, sql),
         DbKind::Postgres => sql.split_once(" USING ").map_or("", |(_, t)| t),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => {
             let mut lx = Lexer::new(sql);
             let mut depth = 0i32;
             let mut found = "";
@@ -1085,7 +1307,8 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
         auto_key == Some(n)
             || (kind != DbKind::Mysql
                 && i.constraint
-                && i.columns.iter().all(|p| p.expr.is_empty() && !p.desc))
+                && (kind == DbKind::Mssql
+                    || i.columns.iter().all(|p| p.expr.is_empty() && !p.desc)))
     };
     let mut bare = t.clone();
     bare.indexes = t
@@ -1194,6 +1417,16 @@ pub fn alter_table(
     sqlite_triggers: &[String],
 ) -> R<Vec<String>> {
     validate(scope.kind, new)?;
+    if scope.kind == DbKind::Clickhouse {
+        if let Some(item) = clickhouse::fixed_changed(old, new) {
+            return Err(msg!(
+                "err.design.fixed",
+                "表建好之后不能修改 {item}，要新建一张表",
+                item
+            ));
+        }
+        return Ok(clickhouse::alter_table(scope.database, old, new));
+    }
     check_alter(scope.kind, old, new)?;
     let mut new = normalized(new);
     let g = Gen {
@@ -1211,9 +1444,13 @@ pub fn alter_table(
         DbKind::Mysql => alter_mysql(&g, old, &new),
         DbKind::Postgres => alter_postgres(&g, old, &new),
         DbKind::Oracle => alter_oracle(&g, old, &new)?,
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-            alter_sqlite(&g, old, &new, sqlite_triggers)
-        }
+        DbKind::Dameng => alter_dameng(&g, old, &new),
+        DbKind::Mssql => mssql::alter(&g, old, &new),
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => alter_sqlite(&g, old, &new, sqlite_triggers),
     })
 }
 
@@ -1813,6 +2050,198 @@ fn alter_oracle(g: &Gen, old: &TableDef, new: &TableDef) -> R<Vec<String>> {
     }
     out.extend(comments);
     Ok(out)
+}
+
+/// 表达式里有没有用到这一列。
+fn mentions(expr: &str, column: &str) -> bool {
+    let mut lx = Lexer::new(expr);
+    while let Some((_, _, t)) = lx.next() {
+        if t.ident().is_some_and(|w| w.eq_ignore_ascii_case(column)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 达梦：一条语句只能修改或删除一列；虚拟列用到的列不能修改和删除，要先删掉虚拟列，改完再加回来。
+/// 主键要不要重建。
+fn dm_key_changed(old: &TableDef, new: &TableDef) -> bool {
+    old.primary_key != new.primary_key
+        || old.primary_key_name != new.primary_key_name
+        || old.primary_key_cluster != new.primary_key_cluster
+}
+
+fn alter_dameng(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
+    let old = &renamed(old, new);
+    let mut out = Vec::new();
+    if new.name != old.name {
+        out.push(g.scope.rename_table(&old.name, &new.name));
+    }
+    let table = g.scope.name(&new.name);
+    let alter = |clause: String| format!("ALTER TABLE {table} {clause}");
+    let drop_constraint = |name: &str| alter(format!("DROP CONSTRAINT {}", g.q(name)));
+    let drop_column = |name: &str| alter(format!("DROP COLUMN {}", g.q(name)));
+
+    let long = |t: &TableDef| t.storage.iter().any(|s| s == LONG_ROW);
+    if long(old) != long(new) {
+        let what = if long(new) { "ENABLE" } else { "DISABLE" };
+        out.push(alter(format!("{what} {LONG_ROW}")));
+    }
+    for f in &old.foreign_keys {
+        if !new.foreign_keys.contains(f) {
+            out.push(drop_constraint(&f.name));
+        }
+    }
+    for ck in old.checks.iter().filter(|c| !new.checks.contains(c)) {
+        out.push(drop_constraint(&ck.name));
+    }
+    for i in &old.indexes {
+        if new.indexes.iter().any(|n| g.same_index(n, i)) {
+            continue;
+        }
+        out.push(if i.constraint {
+            drop_constraint(&i.name)
+        } else {
+            format!("DROP INDEX {}", g.scope.name(&i.name))
+        });
+    }
+    let pk_changed = dm_key_changed(old, new);
+    if pk_changed && !old.primary_key.is_empty() {
+        out.push(alter("DROP PRIMARY KEY".into()));
+    }
+
+    let is_virtual = |c: &ColumnDef| !c.generated.trim().is_empty();
+    let dropped = dropped_columns(old, new);
+    let mut added: Vec<&ColumnDef> = Vec::new();
+    let mut comments = Vec::new();
+    // 要修改或删除的列原来的名称，用到它们的虚拟列要重建。
+    let mut touched: Vec<&str> = dropped
+        .iter()
+        .filter(|c| !is_virtual(c))
+        .map(|c| c.name.as_str())
+        .collect();
+    for c in &new.columns {
+        if let Some(o) = existing(old, c)
+            && (o.name != c.name
+                || !same_text(&o.data_type, &c.data_type)
+                || !same_text(&o.default, &c.default)
+                || o.not_null != c.not_null)
+        {
+            touched.push(&o.name);
+        }
+    }
+    // 表里要至少留一列，新列在删除之前加。
+    for c in dropped.iter().filter(|c| is_virtual(c)) {
+        out.push(drop_column(&c.name));
+    }
+    let mut rebuilt: Vec<&str> = Vec::new();
+    for c in &new.columns {
+        let Some(o) = existing(old, c) else {
+            continue;
+        };
+        let depends = is_virtual(o) && touched.iter().any(|t| mentions(&o.generated, t));
+        if is_virtual(o) != is_virtual(c) || depends {
+            out.push(drop_column(&o.name));
+            rebuilt.push(&c.name);
+        }
+    }
+    let identity = |c: &ColumnDef| {
+        c.auto_increment
+            .then(|| dm_identity(c).split_whitespace().collect::<String>())
+    };
+    // 一张表只能有一个自增列，原来的先去掉。
+    let old_identity = old.columns.iter().find(|c| c.auto_increment);
+    let kept = old_identity.and_then(|o| new.columns.iter().find(|c| c.orig == o.name));
+    if let Some(o) = old_identity
+        && kept.is_none_or(|c| identity(c) != identity(o))
+        && (kept.is_some() || new.columns.iter().any(|c| c.auto_increment))
+    {
+        out.push(alter("DROP IDENTITY".into()));
+    }
+    for c in &new.columns {
+        let col = g.q(&c.name);
+        let o = match existing(old, c) {
+            Some(o) if !rebuilt.contains(&c.name.as_str()) => o,
+            _ => {
+                added.push(c);
+                continue;
+            }
+        };
+        if o.name != c.name {
+            out.push(alter(format!("RENAME COLUMN {} TO {col}", g.q(&o.name))));
+        }
+        if o.comment != c.comment {
+            comments.push(g.column_comment(&table, &c.name, &c.comment));
+        }
+        if is_virtual(c) {
+            if !same_text(&o.data_type, &c.data_type) || !same_text(&o.generated, &c.generated) {
+                out.push(alter(format!("MODIFY {}", g.column(c, false))));
+            }
+            continue;
+        }
+        if !same_text(&o.data_type, &c.data_type) {
+            out.push(alter(format!("MODIFY {col} {}", c.data_type.trim())));
+        }
+        let set = |what: String| alter(format!("ALTER COLUMN {col} {what}"));
+        if !c.auto_increment && !same_text(&o.default, &c.default) {
+            out.push(set(match c.default.trim() {
+                "" => "DROP DEFAULT".into(),
+                d => format!("SET DEFAULT {d}"),
+            }));
+        }
+        if o.not_null != c.not_null {
+            out.push(set(if c.not_null {
+                "SET NOT NULL"
+            } else {
+                "SET NULL"
+            }
+            .into()));
+        }
+        if c.auto_increment && identity(c) != identity(o) {
+            out.push(alter(format!("ADD COLUMN {col} {}", dm_identity(c))));
+        }
+    }
+    for c in added {
+        out.push(alter(format!("ADD COLUMN {}", g.column(c, false))));
+        if !c.comment.is_empty() {
+            comments.push(g.column_comment(&table, &c.name, &c.comment));
+        }
+    }
+    for c in dropped.iter().filter(|c| !is_virtual(c)) {
+        out.push(drop_column(&c.name));
+    }
+    if pk_changed && !new.primary_key.is_empty() {
+        out.push(alter(format!("ADD {}", g.primary_key(new))));
+    }
+    for i in &new.indexes {
+        if old.indexes.iter().any(|o| g.same_index(i, o)) {
+            continue;
+        }
+        if i.constraint && i.columns.iter().all(|p| p.expr.is_empty()) {
+            let cols: Vec<String> = i.columns.iter().map(|p| p.column.clone()).collect();
+            out.push(alter(format!(
+                "ADD {}{} ({})",
+                g.named(&i.name),
+                g.unique(i),
+                g.list(&cols)
+            )));
+        } else {
+            out.push(g.new_index(&new.name, i));
+        }
+    }
+    for ck in new.checks.iter().filter(|c| !old.checks.contains(c)) {
+        out.push(alter(format!("ADD {}", g.check(ck))));
+    }
+    for f in &new.foreign_keys {
+        if !old.foreign_keys.contains(f) {
+            out.push(alter(format!("ADD {}", g.foreign_key(f))));
+        }
+    }
+    if old.comment != new.comment {
+        out.push(g.table_comment(&table, &new.comment));
+    }
+    out.extend(comments);
+    out
 }
 
 /// SQLite 的表选项（WITHOUT ROWID、STRICT），不看大小写、空白和顺序。

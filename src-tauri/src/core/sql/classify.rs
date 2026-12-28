@@ -4,6 +4,7 @@ use serde::Serialize;
 
 use super::lexer::Lexer;
 use super::split::is_plsql;
+use super::tsql;
 use crate::core::db::DbKind;
 
 /// 语句开头的关键字（大写），没有时为空字符串。
@@ -36,7 +37,7 @@ fn body_start(sql: &str, kind: DbKind) -> usize {
             b'-' if b.get(i + 1) == Some(&b'-') => {
                 i = sql[i..].find('\n').map_or(b.len(), |p| i + p + 1);
             }
-            b'#' if kind == DbKind::Mysql => {
+            b'#' if matches!(kind, DbKind::Mysql | DbKind::Clickhouse) => {
                 i = sql[i..].find('\n').map_or(b.len(), |p| i + p + 1);
             }
             b'/' if b.get(i + 1) == Some(&b'*')
@@ -52,9 +53,12 @@ fn body_start(sql: &str, kind: DbKind) -> usize {
 
 /// 提交事务的语句。
 pub fn is_commit(sql: &str, kind: DbKind) -> bool {
+    if kind == DbKind::Mssql {
+        return tsql::commits(sql);
+    }
     match first_keyword(sql, kind).as_str() {
         "COMMIT" => true,
-        "END" => kind != DbKind::Oracle,
+        "END" => !kind.plsql(),
         _ => false,
     }
 }
@@ -68,15 +72,21 @@ pub enum Tx {
 }
 
 /// 开始、结束事务的语句；MySQL 的 DDL 等语句会隐式提交，也算结束。
-/// Oracle 没有 BEGIN（是 PL/SQL 块），用 SET TRANSACTION 开始事务，DDL 同样会隐式提交。
+/// Oracle 和达梦没有 BEGIN（是 PL/SQL 块），用 SET TRANSACTION 开始事务，DDL 同样会隐式提交。
 pub fn tx_effect(sql: &str, kind: DbKind) -> Option<Tx> {
+    if kind == DbKind::Mssql {
+        return tsql::tx_effect(sql);
+    }
+    if !kind.caps().transactions {
+        return None;
+    }
     let w = keywords(sql, kind, 4);
     let second = w.get(1).map_or("", String::as_str);
     // COMMIT AND CHAIN 结束后立即开始新的事务；ROLLBACK [WORK] TO 只回到保存点。
     let chain = w.windows(2).any(|p| p[0] == "AND" && p[1] == "CHAIN");
     let to = second == "TO"
         || (matches!(second, "WORK" | "TRANSACTION") && w.get(2).is_some_and(|x| x == "TO"));
-    if kind == DbKind::Oracle {
+    if kind.plsql() {
         return match w.first().map_or("", String::as_str) {
             "SET" if second == "TRANSACTION" => Some(Tx::Begin),
             "COMMIT" => Some(Tx::End),
@@ -97,6 +107,14 @@ pub fn tx_effect(sql: &str, kind: DbKind) -> Option<Tx> {
             Some(Tx::End)
         }
         _ => None,
+    }
+}
+
+/// 语句自己会开始或结束事务，手动提交时执行前不用先开始事务。
+pub fn controls_tx(sql: &str, kind: DbKind) -> bool {
+    match kind {
+        DbKind::Mssql => tsql::opens_tx(sql),
+        _ => tx_effect(sql, kind).is_some(),
     }
 }
 
@@ -124,7 +142,7 @@ fn is_ddl(sql: &str, kind: DbKind) -> bool {
 
 /// 执行前会隐式提交未提交的修改，手动提交时要先提醒。
 pub fn implicit_commit(sql: &str, kind: DbKind) -> bool {
-    kind == DbKind::Oracle
+    kind.plsql()
         && tx_effect(sql, kind) == Some(Tx::End)
         && !matches!(first_keyword(sql, kind).as_str(), "COMMIT" | "ROLLBACK")
 }
@@ -142,20 +160,64 @@ pub fn returns_rows(sql: &str, kind: DbKind) -> bool {
             | "DESCRIBE"
             | "DESC"
             | "PRAGMA"
+    ) || (kind == DbKind::Clickhouse && clickhouse_query(sql))
+}
+
+/// ClickHouse 另外几种查询：`EXISTS TABLE t`、`CHECK TABLE t`、`FROM t SELECT a`。
+fn clickhouse_query(sql: &str) -> bool {
+    matches!(
+        first_keyword(sql, DbKind::Clickhouse).as_str(),
+        "EXISTS" | "CHECK" | "FROM"
     )
 }
 
-/// 增删改语句：INSERT、UPDATE、DELETE，MySQL、SQLite 的 REPLACE，以及 Oracle 的 MERGE。
+/// ClickHouse 的 `ALTER TABLE ... UPDATE / DELETE`：执行后在后台慢慢完成。
+fn is_mutation(sql: &str) -> bool {
+    let w = keywords(sql, DbKind::Clickhouse, 2);
+    if w != ["ALTER", "TABLE"] {
+        return false;
+    }
+    // 名称可以叫 update，动作在表名（和 ON CLUSTER 集群名）或逗号后面。
+    let scan = super::lint::token::scan(sql, DbKind::Clickhouse);
+    let action = |i: usize| scan.is(i, "UPDATE") || scan.is(i, "DELETE");
+    let mut i = 3;
+    while scan.punct(i, '.') {
+        i += 2;
+    }
+    if scan.is(i, "ON") && scan.is(i + 1, "CLUSTER") {
+        i += 3;
+    }
+    while scan.punct(i, '(') {
+        i += 1;
+    }
+    let mut depth = 0i32;
+    action(i)
+        || (i..scan.toks.len()).any(|j| {
+            depth += i32::from(scan.punct(j, '(')) - i32::from(scan.punct(j, ')'));
+            depth <= 0 && scan.punct(j, ',') && action(j + 1)
+        })
+}
+
+/// 增删改语句：INSERT、UPDATE、DELETE，MySQL、SQLite 的 REPLACE，以及 Oracle、达梦的 MERGE。
 pub fn is_dml(sql: &str, kind: DbKind) -> bool {
+    if kind == DbKind::Mssql {
+        return tsql::is_dml(sql);
+    }
     let first = first_keyword(sql, kind);
     matches!(first.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE")
-        || (kind == DbKind::Oracle && first == "MERGE")
+        || (kind.plsql() && first == "MERGE")
 }
 
 /// 只读取数据的语句，只读连接只允许执行这些。
 /// 白名单之外的都算写入：SET、BEGIN 等也可能把会话改回可写（数据库层面另有只读设置兜底）。
 pub fn is_read_only(sql: &str, kind: DbKind) -> bool {
-    if kind == DbKind::Oracle {
+    if kind == DbKind::Mssql {
+        return tsql::is_read_only(sql);
+    }
+    if kind == DbKind::Dameng && first_keyword(sql, kind) == "EXPLAIN" {
+        return true;
+    }
+    if kind.plsql() {
         // WITH 里可以定义函数，函数能用自治事务写入；FOR UPDATE 会锁行。
         return matches!(first_keyword(sql, kind).as_str(), "SELECT" | "WITH")
             && !is_plsql(sql)
@@ -175,6 +237,7 @@ pub fn is_read_only(sql: &str, kind: DbKind) -> bool {
             | "USE"
             | "HELP"
     ) || (kind == DbKind::Sqlite && is_query_pragma(sql))
+        || (kind == DbKind::Clickhouse && clickhouse_query(sql))
 }
 
 /// Oracle 的 `WITH FUNCTION ...` 和 `WITH PROCEDURE ...`。
@@ -205,6 +268,9 @@ fn for_update(sql: &str) -> bool {
 /// 只读取数据并返回结果集的语句，重新执行没有副作用（导出查询结果时会重新执行）。
 /// PostgreSQL 的 WITH 里可以写 INSERT/UPDATE/DELETE，出现这些词就不算。
 pub fn is_pure_query(sql: &str, kind: DbKind) -> bool {
+    if kind == DbKind::Mssql {
+        return tsql::is_pure_query(sql);
+    }
     if !returns_rows(sql, kind) || !is_read_only(sql, kind) {
         return false;
     }
@@ -231,10 +297,18 @@ pub enum Danger {
     DeleteNoWhere,
     Drop,
     Truncate,
+    /// 在后台进行的变更（ClickHouse）。
+    Mutation,
 }
 
 /// 没有 WHERE 的 UPDATE、DELETE，以及 DROP、TRUNCATE。
 pub fn danger(sql: &str, kind: DbKind) -> Option<Danger> {
+    if kind == DbKind::Mssql {
+        return tsql::danger(sql);
+    }
+    if kind == DbKind::Clickhouse && is_mutation(sql) {
+        return Some(Danger::Mutation);
+    }
     match first_keyword(sql, kind).as_str() {
         "DROP" => Some(Danger::Drop),
         "TRUNCATE" => Some(Danger::Truncate),
@@ -248,20 +322,21 @@ pub fn danger(sql: &str, kind: DbKind) -> Option<Danger> {
 fn has_top_level_where(sql: &str, kind: DbKind) -> bool {
     let b = sql.as_bytes();
     let mysql = kind == DbKind::Mysql;
+    let clickhouse = kind == DbKind::Clickhouse;
     let mut depth = 0usize;
     let mut i = 0;
     let line_end = |i: usize| sql[i..].find('\n').map_or(b.len(), |p| i + p + 1);
     while i < b.len() {
         match b[i] {
             b'-' if b.get(i + 1) == Some(&b'-') => i = line_end(i),
-            b'#' if mysql => i = line_end(i),
+            b'#' if mysql || clickhouse => i = line_end(i),
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 i = sql[i + 2..].find("*/").map_or(b.len(), |p| i + p + 4);
             }
             q @ (b'\'' | b'"' | b'`') => {
                 i += 1;
                 while i < b.len() {
-                    if mysql && q != b'`' && b[i] == b'\\' {
+                    if (clickhouse || mysql && q != b'`') && b[i] == b'\\' {
                         i += 2;
                         continue;
                     }
@@ -373,6 +448,49 @@ mod tests {
         assert!(!implicit_commit("CREATE TABLE t (a int)", DbKind::Mysql));
         assert!(is_dml("merge into t using u on (1 = 1)", k));
         assert!(!is_dml("merge into t using u on (1 = 1)", DbKind::Postgres));
+    }
+
+    #[test]
+    fn clickhouse() {
+        let k = DbKind::Clickhouse;
+        for sql in [
+            "SELECT 1",
+            "# 注释\nEXISTS TABLE t",
+            "FROM t SELECT a",
+            "DESCRIBE TABLE t",
+            "SHOW TABLES",
+        ] {
+            assert!(is_read_only(sql, k), "{sql}");
+            assert!(returns_rows(sql, k), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "ALTER TABLE t DELETE WHERE 1",
+            "OPTIMIZE TABLE t",
+            "SYSTEM FLUSH LOGS",
+            "KILL QUERY WHERE 1",
+            "SET readonly = 0",
+        ] {
+            assert!(!is_read_only(sql, k), "{sql}");
+            assert_eq!(tx_effect(sql, k), None, "{sql}");
+        }
+        let hit = |s: &str| danger(s, k) == Some(Danger::Mutation);
+        assert!(hit("alter table d.`t` update a = 1 where b = 2"));
+        assert!(hit("ALTER TABLE t ON CLUSTER c DELETE WHERE 1"));
+        assert!(hit("ALTER TABLE t (DELETE WHERE 1)"));
+        assert!(hit(
+            "ALTER TABLE t UPDATE a = f(1, 2) WHERE 1, DELETE WHERE 2"
+        ));
+        assert!(hit("ALTER TABLE t DROP COLUMN a, DELETE WHERE 2"));
+        assert!(!hit("ALTER TABLE `update` ADD COLUMN `delete` String"));
+        assert!(!hit(
+            "ALTER TABLE t MODIFY TTL d + toIntervalDay(1) DELETE WHERE a = 1"
+        ));
+        assert_eq!(
+            danger("DELETE FROM t WHERE a = '\\' WHERE'", k),
+            None,
+            "引号里的反斜杠是转义"
+        );
     }
 
     #[test]

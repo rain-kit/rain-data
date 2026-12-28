@@ -102,7 +102,7 @@ struct Dumper<'a, 'o> {
 /// 名称加引号，PostgreSQL 带上模式。
 fn file_name(spec: &DumpSpec, name: &str) -> String {
     match spec.kind {
-        DbKind::Postgres => spec.kind.qualified("", spec.schema, name),
+        DbKind::Postgres | DbKind::Mssql => spec.kind.qualified("", spec.schema, name),
         _ => spec.kind.quote_ident(name),
     }
 }
@@ -148,6 +148,23 @@ pub fn preamble(kind: DbKind, backslash_escapes: bool, schema: &str) -> String {
              ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,';\n\
              ALTER SESSION SET TIME_ZONE = '+00:00';\n\n"
             .into(),
+        DbKind::Dameng => "SET TIME ZONE '+00:00';\n\n".into(),
+        // 日期写成年月日的顺序，不受登录名的语言影响。
+        DbKind::Mssql => {
+            let mut h =
+                "SET NOCOUNT ON;\nSET ANSI_NULLS ON;\nSET QUOTED_IDENTIFIER ON;\nSET DATEFORMAT ymd;\nGO\n\n"
+                    .to_string();
+            if !schema.is_empty() && schema != "dbo" {
+                let create = format!("CREATE SCHEMA {}", kind.quote_ident(schema));
+                h.push_str(&format!(
+                    "IF SCHEMA_ID({}) IS NULL EXEC({});\nGO\n\n",
+                    text_literal(kind, schema, false),
+                    text_literal(kind, &create, false)
+                ));
+            }
+            h
+        }
+        DbKind::Clickhouse => String::new(),
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             "PRAGMA foreign_keys = OFF;\nBEGIN TRANSACTION;\n\n".into()
         }
@@ -161,8 +178,9 @@ pub fn postamble(kind: DbKind) -> &'static str {
              SET SQL_MODE = @OLD_SQL_MODE;\n\
              SET FOREIGN_KEY_CHECKS = @OLD_FOREIGN_KEY_CHECKS;\n"
         }
-        DbKind::Postgres => "",
-        DbKind::Oracle => "\nCOMMIT;\n",
+        DbKind::Postgres | DbKind::Mssql => "",
+        DbKind::Oracle | DbKind::Dameng => "\nCOMMIT;\n",
+        DbKind::Clickhouse => "",
         DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
             "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n"
         }
@@ -177,14 +195,27 @@ pub fn drop_if_exists(
     cascade: bool,
 ) -> String {
     let pg = kind == DbKind::Postgres;
-    let cascade = if cascade && pg { " CASCADE" } else { "" };
+    // 达梦删除被引用的表时要写 CASCADE，外键一起删除。
+    let dm_table = kind == DbKind::Dameng && o.kind == ObjectKind::Table;
+    let cascade = if cascade && pg || dm_table {
+        " CASCADE"
+    } else {
+        ""
+    };
     let n = name(&o.name);
     if kind == DbKind::Oracle {
         return oracle_drop(o.kind, &n);
     }
+    if kind == DbKind::Mssql {
+        return mssql_drop(o.kind, &n);
+    }
     match o.kind {
         ObjectKind::Table => format!("DROP TABLE IF EXISTS {n}{cascade}"),
         ObjectKind::View => format!("DROP VIEW IF EXISTS {n}{cascade}"),
+        // ClickHouse 的物化视图用 DROP VIEW 删除。
+        ObjectKind::MaterializedView if kind == DbKind::Clickhouse => {
+            format!("DROP VIEW IF EXISTS {n}")
+        }
         ObjectKind::MaterializedView => format!("DROP MATERIALIZED VIEW IF EXISTS {n}{cascade}"),
         ObjectKind::Sequence => format!("DROP SEQUENCE IF EXISTS {n}{cascade}"),
         ObjectKind::Function if pg => format!("DROP FUNCTION IF EXISTS {n}({}){cascade}", o.args),
@@ -198,9 +229,29 @@ pub fn drop_if_exists(
         ),
         ObjectKind::Trigger => format!("DROP TRIGGER IF EXISTS {n}"),
         ObjectKind::Event => format!("DROP EVENT IF EXISTS {n}"),
-        // 只有 Oracle 有，在上面处理。
-        ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => String::new(),
+        ObjectKind::Package => format!("DROP PACKAGE IF EXISTS {n}"),
+        ObjectKind::Type => format!("DROP TYPE IF EXISTS {n}"),
+        ObjectKind::Synonym => format!("DROP SYNONYM IF EXISTS {n}"),
+        ObjectKind::Dictionary => format!("DROP DICTIONARY IF EXISTS {n}"),
     }
+}
+
+/// SQL Server 2016 才有 DROP ... IF EXISTS，这里的写法 2012 也能执行。
+fn mssql_drop(kind: ObjectKind, name: &str) -> String {
+    let lit = text_literal(DbKind::Mssql, name, false);
+    let what = match kind {
+        ObjectKind::Type => return format!("IF TYPE_ID({lit}) IS NOT NULL DROP TYPE {name}"),
+        ObjectKind::View | ObjectKind::MaterializedView => "VIEW",
+        ObjectKind::Function => "FUNCTION",
+        ObjectKind::Procedure => "PROCEDURE",
+        ObjectKind::Trigger => "TRIGGER",
+        ObjectKind::Sequence => "SEQUENCE",
+        ObjectKind::Synonym => "SYNONYM",
+        ObjectKind::Table | ObjectKind::Event | ObjectKind::Package | ObjectKind::Dictionary => {
+            "TABLE"
+        }
+    };
+    format!("IF OBJECT_ID({lit}) IS NOT NULL DROP {what} {name}")
 }
 
 /// Oracle 23ai 以前没有 IF EXISTS：放在匿名块里执行，忽略对象不存在的错误。
@@ -217,6 +268,7 @@ fn oracle_drop(kind: ObjectKind, name: &str) -> String {
         ObjectKind::Package => "PACKAGE",
         ObjectKind::Type => "TYPE",
         ObjectKind::Synonym => "SYNONYM",
+        ObjectKind::Dictionary => "DICTIONARY",
     };
     let tail = if kind == ObjectKind::Table {
         " CASCADE CONSTRAINTS"
@@ -486,7 +538,10 @@ impl Dumper<'_, '_> {
             DbKind::Mysql => "MySQL",
             DbKind::Postgres => "PostgreSQL",
             DbKind::Oracle => "Oracle",
+            DbKind::Dameng => "DM",
+            DbKind::Mssql => "SQL Server",
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "SQLite",
+            DbKind::Clickhouse => "ClickHouse",
         };
         let mut h = format!(
             "-- Rain Data SQL Dump\n--\n-- Server: {kind} {version}\n-- Database: {}\n",
@@ -520,6 +575,12 @@ impl Dumper<'_, '_> {
                 "ALTER SESSION SET TIME_ZONE = '+00:00'",
                 "SET TRANSACTION READ ONLY",
             ],
+            DbKind::Dameng => &[
+                "SET TIME ZONE '+00:00'",
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            ],
+            DbKind::Mssql => &[super::sql::dml::MSSQL_SNAPSHOT],
+            DbKind::Clickhouse => &[],
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 &["BEGIN"]
             }
@@ -597,7 +658,7 @@ impl Dumper<'_, '_> {
         let objects = self.objects().await?;
         match spec.kind {
             DbKind::Postgres => self.run_pg(objects).await,
-            DbKind::Oracle => self.run_oracle(objects).await,
+            DbKind::Oracle | DbKind::Dameng => self.run_oracle(objects).await,
             _ => self.run_other(objects).await,
         }
     }
@@ -685,10 +746,13 @@ impl Dumper<'_, '_> {
             tables.extend(self.ddls(table_objs).await?);
         }
         let (views, routines, triggers, events) = if structure {
-            let views = sort_views(
-                self.ddls(Self::by_kind(&objects, &[ObjectKind::View]))
-                    .await?,
-            );
+            // 物化视图和字典（ClickHouse）放在数据之后建，写入数据时不会触发物化视图。
+            let kinds = [
+                ObjectKind::Dictionary,
+                ObjectKind::View,
+                ObjectKind::MaterializedView,
+            ];
+            let views = sort_views(self.ddls(Self::by_kind(&objects, &kinds)).await?);
             let routines = self
                 .ddls(Self::by_kind(
                     &objects,
@@ -740,7 +804,7 @@ impl Dumper<'_, '_> {
         self.footer().await
     }
 
-    /// Oracle：外键在数据之后加；标识列先改成可以写入指定的值，数据写完再恢复。
+    /// Oracle 和达梦：外键在数据之后加；标识列先改成可以写入指定的值，数据写完再恢复。
     async fn run_oracle(&mut self, objects: Vec<ObjRef>) -> Result<()> {
         let spec = self.spec;
         let kind = spec.kind;
@@ -829,13 +893,22 @@ impl Dumper<'_, '_> {
                 self.step(&d.name)?;
                 let table = file_name(spec, &d.name);
                 let auto: Vec<&ColumnDef> = d.columns.iter().filter(|c| c.auto_increment).collect();
-                if !structure {
+                // 达梦写入前后切换 IDENTITY_INSERT，不用改列。
+                let switch = kind == DbKind::Dameng && !auto.is_empty();
+                if switch {
+                    self.w(&format!("{};\n", design::identity_insert(&table, true)))?;
+                } else if !structure {
                     for c in auto.iter().filter(|c| c.always) {
                         self.w(&format!("{};\n", design::identity_open(&table, &c.name)))?;
                     }
                 }
                 let cols = self.s.columns(spec.database, spec.schema, &d.name).await?;
                 self.data(&d.name, &cols, false).await?;
+                if switch {
+                    self.w(&format!("{};\n", design::identity_insert(&table, false)))?;
+                    self.p.done += 1;
+                    continue;
+                }
                 for c in auto {
                     self.w(&format!("{};\n", design::identity_close(&table, c)))?;
                 }

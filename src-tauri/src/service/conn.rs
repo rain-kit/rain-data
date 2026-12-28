@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 
 use tokio_util::sync::CancellationToken;
 
+use super::entra::EntraService;
 use super::proxy::ProxyService;
 use super::ssh::{SshBundle, SshService};
 use super::tunnel::{ConnDialer, TunnelService, TunnelSpec};
@@ -62,6 +63,8 @@ pub struct ConnService {
     ssh: SshService,
     events: Arc<dyn EventSink>,
     tunnels: Arc<TunnelService>,
+    /// Microsoft Entra ID 的访问令牌，只在内存里。
+    entra: Arc<EntraService>,
     /// 不保存密码的连接，本次运行中输入过的密码。
     typed: Mutex<HashMap<String, String>>,
 }
@@ -336,6 +339,10 @@ async fn find_master(opts: &ConnectOptions, s: &SentinelOptions) -> ApiResult<Co
 /// 经隧道或代理连接时先准备转发端口，改为连接 127.0.0.1 上的转发端口。
 async fn dial(opts: &ConnectOptions) -> ApiResult<Cow<'_, ConnectOptions>> {
     let mut opts = Cow::Borrowed(opts);
+    // 在浏览器里登录要很久，不能算在连接的超时里；建立会话时直接用缓存的令牌。
+    if let Some(t) = &opts.token {
+        t.token().await.map_err(|e| connect_error(&opts, e))?;
+    }
     if opts.kind == DbKind::Oracle {
         let p = prepare_oracle(&opts).await?;
         opts.to_mut().prepared = Some(Arc::new(p));
@@ -417,6 +424,7 @@ impl ConnService {
             secrets,
             events,
             tunnels,
+            entra: Arc::default(),
             typed: Mutex::new(HashMap::new()),
         }
     }
@@ -524,7 +532,11 @@ impl ConnService {
         Ok(ConnectOptions {
             kind: c.kind,
             host: c.host.clone(),
-            port: c.port(),
+            port: if c.port == 0 && !c.mssql.instance.is_empty() {
+                0
+            } else {
+                c.port()
+            },
             user: c.user.clone(),
             password: c.password.clone(),
             database: c.database.clone(),
@@ -540,6 +552,9 @@ impl ConnService {
             dialer,
             forward: None,
             prepared: None,
+            token: self.entra.source(&c.host, &c.mssql, &c.user, &c.password),
+            mssql: c.mssql.clone(),
+            path: c.clickhouse.path.clone(),
             sentinel: c.kv.sentinel.enabled().then(|| {
                 let s = &c.kv.sentinel;
                 let first = (c.host.clone(), c.port());

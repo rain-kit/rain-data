@@ -25,12 +25,14 @@ pub enum KeyOrder {
     Native,
     /// 文本：数据库里改为按字节排序。
     Text,
+    /// SQL Server 的文本：按 UTF-16 的编码单元排序，和字节序只在增补字符上不同。
+    Utf16,
 }
 
 impl KeyOrder {
     /// 能直接用列做范围条件（分段校验时用），不需要转换。
     pub fn native(self) -> bool {
-        self != KeyOrder::Text
+        !matches!(self, KeyOrder::Text | KeyOrder::Utf16)
     }
 }
 
@@ -43,10 +45,20 @@ pub enum ValueKind {
     Binary,
     /// SQLite 没有声明类型或类型不常见的列：值像数字时不加引号，保留原来的存储类型。
     Loose,
+    /// Oracle、达梦、SQL Server 的定长文本：两边列的长度可以不同，末尾补的空格不算差异。
+    Padded,
+    /// SQL Server 里文本以外、按文本读出来的类型（日期时间、uniqueidentifier 等）：
+    /// 转成文本后格式和读到的不同，定位行时直接按列比较。
+    Direct,
     Other,
 }
 
 pub fn key_order(kind: DbKind, ty: &str) -> KeyOrder {
+    let text = if kind == DbKind::Mssql {
+        KeyOrder::Utf16
+    } else {
+        KeyOrder::Text
+    };
     match family(kind, ty) {
         Family::Integer | Family::Numeric => KeyOrder::Number,
         // Oracle 的 BOOLEAN 读出来是 FALSE、TRUE，文本顺序和它的顺序一致。
@@ -55,9 +67,15 @@ pub fn key_order(kind: DbKind, ty: &str) -> KeyOrder {
         _ if kind == DbKind::Sqlite => KeyOrder::Text,
         Family::Bool => KeyOrder::Native,
         // MySQL 的 TIME 可以是负数，文本顺序和数值顺序不同。
-        Family::DateTime if !(kind == DbKind::Mysql && base_name(ty) == "time") => KeyOrder::Native,
+        // SQL Server 的 datetimeoffset 按 UTC 排序，和带时区的文本不同。
+        Family::DateTime
+            if !(kind == DbKind::Mysql && base_name(ty) == "time")
+                && base_name(ty) != "datetimeoffset" =>
+        {
+            KeyOrder::Native
+        }
         Family::Text if base_name(ty) == "uuid" => KeyOrder::Native,
-        _ => KeyOrder::Text,
+        _ => text,
     }
 }
 
@@ -66,6 +84,16 @@ pub fn value_kind(kind: DbKind, ty: &str) -> ValueKind {
         Family::Integer | Family::Numeric => ValueKind::Number,
         Family::Bool if !matches!(kind, DbKind::Postgres | DbKind::Oracle) => ValueKind::Number,
         Family::Binary => ValueKind::Binary,
+        _ if kind == DbKind::Mssql => match base_name(ty).as_str() {
+            "char" | "nchar" => ValueKind::Padded,
+            "varchar" | "nvarchar" | "text" | "ntext" | "sysname" => ValueKind::Other,
+            _ => ValueKind::Direct,
+        },
+        Family::Text
+            if kind.plsql() && matches!(base_name(ty).as_str(), "char" | "character" | "nchar") =>
+        {
+            ValueKind::Padded
+        }
         Family::Text => ValueKind::Other,
         _ if kind == DbKind::Sqlite => ValueKind::Loose,
         _ => ValueKind::Other,
@@ -93,8 +121,24 @@ pub fn order_expr(kind: DbKind, col: &str, order: KeyOrder) -> String {
             }
             s
         }
+        // 不区分大小写的实例、末尾的空格都会影响文本自己的顺序，转成 UTF-8 的字节再排序，长度没有限制。
+        (KeyOrder::Text, DbKind::Dameng) => dm_bytes(col),
+        // 比较时短的文本会用空格补齐，末尾加上最小的字符，和按编码单元比较的结果一样。
+        (KeyOrder::Utf16, _) => {
+            format!("(CAST({col} AS nvarchar(max)) + NCHAR(1)) COLLATE Latin1_General_100_BIN2")
+        }
         _ => col.to_string(),
     }
+}
+
+/// 达梦：文本的 UTF-8 字节，和数据库的字符集无关。
+fn dm_bytes(col: &str) -> String {
+    format!("UTL_I18N.STRING_TO_RAW({col}, 'UTF8')")
+}
+
+/// SQL Server：文本的 UTF-16 字节，和排序规则、末尾的空格无关。
+fn utf16_bytes(s: &str) -> String {
+    format!("CAST(CAST({s} AS nvarchar(max)) AS varbinary(max))")
 }
 
 /// 按比较键排序读取：columns 的前 orders.len() 列是比较键，cond 是 WHERE 条件（可以为空）。
@@ -107,7 +151,7 @@ pub fn select_sql(
 ) -> String {
     let q = |c: &String| kind.quote_ident(c);
     let cols = columns.iter().map(q).collect::<Vec<_>>().join(", ");
-    let nulls = if matches!(kind, DbKind::Postgres | DbKind::Oracle) {
+    let nulls = if kind == DbKind::Postgres || kind.plsql() {
         " NULLS FIRST"
     } else {
         ""
@@ -174,12 +218,15 @@ pub fn checksum_sql(kind: DbKind, table: &str, columns: &[String], cond: &str) -
                 half(16)
             ))
         }
-        // Oracle 拼接后的文本有长度限制，也不分段。
+        // Oracle 拼接后的文本有长度限制，也不分段；达梦、SQL Server 同样整张表比较。
         DbKind::Sqlite
         | DbKind::Redis
         | DbKind::Elasticsearch
         | DbKind::Opensearch
-        | DbKind::Oracle => None,
+        | DbKind::Clickhouse
+        | DbKind::Oracle
+        | DbKind::Dameng
+        | DbKind::Mssql => None,
     }
 }
 
@@ -251,6 +298,9 @@ pub fn cmp_cell(a: &Cell, b: &Cell, order: KeyOrder) -> Ordering {
         (Cell::Null, _) => Ordering::Less,
         (_, Cell::Null) => Ordering::Greater,
         (Cell::Text(x), Cell::Text(y)) if order == KeyOrder::Number => cmp_num(x, y),
+        (Cell::Text(x), Cell::Text(y)) if order == KeyOrder::Utf16 => {
+            x.encode_utf16().cmp(y.encode_utf16())
+        }
         (Cell::Bin { hex: x, .. }, Cell::Bin { hex: y, .. }) => x.cmp(y),
         _ => bytes(a).cmp(&bytes(b)),
     }
@@ -273,6 +323,9 @@ pub fn same_value(a: &Cell, b: &Cell, kind: ValueKind) -> bool {
         (Cell::Null, _) | (_, Cell::Null) => false,
         (Cell::Text(x), Cell::Text(y)) if kind == ValueKind::Number => {
             cmp_num(x, y) == Ordering::Equal
+        }
+        (Cell::Text(x), Cell::Text(y)) if kind == ValueKind::Padded => {
+            x.trim_end_matches(' ') == y.trim_end_matches(' ')
         }
         (Cell::Text(x), Cell::Text(y)) => x == y,
         (Cell::Bin { hex: x, .. }, Cell::Bin { hex: y, .. }) => x == y,
@@ -575,18 +628,34 @@ impl RowSql<'_> {
         }
     }
 
-    /// 比较键按字节比较，MySQL、SQLite 的列可能按不区分大小写的规则比较，只用 `=` 会选中别的行。
+    /// 比较键按字节比较，MySQL、SQLite 的列可能按不区分大小写的规则比较，达梦还会忽略末尾的空格，只用 `=` 会选中别的行。
     /// 返回按字节比较这一列的写法，不需要时为 None；原来的条件保留，才能用上索引。
     fn exact(&self, c: &Cell, i: usize) -> Option<String> {
-        let text =
-            matches!(c, Cell::Text(_)) && matches!(self.values.get(i), Some(ValueKind::Other));
+        let text = matches!(c, Cell::Text(_))
+            && matches!(
+                self.values.get(i),
+                Some(ValueKind::Other | ValueKind::Padded)
+            );
         match self.kind {
             DbKind::Mysql if text => Some(format!(
                 "CONVERT({} USING utf8mb4) COLLATE utf8mb4_bin",
                 self.ident(i)
             )),
             DbKind::Sqlite if text => Some(format!("{} COLLATE BINARY", self.ident(i))),
+            DbKind::Dameng if text => Some(dm_bytes(&self.ident(i))),
+            DbKind::Mssql if text => Some(utf16_bytes(&self.ident(i))),
             _ => None,
+        }
+    }
+
+    /// 和 [`Self::exact`] 比较的值。达梦写成字节：不区分大小写时，写法只差大小写的函数调用会被当成同一个。
+    fn exact_literal(&self, c: &Cell, i: usize) -> String {
+        match c {
+            Cell::Text(s) if self.kind == DbKind::Dameng => {
+                bin_literal(self.kind, &hex_upper(s.as_bytes()))
+            }
+            Cell::Text(_) if self.kind == DbKind::Mssql => utf16_bytes(&self.literal(c, i)),
+            c => self.literal(c, i),
         }
     }
 
@@ -599,7 +668,7 @@ impl RowSql<'_> {
                     let v = self.literal(c, i);
                     let exact = self
                         .exact(c, i)
-                        .map(|e| format!(" AND {e} = {v}"))
+                        .map(|e| format!(" AND {e} = {}", self.exact_literal(c, i)))
                         .unwrap_or_default();
                     format!("{} = {v}{exact}", self.ident(i))
                 }
@@ -653,10 +722,10 @@ impl RowSql<'_> {
                 return format!("DELETE FROM {} WHERE {}", self.table, parts.join(" OR "));
             }
             let list = list.join(", ");
-            let exact = keys
-                .iter()
-                .find_map(|k| self.exact(&k[0], 0))
-                .map(|e| format!(" AND {e} IN ({list})"));
+            let exact = keys.iter().find_map(|k| self.exact(&k[0], 0)).map(|e| {
+                let list: Vec<String> = keys.iter().map(|k| self.exact_literal(&k[0], 0)).collect();
+                format!(" AND {e} IN ({})", list.join(", "))
+            });
             format!("{} IN ({list}){}", self.ident(0), exact.unwrap_or_default())
         } else {
             keys.iter()
@@ -741,6 +810,15 @@ mod tests {
         assert!(!same_value(&t("1.50"), &t("1.5"), ValueKind::Other));
         assert!(same_value(&Cell::bin(&[0x61]), &t("a"), ValueKind::Binary));
         assert!(!same_value(&Cell::Null, &t(""), ValueKind::Other));
+        assert!(same_value(&t("a  "), &t("a"), ValueKind::Padded));
+        assert_eq!(
+            value_kind(DbKind::Dameng, "CHAR(6 CHAR)"),
+            ValueKind::Padded
+        );
+        assert_eq!(
+            value_kind(DbKind::Postgres, "character(6)"),
+            ValueKind::Other
+        );
     }
 
     #[test]

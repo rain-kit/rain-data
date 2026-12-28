@@ -58,9 +58,9 @@ import CallDialog from "./CallDialog";
 import { DataSyncWizard } from "./DataSyncWizard";
 import { SchemaSyncWizard } from "./SchemaSyncWizard";
 import { SqlViewer } from "./SqlEditor";
-import { DumpDialog, ImportWizard, RunFileDialog } from "./TransferDialogs";
+import { DumpDialog, ImportWizard, RunFileDialog, ServerImportDialog } from "./TransferDialogs";
 import { TransferWizard } from "./TransferWizard";
-import { Button, Dialog, Field, Input, Segmented, Select, SwitchRow, type MenuItem } from "./ui";
+import { Button, ComboInput, Dialog, Field, Input, Segmented, Select, SwitchRow, type MenuItem } from "./ui";
 
 /** 在编辑器里编辑完整 CREATE 语句的对象。 */
 export type RoutineKind = "function" | "procedure" | "package" | "type" | "trigger" | "event";
@@ -93,6 +93,7 @@ export const canEditRoutine = ({ caps }: ConnView, kind: RoutineKind) =>
 
 const NEW_SEQUENCE: SequenceDef = {
   name: "",
+  dataType: "",
   start: "1",
   increment: "1",
   min: "",
@@ -120,6 +121,7 @@ type Action =
   /** objects 为空时转储整个数据库或模式。 */
   | { type: "dump"; target: ObjTarget; objects?: ObjRef[] }
   | { type: "import"; target: ObjTarget; table?: string }
+  | { type: "serverImport"; target: ObjTarget; table: string }
   /** target 是预选的源，为空时源由用户选择。数据传输还会据此预选目标；结构同步和数据同步的目标连接始终由用户选择。objects 为空时全选；profile 是打开后载入的配置。direct 时跳过选择步骤。 */
   | { type: "dataTransfer"; target: ObjTarget | null; objects?: ObjRef[]; profile?: Profile<TransferReq>; direct?: boolean }
   | { type: "schemaSync"; target: ObjTarget | null; profile?: Profile<SchemaSyncConfig>; direct?: boolean }
@@ -234,7 +236,7 @@ export function ObjectActionsProvider({
       if (caps.events) items.push(["event", { label: t("obj.newEvent"), icon: <CalendarClock size={14} />, disabled, onClick: () => openRoutine(target, "event", null) }]);
       const op = (o: ObjectOp) => () => setAction({ type: "op", target, op: o });
       if (caps.sequenceEdit)
-        items.push(["sequence", { label: t("obj.newSequence"), icon: <ListOrdered size={14} />, disabled, onClick: op({ type: "createSequence", def: NEW_SEQUENCE }) }]);
+        items.push(["sequence", { label: t("obj.newSequence"), icon: <ListOrdered size={14} />, disabled, onClick: op({ type: "createSequence", def: target.conn.kind === "mssql" ? { ...NEW_SEQUENCE, dataType: "bigint" } : NEW_SEQUENCE }) }]);
       if (caps.synonyms)
         items.push([
           "synonym",
@@ -242,7 +244,7 @@ export function ObjectActionsProvider({
             label: t("obj.newSynonym"),
             icon: <Link2 size={14} />,
             disabled,
-            onClick: op({ type: "createSynonym", name: "", public: false, owner: target.database, target: "", link: "" }),
+            onClick: op({ type: "createSynonym", name: "", public: false, owner: target.schema || target.database, target: "", link: "" }),
           },
         ]);
       return items.filter(([k]) => !kind || k === kind).map(([, item]) => item);
@@ -289,7 +291,7 @@ export function ObjectActionsProvider({
             label: t(disabled ? "obj.enableTrigger" : "obj.disableTrigger"),
             icon: disabled ? <Power size={14} /> : <PowerOff size={14} />,
             disabled: ro,
-            onClick: op({ type: "setTrigger", name: obj.name, enable: !!disabled }),
+            onClick: op({ type: "setTrigger", name: obj.name, enable: !!disabled, table: obj.table }),
           });
       }
       if (obj.kind === "sequence" && conn.caps.sequenceEdit)
@@ -314,7 +316,15 @@ export function ObjectActionsProvider({
         if (conn.caps.maintenance)
           items.push({ label: t("obj.maintain"), icon: <Wrench size={14} />, onClick: () => setAction({ type: "maintain", target, tables: [obj.name] }) });
         if (conn.caps.triggerEdit) items.push({ label: t("obj.newTrigger"), icon: <Zap size={14} />, disabled: ro, onClick: () => openRoutine(target, "trigger", null, obj.name) });
-        items.push({ label: t("transfer.import"), icon: <FileDown size={14} />, divider: true, disabled: ro, onClick: () => setAction({ type: "import", target, table: obj.name }) });
+        if (conn.caps.serverFormats)
+          items.push({
+            label: t("transfer.serverImport"),
+            icon: <FileDown size={14} />,
+            divider: true,
+            disabled: ro,
+            onClick: () => setAction({ type: "serverImport", target, table: obj.name }),
+          });
+        items.push({ label: t("transfer.import"), icon: <FileDown size={14} />, divider: !conn.caps.serverFormats, disabled: ro, onClick: () => setAction({ type: "import", target, table: obj.name }) });
       }
       items.push({ label: t("transfer.dump"), icon: <FileUp size={14} />, divider: obj.kind !== "table", onClick: () => setAction({ type: "dump", target, objects: [obj] }) });
       if (obj.kind === "table" && conn.caps.transfer)
@@ -404,6 +414,9 @@ export function ObjectActionsProvider({
         />
       )}
       {action?.type === "dump" && <DumpDialog target={action.target} selected={action.objects} onClose={close} />}
+      {action?.type === "serverImport" && (
+        <ServerImportDialog target={action.target} table={action.table} onClose={close} onDone={() => done(action.target, null)} />
+      )}
       {action?.type === "import" && <ImportWizard target={action.target} table={action.table} onClose={close} onDone={() => done(action.target, null)} />}
       {wizards.map((w) => {
         const hide = () => setWizards((list) => list.map((x) => (x.key === w.key ? { ...x, hidden: true } : x)));
@@ -583,7 +596,8 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
         </Field>
       </div>
       <SwitchRow title={t("sequence.cycle")} desc={t("sequence.cycleDesc")} checked={def.cycle} onChange={(cycle) => set({ ...def, cycle })} />
-      <SwitchRow title={t("sequence.order")} desc={t("sequence.orderDesc")} checked={def.order} onChange={(order) => set({ ...def, order })} />
+      {/* SQL Server 的序列有类型，没有 ORDER。 */}
+      {!def.dataType && <SwitchRow title={t("sequence.order")} desc={t("sequence.orderDesc")} checked={def.order} onChange={(order) => set({ ...def, order })} />}
     </>
   );
 
@@ -612,6 +626,11 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
       body = (
         <div className="flex flex-col gap-4">
           {nameInput(def.name, (n) => set({ ...def, name: n }), t("obj.name"))}
+          {conn.kind === "mssql" && (
+            <Field label={t("sequence.dataType")} hint={t("sequence.dataTypeHint")}>
+              <ComboInput options={["bigint", "int", "smallint", "tinyint", "decimal(38, 0)"]} value={def.dataType} onChange={(dataType) => set({ ...def, dataType })} />
+            </Field>
+          )}
           {sequenceFields(def, set, textField(t("sequence.start"), def.start, (start) => set({ ...def, start })))}
         </div>
       );
@@ -642,8 +661,14 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
             {textField(t("synonym.owner"), op.owner, (owner) => setOp({ ...op, owner }), "")}
             {textField(t("synonym.target"), op.target, (v) => setOp({ ...op, target: v }), "")}
           </div>
-          {textField(t("synonym.link"), op.link, (link) => setOp({ ...op, link }), t("synonym.linkPlaceholder"))}
-          <SwitchRow title={t("synonym.public")} desc={t("synonym.publicDesc")} checked={op.public} onChange={(v) => setOp({ ...op, public: v })} />
+          {conn.kind === "mssql" ? (
+            textField(t("synonym.location"), op.link, (link) => setOp({ ...op, link }), t("synonym.locationPlaceholder"))
+          ) : (
+            <>
+              {textField(t("synonym.link"), op.link, (link) => setOp({ ...op, link }), t("synonym.linkPlaceholder"))}
+              <SwitchRow title={t("synonym.public")} desc={t("synonym.publicDesc")} checked={op.public} onChange={(v) => setOp({ ...op, public: v })} />
+            </>
+          )}
         </div>
       );
       break;

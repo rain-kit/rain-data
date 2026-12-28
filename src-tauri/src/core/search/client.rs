@@ -512,6 +512,9 @@ mod tests {
             dialer: None,
             forward: None,
             prepared: None,
+            mssql: Default::default(),
+            token: None,
+            path: String::new(),
             sentinel: None,
             cluster: None,
         };

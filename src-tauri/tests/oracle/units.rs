@@ -16,13 +16,18 @@ fn req(original: Option<&ObjRef>, source: &str) -> RoutineReq {
     }
 }
 
-async fn save(f: &Fixture, id: &str, original: Option<&ObjRef>, source: &str) -> ApiResult<ObjRef> {
+pub async fn save(
+    f: &Fixture,
+    id: &str,
+    original: Option<&ObjRef>,
+    source: &str,
+) -> ApiResult<ObjRef> {
     routine::save(&f.pool, id, &req(original, source))
         .await
         .map(|r| r.obj)
 }
 
-async fn load(f: &Fixture, id: &str, o: &ObjRef) -> RoutineDef {
+pub async fn load(f: &Fixture, id: &str, o: &ObjRef) -> RoutineDef {
     routine::load(&f.pool, id, A, "", o)
         .await
         .unwrap_or_else(|e| panic!("{o:?}: {e}"))
@@ -60,7 +65,7 @@ fn call(package: &str, m: &RoutineMember, values: &[(&str, &str)]) -> String {
 }
 
 /// 每个结果集的列名和行。
-async fn sets(f: &Fixture, tab: &Tab, sql: &str) -> Vec<(Vec<String>, Vec<Value>)> {
+pub async fn sets(f: &Fixture, tab: &Tab, sql: &str) -> Vec<(Vec<String>, Vec<Value>)> {
     let mut out: Vec<(Vec<String>, Vec<Value>)> = Vec::new();
     for e in ok(f, tab, sql).await {
         if e["type"] == "columns" {

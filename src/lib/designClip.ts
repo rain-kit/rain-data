@@ -29,6 +29,7 @@ export const newColumn = (): ColumnDef => ({
   notNull: false,
   default: "",
   autoIncrement: false,
+  identity: "",
   generated: "",
   stored: false,
   onUpdate: "",
@@ -141,10 +142,14 @@ export function pasteClip(d: TableDef, clip: DesignClip, target: PasteTarget): {
           collation: keep(c.collation, info?.collations.map((x) => x.name)),
           onUpdate: target.caps.onUpdate ? c.onUpdate : "",
           comment: target.caps.comments ? c.comment : "",
+          codec: same ? c.codec : undefined,
+          ttl: same ? c.ttl : undefined,
+          ephemeral: same ? c.ephemeral : undefined,
         };
       });
       const { list, rows } = insert(d.columns, cols);
-      const pk = d.primaryKey.length ? [] : clip.primaryKey.map((n) => renamed.get(n) ?? n);
+      // 主键由表选项里的排序键决定时，不带主键。
+      const pk = d.primaryKey.length || info?.mergeTree ? [] : clip.primaryKey.map((n) => renamed.get(n) ?? n);
       return {
         def: { ...d, columns: pk.length ? list.map((c) => (pk.includes(c.name) ? { ...c, notNull: true } : c)) : list, primaryKey: pk.length ? pk : d.primaryKey },
         rows,
@@ -155,7 +160,10 @@ export function pasteClip(d: TableDef, clip: DesignClip, target: PasteTarget): {
       const items = clip.indexes.map((x) => {
         const constraint = same && x.constraint;
         const name = uniqueName(retitle(x.name) || (constraint ? "" : `idx_${to || "t"}`), names);
-        return { ...x, name, constraint, sql: "", attachTo: "", kind: keep(x.kind, info?.indexKinds), method: keep(x.method, info?.indexMethods) };
+        // 跳数索引的类型带参数，不在列出的几种里也能用；别的数据库的索引没有对应的类型，用 minmax。
+        const kind = !info?.mergeTree ? keep(x.kind, info?.indexKinds) : same ? x.kind : "minmax";
+        const granularity = info?.mergeTree ? (x.granularity ?? 1) : undefined;
+        return { ...x, name, constraint, sql: "", attachTo: "", kind, granularity, method: keep(x.method, info?.indexMethods) };
       });
       const { list, rows } = insert(d.indexes, items);
       return { def: { ...d, indexes: list }, rows };

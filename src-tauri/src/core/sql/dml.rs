@@ -84,6 +84,8 @@ pub struct Target<'a> {
     pub defaults: &'a HashMap<String, Option<String>>,
     /// MySQL 的 BIT 列，写入的数字不加引号；加了引号会按字符编码存进去。
     pub bits: &'a HashSet<String>,
+    /// ClickHouse 各列的类型。
+    pub types: &'a HashMap<String, String>,
     /// 只用于预览：文件内容只写出开头部分。
     pub preview: bool,
 }
@@ -114,9 +116,39 @@ impl Target<'_> {
                 .cloned()
                 .flatten()
                 .unwrap_or_else(|| "NULL".into()),
+            // UPDATE 里不能写 DEFAULT，新增行时不写这一列。
+            Value::Default if self.kind == DbKind::Clickhouse => self
+                .defaults
+                .get(&a.column)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| {
+                    let ty = self.type_of(&a.column);
+                    format!("defaultValueOfTypeName({})", self.text(ty))
+                }),
             Value::Default => "DEFAULT".into(),
             Value::File(f) => self.file(&f.path)?,
         })
+    }
+
+    fn type_of(&self, column: &str) -> &str {
+        self.types.get(column).map_or("", String::as_str)
+    }
+
+    /// UPDATE 里的值。ClickHouse 的文本不能直接转换成 Map，用 values 表函数解析。
+    fn updated(&self, a: &Assign) -> Result<String, DmlError> {
+        let ty = self.type_of(&a.column);
+        let v = self.assigned(a)?;
+        Ok(
+            if matches!(a.value, Value::Text(_)) && ty.contains("Map(") {
+                format!(
+                    "(SELECT x FROM values({}, ({v})))",
+                    self.text(&format!("x {ty}"))
+                )
+            } else {
+                v
+            },
+        )
     }
 
     fn file(&self, path: &str) -> Result<String, DmlError> {
@@ -162,6 +194,27 @@ impl Target<'_> {
         ))
     }
 
+    /// 数出这处修改会影响几行，新增时为 None。
+    pub fn count(&self, change: &Change) -> Result<Option<String>, DmlError> {
+        let (Change::Update { key, .. } | Change::Delete { key }) = change else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "SELECT count() FROM {} WHERE {}",
+            self.kind.qualified(self.database, self.schema, self.table),
+            self.condition(key)?
+        )))
+    }
+
+    /// 轻量删除用不了时（旧版本、不支持的引擎、表上有投影）改用的删除语句，在后台完成。
+    pub fn delete_mutation(&self, key: &[KeyPart]) -> Result<String, DmlError> {
+        Ok(format!(
+            "ALTER TABLE {} DELETE WHERE {}",
+            self.kind.qualified(self.database, self.schema, self.table),
+            self.condition(key)?
+        ))
+    }
+
     fn condition(&self, key: &[KeyPart]) -> Result<String, DmlError> {
         if key.is_empty() {
             return Err(DmlError::NoKey);
@@ -175,6 +228,13 @@ impl Target<'_> {
                     // Oracle 的空字符串就是 NULL，等号永远不成立。
                     Some(Original::Text(s)) if s.is_empty() && self.kind == DbKind::Oracle => {
                         format!("{col} IS NULL")
+                    }
+                    // NaN 和自己不相等。
+                    Some(Original::Text(s))
+                        if self.type_of(&k.column).contains("Float")
+                            && s.trim_start_matches(['-', '+']).eq_ignore_ascii_case("nan") =>
+                    {
+                        format!("isNaN({col})")
                     }
                     Some(Original::Text(s)) => format!("{col} = {}", self.text(s)),
                     Some(Original::Bin { hex, len }) if hex.len() == len * 2 => {
@@ -195,9 +255,15 @@ impl Target<'_> {
             Change::Update { key, set } => {
                 let set = set
                     .iter()
-                    .map(|a| Ok(format!("{} = {}", self.ident(&a.column), self.assigned(a)?)))
+                    .map(|a| Ok(format!("{} = {}", self.ident(&a.column), self.updated(a)?)))
                     .collect::<Result<Vec<_>, DmlError>>()?
                     .join(", ");
+                if self.kind == DbKind::Clickhouse {
+                    return Ok(format!(
+                        "ALTER TABLE {table} UPDATE {set} WHERE {}",
+                        self.condition(key)?
+                    ));
+                }
                 format!("UPDATE {table} SET {set} WHERE {}", self.condition(key)?)
             }
             Change::Delete { key } => format!("DELETE FROM {table} WHERE {}", self.condition(key)?),
@@ -209,7 +275,7 @@ impl Target<'_> {
                 if given.is_empty() {
                     return Ok(match self.kind {
                         DbKind::Mysql => format!("INSERT INTO {table} () VALUES ()"),
-                        DbKind::Oracle => match values.first() {
+                        DbKind::Oracle | DbKind::Clickhouse => match values.first() {
                             Some(a) => format!(
                                 "INSERT INTO {table} ({}) VALUES (DEFAULT)",
                                 self.ident(&a.column)
@@ -237,11 +303,16 @@ impl Target<'_> {
 
 /// 字符串字面量。backslash_escapes 表示 MySQL 把反斜杠当转义字符。
 pub fn text_literal(kind: DbKind, s: &str, backslash_escapes: bool) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+    let mut out = String::with_capacity(s.len() + 3);
+    // 不带 N 的文本会按数据库的代码页转换，其他语言的字符会变成问号。
+    if kind == DbKind::Mssql {
+        out.push('N');
+    }
     out.push('\'');
     for ch in s.chars() {
         match ch {
             '\'' => out.push_str("''"),
+            '\\' if kind == DbKind::Clickhouse => out.push_str("\\\\"),
             '\\' if kind == DbKind::Mysql && backslash_escapes => out.push_str("\\\\"),
             c => out.push(c),
         }
@@ -274,6 +345,10 @@ pub fn bin_literal(kind: DbKind, hex: &str) -> String {
     match kind {
         DbKind::Postgres => format!("'\\x{hex}'"),
         DbKind::Oracle => format!("HEXTORAW('{hex}')"),
+        // `0x` 后面不能为空。
+        DbKind::Dameng if hex.is_empty() => "''".into(),
+        DbKind::Dameng | DbKind::Mssql => format!("0x{hex}"),
+        DbKind::Clickhouse => format!("unhex('{hex}')"),
         _ => format!("X'{hex}'"),
     }
 }
@@ -286,10 +361,40 @@ pub fn begin(kind: DbKind) -> &'static str {
         | DbKind::Sqlite
         | DbKind::Redis
         | DbKind::Elasticsearch
-        | DbKind::Opensearch => "BEGIN",
-        DbKind::Oracle => "SET TRANSACTION READ WRITE",
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => "BEGIN",
+        DbKind::Oracle | DbKind::Dameng => "SET TRANSACTION READ WRITE",
+        DbKind::Mssql => "BEGIN TRANSACTION",
     }
 }
+
+/// 建保存点的语句。
+pub fn savepoint(kind: DbKind, name: &str) -> String {
+    if kind == DbKind::Mssql {
+        format!("SAVE TRANSACTION {name}")
+    } else {
+        format!("SAVEPOINT {name}")
+    }
+}
+
+/// 回到保存点的语句。
+pub fn rollback_to(kind: DbKind, name: &str) -> String {
+    if kind == DbKind::Mssql {
+        format!("ROLLBACK TRANSACTION {name}")
+    } else {
+        format!("ROLLBACK TO SAVEPOINT {name}")
+    }
+}
+
+/// 去掉保存点的语句。SQL Server 没有，同名的保存点以最后一个为准。
+pub fn release(kind: DbKind, name: &str) -> Option<String> {
+    (kind != DbKind::Mssql).then(|| format!("RELEASE SAVEPOINT {name}"))
+}
+
+/// SQL Server 开始读取数据的事务。数据库允许快照隔离时，各表的数据是同一时刻的，也不会挡住别人写入；
+/// 不允许时只保证每条语句自己一致。
+pub const MSSQL_SNAPSHOT: &str = "IF EXISTS (SELECT 1 FROM sys.databases WHERE database_id = DB_ID() \
+     AND snapshot_isolation_state = 1) SET TRANSACTION ISOLATION LEVEL SNAPSHOT;\nBEGIN TRANSACTION;";
 
 /// 写进 SQL 文件的 INSERT 能不能一条写多行。Oracle 23ai 以前不支持，
 /// 在本程序里执行时由驱动改成数组绑定，不受这个限制。
@@ -325,12 +430,93 @@ mod tests {
             table: "users",
             backslash_escapes: true,
             defaults,
+            types: NO_TYPES.get_or_init(HashMap::new),
             bits: NO_BITS.get_or_init(HashSet::new),
             preview: false,
         }
     }
 
+    #[test]
+    fn clickhouse() {
+        let k = DbKind::Clickhouse;
+        let text = |s: &str| Value::Text(s.into());
+        let set = |column: &str, value| Assign {
+            column: column.into(),
+            value,
+        };
+        let part = |column: &str, v: Option<&str>| KeyPart {
+            column: column.into(),
+            value: v.map(|v| Original::Text(v.into())),
+        };
+        let types: HashMap<String, String> = [
+            ("m", "Map(String, UInt8)"),
+            ("f", "Nullable(Float64)"),
+            ("a", "String"),
+        ]
+        .map(|(n, t)| (n.to_string(), t.to_string()))
+        .into();
+        let defaults = HashMap::from([("a".to_string(), Some("'x'".to_string()))]);
+        let t = Target {
+            types: &types,
+            ..target(k, &defaults)
+        };
+        let key = vec![
+            part("id", Some("1")),
+            part("f", Some("nan")),
+            part("n", None),
+        ];
+        let cond = "`id` = '1' AND isNaN(`f`) AND `n` IS NULL";
+        let update = Change::Update {
+            key: key.clone(),
+            set: vec![
+                set("a", Value::Default),
+                set("f", Value::Default),
+                set("m", text("{'k':1}")),
+            ],
+        };
+        assert_eq!(
+            t.statement(&update).unwrap(),
+            format!(
+                "ALTER TABLE `shop`.`users` UPDATE `a` = 'x', \
+                 `f` = defaultValueOfTypeName('Nullable(Float64)'), \
+                 `m` = (SELECT x FROM values('x Map(String, UInt8)', ('{{''k'':1}}'))) WHERE {cond}"
+            )
+        );
+        assert_eq!(
+            t.count(&update).unwrap().unwrap(),
+            format!("SELECT count() FROM `shop`.`users` WHERE {cond}")
+        );
+        let delete = Change::Delete { key: key.clone() };
+        assert_eq!(
+            t.statement(&delete).unwrap(),
+            format!("DELETE FROM `shop`.`users` WHERE {cond}")
+        );
+        assert_eq!(
+            t.delete_mutation(&key).unwrap(),
+            format!("ALTER TABLE `shop`.`users` DELETE WHERE {cond}")
+        );
+        let insert = Change::Insert {
+            values: vec![set("a", Value::Default)],
+        };
+        assert_eq!(
+            t.statement(&insert).unwrap(),
+            "INSERT INTO `shop`.`users` (`a`) VALUES (DEFAULT)"
+        );
+        assert_eq!(t.count(&insert).unwrap(), None);
+        assert_eq!(text_literal(k, "a\\'b", false), "'a\\\\''b'");
+        assert_eq!(bin_literal(k, "00FF"), "unhex('00FF')");
+    }
+
+    static NO_TYPES: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
     static NO_BITS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+
+    #[test]
+    fn mssql_literals() {
+        let k = DbKind::Mssql;
+        assert_eq!(text_literal(k, "中'文\\", true), "N'中''文\\'");
+        assert_eq!(bin_literal(k, "00FF"), "0x00FF");
+        assert_eq!(bin_literal(k, ""), "0x");
+    }
 
     #[test]
     fn bit_values() {

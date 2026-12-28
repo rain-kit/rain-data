@@ -19,9 +19,10 @@ pub use bulk::BulkOpts;
 use super::history::{History, HistoryEntry};
 use super::pool::Tab;
 use crate::core::db::explain::{self, Plan};
-use crate::core::db::{Cell, Collect, Column, DbKind, ResultSink};
+use crate::core::db::{Cell, Collect, Column, DbKind, DbResult, Progress, ResultSink, Session};
 use crate::core::sql::classify::{self, Tx};
-use crate::core::sql::{char_to_utf16, dml, source::repeats_table, split::split};
+use crate::core::sql::ddl::Scope;
+use crate::core::sql::{char_to_utf16, dml, source::repeats_table, split::split, tsql_objects};
 use crate::error::{self, ApiError, ApiResult};
 
 /// 前端可以积压的批数。
@@ -56,6 +57,11 @@ pub enum QueryEvent {
         rows: usize,
         truncated: bool,
         elapsed_ms: u64,
+    },
+    /// 正在执行的语句读取了多少（ClickHouse）。
+    Read {
+        #[serde(flatten)]
+        progress: Progress,
     },
     /// 语句执行时数据库输出的文字（Oracle 的 DBMS_OUTPUT、编译错误）。
     Message {
@@ -151,6 +157,10 @@ impl ResultSink for ChannelSink {
 
     async fn message(&mut self, text: String) {
         self.send(QueryEvent::Message { text });
+    }
+
+    async fn progress(&mut self, progress: Progress) {
+        self.send(QueryEvent::Read { progress });
     }
 
     async fn columns(&mut self, columns: Vec<Column>) {
@@ -287,15 +297,34 @@ pub fn select_sql(kind: DbKind, t: &TableReq) -> String {
     sql
 }
 
-/// 跳过 offset 行后取 limit 行，写在查询的最后。
+/// 跳过 offset 行后取 limit 行，写在查询的最后。SQL Server 要求前面有 ORDER BY。
 pub fn limit_clause(kind: DbKind, offset: u64, limit: u64) -> String {
     match kind {
-        DbKind::Oracle => format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
+        DbKind::Oracle | DbKind::Mssql => {
+            format!(" OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+        }
         _ => format!(" LIMIT {limit} OFFSET {offset}"),
     }
 }
 
-pub fn page_sql(kind: DbKind, req: &PageReq) -> String {
+/// ClickHouse 不排序时各页之间会重复或漏掉行，按表的排序键排；它可以是表达式，照原文写。
+async fn clickhouse_order(s: &mut dyn Session, req: &PageReq) -> DbResult<String> {
+    let lit = |s: &str| dml::text_literal(DbKind::Clickhouse, s, false);
+    let sql = format!(
+        "SELECT sorting_key FROM system.tables WHERE database = {} AND name = {}",
+        lit(&req.database),
+        lit(&req.table)
+    );
+    let mut c = Collect::with_limit(1);
+    s.execute(&sql, &mut c).await?;
+    let key = c.rows.first().and_then(|r| r.first()?.as_text());
+    Ok(key
+        .filter(|k| !k.is_empty())
+        .map_or(String::new(), |k| format!(" ORDER BY {k}")))
+}
+
+/// order 是 req 里没有排序时用的 ORDER BY 子句，可以为空。
+pub fn page_sql(kind: DbKind, req: &PageReq, order: &str) -> String {
     let mut sql = select_sql(
         kind,
         &TableReq {
@@ -306,6 +335,13 @@ pub fn page_sql(kind: DbKind, req: &PageReq) -> String {
             filter: req.filter.clone(),
         },
     );
+    // 没有指定排序，也没有主键（有主键时由 [`QueryService::page`] 填进 sort）。
+    if kind == DbKind::Mssql && req.sort.is_empty() {
+        sql.push_str(" ORDER BY (SELECT NULL)");
+    }
+    if req.sort.is_empty() {
+        sql.push_str(order);
+    }
     let size = u64::from(req.page_size);
     // 多取一行，用来判断后面还有没有数据。
     sql.push_str(&limit_clause(kind, req.page * size, size + 1));
@@ -372,12 +408,20 @@ impl QueryService {
                 truncated: false,
                 started,
             };
-            let stmts = split(&sql, tab.kind);
+            let mut stmts = split(&sql, tab.kind);
+            // SQL Server 的 GO n。
+            let total: usize = stmts.iter().map(|s| s.repeat as usize).sum();
             let mut st = tab.state.lock().await;
             let database = st.database.clone();
             let mut tx = st.tx;
             let mut failed = false;
             if let Some(opts) = bulk {
+                if total != stmts.len() {
+                    stmts = stmts
+                        .iter()
+                        .flat_map(|s| std::iter::repeat_n(*s, s.repeat as usize))
+                        .collect();
+                }
                 let ctx = bulk::Ctx {
                     tab: &tab,
                     sql: &sql,
@@ -392,14 +436,17 @@ impl QueryService {
                 tx = r.tx;
                 failed = r.failed;
             } else {
-                for (index, stmt) in stmts.iter().enumerate() {
+                let runs = stmts
+                    .iter()
+                    .flat_map(|s| std::iter::repeat_n(s, s.repeat as usize));
+                for (index, stmt) in runs.enumerate() {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
                     let (start, end) = (base + stmt.start16, base + stmt.end16);
                     sink.send(QueryEvent::Stmt {
                         index,
-                        total: stmts.len(),
+                        total,
                         start,
                         end,
                     });
@@ -436,7 +483,10 @@ impl QueryService {
                     }
                     sink.sql = text.to_string();
                     let effect = classify::tx_effect(text, tab.kind);
-                    let begin = manual && !tx && effect.is_none();
+                    let begin = manual
+                        && tab.kind.caps().transactions
+                        && !tx
+                        && !classify::controls_tx(text, tab.kind);
                     let r = async {
                         if begin {
                             session
@@ -497,7 +547,7 @@ impl QueryService {
                 });
             }
             info!(
-                statements = stmts.len(),
+                statements = total,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 cancelled,
                 "SQL 执行结束"
@@ -574,11 +624,36 @@ impl QueryService {
         if self.is_running(&tab.id) {
             return Err(error::SESSION_BUSY.err());
         }
-        let sql = page_sql(tab.kind, req);
         let size = req.page_size as usize;
         let started = Instant::now();
         let mut c = Collect::with_limit(size + 1);
         let mut st = tab.state.lock().await;
+        let mut keyed = req.clone();
+        if tab.kind == DbKind::Mssql && req.sort.is_empty() {
+            // 不排序时各页之间会重复或漏掉行，按主键排。
+            let scope = Scope {
+                kind: tab.kind,
+                database: &req.database,
+                schema: &req.schema,
+            };
+            let q = tsql_objects::primary_key_sql(scope, &req.table);
+            let mut key = Collect::default();
+            st.session(tab).await?.execute(&q, &mut key).await?;
+            keyed.sort = key
+                .rows
+                .iter()
+                .filter_map(|r| r.first()?.as_text())
+                .map(|column| Sort {
+                    column: column.to_string(),
+                    desc: false,
+                })
+                .collect();
+        }
+        let mut order = String::new();
+        if tab.kind == DbKind::Clickhouse && req.sort.is_empty() {
+            order = clickhouse_order(&mut **st.session(tab).await?, req).await?;
+        }
+        let sql = page_sql(tab.kind, &keyed, &order);
         let r = st.session(tab).await?.execute(&sql, &mut c).await;
         if let Err(e) = r {
             if e.connection_lost {
@@ -699,7 +774,7 @@ mod tests {
     #[test]
     fn page_statements() {
         assert_eq!(
-            page_sql(DbKind::Mysql, &req()),
+            page_sql(DbKind::Mysql, &req(), ""),
             "SELECT * FROM `shop`.`orders` WHERE status = 1 ORDER BY `created` DESC, `id` LIMIT 101 OFFSET 200"
         );
         assert_eq!(
@@ -712,7 +787,7 @@ mod tests {
         r.page = 0;
         r.database = "main".into();
         assert_eq!(
-            page_sql(DbKind::Sqlite, &r),
+            page_sql(DbKind::Sqlite, &r, ""),
             "SELECT * FROM \"orders\" LIMIT 101 OFFSET 0"
         );
         let mut r = req();
@@ -720,7 +795,7 @@ mod tests {
         r.schema.clear();
         r.page = 1;
         assert_eq!(
-            page_sql(DbKind::Oracle, &r),
+            page_sql(DbKind::Oracle, &r, ""),
             "SELECT * FROM \"SHOP\".\"orders\" WHERE status = 1 ORDER BY \"created\" DESC, \"id\" \
              OFFSET 100 ROWS FETCH NEXT 101 ROWS ONLY"
         );

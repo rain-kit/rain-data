@@ -7,6 +7,7 @@ use tracing::info;
 
 use super::object::{RunResult, run_on_temp};
 use super::pool::DbPool;
+use crate::core::db::DbKind;
 use crate::core::schema::{UserDef, UserInfo, UserItem};
 use crate::core::sql::user;
 use crate::error::{self, ApiResult};
@@ -41,6 +42,16 @@ pub async fn list(pool: &DbPool, conn_id: &str) -> ApiResult<Vec<UserItem>> {
     pool.users(conn_id).await
 }
 
+/// 授权所在的数据库：SQL Server 里属于某个库的用户和角色总是它自己的库。
+fn scope<'a>(pool: &DbPool, conn_id: &str, database: &'a str, host: &'a str) -> ApiResult<&'a str> {
+    let mssql = pool.conn(conn_id)?.kind == DbKind::Mssql;
+    Ok(if mssql && !host.is_empty() {
+        host
+    } else {
+        database
+    })
+}
+
 pub async fn load(
     pool: &DbPool,
     conn_id: &str,
@@ -49,6 +60,7 @@ pub async fn load(
     host: &str,
 ) -> ApiResult<UserDef> {
     supported(pool, conn_id)?;
+    let database = scope(pool, conn_id, database, host)?;
     pool.user_def(conn_id, database, name, host)
         .await?
         .ok_or_else(|| error::USER_NOT_FOUND.err())
@@ -63,6 +75,7 @@ pub async fn script(
     host: &str,
 ) -> ApiResult<Vec<String>> {
     supported(pool, conn_id)?;
+    let database = scope(pool, conn_id, database, host)?;
     pool.user_script(conn_id, database, name, host)
         .await?
         .ok_or_else(|| error::USER_NOT_FOUND.err())
@@ -72,7 +85,11 @@ async fn build(pool: &DbPool, conn_id: &str, req: &UserReq, mask: bool) -> ApiRe
     supported(pool, conn_id)?;
     let kind = pool.conn(conn_id)?.kind;
     let info = pool.user_info(conn_id).await?;
-    user::user_statements(kind, &info, req.original.as_ref(), &req.user, mask)
+    let mut new = req.user.clone();
+    if new.database.is_empty() {
+        new.database = req.database.clone();
+    }
+    user::user_statements(kind, &info, req.original.as_ref(), &new, mask)
         .map_err(|m| error::DEF_INVALID.msg(m))
 }
 
@@ -90,7 +107,8 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &UserReq) -> ApiResult<RunR
     let stmts = build(pool, conn_id, req, false).await?;
     let started = Instant::now();
     if !stmts.is_empty() {
-        run_on_temp(pool, conn_id, &req.database, conn.kind, &stmts).await?;
+        let database = scope(pool, conn_id, &req.database, &req.user.host)?;
+        run_on_temp(pool, conn_id, database, conn.kind, &stmts).await?;
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
     info!(conn = %conn.name, user = %req.user.name, statements = stmts.len(), elapsed_ms, "用户已保存");
@@ -105,12 +123,13 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &UserReq) -> ApiResult<RunR
 pub struct DropReq {
     pub user: UserDef,
     /// PostgreSQL：先在每个库里处理这个角色拥有的对象和授权。
+    /// SQL Server：先在每个库里删除登录名对应的用户。
     #[serde(default)]
     pub release: bool,
     /// release 时把拥有的对象转给这个角色；为空时直接删掉这些对象。
     #[serde(default)]
     pub reassign: String,
-    /// Oracle：连同用户拥有的对象一起删除。
+    /// Oracle、达梦：连同用户拥有的对象一起删除。
     #[serde(default)]
     pub cascade: bool,
 }
@@ -137,6 +156,24 @@ pub async fn drop_plan(pool: &DbPool, conn_id: &str, req: &DropReq) -> ApiResult
     let kind = pool.conn(conn_id)?.kind;
     let info = pool.user_info(conn_id).await?;
     let last = user::drop_user(kind, &info, &req.user, req.cascade);
+    if kind == DbKind::Mssql {
+        let mapped = req.release && req.user.host.is_empty() && !req.user.role;
+        let (databases, each) = if mapped {
+            (
+                pool.all_databases(conn_id).await?,
+                vec![user::drop_mapped(&req.user)],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        return Ok(DropPlan {
+            databases,
+            each,
+            last,
+            owned: Vec::new(),
+            owned_total: 0,
+        });
+    }
     if !req.release || !info.members {
         let mut owned = if req.user.role {
             Vec::new()
@@ -172,7 +209,8 @@ pub async fn drop(pool: &DbPool, conn_id: &str, req: &DropReq) -> ApiResult<()> 
     for db in &plan.databases {
         run_on_temp(pool, conn_id, db, conn.kind, &plan.each).await?;
     }
-    run_on_temp(pool, conn_id, "", conn.kind, &[plan.last]).await?;
+    let database = scope(pool, conn_id, "", &req.user.host)?;
+    run_on_temp(pool, conn_id, database, conn.kind, &[plan.last]).await?;
     info!(conn = %conn.name, user = %req.user.name, databases = plan.databases.len(), "用户已删除");
     Ok(())
 }

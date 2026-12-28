@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::classify::first_keyword;
 use super::split::{split, split_complete};
+use super::tsql;
 use super::utf16_len;
 use crate::core::db::DbKind;
 use crate::i18n::Msg;
@@ -107,11 +108,22 @@ impl Names {
         }
     }
 
-    /// 语句里写的表名、库名或别名：PostgreSQL 没加引号的转成小写，MySQL 按 lower_case_table_names，SQLite 不区分大小写，Oracle 没加引号的转成大写。
+    /// 没加引号的转成大写。达梦建实例时可以选不区分大小写，这时加不加引号都一样。
+    fn upper(&self) -> bool {
+        self.kind == DbKind::Oracle || (self.kind == DbKind::Dameng && self.case_sensitive)
+    }
+
+    /// 名称按原样保存，加了引号时区分大小写。
+    fn exact(&self) -> bool {
+        matches!(self.kind, DbKind::Postgres | DbKind::Clickhouse) || self.upper()
+    }
+
+    /// 语句里写的表名、库名或别名：PostgreSQL 没加引号的转成小写，MySQL 按 lower_case_table_names，SQLite 不区分大小写，Oracle 和达梦没加引号的转成大写。
     fn table(&self, name: &str, quoted: bool) -> String {
         match self.kind {
-            DbKind::Postgres | DbKind::Oracle if quoted => name.to_string(),
-            DbKind::Oracle => name.to_uppercase(),
+            _ if quoted && self.exact() => name.to_string(),
+            _ if self.upper() => name.to_uppercase(),
+            DbKind::Clickhouse => name.to_string(),
             DbKind::Mysql if self.case_sensitive => name.to_string(),
             _ => name.to_lowercase(),
         }
@@ -120,7 +132,7 @@ impl Names {
     /// 服务器上的表名。
     fn stored_table(&self, name: &str) -> String {
         match self.kind {
-            DbKind::Postgres | DbKind::Oracle => name.to_string(),
+            _ if self.exact() => name.to_string(),
             DbKind::Mysql if self.case_sensitive => name.to_string(),
             _ => name.to_lowercase(),
         }
@@ -161,15 +173,16 @@ impl Names {
     /// 语句里写的列名：只有 PostgreSQL、Oracle 加了引号时区分大小写。
     fn column(&self, name: &str, quoted: bool) -> String {
         match self.kind {
-            DbKind::Postgres | DbKind::Oracle if quoted => name.to_string(),
-            DbKind::Oracle => name.to_uppercase(),
+            _ if quoted && self.exact() => name.to_string(),
+            _ if self.upper() => name.to_uppercase(),
+            DbKind::Clickhouse => name.to_string(),
             _ => name.to_lowercase(),
         }
     }
 
     fn stored_column(&self, name: &str) -> String {
         match self.kind {
-            DbKind::Postgres | DbKind::Oracle => name.to_string(),
+            _ if self.exact() => name.to_string(),
             _ => name.to_lowercase(),
         }
     }
@@ -297,7 +310,7 @@ impl Script {
             }
             "CREATE" => {
                 let n = scan.toks.len().min(12);
-                let kinds = ["TABLE", "VIEW", "DATABASE", "SCHEMA"];
+                let kinds = ["TABLE", "VIEW", "SYNONYM", "DATABASE", "SCHEMA"];
                 if let Some(i) = (0..n).find(|&i| kinds.iter().any(|k| scan.is(i, k))) {
                     let mut j = i + 1;
                     while scan.is(j, "IF") || scan.is(j, "NOT") || scan.is(j, "EXISTS") {
@@ -316,6 +329,15 @@ impl Script {
                 if let Some(i) = (0..scan.toks.len()).find(|&i| scan.is(i, "TO")) {
                     self.add_name(scan, i + 1);
                 }
+            }
+            // SELECT ... INTO 建新表。
+            "SELECT" | "WITH" => {
+                if let Some(i) = (0..scan.toks.len()).find(|&i| scan.is(i, "INTO")) {
+                    self.add_name(scan, i + 1);
+                }
+            }
+            "EXEC" | "EXECUTE" | "SP_RENAME" => {
+                self.scope_changed |= (0..scan.toks.len()).any(|i| scan.is(i, "sp_rename"))
             }
             _ => {}
         }
@@ -425,22 +447,20 @@ pub fn lint(
         let scan = token::scan(text, kind);
         let (mut diags, failed) = structure::check(&scan, kind);
         let first = first_keyword(text, kind);
-        if !failed && !syntax::checked(&first, kind) {
-            diags.extend(syntax::unknown_start(&scan, kind));
-        } else if !failed && !big && text.len() <= MAX_STMT {
-            match cache.get_or(kind, text, || syntax::check(text, &scan, kind)) {
-                Err(d) => diags.push(d),
-                Ok(()) => {
-                    if let Some((p, v)) = ctx.index.and_then(|x| x.product) {
-                        diags.extend(version::check(&scan, &first, p, v));
-                    }
-                }
+        if failed {
+            // 后面的检查不再进行。
+        } else if kind == DbKind::Mssql {
+            if let Some(d) = syntax::unknown_start(&scan, kind) {
+                diags.push(d);
+            } else if !big {
+                diags.extend(batch(text, ctx, &mut script, cache));
             }
-            if ctx.mode == LintMode::Full {
-                diags.extend(refs::check(&scan, kind, ctx, &script));
+        } else {
+            if !syntax::checked(&first, kind) {
+                diags.extend(syntax::unknown_start(&scan, kind));
+            } else if !big && text.len() <= MAX_STMT {
+                diags.extend(statement(text, &scan, &first, kind, ctx, &script, cache));
             }
-        }
-        if !failed {
             script.update(&scan, &first);
         }
         diags.sort_by_key(|d| d.from);
@@ -455,6 +475,59 @@ pub fn lint(
         && let Some(d) = delimiter_not_restored(sql, &stmts)
     {
         out.push(d);
+    }
+    out
+}
+
+/// 一条语句的语法、版本和引用检查。
+fn statement(
+    text: &str,
+    scan: &Scan,
+    first: &str,
+    kind: DbKind,
+    ctx: &LintContext,
+    script: &Script,
+    cache: &mut SyntaxCache,
+) -> Vec<Diag> {
+    let mut out = Vec::new();
+    match cache.get_or(kind, text, || syntax::check(text, scan, kind)) {
+        Err(d) => out.push(d),
+        Ok(()) => {
+            if let Some((p, v)) = ctx.index.and_then(|x| x.product) {
+                out.extend(version::check(scan, first, p, v));
+            }
+        }
+    }
+    if ctx.mode == LintMode::Full {
+        out.extend(refs::check(scan, kind, ctx, script));
+    }
+    out
+}
+
+/// SQL Server 的一个批次：语句之间可以不写分号，先拆成语句再逐条检查。
+/// 过程等定义的主体里有参数和还没有建的对象，不检查。
+fn batch(text: &str, ctx: &LintContext, script: &mut Script, cache: &mut SyntaxCache) -> Vec<Diag> {
+    let kind = DbKind::Mssql;
+    let mut out = Vec::new();
+    for s in tsql::statements(text) {
+        let part = &text[s.start..s.end];
+        let scan = token::scan(part, kind);
+        // 括号开头的查询从括号里算起，两边的括号对不上。
+        if structure::check(&scan, kind).1 {
+            continue;
+        }
+        let first = first_keyword(part, kind);
+        let known = matches!(s.verb.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE")
+            && s.second != "STATISTICS";
+        if known && part.len() <= MAX_STMT {
+            let found = statement(part, &scan, &first, kind, ctx, script, cache);
+            out.extend(found.into_iter().map(|mut d| {
+                d.to = s.start + d.to.min(part.len());
+                d.from += s.start;
+                d
+            }));
+        }
+        script.update(&scan, &first);
     }
     out
 }
@@ -686,6 +759,78 @@ mod tests {
         assert_eq!(refs("SELECT * FROM \"emp\""), ["lint.unknownTable"]);
         assert_eq!(refs("SELECT nope FROM hr.emp"), ["lint.unknownColumnBare"]);
         assert_eq!(refs("SELECT 1 FROM nope.emp"), ["lint.unknownSchema"]);
+    }
+
+    #[test]
+    fn mssql() {
+        let info = LintInfo {
+            version: "16.0.1000.6".into(),
+            search: vec!["dbo".into(), "sys".into()],
+            scopes: vec!["dbo".into(), "sys".into(), "app".into()],
+            all_scopes: true,
+            relations: vec![
+                ("dbo".into(), "customer".into()),
+                ("dbo".into(), "payment".into()),
+                ("sys".into(), "objects".into()),
+            ],
+            ..Default::default()
+        };
+        let r = |sql: &str| {
+            run_with(
+                sql,
+                DbKind::Mssql,
+                LintMode::Full,
+                Some(&info),
+                &[CUSTOMER, PAYMENT],
+                "dbo",
+            )
+        };
+        for sql in [
+            "SELECT TOP (10) c.customer_id, n = first_name FROM customer c WITH (NOLOCK)",
+            "SELECT customer_id FROM customer SELECT amount FROM payment",
+            "DECLARE @t TABLE (a int) SELECT x.a FROM @t x JOIN customer c ON c.customer_id = x.a",
+            "SELECT customer_id INTO #x FROM customer SELECT * FROM #x",
+            "SELECT * INTO y FROM customer\nGO\nSELECT z FROM y",
+            "UPDATE c SET first_name = N'a' FROM customer c WHERE c.customer_id = 1",
+            "DELETE c FROM customer c WHERE c.customer_id = 1",
+            "DELETE customer WHERE customer.customer_id = 1",
+            "INSERT INTO payment (amount) OUTPUT inserted.payment_id VALUES (1)",
+            "SELECT c.customer_id, p.amount FROM customer c CROSS APPLY (SELECT amount FROM payment) p",
+            "SELECT DATEADD(weekday, 1, first_name), CONVERT(sysname, first_name) FROM customer",
+            "SELECT * FROM other..t, other.dbo.t, sys.objects",
+            "SELECT customer_id FROM customer ORDER BY customer_id OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY",
+            "SELECT a FROM customer PIVOT (SUM(x) FOR y IN ([1])) p",
+            "sp_who",
+            "sp_help customer",
+            "CREATE PROC p @a int AS SELECT @a, nope FROM customer",
+            "IF EXISTS (SELECT 1 FROM customer) SELECT 1 ELSE SELECT 2",
+        ] {
+            assert!(r(sql).is_empty(), "{sql}: {:?}", r(sql));
+        }
+        assert_eq!(
+            keys(&r("SELECT 1 SELECT nope FROM customer")),
+            [("nope", "lint.unknownColumnBare")]
+        );
+        assert_eq!(
+            keys(&r("SELECT * FROM [custmer]")),
+            [("[custmer]", "lint.unknownTable")]
+        );
+        assert_eq!(
+            keys(&r("SELECT * FROM nope.t")),
+            [("nope", "lint.unknownSchema")]
+        );
+        assert_eq!(
+            keys(&r("INSERT payment (amout) VALUES (1)")),
+            [("amout", "lint.unknownColumn")]
+        );
+        assert_eq!(
+            keys(&r("SELECT * FROM customer LIMIT 5")),
+            [("LIMIT", "lint.unsupported")]
+        );
+        assert_eq!(
+            keys(&r("seL * FROM customer")),
+            [("seL", "lint.unknownStatementHint")]
+        );
     }
 
     #[test]

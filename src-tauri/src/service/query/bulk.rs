@@ -324,7 +324,7 @@ pub(super) async fn run(c: Ctx<'_>, st: &mut TabState, tx: bool) -> Outcome {
     let caps = c.tab.kind.caps();
     let total = c.stmts.len();
     let opts = c.opts;
-    let want_tx = c.manual || opts.no_autocommit;
+    let want_tx = caps.transactions && (c.manual || opts.no_autocommit);
     let mut r = Runner {
         batch: if opts.batch { caps.batch } else { Batch::None },
         aborts_tx: caps.error_aborts_tx,

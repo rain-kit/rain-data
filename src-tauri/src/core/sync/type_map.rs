@@ -19,10 +19,12 @@ pub enum Conv {
     PgBytea,
     /// 去掉 PostgreSQL 带时区的时间末尾的时区（读取时会话时区设为 UTC）。
     StripTz,
-    /// Oracle 带时区的时间换算成 UTC，去掉时区。
+    /// Oracle、达梦带时区的时间换算成 UTC，去掉时区。
     ToUtc,
-    /// PostgreSQL 的时区 `+00` 写成 Oracle 认识的 ` +00:00`。
+    /// PostgreSQL 的时区 `+00` 写成 Oracle、达梦认识的 ` +00:00`。
     OracleTz,
+    /// 达梦的间隔（`INTERVAL '1 2:3' DAY(9) TO MINUTE`）写成 PostgreSQL 认识的 `1 day 2 hour 3 minute`。
+    DmInterval,
 }
 
 impl Conv {
@@ -52,6 +54,7 @@ impl Conv {
             }
             (Conv::StripTz, Cell::Text(t)) => Cell::Text(strip_tz(&t).to_string()),
             (Conv::ToUtc, Cell::Text(t)) => Cell::Text(to_utc(&t)),
+            (Conv::DmInterval, Cell::Text(t)) => Cell::Text(dm_interval(&t).unwrap_or(t)),
             (Conv::OracleTz, Cell::Text(t)) => {
                 let time = strip_tz(&t);
                 let zone = &t[time.len()..];
@@ -82,8 +85,52 @@ fn strip_tz(s: &str) -> &str {
     }
 }
 
-/// `2024-01-02 03:04:05.6 +08:00` 换算成 UTC，不带时区；认不出的原样返回。
+/// 达梦的间隔写成“数字 单位”，认不出的返回 None。
+fn dm_interval(s: &str) -> Option<String> {
+    const UNITS: [&str; 6] = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+    let rest = s.trim().strip_prefix("INTERVAL")?.trim_start();
+    let (outer, rest) = rest.split_once('\'')?;
+    let (value, unit) = rest.split_once('\'')?;
+    let (inner, value) = match value.trim().strip_prefix('-') {
+        Some(v) => ("-", v),
+        None => ("", value.trim()),
+    };
+    let sign = if (outer.trim() == "-") != (inner == "-") {
+        "-"
+    } else {
+        ""
+    };
+    let first: String = unit
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect();
+    let at = UNITS.iter().position(|u| *u == first)?;
+    let parts: Vec<String> = value
+        .split([' ', '-', ':'])
+        .filter(|p| !p.is_empty())
+        .enumerate()
+        .map(|(i, p)| {
+            let unit = UNITS.get(at + i)?.to_ascii_lowercase();
+            p.parse::<f64>().ok()?;
+            Some(format!("{sign}{p} {unit}"))
+        })
+        .collect::<Option<_>>()?;
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// `2024-01-02 03:04:05.6 +08:00`、`03:04:05.6 +08:00` 换算成 UTC，不带时区；认不出的原样返回。
 fn to_utc(s: &str) -> String {
+    // 只有时间时借一天来换算，日期再去掉。
+    if s.trim().as_bytes().get(2) == Some(&b':') {
+        let full = format!("2000-01-02 {}", s.trim());
+        let t = to_utc(&full);
+        return if t == full {
+            s.to_string()
+        } else {
+            t[11..].to_string()
+        };
+    }
     let digits = s
         .split_once('.')
         .map_or(0, |(_, f)| f.bytes().take_while(u8::is_ascii_digit).count());
@@ -349,7 +396,74 @@ fn classify(kind: DbKind, ty: &str) -> (Cat, Conv) {
             b if b.starts_with("interval") => Cat::Interval,
             _ => Cat::Other,
         },
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => match b {
+        DbKind::Dameng => match b {
+            // 只有 0 和 1。
+            "bit" => Cat::Bool,
+            "tinyint" | "byte" => Cat::Int(1, false),
+            "smallint" => Cat::Int(2, false),
+            "int" | "integer" | "pls_integer" => Cat::Int(4, false),
+            "bigint" => Cat::Int(8, false),
+            "number" | "decimal" | "numeric" | "dec" => Cat::Decimal(t.decimal()),
+            "real" => Cat::Float4,
+            "float" | "double" | "double precision" => Cat::Float8,
+            "char" | "character" | "nchar" => Cat::Char(t.n(0).unwrap_or(1)),
+            "varchar" | "varchar2" | "nvarchar" | "nvarchar2" => Cat::Varchar(t.n(0)),
+            "text" | "clob" | "longvarchar" | "long" | "xmltype" => Cat::Text,
+            "binary" => Cat::Binary(t.n(0).unwrap_or(1), true),
+            "varbinary" | "raw" => Cat::Binary(t.n(0).unwrap_or(8188), false),
+            "blob" | "image" | "longvarbinary" | "bfile" => Cat::Blob,
+            "date" => Cat::Date,
+            "time" => Cat::Time(t.tz, t.n(0).or(Some(0))),
+            "timestamp" | "datetime" => Cat::Timestamp(t.tz, t.n(0).or(Some(6))),
+            "timestamp with local time zone" => Cat::Timestamp(false, t.n(0).or(Some(6))),
+            "json" | "jsonb" => Cat::Json,
+            b if b.starts_with("interval") => Cat::Interval,
+            _ => Cat::Other,
+        },
+        DbKind::Mssql => {
+            let max = t
+                .args
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("max"));
+            match b {
+                "bit" => Cat::Bool,
+                // 0 到 255。
+                "tinyint" => Cat::Int(1, true),
+                "smallint" => Cat::Int(2, false),
+                "int" | "integer" => Cat::Int(4, false),
+                "bigint" => Cat::Int(8, false),
+                "decimal" | "numeric" | "dec" => Cat::Decimal(Some(t.decimal().unwrap_or((18, 0)))),
+                "money" => Cat::Decimal(Some((19, 4))),
+                "smallmoney" => Cat::Decimal(Some((10, 4))),
+                "real" => Cat::Float4,
+                "float" if t.n(0).is_some_and(|p| p <= 24) => Cat::Float4,
+                "float" | "double precision" => Cat::Float8,
+                "char" | "nchar" | "character" => Cat::Char(t.n(0).unwrap_or(1)),
+                "varchar" | "nvarchar" if max => Cat::Text,
+                "varchar" | "nvarchar" => Cat::Varchar(Some(t.n(0).unwrap_or(1))),
+                "sysname" => Cat::Varchar(Some(128)),
+                "text" | "ntext" | "xml" => Cat::Text,
+                "varbinary" if max => Cat::Blob,
+                "binary" => Cat::Binary(t.n(0).unwrap_or(1), true),
+                "varbinary" => Cat::Binary(t.n(0).unwrap_or(1), false),
+                "rowversion" | "timestamp" => Cat::Binary(8, true),
+                "image" => Cat::Blob,
+                "date" => Cat::Date,
+                "time" => Cat::Time(false, t.n(0).or(Some(7))),
+                "smalldatetime" => Cat::Timestamp(false, Some(0)),
+                "datetime" => Cat::Timestamp(false, Some(3)),
+                "datetime2" => Cat::Timestamp(false, t.n(0).or(Some(7))),
+                "datetimeoffset" => Cat::Timestamp(true, t.n(0).or(Some(7))),
+                "uniqueidentifier" => Cat::Uuid,
+                "json" => Cat::Json,
+                _ => Cat::Other,
+            }
+        }
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => match b {
             "" => Cat::Other,
             "bool" | "boolean" => Cat::Bool,
             "tinyint" => Cat::Int(1, false),
@@ -546,7 +660,113 @@ fn render(to: DbKind, cat: &Cat) -> (String, bool) {
             Cat::Interval => lossy("VARCHAR2(64)".into()),
             Cat::Other => lossy("CLOB".into()),
         },
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => match cat {
+        DbKind::Dameng => match cat {
+            Cat::Bool => exact("BIT".into()),
+            Cat::Int(n, u) => exact(
+                match (n, u) {
+                    (1, false) => "TINYINT",
+                    (1, true) | (2, false) => "SMALLINT",
+                    (2, true) | (3, _) | (4, false) => "INT",
+                    (4, true) | (8, false) => "BIGINT",
+                    _ => "DECIMAL(20,0)",
+                }
+                .into(),
+            ),
+            Cat::Decimal(Some((p, s))) if *p <= 38 => exact(format!("DECIMAL({p},{s})")),
+            // 最多 38 位有效数字。
+            Cat::Decimal(_) => lossy("NUMBER".into()),
+            Cat::Float4 => exact("REAL".into()),
+            Cat::Float8 => exact("DOUBLE".into()),
+            Cat::Char(n) if *n <= 255 => exact(format!("CHAR({n} CHAR)")),
+            Cat::Char(n) | Cat::Varchar(Some(n)) if *n <= 2000 => {
+                exact(format!("VARCHAR({n} CHAR)"))
+            }
+            Cat::Char(_) | Cat::Varchar(_) | Cat::Text => exact("CLOB".into()),
+            Cat::Binary(n, true) if (1..=255).contains(n) => exact(format!("BINARY({n})")),
+            Cat::Binary(n, _) if (1..=2000).contains(n) => exact(format!("VARBINARY({n})")),
+            Cat::Binary(..) | Cat::Blob => exact("BLOB".into()),
+            Cat::Date => exact("DATE".into()),
+            Cat::Time(tz, p) => {
+                let base = format!("TIME({})", p.unwrap_or(0).min(6));
+                exact(if *tz {
+                    format!("{base} WITH TIME ZONE")
+                } else {
+                    base
+                })
+            }
+            Cat::Timestamp(tz, p) => {
+                let base = format!("TIMESTAMP({})", p.unwrap_or(0).min(9));
+                exact(if *tz {
+                    format!("{base} WITH TIME ZONE")
+                } else {
+                    base
+                })
+            }
+            Cat::Year => exact("SMALLINT".into()),
+            Cat::Json => exact("JSON".into()),
+            Cat::Uuid => exact("VARCHAR(36)".into()),
+            Cat::Enum(l) => lossy(format!(
+                "VARCHAR({} CHAR)",
+                l.iter()
+                    .map(|s| s.chars().count())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
+            )),
+            Cat::Set(_) => lossy("VARCHAR(1000 CHAR)".into()),
+            Cat::Interval => lossy("VARCHAR(64)".into()),
+            Cat::Other => lossy("CLOB".into()),
+        },
+        DbKind::Mssql => match cat {
+            Cat::Bool => exact("bit".into()),
+            Cat::Int(n, u) => exact(
+                match (n, u) {
+                    (1, true) => "tinyint",
+                    (1 | 2, false) => "smallint",
+                    (2, true) | (3, _) | (4, false) => "int",
+                    (4, true) | (8, false) => "bigint",
+                    _ => "decimal(20,0)",
+                }
+                .into(),
+            ),
+            Cat::Decimal(Some((p, s))) if *p <= 38 => exact(format!("decimal({p},{s})")),
+            // 最多 38 位有效数字。
+            Cat::Decimal(_) => lossy("decimal(38,10)".into()),
+            Cat::Float4 => exact("real".into()),
+            Cat::Float8 => exact("float".into()),
+            Cat::Char(n) if (1..=4000).contains(n) => exact(format!("nchar({n})")),
+            Cat::Varchar(Some(n)) if (1..=4000).contains(n) => exact(format!("nvarchar({n})")),
+            Cat::Char(_) | Cat::Varchar(_) | Cat::Text => exact("nvarchar(max)".into()),
+            Cat::Binary(n, true) if (1..=8000).contains(n) => exact(format!("binary({n})")),
+            Cat::Binary(n, _) if (1..=8000).contains(n) => exact(format!("varbinary({n})")),
+            Cat::Binary(..) | Cat::Blob => exact("varbinary(max)".into()),
+            Cat::Date => exact("date".into()),
+            Cat::Time(tz, p) => (format!("time({})", p.unwrap_or(7).min(7)), !tz),
+            Cat::Timestamp(tz, p) => {
+                let base = if *tz { "datetimeoffset" } else { "datetime2" };
+                let p = p.unwrap_or(7);
+                (format!("{base}({})", p.min(7)), p <= 7)
+            }
+            Cat::Year => exact("smallint".into()),
+            Cat::Json => exact("nvarchar(max)".into()),
+            Cat::Uuid => exact("uniqueidentifier".into()),
+            Cat::Enum(l) => lossy(format!(
+                "nvarchar({})",
+                l.iter()
+                    .map(|s| s.encode_utf16().count())
+                    .max()
+                    .unwrap_or(1)
+                    .max(1)
+            )),
+            Cat::Set(_) => lossy("nvarchar(4000)".into()),
+            Cat::Interval => lossy("nvarchar(64)".into()),
+            Cat::Other => lossy("nvarchar(max)".into()),
+        },
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => match cat {
             Cat::Bool => exact("BOOLEAN".into()),
             Cat::Int(8, true) => lossy("INTEGER".into()),
             Cat::Int(..) | Cat::Year => exact("INTEGER".into()),
@@ -593,15 +813,43 @@ pub fn map_type(from: DbKind, to: DbKind, ty: &str) -> Mapped {
         };
     }
     let (cat, conv) = classify(from, ty);
-    let (data_type, exact) = render(to, &cat);
+    let (data_type, exact) = match (&cat, to) {
+        // MySQL、SQLite 的布尔列可能存着 0 和 1 以外的整数，达梦和 SQL Server 的 BIT 会悄悄改成 1。
+        (Cat::Bool, DbKind::Mssql) if matches!(from, DbKind::Mysql | DbKind::Sqlite) => {
+            ("smallint".into(), true)
+        }
+        (Cat::Bool, DbKind::Dameng) if matches!(from, DbKind::Mysql | DbKind::Sqlite) => {
+            ("TINYINT".into(), true)
+        }
+        _ => render(to, &cat),
+    };
     // 有转换的值只在目标不是同样的表示时才需要转换。
     let conv = match (conv, &cat, to) {
         (Conv::BoolToInt, _, DbKind::Postgres) => Conv::None,
-        (Conv::None, Cat::Time(true, _) | Cat::Timestamp(true, _), DbKind::Oracle)
-            if from == DbKind::Postgres =>
-        {
+        (
+            Conv::None,
+            Cat::Time(true, _) | Cat::Timestamp(true, _),
+            DbKind::Oracle | DbKind::Dameng,
+        ) if from == DbKind::Postgres => Conv::OracleTz,
+        // SQL Server 的 time 没有时区，datetimeoffset 要写成 +00:00。
+        (Conv::None, Cat::Time(true, _), DbKind::Mssql) if from == DbKind::Postgres => {
+            Conv::StripTz
+        }
+        (Conv::None, Cat::Time(true, _), DbKind::Mssql) => Conv::ToUtc,
+        (Conv::None, Cat::Timestamp(true, _), DbKind::Mssql) if from == DbKind::Postgres => {
             Conv::OracleTz
         }
+        (Conv::None, Cat::Timestamp(true, _), DbKind::Mysql | DbKind::Sqlite)
+            if from == DbKind::Mssql =>
+        {
+            Conv::ToUtc
+        }
+        (Conv::None, Cat::Interval, DbKind::Postgres) if from == DbKind::Dameng => Conv::DmInterval,
+        (
+            Conv::None,
+            Cat::Time(true, _) | Cat::Timestamp(true, _),
+            DbKind::Mysql | DbKind::Sqlite,
+        ) if from == DbKind::Dameng => Conv::ToUtc,
         (Conv::None, Cat::Timestamp(true, _), DbKind::Mysql | DbKind::Sqlite)
             if from == DbKind::Oracle =>
         {
@@ -695,6 +943,27 @@ mod tests {
     }
 
     #[test]
+    fn mssql() {
+        let to = |from, ty: &str| m(from, Mssql, ty);
+        assert_eq!(to(Mysql, "tinyint(1)"), ("smallint".into(), true));
+        assert_eq!(to(Mysql, "int unsigned"), ("bigint".into(), true));
+        assert_eq!(to(Mysql, "longtext"), ("nvarchar(max)".into(), true));
+        assert_eq!(to(Postgres, "boolean"), ("bit".into(), true));
+        assert_eq!(to(Postgres, "numeric"), ("decimal(38,10)".into(), false));
+        assert_eq!(
+            value_conv(Postgres, Mssql, "timestamp with time zone"),
+            Conv::OracleTz
+        );
+        let from = |ty: &str| m(Mssql, Postgres, ty);
+        assert_eq!(from("tinyint"), ("smallint".into(), true));
+        assert_eq!(from("nvarchar(max)"), ("text".into(), true));
+        assert_eq!(from("money"), ("numeric(19,4)".into(), true));
+        assert_eq!(from("uniqueidentifier"), ("uuid".into(), true));
+        assert_eq!(from("rowversion"), ("bytea".into(), true));
+        assert_eq!(value_conv(Mssql, Mysql, "datetimeoffset(7)"), Conv::ToUtc);
+    }
+
+    #[test]
     fn oracle() {
         let to = |ty: &str| m(Mysql, Oracle, ty);
         assert_eq!(to("tinyint(1)"), ("NUMBER(1)".into(), true));
@@ -744,6 +1013,31 @@ mod tests {
             "2024-01-01 19:04:05.600000"
         );
         assert_eq!(text(Conv::BoolToInt, "TRUE"), "1");
+    }
+
+    #[test]
+    fn dameng() {
+        let text = |c: Conv, s: &str| match c.apply(Cell::Text(s.into())) {
+            Cell::Text(t) => t,
+            c => format!("{c:?}"),
+        };
+        assert_eq!(m(Mysql, Dameng, "tinyint(1)"), ("TINYINT".into(), true));
+        assert_eq!(m(Postgres, Dameng, "boolean"), ("BIT".into(), true));
+        assert_eq!(m(Dameng, Mysql, "BIT"), ("tinyint(1)".into(), true));
+        let r = map_type(Postgres, Dameng, "timestamp with time zone");
+        assert_eq!(r.conv, Conv::OracleTz);
+        let r = map_type(Dameng, Mysql, "TIME(6) WITH TIME ZONE");
+        assert_eq!(text(r.conv, "03:04:05.600000 +08:00"), "19:04:05.600000");
+        let r = map_type(Dameng, Postgres, "INTERVAL DAY(9) TO SECOND(6)");
+        assert_eq!(
+            text(r.conv, "INTERVAL -'1 2:3:4.500000' DAY(9) TO SECOND(6)"),
+            "-1 day -2 hour -3 minute -4.500000 second"
+        );
+        assert_eq!(
+            text(Conv::DmInterval, "INTERVAL '1-2' YEAR(9) TO MONTH"),
+            "1 year 2 month"
+        );
+        assert_eq!(text(Conv::DmInterval, "INTERVAL '5' DAY(9)"), "5 day");
     }
 
     #[test]

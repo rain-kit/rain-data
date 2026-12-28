@@ -42,7 +42,13 @@ export function netToReq(n: NetForm, kind: DbKind): Pick<SaveConnReq, "sshId" | 
   const { mode, ...p } = n.proxy;
   return {
     sshId: n.ssh.enabled ? n.ssh.id : "",
-    ssl: { ...n.ssl, caFile: n.ssl.caFile.trim(), certFile: n.ssl.certFile.trim(), keyFile: kind === "mysql" ? "" : n.ssl.keyFile.trim() },
+    // SQL Server 不用客户端证书。
+    ssl: {
+      ...n.ssl,
+      caFile: n.ssl.caFile.trim(),
+      certFile: kind === "mssql" ? "" : n.ssl.certFile.trim(),
+      keyFile: kind === "mysql" || kind === "mssql" ? "" : n.ssl.keyFile.trim(),
+    },
     proxyMode: mode,
     proxy:
       mode === "custom"
@@ -62,7 +68,8 @@ export function validateNet(n: NetForm, t: ReturnType<typeof useI18n>["t"], kind
     if (!n.proxy.host.trim()) e["proxy.host"] = t("err.conn.proxyRequired");
     if (!isPort(n.proxy.port)) e["proxy.port"] = t("editor.portInvalid");
   }
-  // MySQL 没有单独的私钥一栏，只能用 PKCS#12 证书。
+  // MySQL 没有单独的私钥一栏，只能用 PKCS#12 证书；SQL Server 没有客户端证书。
+  if (kind === "mssql") return e;
   if (kind === "mysql") {
     if (n.ssl.mode !== "disable" && n.ssl.certFile.trim() && !isPkcs12(n.ssl.certFile)) e["ssl.certFile"] = t("ssl.mysqlPkcs12Required");
   } else if (n.ssl.mode !== "disable" && !isPkcs12(n.ssl.certFile) && !n.ssl.certFile.trim() !== !n.ssl.keyFile.trim()) {
@@ -151,14 +158,16 @@ export function Section({ title, extra, children }: { title?: ReactNode; extra?:
   );
 }
 
-/** prefer 为假时没有“服务器支持时加密”这一项，保存时后端把它改成不加密。 */
-export function SslPanel({ kind, prefer = true, net, onChange, errors, saved, onEnter }: PanelProps & { kind: DbKind; prefer?: boolean }) {
+/** prefer 为假时没有“服务器支持时加密”这一项，保存时后端把它改成不加密；verify 为真时只能选校验证书的方式。 */
+export function SslPanel({ kind, prefer = true, verify, net, onChange, errors, saved, onEnter }: PanelProps & { kind: DbKind; prefer?: boolean; verify?: boolean }) {
   const { t } = useI18n();
   const ssl = net.ssl;
   const set = <K extends keyof NetForm["ssl"]>(k: K, v: NetForm["ssl"][K]) => onChange({ ...net, ssl: { ...ssl, [k]: v } }, `ssl.${k}`);
   const pkcs12 = isPkcs12(ssl.certFile);
-  const modes: SslMode[] = prefer ? ["disable", "prefer", "require", "verifyCa", "verifyFull"] : ["disable", "require", "verifyCa", "verifyFull"];
-  const mode = !prefer && ssl.mode === "prefer" ? "disable" : ssl.mode;
+  const verified = ssl.mode === "verifyCa" || ssl.mode === "verifyFull";
+  const modes: SslMode[] = verify ? ["verifyCa", "verifyFull"] : prefer ? ["disable", "prefer", "require", "verifyCa", "verifyFull"] : ["disable", "require", "verifyCa", "verifyFull"];
+  const mode = verify && !verified ? "verifyFull" : !prefer && ssl.mode === "prefer" ? "disable" : ssl.mode;
+  const clientCert = kind !== "mssql";
   return (
     <Section>
       <Field label={t("ssl.mode")} hint={t(`ssl.mode.${mode}Desc`)}>
@@ -166,13 +175,15 @@ export function SslPanel({ kind, prefer = true, net, onChange, errors, saved, on
       </Field>
       {mode !== "disable" && (
         <>
-          <Field label={t("ssl.caFile")} hint={t("ssl.caFileHint")}>
+          <Field label={t("ssl.caFile")} hint={t(kind === "dameng" ? "ssl.caFileHintDameng" : "ssl.caFileHint")}>
             <FileInput pick="cert" value={ssl.caFile} onChange={(v) => set("caFile", v)} onEnter={onEnter} />
           </Field>
-          <Field label={t("ssl.certFile")} error={errors["ssl.certFile"]} hint={t(kind === "mysql" ? "ssl.certFileHintMysql" : "ssl.certFileHint")}>
-            <FileInput pick="cert" value={ssl.certFile} invalid={!!errors["ssl.certFile"]} onChange={(v) => set("certFile", v)} onEnter={onEnter} />
-          </Field>
-          {pkcs12 ? (
+          {clientCert && (
+            <Field label={t("ssl.certFile")} error={errors["ssl.certFile"]} hint={t(kind === "mysql" ? "ssl.certFileHintMysql" : "ssl.certFileHint")}>
+              <FileInput pick="cert" value={ssl.certFile} invalid={!!errors["ssl.certFile"]} onChange={(v) => set("certFile", v)} onEnter={onEnter} />
+            </Field>
+          )}
+          {!clientCert ? null : pkcs12 ? (
             <SecretInput
               label={t("ssl.pkcs12Password")}
               value={ssl.password}
@@ -181,11 +192,20 @@ export function SslPanel({ kind, prefer = true, net, onChange, errors, saved, on
               onEnter={onEnter}
             />
           ) : (
-            (kind === "postgres" || kind === "redis" || kind === "elasticsearch" || kind === "opensearch") && (
-              <Field label={t("ssl.keyFile")} error={errors["ssl.keyFile"]} hint={t("ssl.keyFileHint")}>
+            (kind === "postgres" || kind === "dameng" || kind === "redis" || kind === "elasticsearch" || kind === "opensearch" || kind === "clickhouse") && (
+              <Field label={t("ssl.keyFile")} error={errors["ssl.keyFile"]} hint={t(kind === "dameng" ? "ssl.keyFileHintDameng" : "ssl.keyFileHint")}>
                 <FileInput pick="key" value={ssl.keyFile} invalid={!!errors["ssl.keyFile"]} onChange={(v) => set("keyFile", v)} onEnter={onEnter} />
               </Field>
             )
+          )}
+          {kind === "dameng" && !pkcs12 && ssl.keyFile.trim() && (
+            <SecretInput
+              label={t("ssl.keyPassword")}
+              value={ssl.password}
+              saved={saved.includes("ssl.password")}
+              onChange={(v) => set("password", v)}
+              onEnter={onEnter}
+            />
           )}
         </>
       )}

@@ -111,6 +111,7 @@ pub fn info(c: &Conn, major: u32) -> Result<UserInfo> {
              UNION SELECT group_name FROM dba_tablespace_groups ORDER BY 1",
         )?,
         profiles: column(c, "SELECT DISTINCT profile FROM dba_profiles ORDER BY 1")?,
+        expire_now: true,
         privilege_options: true,
         fixed_name: true,
         role_password: true,

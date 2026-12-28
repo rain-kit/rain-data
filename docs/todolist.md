@@ -1,12 +1,12 @@
 # 待办：接入更多数据库
 
-已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Oracle、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入：达梦（[v0.2.1](./v0.2.1.md)）、SQL Server（[v0.2.3](./v0.2.3.md)）、ClickHouse（[v0.2.4](./v0.2.4.md)），链接是各版本的开发计划；MongoDB 还没有排版本。Elasticsearch / OpenSearch 还有下面没勾上的 P2；Oracle 在 [v0.2.0](./v0.2.0.md) 里全部做完，发布之后开始达梦。
+已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Oracle、达梦、SQL Server、ClickHouse、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。MongoDB 还没有排版本。Elasticsearch / OpenSearch 还有下面没勾上的 P2；Oracle（[v0.2.0](./v0.2.0.md)）、达梦（[v0.2.1](./v0.2.1.md)）、SQL Server（[v0.2.3](./v0.2.3.md)）和 ClickHouse（[v0.2.4](./v0.2.4.md)）的功能已经写完，链接是各版本的开发计划，接下来按 [v0.2x测试.md](./v0.2x测试.md) 统一测试。
 
-优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。Oracle、达梦、SQL Server 和 ClickHouse 例外：每种数据库的 P0、P1、P2 在同一个版本里全部做完，才发布并开始下一种，优先级只表示先做哪个。
+优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。Oracle、达梦、SQL Server 和 ClickHouse 例外：每种数据库的 P0、P1、P2 在同一个版本里全部做完，才开始下一种，优先级只表示先做哪个。
 
 ## 约定
 
-- SQL 类（达梦、SQL Server、ClickHouse）实现 `Session`，差异放在 `Dialect` 和能力声明里。能读出统一结构模型并补上类型映射的，自动支持数据传输、数据同步和结构同步。
+- SQL 类实现 `Session`，差异放在 `Dialect` 和能力声明里。能读出统一结构模型并补上类型映射的，自动支持数据传输、数据同步和结构同步。
 - 实时语法检查：在 `core/sql/lint` 里补上 sqlparser 方言、要检查的语句范围和版本规则，并实现 `Session::lint_info`（版本、表名大小写、不带前缀的表名的查找范围，以及同一连接下各库或模式的表）。没实现时只做结构检查，不检查表和列。
 - MongoDB 新增 `DocSession`，单独的对象树、数据视图和查询编辑器，共用连接管理、SSH 隧道、密码存储、标签框架、导入导出任务框架。
 - Elasticsearch 和 OpenSearch 共用一套 HTTP 客户端，对象是索引和文档。文档的表格、JSON 展示与 MongoDB 同一套交互，查询用 Query DSL，不实现 `Session`。连接类型分开选，也可以根据根路径返回的版本信息识别。
@@ -47,73 +47,73 @@
 
 ## 达梦
 
-在 `dm-rust`（纯 Rust，不用安装客户端）的基础上修改。只支持 DM8。v0.2.1 做完下面全部功能。
+在 `dm-rust`（纯 Rust，不用安装客户端）的基础上修改。只支持 DM8。v0.2.1 已经写完下面全部功能，还没有统一测试，见 [v0.2x测试.md](./v0.2x测试.md)。
 
-- [ ] P0 主机、端口（默认 5236）、用户名密码、默认模式；SSL，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
-- [ ] P0 对象树：模式 → 表、视图、物化视图、函数、存储过程、触发器、序列，按需加载；查看 DDL
-- [ ] P0 语法高亮，表名、列名补全；SQL 按分号拆分，PL/SQL 块以单独一行的 `/` 结束
-- [ ] P0 执行、分批读取、取消；`PRINT`、`DBMS_OUTPUT` 与影响行数按顺序显示在消息页；标出出错的行
-- [ ] P0 自动提交和手动提交；只读连接
-- [ ] P0 分页、排序、筛选、编辑；自增列新增行时不写，粘贴整行时保留原值
-- [ ] P0 类型：整数、`DECIMAL`、浮点、`CHAR`、`VARCHAR`、`CLOB`、`BLOB`、二进制、日期时间（含时区）、`INTERVAL`、`BIT`
-- [ ] P0 UTF-8 和 GB18030 的实例；区分和不区分大小写的实例
-- [ ] P1 导出、导入、转储为 SQL、运行 SQL 文件
-- [ ] P1 执行计划
-- [ ] P1 表设计器：字段、自增列、主键、唯一和检查约束、外键、索引、注释
-- [ ] P1 与 MySQL、PostgreSQL、SQLite 互传；同类型之间的结构同步、数据同步
-- [ ] P1 视图、函数、存储过程、包的编辑和执行（参数、OUT 参数）
-- [ ] P1 触发器的编辑、启用和停用；序列的新建和修改
-- [ ] P1 会话列表（`V$SESSIONS`），结束会话；参数和状态
-- [ ] P2 用户、角色和权限
-- [ ] P2 国密加密（SM4、国密 SSL）
+- [x] P0 主机、端口（默认 5236）、用户名密码、默认模式；SSL，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
+- [x] P0 对象树：模式 → 表、视图、物化视图、函数、存储过程、触发器、序列，按需加载；查看 DDL
+- [x] P0 语法高亮，表名、列名补全；SQL 按分号拆分，PL/SQL 块以单独一行的 `/` 结束
+- [x] P0 执行、分批读取、取消；`PRINT`、`DBMS_OUTPUT` 与影响行数按顺序显示在消息页；标出出错的行
+- [x] P0 自动提交和手动提交；只读连接
+- [x] P0 分页、排序、筛选、编辑；自增列新增行时不写，粘贴整行时保留原值
+- [x] P0 类型：整数、`DECIMAL`、浮点、`CHAR`、`VARCHAR`、`CLOB`、`BLOB`、二进制、日期时间（含时区）、`INTERVAL`、`BIT`
+- [x] P0 UTF-8 和 GB18030 的实例；区分和不区分大小写的实例
+- [x] P1 导出、导入、转储为 SQL、运行 SQL 文件
+- [x] P1 执行计划
+- [x] P1 表设计器：字段、自增列、主键、唯一和检查约束、外键、索引、注释
+- [x] P1 与 MySQL、PostgreSQL、SQLite 互传；同类型之间的结构同步、数据同步
+- [x] P1 视图、函数、存储过程、包的编辑和执行（参数、OUT 参数）
+- [x] P1 触发器的编辑、启用和停用；序列的新建和修改
+- [x] P1 会话列表（`V$SESSIONS`），结束会话；参数和状态
+- [x] P2 用户、角色和权限
+- [x] P2 国密加密（SM4、国密 SSL）
 
 ## SQL Server
 
-`mssql-tds`（微软维护的 TDS 驱动）。2012 及以上、Azure SQL Database。v0.2.3 做完下面全部功能。
+`mssql-tds`（微软维护的 TDS 驱动）。2012 及以上、Azure SQL Database。v0.2.3 已经写完下面全部功能，还没有连过真实的服务器，见 [v0.2x测试.md](./v0.2x测试.md)。
 
-- [ ] P0 主机、端口（默认 1433）、实例名（SQL Server Browser 的 UDP 1434）；SQL Server 身份验证
-- [ ] P0 加密：关闭 / 优先 / 必须，信任服务器证书，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
-- [ ] P0 对象树：数据库 → 模式 → 表、视图，按需加载；`USE` 后跟随当前库
-- [ ] P0 语法高亮；按 `GO` 拆分批次（`GO n` 重复 n 次，`GO` 必须单独一行）
-- [ ] P0 执行、取消（attention 包）、多结果集；出错位置按批次内行号换算成 UTF-16 偏移
-- [ ] P0 `PRINT`、`RAISERROR` 等消息与影响行数按顺序显示在消息页
-- [ ] P0 分页（`OFFSET ... FETCH`）、排序、筛选、编辑；有 `IDENTITY` 的表新增行不写自增列
-- [ ] P0 类型：`datetime2`、`datetimeoffset`、`money`、`decimal(38)`、`uniqueidentifier`、`xml`、`nvarchar(max)`、`varbinary(max)`、`sql_variant`、`hierarchyid`；`geography` / `geometry` 显示为 WKT；`rowversion` 只读
-- [ ] P1 Windows 身份验证：Windows 用当前用户（SSPI），macOS、Linux 用 Kerberos
-- [ ] P1 从 Navicat、DBeaver 导入 SQL Server 连接
-- [ ] P1 列出函数、存储过程、触发器、序列、同义词、用户定义类型，查看 DDL
-- [ ] P1 触发器的编辑、启用和停用；序列的新建和修改
-- [ ] P1 对象列表页；由系统视图拼出表的 DDL
-- [ ] P1 执行计划：`SET SHOWPLAN_XML ON`，显示为树，标出扫描和估计行数
-- [ ] P1 手动提交；表名、列名补全
-- [ ] P1 表设计器：字段（`IDENTITY`、计算列、排序规则）、聚集和非聚集索引、包含列、筛选索引、外键、唯一和检查约束；注释用 `MS_Description`
-- [ ] P1 视图、函数、存储过程编辑和执行（参数、OUTPUT、返回值）
-- [ ] P1 导出、导入、转储为 SQL、运行 SQL 文件（按 `GO` 拆分）
-- [ ] P1 与 MySQL、PostgreSQL、SQLite 互传；类型映射含 `NVARCHAR`、`BIT`、`DATETIMEOFFSET`、`UNIQUEIDENTIFIER`、`MONEY`；写入用 TDS 批量插入
-- [ ] P1 同类型之间的结构同步、数据同步
-- [ ] P1 进程列表（`sys.dm_exec_sessions`、`sys.dm_exec_requests`），`KILL` 结束会话
-- [ ] P1 服务器配置（`sys.configurations`）和状态
-- [ ] P2 Microsoft Entra ID 认证
-- [ ] P2 SQL Server 代理作业
-- [ ] P2 登录名、用户、角色和权限
+- [x] P0 主机、端口（默认 1433）、实例名（SQL Server Browser 的 UDP 1434）；SQL Server 身份验证
+- [x] P0 加密：关闭 / 优先 / 必须，信任服务器证书，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
+- [x] P0 对象树：数据库 → 模式 → 表、视图，按需加载；`USE` 后跟随当前库
+- [x] P0 语法高亮；按 `GO` 拆分批次（`GO n` 重复 n 次，`GO` 必须单独一行）
+- [x] P0 执行、取消（attention 包）、多结果集；出错位置按批次内行号换算成 UTF-16 偏移
+- [x] P0 `PRINT`、`RAISERROR` 等消息与影响行数按顺序显示在消息页
+- [x] P0 分页（`OFFSET ... FETCH`）、排序、筛选、编辑；有 `IDENTITY` 的表新增行不写自增列
+- [x] P0 类型：`datetime2`、`datetimeoffset`、`money`、`decimal(38)`、`uniqueidentifier`、`xml`、`nvarchar(max)`、`varbinary(max)`、`sql_variant`、`hierarchyid`；`geography` / `geometry` 显示为 WKT；`rowversion` 只读
+- [x] P1 Windows 身份验证：Windows 用当前用户（SSPI），macOS、Linux 用 Kerberos
+- [x] P1 从 Navicat、DBeaver 导入 SQL Server 连接
+- [x] P1 列出函数、存储过程、触发器、序列、同义词、用户定义类型，查看 DDL
+- [x] P1 触发器的编辑、启用和停用；序列的新建和修改
+- [x] P1 对象列表页；由系统视图拼出表的 DDL
+- [x] P1 执行计划：`SET SHOWPLAN_XML ON`，显示为树，标出扫描和估计行数
+- [x] P1 手动提交；表名、列名补全
+- [x] P1 表设计器：字段（`IDENTITY`、计算列、排序规则）、聚集和非聚集索引、包含列、筛选索引、外键、唯一和检查约束；注释用 `MS_Description`
+- [x] P1 视图、函数、存储过程编辑和执行（参数、OUTPUT、返回值）
+- [x] P1 导出、导入、转储为 SQL、运行 SQL 文件（按 `GO` 拆分）
+- [x] P1 与 MySQL、PostgreSQL、SQLite 互传；类型映射含 `NVARCHAR`、`BIT`、`DATETIMEOFFSET`、`UNIQUEIDENTIFIER`、`MONEY`；写入用 TDS 批量插入
+- [x] P1 同类型之间的结构同步、数据同步
+- [x] P1 进程列表（`sys.dm_exec_sessions`、`sys.dm_exec_requests`），`KILL` 结束会话
+- [x] P1 服务器配置（`sys.configurations`）和状态
+- [x] P2 Microsoft Entra ID 认证
+- [x] P2 SQL Server 代理作业
+- [x] P2 登录名、用户、角色和权限
 
-`mssql-tds` 0.5 不能指定 CA 文件，到时还不支持就在仓库里给它打补丁。官方测试镜像只有 x64，CI 在 x64 上跑。
+`mssql-tds` 0.5 不能指定 CA 文件，所以放在 `src-tauri/crates/mssql-tds` 里加上了这一项。官方测试镜像只有 x64，CI 在 x64 上跑。
 
 ## ClickHouse
 
-HTTP 接口。v0.2.4 做完下面全部功能。`UPDATE` / `DELETE` 是异步变更，界面要提示，默认只读，打开编辑后才能改。
+HTTP 接口。v0.2.4 已经写完下面全部功能，还没有测试，见 [v0.2x测试.md](./v0.2x测试.md)。`UPDATE` / `DELETE` 是异步变更，界面要提示，默认只读，打开编辑后才能改。
 
-- [ ] P0 HTTP / HTTPS，用户名密码，SSH 隧道
-- [ ] P0 对象树：数据库 → 表、视图、物化视图、字典
-- [ ] P0 流式读取，按 query_id `KILL QUERY` 取消；显示读取行数、字节数、耗时
-- [ ] P0 表数据浏览、筛选、排序（只读）
-- [ ] P0 类型：`Array`、`Map`、`Tuple`、`Nullable`、`LowCardinality`、`Decimal256`、`DateTime64`
-- [ ] P1 表设计：MergeTree 家族、`ORDER BY`、`PARTITION BY`、`TTL`、副本与分布式表
-- [ ] P1 编辑走 `ALTER TABLE ... UPDATE / DELETE` 或轻量删除，提交前提示异步变更
-- [ ] P1 导入导出 CSV、TSV、JSON、Parquet；大文件走 HTTP 插入并显示进度
-- [ ] P1 正在执行的查询、变更进度、分区和磁盘占用
-- [ ] P1 从 DBeaver 导入 ClickHouse 连接
-- [ ] P2 集群拓扑（`system.clusters`）
+- [x] P0 HTTP / HTTPS，用户名密码，SSH 隧道
+- [x] P0 对象树：数据库 → 表、视图、物化视图、字典
+- [x] P0 流式读取，按 query_id `KILL QUERY` 取消；显示读取行数、字节数、耗时
+- [x] P0 表数据浏览、筛选、排序（只读）
+- [x] P0 类型：`Array`、`Map`、`Tuple`、`Nullable`、`LowCardinality`、`Decimal256`、`DateTime64`
+- [x] P1 表设计：MergeTree 家族、`ORDER BY`、`PARTITION BY`、`TTL`、副本与分布式表
+- [x] P1 编辑走 `ALTER TABLE ... UPDATE / DELETE` 或轻量删除，提交前提示异步变更
+- [x] P1 导入导出 CSV、TSV、JSON、Parquet；大文件走 HTTP 插入并显示进度
+- [x] P1 正在执行的查询、变更进度、分区和磁盘占用
+- [x] P1 从 DBeaver 导入 ClickHouse 连接
+- [x] P2 集群拓扑（`system.clusters`）
 
 ## Elasticsearch / OpenSearch
 
@@ -197,6 +197,7 @@ HTTP 接口。v0.2.4 做完下面全部功能。`UPDATE` / `DELETE` 是异步变
 - [x] Oracle：`/` 拆分、`DBMS_OUTPUT` 的顺序、`NUMBER` 精度和 `TIMESTAMP WITH TIME ZONE` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
 - [ ] 达梦：`/` 拆分、消息的顺序、`DECIMAL` 精度和带时区的时间往返、取消（DBA 和普通用户）、GB18030 实例的中文和表情符号往返
 - [ ] SQL Server：`GO` 拆分、多结果集和消息的顺序、`datetimeoffset` 和 `uniqueidentifier` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
+- [ ] ClickHouse：嵌套类型、`Decimal256`、`DateTime64` 往返，返回一部分结果后出错，变更完成后逐值比较
 - [x] Elasticsearch、OpenSearch：`keyword` 与 `text`、`date`、`nested`、`geo_point` 往返，`search_after` 分页；Elasticsearch 7.10.2 OSS 和 OpenSearch 1.x 再测没有 PIT 时的翻页上限；OpenSearch 再测 SQL、PPL
 - [x] Elasticsearch、OpenSearch：导出（没有 PIT 时用 `scroll`）和 `_bulk` 导入的往返
 - [ ] MongoDB：`ObjectId`、`Long`、`Decimal128`、`Date`、`Binary`、嵌套文档和数组往返

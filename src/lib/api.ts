@@ -5,6 +5,13 @@ import type {
   ApiErrorBody,
   ApplyResult,
   BinFile,
+  EditImpact,
+  Mutation,
+  ServerCluster,
+  ServerFileFormat,
+  ServerImportReq,
+  ServerImportResult,
+  ServerStorage,
   CallReq,
   Cell,
   CellReq,
@@ -144,6 +151,7 @@ export const ErrorCode = {
   savedQueryExists: 400007,
   savedQueryNotFound: 400008,
   txFailed: 400010,
+  editPartial: 500009,
 } as const;
 
 export const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as ApiError).code : undefined);
@@ -342,6 +350,8 @@ export const routineApi = {
 
 /** 查询标签和表数据标签各自独占的会话，见 src-tauri/src/service/query.rs。 */
 export const tabApi = {
+  /** 提交前数出每处修改影响的行数，只返回不是正好一行的（caps.mutations）。 */
+  impact: (id: string, req: EditReq) => invoke<EditImpact[]>("edit_impact", { id, req }),
   open: (connId: string, database: string) => invoke<TabInfo>("tab_open", { connId, database }),
   use: (id: string, database: string) => invoke<void>("tab_use", { id, database }),
   close: (id: string) => invoke<void>("tab_close", { id }),
@@ -403,7 +413,9 @@ export const fileApi = {
   pickBinary: () => invoke<BinFile | null>("bin_file_pick"),
   /** 选择导出位置，取消时返回 null。 */
   exportPick: (name: string, format: ExportFormat) => invoke<string | null>("export_pick", { name, format }),
-  /** 在标签会话上导出，onProgress 收到已写入的行数；用 tabApi.cancel 停止。 */
+  /** 由服务器转换格式时选择保存位置。 */
+  serverExportPick: (name: string, ext: ServerFileFormat) => invoke<string | null>("server_export_pick", { name, ext }),
+  /** 在标签会话上导出，onProgress 收到已写入的行数，由服务器转换格式时是字节数；用 tabApi.cancel 停止。 */
   exportRun: (id: string, req: ExportReq, onProgress: (rows: number) => void) => {
     const channel = new Channel<number>();
     channel.onmessage = onProgress;
@@ -427,6 +439,10 @@ export const transferApi = {
   pickDump: (name: string) => invoke<string | null>("dump_pick", { name }),
   dump: (task: string, req: DumpReq, onProgress: (p: DumpProgress) => void) =>
     invoke<DumpResult>("dump_run", { task, req, channel: channel(onProgress) }),
+  pickServerImport: () => invoke<string | null>("server_import_pick"),
+  /** 文件原样发给服务器解析，进度是已发送和总共的字节数（caps.serverFormats）。 */
+  serverImport: (task: string, req: ServerImportReq, onProgress: (p: { bytes: number; total: number }) => void) =>
+    invoke<ServerImportResult>("server_import", { task, req, channel: channel(onProgress) }),
   pickImport: () => invoke<string | null>("import_pick"),
   preview: (path: string, source: SourceOptions, kind: DbKind) => invoke<ImportPreview>("import_preview", { path, source, kind }),
   import: (task: string, req: ImportReq, onProgress: (p: ImportProgress) => void) =>
@@ -535,6 +551,12 @@ export const profileApi = {
 
 /** 服务器监控，见 src-tauri/src/commands/db.rs。 */
 export const serverApi = {
+  /** 后台变更，database、table 为空时列出全部（caps.mutations）。 */
+  mutations: (id: string, database = "", table = "") => invoke<Mutation[]>("mutation_list", { id, database, table }),
+  killMutation: (id: string, m: Pick<Mutation, "database" | "table" | "id">) =>
+    invoke<void>("mutation_kill", { id, database: m.database, table: m.table, mutation: m.id }),
+  storage: (id: string) => invoke<ServerStorage>("server_storage", { id }),
+  cluster: (id: string) => invoke<ServerCluster>("server_cluster", { id }),
   processes: (id: string) => invoke<Grid>("server_processes", { id }),
   /** queryOnly 时只中断正在执行的语句，连接保留。 */
   /** pid 是进程列表第一列的值。 */

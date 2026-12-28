@@ -1,9 +1,13 @@
 //! 用户和权限：按用户和权限页的修改生成建用户、改属性、授权、授予角色和撤销的语句。
 
+mod dameng;
+mod mssql;
 mod oracle;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use dameng::script as dameng_script;
+pub use mssql::{drop_mapped, script as mssql_script};
 pub use oracle::{ADMIN_PRIVILEGES, script as oracle_script};
 
 use super::dml::text_literal;
@@ -17,6 +21,14 @@ type R<T> = Result<T, Msg>;
 
 /// SQL 预览里代替密码显示的文字。
 const MASKED: &str = "'******'";
+
+/// SQL Server 账户的验证方式：登录名和密码、Windows、Microsoft Entra ID、不能登录的数据库用户。
+pub const MSSQL_AUTH: [&str; 4] = [
+    mssql::SQL_LOGIN,
+    mssql::WINDOWS,
+    mssql::EXTERNAL,
+    mssql::NO_LOGIN,
+];
 
 /// 授权的位置：范围、库、模式、名称、列、参数。
 type Key = (GrantLevel, String, String, String, String, String);
@@ -626,6 +638,12 @@ pub fn user_statements(
     if kind == DbKind::Oracle {
         return oracle::statements(info, old, new, mask, None);
     }
+    if kind == DbKind::Dameng {
+        return dameng::statements(info, old, new, mask, None);
+    }
+    if kind == DbKind::Mssql {
+        return mssql::statements(info, old, new, mask, None);
+    }
     let g = Gen { kind, info, mask };
     let mut out = match kind {
         DbKind::Mysql => g.mysql_account(old, new)?,
@@ -775,7 +793,7 @@ impl Gen<'_> {
     }
 }
 
-/// 删除账户的语句。cascade 时连同它拥有的对象一起删除，只用于 Oracle 的用户。
+/// 删除账户的语句。cascade 时连同它拥有的对象一起删除，只用于 Oracle 和达梦的用户。
 pub fn drop_user(kind: DbKind, info: &UserInfo, user: &UserDef, cascade: bool) -> String {
     let g = Gen {
         kind,
@@ -784,9 +802,10 @@ pub fn drop_user(kind: DbKind, info: &UserInfo, user: &UserDef, cascade: bool) -
     };
     let acct = g.account(user);
     match kind {
+        DbKind::Mssql => mssql::drop(user),
         DbKind::Mysql if user.role => format!("DROP ROLE {acct}"),
         DbKind::Mysql => format!("DROP USER {acct}"),
-        DbKind::Oracle if !user.role => {
+        DbKind::Oracle | DbKind::Dameng if !user.role => {
             format!("DROP USER {acct}{}", if cascade { " CASCADE" } else { "" })
         }
         _ => format!("DROP ROLE {acct}"),

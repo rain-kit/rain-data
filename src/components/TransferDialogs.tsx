@@ -2,7 +2,7 @@ import { ArrowLeft, ArrowRight, FileUp, FolderOpen, Key, Loader2, Play, ShieldAl
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage, transferApi } from "../lib/api";
 import { useDb } from "../lib/db";
-import { fileName, formatDuration, formatNumber } from "../lib/format";
+import { fileName, formatBytes, formatDuration, formatNumber } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, objRef } from "../lib/objects";
 import { useToast } from "../lib/store";
@@ -20,6 +20,8 @@ import type {
   ObjRef,
   RunFileProgress,
   RunFileResult,
+  ServerFileFormat,
+  ServerImportResult,
   SourceOptions,
 } from "../lib/types";
 import KindIcon from "./KindIcon";
@@ -259,7 +261,7 @@ export function RunFileDialog({ target, onClose, onDone }: { target: ObjTarget; 
   );
 }
 
-const DUMP_KINDS = ["table", "view", "materializedView", "sequence", "type", "function", "procedure", "package", "synonym", "trigger", "event"] as const;
+const DUMP_KINDS = ["table", "view", "materializedView", "dictionary", "sequence", "type", "function", "procedure", "package", "synonym", "trigger", "event"] as const;
 
 /** 转储为 SQL 文件：选择对象和内容。selected 为空时默认全选。 */
 export function DumpDialog({ target, selected, onClose }: { target: ObjTarget; selected?: ObjRef[]; onClose: () => void }) {
@@ -422,6 +424,163 @@ export function formatOf(path: string): Partial<SourceOptions> {
   return { format: "csv", delimiter: ext === "tsv" ? "\t" : "," };
 }
 
+const SERVER_FORMATS: { value: ServerFileFormat; label: string }[] = [
+  { value: "csv", label: "CSV" },
+  { value: "tsv", label: "TSV" },
+  { value: "json", label: "JSON" },
+  { value: "parquet", label: "Parquet" },
+];
+
+function serverFormatOf(path: string): ServerFileFormat | null {
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  if (["json", "ndjson", "jsonl"].includes(ext)) return "json";
+  if (ext === "parquet" || ext === "csv" || ext === "tsv") return ext;
+  return ext === "tab" ? "tsv" : null;
+}
+
+/** 把文件原样发给服务器解析并写入表（caps.serverFormats），按列名对应字段，适合很大的文件。 */
+export function ServerImportDialog({ target, table, onClose, onDone }: { target: ObjTarget; table: string; onClose: () => void; onDone: () => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const db = useDb();
+  const { conn } = target;
+  const [path, setPath] = useState("");
+  const [format, setFormat] = useState<ServerFileFormat>("csv");
+  const [header, setHeader] = useState(true);
+  const [delimiter, setDelimiter] = useState(",");
+  const [encoding, setEncoding] = useState("utf-8");
+  const [skipUnknown, setSkipUnknown] = useState(false);
+  const [progress, setProgress] = useState<{ bytes: number; total: number } | null>(null);
+  const [result, setResult] = useState<ServerImportResult | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const task = useRef<string | null>(null);
+  const running = progress !== null;
+
+  const pick = async () => {
+    try {
+      const p = await transferApi.pickServerImport();
+      if (!p) return;
+      setPath(p);
+      setResult(null);
+      setFormat((f) => serverFormatOf(p) ?? f);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  const run = async () => {
+    if (!(await db.open(conn.id))) return;
+    const id = transferApi.newTask();
+    task.current = id;
+    setResult(null);
+    setProgress({ bytes: 0, total: 0 });
+    try {
+      const r = await transferApi.serverImport(
+        id,
+        { connId: conn.id, database: target.database, table, path, format, header, delimiter: format === "csv" ? delimiter : "\t", array: false, encoding, skipUnknown },
+        setProgress,
+      );
+      setResult(r);
+      onDone();
+    } catch (e) {
+      toast.error(e);
+      // 出错前已经写入的数据不会撤销，表里可能多了行。
+      onDone();
+    } finally {
+      task.current = null;
+      setProgress(null);
+    }
+  };
+
+  return (
+    <Dialog
+      open
+      onClose={running ? undefined : onClose}
+      title={t("transfer.serverImportTitle", { name: table })}
+      width="max-w-xl"
+      footer={
+        running ? (
+          <Button icon={<Square size={11} className="text-red-500" />} onClick={() => task.current && transferApi.cancel(task.current)}>
+            {t("query.stop")}
+          </Button>
+        ) : (
+          <>
+            <Button onClick={onClose}>{t(result ? "common.close" : "common.cancel")}</Button>
+            <Button
+              variant={conn.production ? "danger" : "primary"}
+              icon={<Play size={14} />}
+              disabled={!path}
+              onClick={() => (conn.production ? setConfirm(true) : run())}
+            >
+              {t("transfer.importStart")}
+            </Button>
+          </>
+        )
+      }
+    >
+      <div className="flex flex-col gap-4 pb-2">
+        <Field label={t("transfer.file")} hint={t("transfer.serverImportHint")}>
+          <FilePicker path={path} disabled={running} onPick={pick} />
+        </Field>
+        <Field label={t("transfer.format")}>
+          <Segmented value={format} options={SERVER_FORMATS} onChange={(f) => !running && setFormat(f)} />
+        </Field>
+        {format !== "parquet" && (
+          <div className="grid grid-cols-2 gap-x-4 gap-y-3">
+            <Field label={t("transfer.encoding")}>
+              <Select value={encoding} options={ENCODINGS} disabled={running} onChange={setEncoding} />
+            </Field>
+            {format === "csv" && (
+              <Field label={t("export.delimiter")}>
+                <Select
+                  value={delimiter}
+                  disabled={running}
+                  options={[
+                    { value: ",", label: t("export.comma") },
+                    { value: "\t", label: t("export.tab") },
+                    { value: ";", label: t("export.semicolon") },
+                    { value: "|", label: t("export.pipe") },
+                  ]}
+                  onChange={setDelimiter}
+                />
+              </Field>
+            )}
+          </div>
+        )}
+        {(format === "csv" || format === "tsv") && (
+          <SwitchRow title={t("transfer.header")} desc={t("transfer.serverHeaderDesc")} checked={header} disabled={running} onChange={setHeader} />
+        )}
+        <SwitchRow title={t("transfer.skipUnknown")} desc={t("transfer.skipUnknownDesc")} checked={skipUnknown} disabled={running} onChange={setSkipUnknown} />
+        <ProductionWarning target={target} />
+        {progress && (
+          <div className="flex flex-col gap-1.5">
+            <ProgressBar value={progress.total ? progress.bytes / progress.total : null} />
+            <span className="flex items-center gap-1.5 text-xs text-muted">
+              <Loader2 size={12} className="animate-spin" />
+              {t("transfer.serverImportProgress", { size: formatBytes(progress.bytes), total: formatBytes(progress.total) })}
+            </span>
+          </div>
+        )}
+        {result && (
+          <div className={cx("text-xs", result.cancelled ? "text-amber-600 dark:text-amber-400" : "text-muted")}>
+            {result.cancelled
+              ? t("transfer.serverImportStopped")
+              : t("transfer.serverImportDone", { n: formatNumber(result.rows), time: formatDuration(result.elapsedMs) })}
+          </div>
+        )}
+      </div>
+      <Confirm
+        open={confirm}
+        title={t("conn.productionConfirmTitle")}
+        message={t("transfer.productionImport", { name: conn.name })}
+        danger
+        onConfirm={run}
+        onClose={() => setConfirm(false)}
+      />
+    </Dialog>
+  );
+}
+
 /** 文件名去掉扩展名，作为新建表的默认名称。 */
 const stem = (path: string) => fileName(path).replace(/\.[^.]*$/, "").replace(/[^\p{L}\p{N}_]+/gu, "_");
 
@@ -551,7 +710,7 @@ export function ImportWizard({ target, table, onClose, onDone }: { target: ObjTa
         setProgress,
       );
       setResult(r);
-      if (!r.rolledBack && !r.cancelled) onDone();
+      if (r.kept || (!r.rolledBack && !r.cancelled)) onDone();
     } catch (e) {
       toast.error(e);
     } finally {
@@ -678,7 +837,7 @@ export function ImportWizard({ target, table, onClose, onDone }: { target: ObjTa
             value={mode}
             onChange={setMode}
             options={(["append", "update", "upsert", "replace"] as const)
-              .filter((m) => !create || m === "append" || m === "replace")
+              .filter((m) => (!create && conn.caps.transactions) || m === "append" || m === "replace")
               .map((m) => ({ value: m, label: t(`transfer.mode.${m}`) }))}
           />
         </Field>
@@ -755,7 +914,7 @@ export function ImportWizard({ target, table, onClose, onDone }: { target: ObjTa
   } else {
     body = (
       <div className="flex flex-col gap-4">
-        <SwitchRow title={t("transfer.continueOnError")} desc={t("transfer.continueImportDesc")} checked={goOn} disabled={running} onChange={setGoOn} />
+        <SwitchRow title={t("transfer.continueOnError")} desc={t(conn.caps.transactions ? "transfer.continueImportDesc" : "transfer.continueKeptDesc")} checked={goOn} disabled={running} onChange={setGoOn} />
         <SwitchRow title={t("transfer.emptyAsNull")} checked={emptyAsNull} disabled={running} onChange={setEmptyAsNull} />
         <ProductionWarning target={target} />
         {progress && (
@@ -774,7 +933,9 @@ export function ImportWizard({ target, table, onClose, onDone }: { target: ObjTa
         {result && (
           <div className="flex flex-col gap-2">
             <div className={cx("text-xs", result.errors || result.rolledBack ? "text-red-600 dark:text-red-400" : "text-muted")}>
-              {result.cancelled
+              {result.kept
+                ? t(result.cancelled ? "transfer.importStoppedKept" : "transfer.importFailedKept", { imported: formatNumber(result.imported) })
+                : result.cancelled
                 ? t("transfer.importCancelled")
                 : result.rolledBack
                   ? t("transfer.importRolledBack")

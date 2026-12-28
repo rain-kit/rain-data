@@ -11,11 +11,11 @@ use tokio::sync::mpsc;
 use tracing::info;
 
 use super::pool::DbPool;
-use super::sqlfile::{Discard, MAX_LOG};
+use super::sqlfile::{Discard, MAX_LOG, snippet};
 use super::task::{TaskCtl, Throttle};
-use crate::core::db::{DbKind, Session, query_scalar};
+use crate::core::db::{DbKind, Session, query_scalar, query_strings};
 use crate::core::import::{self, Mode, ReadError, Row, RowSink, SourceOptions, Target};
-use crate::core::sql::dml;
+use crate::core::sql::{design, dml, tsql_objects};
 use crate::core::sync::type_map::{is_binary, is_bit};
 use crate::error::{self, ApiError, ApiResult};
 
@@ -104,6 +104,8 @@ pub struct ImportResult {
     pub cancelled: bool,
     /// 出错停止，已经回滚。
     pub rolled_back: bool,
+    /// 没有事务的数据库出错停止或取消，imported 是已经写入、不会撤销的行数。
+    pub kept: bool,
     pub log: Vec<RowError>,
 }
 
@@ -182,6 +184,8 @@ impl RowSink for Sender {
 struct Importer<'a> {
     session: Box<dyn Session>,
     target: Target<'a>,
+    /// 和 target.columns 对应的列类型。
+    types: &'a [String],
     continue_on_error: bool,
     p: ImportProgress,
     log: Vec<RowError>,
@@ -208,19 +212,71 @@ impl Importer<'_> {
 
     /// 执行一条语句，跳过模式下用保存点包起来，出错时只撤销这一条。
     async fn guarded(&mut self, sql: &str) -> Result<(), crate::core::db::DbError> {
-        if !self.continue_on_error {
+        let kind = self.target.kind;
+        if !self.continue_on_error || !kind.caps().transactions {
             return self.exec(sql).await;
         }
-        self.exec(&format!("SAVEPOINT {SAVEPOINT}")).await?;
+        self.exec(&dml::savepoint(kind, SAVEPOINT)).await?;
         match self.exec(sql).await {
-            Ok(()) => self.exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}")).await,
+            Ok(()) => self.release().await,
             Err(e) => {
-                if !e.connection_lost {
-                    self.exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
-                        .await?;
+                if self.tx_lost() {
+                    self.halted = true;
+                } else if !e.connection_lost {
+                    self.exec(&dml::rollback_to(kind, SAVEPOINT)).await?;
                 }
                 Err(e)
             }
+        }
+    }
+
+    async fn release(&mut self) -> Result<(), crate::core::db::DbError> {
+        match dml::release(self.target.kind, SAVEPOINT) {
+            Some(sql) => self.exec(&sql).await,
+            None => Ok(()),
+        }
+    }
+
+    /// SQL Server 的有些错误会回滚整个事务，前面写入的行也没有了，不能再继续。
+    fn tx_lost(&self) -> bool {
+        self.target.kind == DbKind::Mssql && self.session.in_transaction() == Some(false)
+    }
+
+    /// SQL Server 的文本转换出错会回滚整个事务，写入前先查出这些行，记为出错并去掉。
+    async fn check(&mut self, rows: &mut Vec<(u64, Row)>) {
+        if self.target.kind != DbKind::Mssql || !self.continue_on_error {
+            return;
+        }
+        let refs: Vec<&Row> = rows.iter().map(|(_, r)| r).collect();
+        let Some(sql) = tsql_objects::conversion_check(self.types, &refs) else {
+            return;
+        };
+        // 查不出来时照常写入，由写入的语句报错。
+        let Ok(found) = query_strings(&mut *self.session, &sql).await else {
+            return;
+        };
+        let mut bad: Vec<(usize, usize)> = found
+            .iter()
+            .filter_map(|r| {
+                let at = |i: usize| r.get(i)?.as_deref()?.parse::<usize>().ok();
+                Some((at(0)?, at(1)?))
+            })
+            .filter(|(n, _)| *n < rows.len())
+            .collect();
+        bad.sort_unstable();
+        for &(n, at) in &bad {
+            let msg = msg!(
+                "err.mssql.convert",
+                "列 {column} 的值 {value} 不能转换成 {ty}",
+                column = &self.target.columns[at],
+                value = rows[n].1[at].as_deref().map(snippet).unwrap_or_default(),
+                ty = &self.types[at]
+            );
+            let text = "conversion failed";
+            self.fail(rows[n].0, crate::core::db::DbError::new(text).because(msg));
+        }
+        for (n, _) in bad.iter().rev() {
+            rows.remove(*n);
         }
     }
 
@@ -240,8 +296,12 @@ impl Importer<'_> {
     }
 
     async fn flush(&mut self, batch: &mut Vec<(u64, Row)>) {
-        let rows = std::mem::take(batch);
+        let mut rows = std::mem::take(batch);
         if rows.is_empty() || self.halted {
+            return;
+        }
+        self.check(&mut rows).await;
+        if rows.is_empty() {
             return;
         }
         if self.target.mode == Mode::Update || rows.len() == 1 {
@@ -256,16 +316,27 @@ impl Importer<'_> {
         let refs: Vec<&Row> = rows.iter().map(|(_, r)| r).collect();
         let sql = self.target.insert(&refs);
         // 整批失败时撤销这一批，再逐行执行找出出错的行。
+        let kind = self.target.kind;
+        let tx = kind.caps().transactions;
         let r = async {
-            self.exec(&format!("SAVEPOINT {SAVEPOINT}")).await?;
+            if !tx {
+                // 一条 INSERT 出错时整条都不写入，不用保存点。
+                return match self.exec(&sql).await {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.connection_lost => Err(e),
+                    Err(_) => Ok(false),
+                };
+            }
+            self.exec(&dml::savepoint(kind, SAVEPOINT)).await?;
             match self.exec(&sql).await {
-                Ok(()) => self
-                    .exec(&format!("RELEASE SAVEPOINT {SAVEPOINT}"))
-                    .await
-                    .map(|_| true),
+                Ok(()) => self.release().await.map(|_| true),
                 Err(e) if e.connection_lost => Err(e),
+                Err(e) if self.tx_lost() => {
+                    self.halted = true;
+                    Err(e)
+                }
                 Err(_) => self
-                    .exec(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
+                    .exec(&dml::rollback_to(kind, SAVEPOINT))
                     .await
                     .map(|_| false),
             }
@@ -300,11 +371,18 @@ pub async fn run(
     if req.columns.is_empty() || req.table.trim().is_empty() {
         return Err(error::IMPORT_NO_MAPPING.err());
     }
+    let atomic = kind.caps().transactions;
+    // ClickHouse 的主键不保证唯一，不能按它更新。
+    if !atomic && matches!(req.mode, Mode::Update | Mode::Upsert) {
+        return Err(error::IMPORT_NO_KEY.err());
+    }
     let started = Instant::now();
     let table = kind.qualified(&req.database, &req.schema, &req.table);
     let columns: Vec<String> = req.columns.iter().map(|c| c.target.clone()).collect();
     let mut key = Vec::new();
     let types: Vec<String>;
+    // 达梦、SQL Server 往自增列写入文件里的值要先打开开关，会话用完就关闭，不用恢复。
+    let mut identity = false;
     let create_sql = if req.create {
         if matches!(req.mode, Mode::Update | Mode::Upsert) {
             return Err(error::IMPORT_NO_KEY.err());
@@ -331,6 +409,12 @@ pub async fn run(
             })
             .collect::<Result<Vec<_>, _>>();
         types = found.map_err(|c| error::PARAM_INVALID.cause(c))?;
+        identity = matches!(kind, DbKind::Dameng | DbKind::Mssql)
+            && req.mode != Mode::Update
+            && meta
+                .columns
+                .iter()
+                .any(|m| m.auto_increment && columns.contains(&m.name));
         if matches!(req.mode, Mode::Update | Mode::Upsert) {
             if meta.key.is_empty() || !meta.key.iter().all(|k| columns.contains(k)) {
                 return Err(error::IMPORT_NO_KEY.err());
@@ -362,6 +446,7 @@ pub async fn run(
             binary: &binary,
             bits: &bits,
         },
+        types: &types,
         continue_on_error: req.continue_on_error,
         p: ImportProgress::default(),
         log: Vec::new(),
@@ -372,9 +457,19 @@ pub async fn run(
         if let Some(sql) = &create_sql {
             im.exec(sql).await?;
         }
-        im.exec(dml::begin(kind)).await?;
+        if atomic {
+            im.exec(dml::begin(kind)).await?;
+        }
         if req.mode == Mode::Replace {
-            im.exec(&format!("DELETE FROM {table}")).await?;
+            let verb = if atomic {
+                "DELETE FROM"
+            } else {
+                "TRUNCATE TABLE"
+            };
+            im.exec(&format!("{verb} {table}")).await?;
+        }
+        if identity {
+            im.exec(&design::identity_insert(&table, true)).await?;
         }
         Ok::<_, crate::core::db::DbError>(())
     }
@@ -433,15 +528,27 @@ pub async fn run(
     } else {
         read_result.err().map(read_error)
     };
-    let rolled_back = im.halted || file_error.is_some();
-    let end = if cancelled || rolled_back {
+    let failed = im.halted || file_error.is_some();
+    let rolled_back = failed && atomic;
+    let kept = !atomic && (failed || cancelled);
+    let end = if !atomic {
+        Ok(())
+    } else if cancelled || rolled_back {
         im.exec("ROLLBACK").await
     } else {
         im.exec("COMMIT").await
     };
     im.session.close().await;
     if let Some(e) = file_error {
-        return Err(e);
+        if im.p.imported == 0 || atomic {
+            return Err(e);
+        }
+        // 前面的行已经写入，和行数一起报告。
+        im.p.errors += 1;
+        im.log.push(RowError {
+            row: im.p.read + 1,
+            error: e,
+        });
     }
     if !cancelled && !rolled_back {
         end?;
@@ -458,7 +565,7 @@ pub async fn run(
     );
     Ok(ImportResult {
         read: im.p.read,
-        imported: if rolled_back || cancelled {
+        imported: if rolled_back || (cancelled && atomic) {
             0
         } else {
             im.p.imported
@@ -467,6 +574,7 @@ pub async fn run(
         elapsed_ms,
         cancelled,
         rolled_back,
+        kept,
         log: im.log,
     })
 }

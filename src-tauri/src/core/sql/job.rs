@@ -1,6 +1,10 @@
-//! 定时作业（Oracle 的 `DBMS_SCHEDULER`）：模型，以及新建、修改和操作作业的 PL/SQL。
+//! 定时作业：模型，以及新建、修改和操作作业的语句。Oracle 是 `DBMS_SCHEDULER`，SQL Server 是代理作业。
+
+mod agent;
 
 use serde::{Deserialize, Serialize};
+
+pub use agent::{AgentDef, AgentSchedule, AgentStep};
 
 use super::dml::text_literal;
 use crate::core::db::DbKind;
@@ -75,6 +79,9 @@ pub struct JobDef {
     pub logging: String,
     /// 运行外部程序和脚本用的凭据，写成 `模式.名称`。
     pub credential: String,
+    /// SQL Server 代理作业的步骤和计划；不为空时只用上面的 owner、name、enabled 和 comments。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentDef>,
 }
 
 /// 作业页的状态信息，只用于显示。
@@ -111,6 +118,9 @@ pub struct JobRun {
     pub cpu: String,
     pub info: String,
     pub output: String,
+    /// SQL Server 代理作业的第几步，整个作业的记录为空。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub step: String,
 }
 
 /// 编辑作业时可以选的内容，名称都写成 `模式.名称`。
@@ -124,6 +134,12 @@ pub struct JobInfo {
     pub schedules: Vec<String>,
     pub classes: Vec<String>,
     pub credentials: Vec<String>,
+    /// SQL Server 代理：types 是步骤的类型，classes 是作业类别，credentials 是代理账户。
+    pub agent: bool,
+    /// 代理服务没有启动，作业不会运行。
+    pub stopped: bool,
+    pub owners: Vec<String>,
+    pub databases: Vec<String>,
 }
 
 /// 对作业的操作。
@@ -177,7 +193,10 @@ fn reference(s: &str) -> String {
 }
 
 /// 操作作业的语句。
-pub fn op(owner: &str, name: &str, op: JobOp) -> R<String> {
+pub fn op(kind: DbKind, owner: &str, name: &str, op: JobOp) -> R<String> {
+    if kind == DbKind::Mssql {
+        return agent::op(name, op);
+    }
     let job = target(owner, name)?;
     let call = match op {
         JobOp::Enable => format!("ENABLE({job})"),
@@ -334,6 +353,9 @@ fn block(lines: &[String]) -> String {
 
 /// 新建作业的语句。
 pub fn create(d: &JobDef) -> R<String> {
+    if let Some(a) = &d.agent {
+        return agent::create(d, a);
+    }
     check(d)?;
     let job = target(&d.owner, &d.name)?;
     let mut p = vec![("job_name", job.clone())];
@@ -406,6 +428,9 @@ pub fn create(d: &JobDef) -> R<String> {
 
 /// 修改作业的语句，没有修改时为 None。先停用再改，全部改好后才启用，中途出错时作业保持停用。
 pub fn alter(old: &JobDef, new: &JobDef) -> R<Option<String>> {
+    if let (Some(oa), Some(na)) = (&old.agent, &new.agent) {
+        return agent::alter((old, oa), (new, na));
+    }
     if (old.owner.trim(), old.name.trim()) != (new.owner.trim(), new.name.trim()) {
         return Err(msg!("err.job.rename", "作业不能改名，也不能换模式"));
     }
@@ -778,7 +803,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            op("S", "J", JobOp::Run)
+            op(DbKind::Oracle, "S", "J", JobOp::Run)
                 .unwrap()
                 .contains("RUN_JOB('\"S\".\"J\"', use_current_session => FALSE)")
         );

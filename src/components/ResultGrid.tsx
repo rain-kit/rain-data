@@ -133,7 +133,7 @@ export interface GridEdit {
   canPick?: (c: number) => boolean;
   onPick?: (r: number, c: number) => void;
   /** 这一列不能编辑（例如查询结果里不是直接取自表的列）。 */
-  readOnly?: (c: number) => boolean;
+  readOnly?: (c: number, r: number) => boolean;
   /** 这一列的值从固定选项里取（枚举、SET、布尔），编辑时显示下拉列表。 */
   choice?: (c: number) => ColumnChoice | null;
   /** 粘贴的行超出最后一行时在末尾新增 n 行；不传时多出的部分丢掉。 */
@@ -620,7 +620,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
     return next >= 0 ? next : order.length - 1;
   };
 
-  const canEdit = (r: number, c: number) => !!edit && edit.rowMark(r) !== "deleted" && !edit.readOnly?.(c);
+  const canEdit = (r: number, c: number) => !!edit && edit.rowMark(r) !== "deleted" && !edit.readOnly?.(c, r);
   const canPick = (r: number, c: number) => canEdit(r, c) && !!edit!.onPick && !!edit!.canPick?.(c);
   /** 写入的单元格（c 为列下标）：选中多个单元格时是选区里所有能编辑的，否则只有 (r, c)。 */
   const editTargets = (r: number, c: number): [number, number][] => {

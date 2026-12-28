@@ -10,6 +10,7 @@ pub(crate) enum Product {
     MySql,
     MariaDb,
     Postgres,
+    Mssql,
 }
 
 impl Product {
@@ -18,6 +19,7 @@ impl Product {
             Product::MySql => "MySQL",
             Product::MariaDb => "MariaDB",
             Product::Postgres => "PostgreSQL",
+            Product::Mssql => "SQL Server",
         }
     }
 }
@@ -52,6 +54,17 @@ impl Ver {
     fn show(self, product: Product) -> String {
         let (major, minor) = (self.major, self.minor);
         match (product, self.patch) {
+            // 用产品的年份，内部版本号很少有人认得。
+            (Product::Mssql, _) => match major {
+                11 => "2012".into(),
+                12 => "2014".into(),
+                13 => "2016".into(),
+                14 => "2017".into(),
+                15 => "2019".into(),
+                16 => "2022".into(),
+                17 => "2025".into(),
+                _ => format!("{major}.{minor}"),
+            },
             (Product::Postgres, _) if major >= 10 => major.to_string(),
             (Product::Postgres, Some(0) | None) | (_, None) => format!("{major}.{minor}"),
             (_, Some(p)) => format!("{major}.{minor}.{p}"),
@@ -141,6 +154,9 @@ pub(crate) fn detect(kind: DbKind, version: &str) -> Option<(Product, Ver)> {
             }
             Some((Product::Postgres, ver))
         }
+        // Azure 总是最新的。
+        DbKind::Mssql if version.starts_with("Azure") => Some((Product::Mssql, Ver::new(99, 0, 0))),
+        DbKind::Mssql => Some((Product::Mssql, parse_ver(version.trim())?)),
         _ => None,
     }
 }
@@ -162,7 +178,49 @@ enum Feature {
     DoubleColon,
     Fetch,
     WithTies,
+    Limit,
+    /// SQL Server 某个版本才有的函数，在 [`MSSQL_FUNCTIONS`] 里的位置。
+    Function(usize),
 }
+
+/// SQL Server 的函数和开始支持它的版本。
+const MSSQL_FUNCTIONS: &[(&str, u32)] = &[
+    ("CONCAT", 11),
+    ("FORMAT", 11),
+    ("IIF", 11),
+    ("CHOOSE", 11),
+    ("EOMONTH", 11),
+    ("DATEFROMPARTS", 11),
+    ("TRY_CAST", 11),
+    ("TRY_CONVERT", 11),
+    ("TRY_PARSE", 11),
+    ("STRING_SPLIT", 13),
+    ("STRING_ESCAPE", 13),
+    ("OPENJSON", 13),
+    ("JSON_VALUE", 13),
+    ("JSON_QUERY", 13),
+    ("JSON_MODIFY", 13),
+    ("ISJSON", 13),
+    ("DATEDIFF_BIG", 13),
+    ("COMPRESS", 13),
+    ("DECOMPRESS", 13),
+    ("STRING_AGG", 14),
+    ("CONCAT_WS", 14),
+    ("TRANSLATE", 14),
+    ("TRIM", 14),
+    ("APPROX_COUNT_DISTINCT", 15),
+    ("GREATEST", 16),
+    ("LEAST", 16),
+    ("DATETRUNC", 16),
+    ("DATE_BUCKET", 16),
+    ("GENERATE_SERIES", 16),
+    ("JSON_OBJECT", 16),
+    ("JSON_ARRAY", 16),
+    ("JSON_PATH_EXISTS", 16),
+    ("REGEXP_LIKE", 17),
+    ("REGEXP_REPLACE", 17),
+    ("REGEXP_SUBSTR", 17),
+];
 
 impl Feature {
     fn label(self) -> Msg {
@@ -182,6 +240,12 @@ impl Feature {
             Feature::DoubleColon => msg!("lint.feature.doubleColon", ":: 类型转换"),
             Feature::Fetch => msg!("lint.feature.fetch", "FETCH FIRST"),
             Feature::WithTies => msg!("lint.feature.withTies", "FETCH ... WITH TIES"),
+            Feature::Limit => msg!("lint.feature.limit", "LIMIT，用 TOP 或 OFFSET ... FETCH"),
+            Feature::Function(i) => msg!(
+                "lint.feature.function",
+                "函数 {name}",
+                name = MSSQL_FUNCTIONS[i].0
+            ),
         }
     }
 }
@@ -197,6 +261,16 @@ fn requirement(product: Product, f: Feature, stmt: &str) -> Req {
     use Feature::*;
     use Req::*;
     let v = Ver::new;
+    if product == Product::Mssql {
+        return match f {
+            Function(i) => Since(v(MSSQL_FUNCTIONS[i].1, 0, 0)),
+            Fetch => Since(v(11, 0, 0)),
+            // `geography::Point(...)` 是调用类型的静态方法，`TOP 5 WITH TIES` 一直都有。
+            Cte | Window | SetOp | FullOuterJoin | DoubleColon | WithTies => Always,
+            RecursiveCte | Lateral | JsonTable | ValuesRow | Returning | OnConflict
+            | OnDuplicate | Ilike | Limit => Never,
+        };
+    }
     match product {
         Product::MySql => match f {
             Cte | RecursiveCte | Window => Since(v(8, 0, 0)),
@@ -208,6 +282,7 @@ fn requirement(product: Product, f: Feature, stmt: &str) -> Req {
             Returning | FullOuterJoin | OnConflict | Ilike | DoubleColon | Fetch | WithTies => {
                 Never
             }
+            Limit | Function(_) => Always,
         },
         Product::MariaDb => match f {
             Cte => Since(v(10, 2, 1)),
@@ -222,6 +297,7 @@ fn requirement(product: Product, f: Feature, stmt: &str) -> Req {
             },
             OnDuplicate => Always,
             Lateral | ValuesRow | FullOuterJoin | OnConflict | Ilike | DoubleColon => Never,
+            Limit | Function(_) => Always,
         },
         Product::Postgres => match f {
             Cte | RecursiveCte | Window | Fetch => Since(v(8, 4, 0)),
@@ -230,13 +306,15 @@ fn requirement(product: Product, f: Feature, stmt: &str) -> Req {
             OnConflict => Since(v(9, 5, 0)),
             WithTies => Since(v(13, 0, 0)),
             OnDuplicate => Never,
-            SetOp | ValuesRow | Returning | FullOuterJoin | Ilike | DoubleColon => Always,
+            SetOp | ValuesRow | Returning | FullOuterJoin | Ilike | DoubleColon | Limit
+            | Function(_) => Always,
         },
+        Product::Mssql => Always,
     }
 }
 
 /// 语句里用到的写法和它所在的记号。
-fn features(scan: &Scan, first: &str) -> Vec<(usize, Feature)> {
+fn features(scan: &Scan, first: &str, product: Product) -> Vec<(usize, Feature)> {
     let mut out = Vec::new();
     let n = scan.toks.len();
     for i in 0..n {
@@ -281,6 +359,20 @@ fn features(scan: &Scan, first: &str) -> Vec<(usize, Feature)> {
             out.push((i, Feature::DoubleColon));
         } else if scan.is(i, "FETCH") && (scan.is(i + 1, "FIRST") || scan.is(i + 1, "NEXT")) {
             out.push((i, Feature::Fetch));
+        } else if product == Product::Mssql {
+            let value = scan
+                .toks
+                .get(i + 1)
+                .is_some_and(|t| matches!(t.t, T::Num | T::Param));
+            if scan.is(i, "LIMIT") && value {
+                out.push((i, Feature::Limit));
+            } else if scan.punct(i + 1, '(')
+                && !(i > 0 && scan.punct(i - 1, '.'))
+                && let Some(f) = MSSQL_FUNCTIONS.iter().position(|f| scan.is(i, f.0))
+            {
+                // 自己的函数要带模式名调用，不会混淆。
+                out.push((i, Feature::Function(f)));
+            }
         }
     }
     out
@@ -290,7 +382,7 @@ fn features(scan: &Scan, first: &str) -> Vec<(usize, Feature)> {
 pub(super) fn check(scan: &Scan, first: &str, product: Product, ver: Ver) -> Vec<Diag> {
     let mut out = Vec::new();
     let mut seen = Vec::new();
-    for (i, f) in features(scan, first) {
+    for (i, f) in features(scan, first, product) {
         if seen.contains(&f) {
             continue;
         }
@@ -478,6 +570,19 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn mssql_rules() {
+        let r = |sql: &str, v: &str| run(sql, DbKind::Mssql, v);
+        assert_eq!(
+            r("SELECT STRING_AGG(a, ',') FROM t", "13.0.5026.0"),
+            ["SQL Server 2016 不支持 函数 STRING_AGG，需要 2017 或更高版本"]
+        );
+        assert!(r("SELECT STRING_AGG(a, ',') FROM t", "14.0.1000.169").is_empty());
+        assert!(r("SELECT dbo.STRING_AGG(a) FROM t", "13.0.5026.0").is_empty());
+        assert_eq!(r("SELECT * FROM t LIMIT 5", "Azure 12.0.2000.8").len(), 1);
+        assert!(r("SELECT TOP 5 WITH TIES limit FROM t ORDER BY a", "15.0.1").is_empty());
     }
 
     #[test]

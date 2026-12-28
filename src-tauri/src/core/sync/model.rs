@@ -96,6 +96,10 @@ impl SequenceModel {
 
 /// 拆出对象的模型。ddl 是数据库返回的定义（可以带 DELIMITER 和 PostgreSQL 的 COMMENT ON）。
 pub fn parse(kind: DbKind, obj: ObjectKind, ddl: &str) -> Option<ObjModel> {
+    // T-SQL 的写法和这里的不同，只解析序列，其他对象比较原文。
+    if kind == DbKind::Mssql {
+        return (obj == ObjectKind::Sequence).then(|| mssql_sequence(ddl))?;
+    }
     let mut m = ObjModel::default();
     let mut main: Option<&str> = None;
     for st in split(ddl, kind) {
@@ -122,7 +126,11 @@ pub fn parse(kind: DbKind, obj: ObjectKind, ddl: &str) -> Option<ObjModel> {
         ObjectKind::Event => "EVENT",
         ObjectKind::Sequence => "SEQUENCE",
         // 只比较定义原文。
-        ObjectKind::Table | ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => {
+        ObjectKind::Table
+        | ObjectKind::Package
+        | ObjectKind::Type
+        | ObjectKind::Synonym
+        | ObjectKind::Dictionary => {
             return None;
         }
     };
@@ -135,7 +143,11 @@ pub fn parse(kind: DbKind, obj: ObjectKind, ddl: &str) -> Option<ObjModel> {
         ObjectKind::Trigger => trigger(&mut t, &mut m, kind)?,
         ObjectKind::Event => event(&mut t, &mut m)?,
         ObjectKind::Sequence => m.sequence = Some(sequence(&mut t)?),
-        ObjectKind::Table | ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => {
+        ObjectKind::Table
+        | ObjectKind::Package
+        | ObjectKind::Type
+        | ObjectKind::Synonym
+        | ObjectKind::Dictionary => {
             return None;
         }
     }
@@ -651,6 +663,34 @@ fn sequence(t: &mut Toks) -> Option<SequenceModel> {
         }
     }
     Some(s)
+}
+
+/// SQL Server 的序列。定义里的 START WITH 是当前的值，不参与比较；cache 为 0 是不缓存，None 由服务器决定。
+fn mssql_sequence(ddl: &str) -> Option<ObjModel> {
+    let (_, options) = ddl.split_once(" AS ")?;
+    let (data_type, options) = options.split_once(" START WITH ")?;
+    let words: Vec<&str> = options.trim_end_matches(';').split_whitespace().collect();
+    let after = |word: &str| {
+        let i = words.iter().position(|w| *w == word)?;
+        let skip = usize::from(words.get(i + 1) == Some(&"BY"));
+        words.get(i + 1 + skip)?.parse::<i64>().ok()
+    };
+    Some(ObjModel {
+        sequence: Some(SequenceModel {
+            data_type: data_type.trim().to_string(),
+            start: None,
+            increment: Some(after("INCREMENT")?),
+            min: Some(after("MINVALUE")?),
+            max: Some(after("MAXVALUE")?),
+            cache: if options.contains(" NO CACHE") {
+                Some(0)
+            } else {
+                after("CACHE")
+            },
+            cycle: words.contains(&"CYCLE"),
+        }),
+        ..Default::default()
+    })
 }
 
 /// COMMENT ON ... IS '...' 里的注释，IS NULL 为空。

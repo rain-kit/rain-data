@@ -7,7 +7,7 @@ const USER: &str = "RD_U";
 const ROLE: &str = "RD_R";
 const PASSWORD: &str = "Pw'it_1234";
 
-fn req(old: Option<&UserDef>, new: &UserDef) -> UserReq {
+pub fn req(old: Option<&UserDef>, new: &UserDef) -> UserReq {
     UserReq {
         database: String::new(),
         original: old.cloned(),
@@ -15,11 +15,11 @@ fn req(old: Option<&UserDef>, new: &UserDef) -> UserReq {
     }
 }
 
-fn strs(v: &[&str]) -> Vec<String> {
+pub fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
-fn grant(level: GrantLevel, name: &str, privileges: &[&str], grantable: &[&str]) -> Grant {
+pub fn grant(level: GrantLevel, name: &str, privileges: &[&str], grantable: &[&str]) -> Grant {
     Grant {
         level,
         database: if level == GrantLevel::Directory {
@@ -35,14 +35,14 @@ fn grant(level: GrantLevel, name: &str, privileges: &[&str], grantable: &[&str])
     }
 }
 
-fn column(name: &str, privileges: &[&str]) -> Grant {
+pub fn column(name: &str, privileges: &[&str]) -> Grant {
     Grant {
         column: name.into(),
         ..grant(GrantLevel::Column, "U_T", privileges, &[])
     }
 }
 
-fn role(name: &str, admin: bool, default: bool) -> RoleGrant {
+pub fn role(name: &str, admin: bool, default: bool) -> RoleGrant {
     RoleGrant {
         name: name.into(),
         admin,
@@ -51,7 +51,7 @@ fn role(name: &str, admin: bool, default: bool) -> RoleGrant {
     }
 }
 
-fn drop_req(user: &UserDef, cascade: bool) -> DropReq {
+pub fn drop_req(user: &UserDef, cascade: bool) -> DropReq {
     DropReq {
         user: user.clone(),
         release: false,
@@ -61,7 +61,7 @@ fn drop_req(user: &UserDef, cascade: bool) -> DropReq {
 }
 
 /// 只比较能编辑的内容。
-fn same(a: &UserDef, b: &UserDef) {
+pub fn same(a: &UserDef, b: &UserDef) {
     let clean = |u: &UserDef| {
         let mut u = u.clone();
         u.password.clear();
@@ -81,7 +81,7 @@ fn same(a: &UserDef, b: &UserDef) {
     assert_eq!(clean(a), clean(b));
 }
 
-async fn save(f: &Fixture, id: &str, old: Option<&UserDef>, new: &UserDef) -> UserDef {
+pub async fn save(f: &Fixture, id: &str, old: Option<&UserDef>, new: &UserDef) -> UserDef {
     let r = req(old, new);
     if let Err(e) = user::save(&f.pool, id, &r).await {
         let sql = user::statements(&f.pool, id, &r).await;

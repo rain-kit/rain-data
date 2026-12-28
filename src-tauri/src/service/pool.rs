@@ -105,6 +105,9 @@ pub struct TableMeta {
     pub columns: Vec<ColumnInfo>,
     /// 定位一行的列，为空表示没有主键或唯一键，不能编辑。
     pub key: Vec<String>,
+    /// 已有的行里不能修改的列（ClickHouse 的排序键和分区键）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub locked: Vec<String>,
     /// 表的外键，表数据里用来跳转到关联记录和选择参考值。
     pub foreign_keys: Vec<ForeignKeyDef>,
 }
@@ -256,12 +259,15 @@ impl TabState {
             });
         }
         self.tx = false;
+        // SQL Server 可以嵌套事务，COMMIT 只结束最里面的一层。
+        self.sync_tx();
         Ok(())
     }
 
     /// 执行完 USE 之类的语句后，同步当前数据库。
     pub async fn refresh_database(&mut self, tab: &Tab) {
-        if tab.kind.caps().database_per_session {
+        // SQL Server 的批次里可以写 USE。
+        if tab.kind.caps().database_per_session && tab.kind != DbKind::Mssql {
             return;
         }
         if let Some(s) = self.session.as_mut()
@@ -407,11 +413,13 @@ impl DbPool {
             let server_version = s.server_version().await?;
             let database = s.current_database().await?;
             let databases = filter_databases(&conn, s.databases().await?);
+            let mut caps = conn.kind.caps();
+            s.adjust_caps(&mut caps);
             DbResult::Ok(OpenInfo {
                 server_version,
                 databases,
                 database,
-                caps: conn.kind.caps(),
+                caps,
                 kv: None,
                 search: None,
             })
@@ -1168,6 +1176,14 @@ impl DbPool {
             let (db, sc, t) = (db.clone(), sc.clone(), t.clone());
             Box::pin(async move {
                 let columns = s.columns(&db, &sc, &t).await?;
+                if let Some(info) = s.edit_info(&db, &t).await? {
+                    return Ok(TableMeta {
+                        columns,
+                        key: info.key,
+                        locked: info.locked,
+                        foreign_keys: Vec::new(),
+                    });
+                }
                 let mut key: Vec<String> = columns
                     .iter()
                     .filter(|c| c.primary_key)
@@ -1186,6 +1202,7 @@ impl DbPool {
                 Ok(TableMeta {
                     columns,
                     key,
+                    locked: Vec::new(),
                     foreign_keys,
                 })
             })

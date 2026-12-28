@@ -61,6 +61,8 @@ export interface FilterColumn {
   numeric: boolean;
   /** 日期时间列的类型，日期范围按它决定写日期还是日期时间。 */
   date?: DateKind | null;
+  /** ClickHouse 里不是文本的列：模糊匹配和判断空值前要转换成文本。 */
+  cast?: boolean;
   /** MySQL SET 列：包含、不包含按成员判断。 */
   set?: boolean;
 }
@@ -106,26 +108,34 @@ export function rangeBounds(value: string, value2: string, now: Date): [Date, Da
 
 const NUMBER = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
 
-/** 字符串字面量；MySQL 默认把反斜杠当转义符，要再转义一次。 */
+/** 字符串字面量；MySQL、ClickHouse 默认把反斜杠当转义符，要再转义一次；SQL Server 里不带 N 的文本会按数据库的代码页转换，只有 ASCII 时不加，免得 varchar 列用不上索引。 */
 export function sqlString(kind: DbKind, s: string): string {
   const v = s.replaceAll("'", "''");
-  return `'${kind === "mysql" ? v.replaceAll("\\", "\\\\") : v}'`;
+  if (kind === "mssql") return /^[\x00-\x7f]*$/.test(v) ? `'${v}'` : `N'${v}'`;
+  return `'${kind === "mysql" || kind === "clickhouse" ? v.replaceAll("\\", "\\\\") : v}'`;
 }
 
 /** 数值列里填的数字原样写，其余按字符串。 */
 const literal = (kind: DbKind, numeric: boolean, s: string) => (numeric && NUMBER.test(s.trim()) ? s.trim() : sqlString(kind, s));
 
-/** LIKE 用 ! 作转义符，三种数据库写法一致。 */
-const likeEscape = (s: string) => s.replace(/[!%_]/g, (m) => `!${m}`);
+/** LIKE 用 ! 作转义符，各种数据库写法一致；SQL Server 的方括号也是通配符。ClickHouse 不能指定转义符，固定是反斜杠。 */
+const likeEscape = (kind: DbKind, s: string) => kind === "clickhouse" ? s.replace(/[\\%_]/g, "\\$&") : s.replace(kind === "mssql" ? /[!%_[]/g : /[!%_]/g, (m) => `!${m}`);
+
+/** SQL Server 按登录名的语言理解 `2026-01-02 10:00:00`，换成不受语言影响的写法。 */
+const isoDate = (s: string) =>
+  s
+    .trim()
+    .replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$1$2$3")
+    .replace(/^(\d{4}-\d{2}-\d{2}) (?=\d{2}:\d{2}:\d{2})/, "$1T");
 
 /** 一个条件对应的 SQL；日期范围按 now 计算具体日期。 */
 export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, now = new Date()): string {
   const col = quoteIdent(kind, cond.column);
   // PostgreSQL 不能对数字、日期等列直接用 LIKE 或和 '' 比较。
-  const text = kind === "postgres" ? `CAST(${col} AS TEXT)` : col;
-  const lit = (s: string) => literal(kind, info.numeric, s);
+  const text = kind === "postgres" ? `CAST(${col} AS TEXT)` : info.cast ? `toString(${col})` : col;
+  const lit = (s: string) => literal(kind, info.numeric, kind === "mssql" && info.date && info.date !== "time" ? isoDate(s) : s);
   const member = (not: boolean) => `FIND_IN_SET(${sqlString(kind, cond.value)}, ${col}) ${not ? "=" : ">"} 0`;
-  const like = (pattern: string, not = false) => `${text} ${not ? "NOT LIKE" : "LIKE"} ${sqlString(kind, pattern)} ESCAPE '!'`;
+  const like = (pattern: string, not = false) => `${text} ${not ? "NOT LIKE" : "LIKE"} ${sqlString(kind, pattern)}${kind === "clickhouse" ? "" : " ESCAPE '!'"}`;
   const list = () =>
     cond.value
       .split(",")
@@ -138,7 +148,7 @@ export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, 
       const b = rangeBounds(cond.value, cond.value2, now);
       if (!b) return "";
       const k = info.date === "date" ? "date" : "datetime";
-      return `(${col} >= ${sqlString(kind, sqlDateText(b[0], k))} AND ${col} < ${sqlString(kind, sqlDateText(b[1], k))})`;
+      return `(${col} >= ${lit(sqlDateText(b[0], k))} AND ${col} < ${lit(sqlDateText(b[1], k))})`;
     }
     case "eq":
       return `${col} = ${lit(cond.value)}`;
@@ -153,13 +163,13 @@ export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, 
     case "le":
       return `${col} <= ${lit(cond.value)}`;
     case "contains":
-      return info.set ? member(false) : like(`%${likeEscape(cond.value)}%`);
+      return info.set ? member(false) : like(`%${likeEscape(kind, cond.value)}%`);
     case "notContains":
-      return info.set ? member(true) : like(`%${likeEscape(cond.value)}%`, true);
+      return info.set ? member(true) : like(`%${likeEscape(kind, cond.value)}%`, true);
     case "startsWith":
-      return like(`${likeEscape(cond.value)}%`);
+      return like(`${likeEscape(kind, cond.value)}%`);
     case "endsWith":
-      return like(`%${likeEscape(cond.value)}`);
+      return like(`%${likeEscape(kind, cond.value)}`);
     case "in":
       return `${col} IN (${list() || lit("")})`;
     case "notIn":
@@ -176,7 +186,9 @@ export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, 
       // Oracle 的空字符串就是 NULL。
       return kind === "oracle" ? `${col} IS NULL` : `(${col} IS NULL OR ${text} = '')`;
     case "notEmpty":
-      return kind === "oracle" ? `${col} IS NOT NULL` : `(${col} IS NOT NULL AND ${text} <> '')`;
+      if (kind === "oracle") return `${col} IS NOT NULL`;
+      // 达梦的空字符串是否等于 NULL 由实例设置决定，等于时不能用 <> 比较。
+      return kind === "dameng" ? `LENGTH(${col}) > 0` : `(${col} IS NOT NULL AND ${text} <> '')`;
     case "match":
     case "matchPhrase":
     case "queryString":
@@ -188,10 +200,27 @@ export function conditionSql(kind: DbKind, cond: Condition, info: FilterColumn, 
 
 export type DateKind = "date" | "datetime" | "time";
 
+/** ClickHouse 类型去掉外层的 Nullable、LowCardinality。 */
+export function bareChType(typeName: string): string {
+  let t = typeName.trim();
+  for (let m = /^(?:Nullable|LowCardinality)\(([\s\S]*)\)$/.exec(t); m; m = /^(?:Nullable|LowCardinality)\(([\s\S]*)\)$/.exec(t)) t = m[1].trim();
+  return t;
+}
+
+/** 按列的类型名判断是不是数值列。 */
+export const isNumericType = (typeName: string, kind: DbKind | undefined) =>
+  kind === "clickhouse" ? /^(U?Int\d|B?Float\d|Decimal)/.test(bareChType(typeName)) : /int|dec|num|float|double|real|serial|bit|money/i.test(typeName);
+
+/** 筛选条件要不要先转换成文本，见 FilterColumn.cast。 */
+export const needsCast = (typeName: string, kind: DbKind | undefined) => kind === "clickhouse" && !/^(String|FixedString)\b/.test(bareChType(typeName));
+
 /** 按列的类型名判断日期时间类型；SQLite 是建表时声明的类型，其他是驱动给出的类型。Oracle 的 DATE 带时间。 */
 export function dateKind(typeName: string, kind: DbKind | undefined): DateKind | null {
-  const t = typeName.trim().toLowerCase();
+  const t = (kind === "clickhouse" ? bareChType(typeName) : typeName.trim()).toLowerCase();
+  if (kind === "clickhouse" && t.startsWith("date32")) return "date";
   if (kind === "oracle" && t === "date") return "datetime";
+  // 行版本，不是日期。
+  if (kind === "mssql" && t === "timestamp") return null;
   if (/^(datetime|timestamp|smalldatetime)/.test(t)) return "datetime";
   if (/^date\b/.test(t)) return "date";
   if (/^time(tz)?\b/.test(t)) return "time";
@@ -220,6 +249,8 @@ const CHOICE_OPS: FilterOp[] = ["eq", "ne", "in", "notIn", "isNull", "notNull"];
 const SET_OPS: FilterOp[] = ["eq", "ne", "contains", "notContains", "isNull", "notNull", "isEmpty", "notEmpty"];
 /** Oracle 的大字段不能用 = 和 IN 比较，LONG 只能判断是否为 NULL。 */
 const LOB_OPS: FilterOp[] = ["contains", "notContains", "startsWith", "endsWith", "isNull", "notNull"];
+/** SQL Server 的 uniqueidentifier 可以按文本匹配，不能和空字符串比较。 */
+const GUID_OPS: FilterOp[] = ["eq", "ne", "contains", "notContains", "startsWith", "endsWith", "in", "notIn", "isNull", "notNull"];
 const TIME_OPS: FilterOp[] = ["eq", "ne", "gt", "ge", "lt", "le", "between", "notBetween", "isNull", "notNull"];
 
 /** 列能用的运算符：按枚举、SET、日期时间、数值、二进制区分，其余列可以用除日期范围以外的全部。 */
@@ -232,6 +263,18 @@ export function opsFor(typeName: string, numeric: boolean, choice: ColumnChoice 
   if (kind === "oracle") {
     if (/^(raw|bfile|long|xmltype|json|vector)\b/i.test(typeName)) return ["isNull", "notNull"];
     if (/^n?clob\b/i.test(typeName)) return LOB_OPS;
+  }
+  if (kind === "mssql") {
+    if (/^(timestamp|rowversion|xml|geometry|geography|hierarchyid|json|vector)\b/i.test(typeName)) return ["isNull", "notNull"];
+    if (/^n?text\b/i.test(typeName)) return LOB_OPS;
+    if (/^uniqueidentifier\b/i.test(typeName)) return GUID_OPS;
+    if (/^sql_variant\b/i.test(typeName)) return NUMBER_OPS;
+  }
+  if (kind === "clickhouse") {
+    const t = bareChType(typeName);
+    if (/^(Array|Map|Tuple|Nested|Variant|Dynamic|JSON|Object|Point|Ring|LineString|MultiLineString|Polygon|MultiPolygon|Geometry)\b/.test(t)) return ["contains", "notContains", "isNull", "notNull"];
+    if (/^(Simple)?AggregateFunction\b/.test(t)) return ["isNull", "notNull"];
+    if (/^(UUID|IPv[46])\b/.test(t)) return GUID_OPS;
   }
   if (numeric) return NUMBER_OPS;
   return FILTER_OPS.filter((op) => op !== "dateRange");

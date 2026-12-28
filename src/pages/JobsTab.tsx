@@ -11,8 +11,9 @@ import { isHotkey, useKeymap } from "../lib/keys";
 import { useSettings, useToast } from "../lib/store";
 import type { ConnView, JobArg, JobDef, JobInfo, JobItem, JobOp, JobRun, JobStatus } from "../lib/types";
 import type { MessageKey } from "../locales/zh-CN";
+import { AgentGeneral, AgentSchedules, AgentSteps, newAgent } from "./AgentJob";
 
-type Page = "general" | "schedule" | "options" | "runs" | "sql";
+type Page = "general" | "steps" | "schedule" | "options" | "runs" | "sql";
 /** 执行时间的来源：作业自己的时间、命名的计划，或由事件触发。 */
 type Timing = "own" | "named" | "event";
 type Pick = { owner: string; name: string } | "new";
@@ -42,6 +43,7 @@ const REPEATS: { label: MessageKey; value: string }[] = [
 
 const STATES: Record<string, MessageKey> = {
   SCHEDULED: "jobs.state.scheduled",
+  IDLE: "jobs.state.idle",
   RUNNING: "jobs.state.running",
   DISABLED: "jobs.state.disabled",
   COMPLETED: "jobs.state.completed",
@@ -50,6 +52,7 @@ const STATES: Record<string, MessageKey> = {
   BROKEN: "jobs.state.broken",
   STOPPED: "jobs.state.stopped",
   "RETRY SCHEDULED": "jobs.state.retry",
+  RETRY: "jobs.state.retry",
 };
 
 const newJob = (info: JobInfo): JobDef => ({
@@ -109,6 +112,7 @@ function StateIcon({ state }: { state: string }) {
     case "RUNNING":
       return <Loader2 size={14} className="shrink-0 animate-spin text-sky-600 dark:text-sky-400" />;
     case "DISABLED":
+    case "IDLE":
     case "STOPPED":
       return <CirclePause size={14} className="shrink-0 text-muted" />;
     case "FAILED":
@@ -195,7 +199,10 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
     const other = typeof p !== "object" || !sameJob(pick, p);
     setPick(p);
     if (p === "new") {
-      show(newJob(info), null, true);
+      const job = newJob(info);
+      const database = db.states[conn.id]?.info?.database || "master";
+      const agent = info.agent ? newAgent(info, database, t("jobs.agent.stepName", { n: 1 })) : null;
+      show(agent ? { ...job, jobType: "", action: "", repeat: "", jobClass: "", agent } : job, null, true);
       setPage("general");
       return;
     }
@@ -226,6 +233,7 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
   /** 保存前在界面上就能看出来的问题。命名的计划没填时，作业会变成启用后立即执行，不能放过去。 */
   const problem = (): MessageKey | null => {
     if (!def) return null;
+    if (def.agent) return def.name.trim() ? null : "jobs.agent.nameEmpty";
     if (!def.owner.trim() || !def.name.trim()) return "err.job.nameEmpty";
     if (!def.jobType && !def.program.trim()) return "jobs.programEmpty";
     if (timing === "named" && !def.schedule.trim()) return "jobs.scheduleEmpty";
@@ -328,7 +336,9 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
   const item = list.find((j) => sameJob(pick, j));
   const running = (status?.state ?? item?.state) === "RUNNING";
   const enabled = !!original?.enabled;
-  const pages: Page[] = ["general", "schedule", "options", ...(original ? (["runs"] as const) : []), "sql"];
+  const agent = def?.agent;
+  const jobLabel = original ? (info.agent ? original.name : `${original.owner}.${original.name}`) : "";
+  const pages: Page[] = ["general", ...(info.agent ? (["steps", "schedule"] as const) : (["schedule", "options"] as const)), ...(original ? (["runs"] as const) : []), "sql"];
   const opIcon = (op: JobOp, icon: ReactNode) => (busy === op ? <Loader2 size={13} className="animate-spin" /> : icon);
 
   return (
@@ -354,6 +364,7 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
             {listLoading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
           </IconButton>
         </div>
+        {info.stopped && <div className="shrink-0 border-b border-line bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">{t("jobs.agent.stopped")}</div>}
         <div className="min-h-0 flex-1 overflow-y-auto py-1">
           {pick === "new" && (
             <div className="mx-1 flex h-8 items-center gap-2 rounded-md bg-accent/10 px-2 text-[13px] text-accent">
@@ -365,7 +376,7 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
             <button
               key={`${j.owner}\u0000${j.name}`}
               type="button"
-              title={[`${j.owner}.${j.name}`, stateLabel(j.state), j.nextRun && t("jobs.nextAt", { time: j.nextRun })].filter(Boolean).join("\n")}
+              title={[info.agent ? j.name : `${j.owner}.${j.name}`, stateLabel(j.state), j.nextRun && t("jobs.nextAt", { time: j.nextRun })].filter(Boolean).join("\n")}
               className={cx(
                 "mx-1 flex h-8 w-[calc(100%-0.5rem)] items-center gap-2 rounded-md px-2 text-left text-[13px]",
                 sameJob(pick, j) ? "bg-accent/10 text-accent" : "hover:bg-subtle",
@@ -407,9 +418,11 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
                       <Button size="sm" icon={opIcon("stop", <Square size={12} />)} disabled={ro || !!busy} onClick={() => requestOp("stop")}>
                         {t("jobs.op.stop")}
                       </Button>
-                      <IconButton label={t("jobs.op.forceStop")} size="sm" tone="danger" disabled={ro || !!busy} onClick={() => requestOp("forceStop")}>
-                        {opIcon("forceStop", <OctagonX size={14} />)}
-                      </IconButton>
+                      {!info.agent && (
+                        <IconButton label={t("jobs.op.forceStop")} size="sm" tone="danger" disabled={ro || !!busy} onClick={() => requestOp("forceStop")}>
+                          {opIcon("forceStop", <OctagonX size={14} />)}
+                        </IconButton>
+                      )}
                     </>
                   )}
                   <Button
@@ -435,7 +448,13 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
               <ConnFlags conn={conn} />
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
-              {page === "general" ? (
+              {page === "general" && agent ? (
+                <AgentGeneral info={info} def={def} agent={agent} isNew={!original} set={set} />
+              ) : page === "steps" && agent ? (
+                <AgentSteps key={version} conn={conn} info={info} agent={agent} onSave={() => saveRef.current()} set={set} />
+              ) : page === "schedule" && agent ? (
+                <AgentSchedules key={version} agent={agent} set={set} />
+              ) : page === "general" ? (
                 <General key={version} conn={conn} info={info} def={def} original={original} onSave={() => saveRef.current()} set={set} />
               ) : page === "schedule" ? (
                 <Schedule info={info} def={def} timing={timing} onTiming={setTiming} set={set} />
@@ -453,7 +472,7 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
               ) : (
                 <div className="flex h-full flex-col">
                   {!sql.edited && <div className="shrink-0 border-b border-line px-4 py-2 text-xs text-muted">{t("jobs.sqlUnchanged")}</div>}
-                  <SqlViewer kind={conn.kind} value={`${sql.sql}\n/`} className="min-h-0 flex-1" />
+                  <SqlViewer kind={conn.kind} value={info.agent ? sql.sql : `${sql.sql}\n/`} className="min-h-0 flex-1" />
                 </div>
               )}
             </div>
@@ -466,7 +485,7 @@ export default function JobsTab({ conn, active, onDirty }: { conn: ConnView; act
         title={asking && asking !== "save" ? t(`jobs.op.${asking}`) : t("conn.productionConfirmTitle")}
         message={
           <div className="grid gap-2">
-            {asking === "drop" && <div>{t("jobs.dropMessage", { name: `${original?.owner}.${original?.name}` })}</div>}
+            {asking === "drop" && <div>{t("jobs.dropMessage", { name: jobLabel })}</div>}
             {asking === "forceStop" && <div>{t("jobs.forceStopMessage")}</div>}
             {conn.production && <div className="text-red-600 dark:text-red-400">{t("jobs.productionConfirm", { name: conn.name })}</div>}
           </div>
@@ -907,7 +926,7 @@ function Runs({
                 <th className={th}>{t("jobs.status")}</th>
                 <th className={th}>{t("jobs.runStart")}</th>
                 <th className={th}>{t("jobs.duration")}</th>
-                <th className={th}>CPU</th>
+                {job.agent ? <th className={th}>{t("jobs.agent.stepColumn")}</th> : <th className={th}>CPU</th>}
                 <th className={th}>{t("jobs.error")}</th>
                 <th className={cx(th, "w-full")}>{t("jobs.info")}</th>
               </tr>
@@ -923,8 +942,8 @@ function Runs({
                   </td>
                   <td className={cx(td, "font-mono")}>{r.start}</td>
                   <td className={cx(td, "font-mono")}>{intervalText(r.duration)}</td>
-                  <td className={cx(td, "font-mono")}>{intervalText(r.cpu)}</td>
-                  <td className={cx(td, "font-mono", r.error !== 0 && "text-red-600 dark:text-red-400")}>{r.error ? `ORA-${String(r.error).padStart(5, "0")}` : ""}</td>
+                  {job.agent ? <td className={cx(td, "max-w-60 truncate", !r.step && "text-muted")}>{r.step || t("jobs.agent.wholeJob")}</td> : <td className={cx(td, "font-mono")}>{intervalText(r.cpu)}</td>}
+                  <td className={cx(td, "font-mono", r.error !== 0 && "text-red-600 dark:text-red-400")}>{!r.error ? "" : job.agent ? r.error : `ORA-${String(r.error).padStart(5, "0")}`}</td>
                   <td className={cx(td, "max-w-0 truncate")}>{r.info || r.output}</td>
                 </tr>
               ))}
@@ -945,7 +964,7 @@ function Runs({
           onClose={() => setDetail(null)}
         >
           <div className="grid gap-3 pb-3 text-[13px]">
-            <div className="text-xs text-muted">{[detail.start, intervalText(detail.duration)].filter(Boolean).join(" · ")}</div>
+            <div className="text-xs text-muted">{[detail.step, detail.start, intervalText(detail.duration)].filter(Boolean).join(" · ")}</div>
             {!detail.info && !detail.output && <div className="text-muted">{t("jobs.noOutput")}</div>}
             {(["info", "output"] as const).map(
               (k) =>

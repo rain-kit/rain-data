@@ -11,11 +11,14 @@ export const KIND_LABEL: Record<DbKind, string> = {
   postgres: "PostgreSQL",
   sqlite: "SQLite",
   oracle: "Oracle",
+  dameng: "达梦 DM8",
+  mssql: "SQL Server",
+  clickhouse: "ClickHouse",
   redis: "Redis",
   elasticsearch: "Elasticsearch",
   opensearch: "OpenSearch",
 };
-export const KINDS: DbKind[] = ["mysql", "postgres", "sqlite", "oracle", "redis", "elasticsearch", "opensearch"];
+export const KINDS: DbKind[] = ["mysql", "postgres", "sqlite", "oracle", "dameng", "mssql", "clickhouse", "redis", "elasticsearch", "opensearch"];
 
 /** 与后端 core/db/mod.rs 的 default_port 一致。 */
 export const DEFAULT_PORT: Record<DbKind, number> = {
@@ -23,6 +26,9 @@ export const DEFAULT_PORT: Record<DbKind, number> = {
   postgres: 5432,
   sqlite: 0,
   oracle: 1521,
+  dameng: 5236,
+  mssql: 1433,
+  clickhouse: 8123,
   redis: 6379,
   elasticsearch: 9200,
   opensearch: 9200,
@@ -32,10 +38,17 @@ export const DEFAULT_USER: Record<DbKind, string> = {
   postgres: "postgres",
   sqlite: "",
   oracle: "",
+  dameng: "SYSDBA",
+  mssql: "sa",
+  clickhouse: "default",
   redis: "",
   elasticsearch: "",
   opensearch: "admin",
 };
+/** 打开 SSL 后默认端口不同的数据库，与后端 DbKind::tls_port 一致。 */
+export const TLS_PORT: Partial<Record<DbKind, number>> = { clickhouse: 8443 };
+/** 没有填端口时实际使用的端口。 */
+export const defaultPort = (c: Pick<Connection, "kind" | "ssl">) => (c.ssl && c.ssl.mode !== "disable" ? TLS_PORT[c.kind] : undefined) ?? DEFAULT_PORT[c.kind];
 /** 与后端 model.rs 一致。 */
 export const DEFAULT_CONNECT_TIMEOUT = 10;
 export const MAX_CONNECT_TIMEOUT = 300;
@@ -84,7 +97,7 @@ export function keyTypeLabel(k: { algorithm: string; bits?: number }): string {
 /** 列表中连接名下面的一行：用户@主机，端口不是默认端口时带上端口；SQLite 显示文件名。 */
 export function connAddress(c: Connection): string {
   if (c.kind === "sqlite") return c.file ?? "";
-  const host = c.port && c.port !== DEFAULT_PORT[c.kind] ? hostPort(c.host ?? "", c.port) : (c.host ?? "");
+  const host = c.port && c.port !== defaultPort(c) ? hostPort(c.host ?? "", c.port) : (c.host ?? "");
   return c.user ? `${c.user}@${host}` : host;
 }
 
@@ -227,9 +240,14 @@ export function cellCopyText(v: Cell): string {
   return `0x${v.hex}`;
 }
 
+/** 没加引号的名称按大写存放和查找。 */
+export const upperNames = (kind: DbKind | null | undefined) => kind === "oracle" || kind === "dameng";
+
 /** 给标识符加引号，与后端 DbKind::quote_ident 一致。 */
 export function quoteIdent(kind: DbKind, name: string): string {
-  return kind === "mysql" ? `\`${name.replaceAll("`", "``")}\`` : `"${name.replaceAll('"', '""')}"`;
+  if (kind === "mysql") return `\`${name.replaceAll("`", "``")}\``;
+  if (kind === "clickhouse") return `\`${name.replace(/[\\`]/g, "\\$&")}\``;
+  return kind === "mssql" ? `[${name.replaceAll("]", "]]")}]` : `"${name.replaceAll('"', '""')}"`;
 }
 
 /** 路径里的文件名（兼容 Windows 和 Unix 分隔符）。 */
@@ -237,12 +255,13 @@ export const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
 /** 表的完整名称，与后端 DbKind::qualified 一致。 */
 export function qualified(kind: DbKind, database: string, schema: string, table: string): string {
-  const prefix = kind === "mysql" ? database : kind === "postgres" ? schema : database === "main" ? "" : database;
+  const prefix = kind === "mysql" || kind === "clickhouse" ? database : kind === "postgres" || kind === "mssql" ? schema : database === "main" ? "" : database;
   return prefix ? `${quoteIdent(kind, prefix)}.${quoteIdent(kind, table)}` : quoteIdent(kind, table);
 }
 
-/** 在表上新建查询时预填的语句。查询标签已经切到表所在的数据库，MySQL 不再带库名，Oracle 不再带模式名。 */
+/** 在表上新建查询时预填的语句。查询标签已经切到表所在的数据库，MySQL 和 ClickHouse 不再带库名，Oracle 和达梦不再带模式名。 */
 export function selectSql(kind: DbKind, database: string, schema: string, table: string): string {
-  const name = kind === "mysql" || kind === "oracle" ? quoteIdent(kind, table) : qualified(kind, database, schema, table);
+  const name = kind === "mysql" || kind === "clickhouse" || upperNames(kind) ? quoteIdent(kind, table) : qualified(kind, database, schema, table);
+  if (kind === "mssql") return `SELECT TOP 1 * FROM ${name};`;
   return `SELECT * FROM ${name} ${kind === "oracle" ? "FETCH FIRST 1 ROWS ONLY" : "LIMIT 1"};`;
 }

@@ -1,6 +1,9 @@
 //! 数据库驱动抽象：每种数据库实现 [`Session`]，上层按 [`DbKind`] 的能力声明决定显示哪些功能。
 
+pub mod clickhouse;
+pub mod dameng;
 pub mod explain;
+pub mod mssql;
 pub mod mysql;
 pub mod oracle;
 pub mod postgres;
@@ -39,10 +42,14 @@ pub enum DbKind {
     Elasticsearch,
     Opensearch,
     Oracle,
+    Dameng,
+    /// SQL Server 和 Azure SQL Database。
+    Mssql,
+    Clickhouse,
 }
 
 impl DbKind {
-    pub const ALL: [DbKind; 7] = [
+    pub const ALL: [DbKind; 10] = [
         DbKind::Mysql,
         DbKind::Postgres,
         DbKind::Sqlite,
@@ -50,6 +57,9 @@ impl DbKind {
         DbKind::Elasticsearch,
         DbKind::Opensearch,
         DbKind::Oracle,
+        DbKind::Dameng,
+        DbKind::Mssql,
+        DbKind::Clickhouse,
     ];
 
     /// 连接可选的字符集，不支持选择时为空。
@@ -166,6 +176,12 @@ pub struct Capabilities {
     pub batch: Batch,
     /// 事务里有语句出错后，整个事务只能回滚（PostgreSQL）；出错后还要继续时用保存点隔开。
     pub error_aborts_tx: bool,
+    /// 有事务，可以手动提交。没有时每条语句单独生效（ClickHouse）。
+    pub transactions: bool,
+    /// 修改和删除是在后台进行的变更，主键也不保证唯一（ClickHouse）：表数据默认只读，打开编辑后才能改。
+    pub mutations: bool,
+    /// 导入导出由服务器转换格式，可以用 Parquet（ClickHouse）。
+    pub server_formats: bool,
     /// 系统自带的数据库，列表里排在最后并标为系统。
     pub system_databases: &'static [&'static str],
 }
@@ -179,7 +195,21 @@ impl DbKind {
             DbKind::Redis => 6379,
             DbKind::Elasticsearch | DbKind::Opensearch => 9200,
             DbKind::Oracle => 1521,
+            DbKind::Dameng => 5236,
+            DbKind::Mssql => 1433,
+            // HTTP 接口；HTTPS 默认是 8443，见 [`DbKind::tls_port`]。
+            DbKind::Clickhouse => 8123,
         }
+    }
+
+    /// 加密连接用另一个默认端口时返回它。
+    pub fn tls_port(self) -> Option<u16> {
+        (self == DbKind::Clickhouse).then_some(8443)
+    }
+
+    /// 用 PL/SQL 的写法：例程、包、匿名块以单独一行的 `/` 结尾，没加引号的名称转成大写。
+    pub fn plsql(self) -> bool {
+        matches!(self, DbKind::Oracle | DbKind::Dameng)
     }
 
     /// 连接的是数据库文件，不需要主机、端口和用户。
@@ -229,6 +259,9 @@ impl DbKind {
                 containers: false,
                 batch: Batch::Sequential,
                 error_aborts_tx: false,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
                 system_databases: &["information_schema", "mysql", "performance_schema", "sys"],
             },
             DbKind::Postgres => Capabilities {
@@ -271,6 +304,9 @@ impl DbKind {
                 containers: false,
                 batch: Batch::Atomic,
                 error_aborts_tx: true,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
                 system_databases: &["postgres"],
             },
             DbKind::Sqlite => Capabilities {
@@ -313,6 +349,9 @@ impl DbKind {
                 containers: false,
                 batch: Batch::None,
                 error_aborts_tx: false,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
                 system_databases: &[],
             },
             DbKind::Redis => Capabilities {
@@ -355,6 +394,9 @@ impl DbKind {
                 containers: false,
                 batch: Batch::None,
                 error_aborts_tx: false,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
                 system_databases: &[],
             },
             DbKind::Elasticsearch | DbKind::Opensearch => Capabilities {
@@ -397,6 +439,9 @@ impl DbKind {
                 containers: false,
                 batch: Batch::None,
                 error_aborts_tx: false,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
                 system_databases: &[],
             },
             DbKind::Oracle => Capabilities {
@@ -439,7 +484,149 @@ impl DbKind {
                 containers: true,
                 batch: Batch::None,
                 error_aborts_tx: false,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
                 system_databases: oracle::SYSTEM_SCHEMAS,
+            },
+            DbKind::Dameng => Capabilities {
+                model: DataModel::Sql,
+                optional_user: false,
+                ssl_prefer: true,
+                schemas: false,
+                database_per_session: false,
+                databases: true,
+                databases_are_schemas: true,
+                table_design: true,
+                transfer: true,
+                cancel: true,
+                truncate: true,
+                maintenance: false,
+                comments: true,
+                charset: false,
+                table_options: false,
+                column_order: false,
+                on_update: false,
+                routines: true,
+                routine_edit: true,
+                packages: true,
+                types: true,
+                synonyms: true,
+                trigger_edit: true,
+                sequence_edit: true,
+                monitor: true,
+                events: false,
+                view_options: false,
+                check_option: true,
+                processes: true,
+                server_status: true,
+                variable_scope: false,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: true,
+                users: true,
+                jobs: false,
+                containers: false,
+                batch: Batch::None,
+                error_aborts_tx: false,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
+                system_databases: dameng::SYSTEM_SCHEMAS,
+            },
+            DbKind::Mssql => Capabilities {
+                model: DataModel::Sql,
+                // Windows 身份验证不填用户名，其他方式由 Connection::validate 检查。
+                optional_user: true,
+                ssl_prefer: true,
+                schemas: true,
+                // Azure SQL Database 不能用 USE 切换，每个数据库单独建立会话。
+                database_per_session: true,
+                databases: true,
+                databases_are_schemas: false,
+                table_design: true,
+                transfer: true,
+                cancel: true,
+                truncate: true,
+                maintenance: false,
+                comments: true,
+                charset: false,
+                table_options: false,
+                column_order: false,
+                on_update: false,
+                routines: true,
+                routine_edit: true,
+                packages: false,
+                types: true,
+                synonyms: true,
+                trigger_edit: true,
+                sequence_edit: true,
+                monitor: true,
+                events: false,
+                view_options: false,
+                check_option: true,
+                processes: true,
+                server_status: true,
+                variable_scope: false,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: false,
+                users: true,
+                jobs: true,
+                containers: false,
+                // 执行的单位已经是批次，不再合并。
+                batch: Batch::None,
+                error_aborts_tx: false,
+                transactions: true,
+                mutations: false,
+                server_formats: false,
+                system_databases: &["master", "model", "msdb", "tempdb"],
+            },
+            DbKind::Clickhouse => Capabilities {
+                model: DataModel::Sql,
+                // 不填时服务器用 default 用户。
+                optional_user: true,
+                ssl_prefer: false,
+                schemas: false,
+                database_per_session: false,
+                databases: true,
+                databases_are_schemas: false,
+                table_design: true,
+                transfer: false,
+                cancel: true,
+                truncate: true,
+                maintenance: false,
+                comments: true,
+                charset: false,
+                table_options: false,
+                column_order: true,
+                on_update: false,
+                routines: false,
+                routine_edit: false,
+                packages: false,
+                types: false,
+                synonyms: false,
+                trigger_edit: false,
+                sequence_edit: false,
+                monitor: true,
+                events: false,
+                view_options: false,
+                check_option: false,
+                processes: true,
+                server_status: true,
+                variable_scope: false,
+                variable_edit: false,
+                slowlog: false,
+                time_zone: false,
+                users: false,
+                jobs: false,
+                containers: false,
+                batch: Batch::None,
+                error_aborts_tx: false,
+                transactions: false,
+                mutations: true,
+                server_formats: true,
+                system_databases: clickhouse::SYSTEM_DATABASES,
             },
         }
     }
@@ -452,22 +639,25 @@ impl DbKind {
     pub fn quote_ident(self, name: &str) -> String {
         match self {
             DbKind::Mysql => format!("`{}`", name.replace('`', "``")),
+            DbKind::Clickhouse => crate::core::sql::clickhouse::ident(name),
+            DbKind::Mssql => format!("[{}]", name.replace(']', "]]")),
             DbKind::Postgres
             | DbKind::Sqlite
             | DbKind::Redis
             | DbKind::Elasticsearch
             | DbKind::Opensearch
-            | DbKind::Oracle => {
+            | DbKind::Oracle
+            | DbKind::Dameng => {
                 format!("\"{}\"", name.replace('"', "\"\""))
             }
         }
     }
 
-    /// 表的完整名称：MySQL 是库名.表名，Oracle 是模式名.表名（模式在 database 里），PostgreSQL 是模式名.表名，SQLite 是库名.表名（main 库省略）。
+    /// 表的完整名称：MySQL 是库名.表名，Oracle 和达梦是模式名.表名（模式在 database 里），PostgreSQL 和 SQL Server 是模式名.表名，SQLite 是库名.表名（main 库省略）。
     pub fn qualified(self, database: &str, schema: &str, table: &str) -> String {
         let prefix = match self {
-            DbKind::Mysql | DbKind::Oracle => database,
-            DbKind::Postgres => schema,
+            DbKind::Mysql | DbKind::Oracle | DbKind::Dameng | DbKind::Clickhouse => database,
+            DbKind::Postgres | DbKind::Mssql => schema,
             DbKind::Sqlite if database == "main" => "",
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => database,
         };
@@ -626,6 +816,12 @@ pub struct ConnectOptions {
     pub oracle: OracleOptions,
     /// Oracle 连接前准备好的转发端口和钱包。
     pub prepared: Option<Arc<oracle::Prepared>>,
+    /// SQL Server 的实例名和登录方式。
+    pub mssql: mssql::MssqlOptions,
+    /// 取得 Entra ID 访问令牌，用它登录 SQL Server 时不为空。
+    pub token: Option<Arc<dyn mssql::TokenSource>>,
+    /// ClickHouse 经反向代理访问时的路径前缀。
+    pub path: String,
 }
 
 impl ConnectOptions {
@@ -655,6 +851,7 @@ impl fmt::Debug for ConnectOptions {
             .field("sentinel", &self.sentinel.as_ref().map(|s| &s.master))
             .field("cluster", &self.cluster.is_some())
             .field("oracle", &self.oracle)
+            .field("mssql", &self.mssql)
             .finish_non_exhaustive()
     }
 }
@@ -846,8 +1043,40 @@ pub trait ResultSink: Send {
     async fn rows(&mut self, rows: Vec<Vec<Cell>>) -> bool;
     /// affected 是不返回行的语句影响的行数。
     async fn done(&mut self, affected: Option<u64>);
+    /// 读取了多少行，执行期间会多次调用（ClickHouse）。
+    async fn progress(&mut self, _p: Progress) {}
     /// 语句执行时数据库输出的文字（Oracle 的 DBMS_OUTPUT、编译警告），不关心时忽略。
     async fn message(&mut self, _text: String) {}
+}
+
+/// 语句已经读取的行数和字节数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub read_rows: u64,
+    pub read_bytes: u64,
+    /// 预计要读取的行数，不知道时为 0。
+    pub total_rows: u64,
+    /// 是最后的数字；否则实际读取的可能更多。
+    pub exact: bool,
+}
+
+/// 由服务器转换的文件格式和它用到的设置（ClickHouse）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerFormat {
+    pub name: String,
+    pub settings: Vec<(String, String)>,
+}
+
+/// 要写进表的文件内容。以错误结束时放弃写入。
+pub type ByteStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send>>;
+
+/// 接收服务器转换好的文件内容。
+#[async_trait]
+pub trait ByteSink: Send {
+    /// 返回 false 表示不再需要后面的内容。
+    async fn write(&mut self, bytes: &[u8]) -> bool;
 }
 
 /// 在另一个任务里中断会话上正在执行的语句。
@@ -872,6 +1101,8 @@ pub enum ObjectKind {
     /// Oracle 的自定义类型，类型头和类型体算一个对象。
     Type,
     Synonym,
+    /// ClickHouse 的字典，可以像表一样查询。
+    Dictionary,
 }
 
 impl ObjectKind {
@@ -879,7 +1110,10 @@ impl ObjectKind {
     pub fn is_relation(self) -> bool {
         matches!(
             self,
-            ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView
+            ObjectKind::Table
+                | ObjectKind::View
+                | ObjectKind::MaterializedView
+                | ObjectKind::Dictionary
         )
     }
 }
@@ -936,6 +1170,15 @@ pub struct Relation {
     pub schema: String,
     pub name: String,
     pub kind: ObjectKind,
+}
+
+/// 主键不保证唯一的表怎样定位和修改一行，见 [`Session::edit_info`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditInfo {
+    /// 用来定位一行的列，为空表示这张表不能编辑。
+    pub key: Vec<String>,
+    /// 不能修改的列（排序键、分区键），新增行时可以填。
+    pub locked: Vec<String>,
 }
 
 /// 指定一个对象：同一模式下按种类和名称区分，触发器还要所属的表，PostgreSQL 的例程还要参数类型。
@@ -1036,6 +1279,8 @@ pub trait Session: Send {
     async fn use_database(&mut self, database: &str) -> DbResult<()>;
     async fn current_database(&mut self) -> DbResult<String>;
     async fn server_version(&mut self) -> DbResult<String>;
+    /// 连接后才知道的能力：按服务器的版本关掉没有的功能。
+    fn adjust_caps(&self, _caps: &mut Capabilities) {}
     async fn databases(&mut self) -> DbResult<Vec<String>>;
     /// 当前数据库下的模式，没有模式的数据库返回空列表。
     async fn schemas(&mut self) -> DbResult<Vec<String>>;
@@ -1078,6 +1323,28 @@ pub trait Session: Send {
         schema: &str,
         table: &str,
     ) -> DbResult<Vec<ColumnInfo>>;
+    /// 执行查询，结果由服务器转换成 format，原样交给 out。只有 `server_formats` 的数据库支持。
+    async fn export_as(
+        &mut self,
+        _sql: &str,
+        _format: &ServerFormat,
+        _out: &mut dyn ByteSink,
+    ) -> DbResult<()> {
+        Err(DbError::new("not supported"))
+    }
+    /// 执行 `INSERT ... FORMAT`，数据是 body，返回写入的行数。只有 `server_formats` 的数据库支持。
+    async fn import_as(
+        &mut self,
+        _sql: &str,
+        _format: &ServerFormat,
+        _body: ByteStream,
+    ) -> DbResult<u64> {
+        Err(DbError::new("not supported"))
+    }
+    /// 主键不保证唯一时，怎样定位和修改一行；其他数据库按主键和唯一索引，返回 None。
+    async fn edit_info(&mut self, _database: &str, _table: &str) -> DbResult<Option<EditInfo>> {
+        Ok(None)
+    }
     /// 主键以外的唯一索引，每个是按顺序排列的列名；不含表达式索引和部分索引。
     async fn unique_keys(
         &mut self,
@@ -1345,6 +1612,9 @@ pub async fn connect(opts: &ConnectOptions) -> DbResult<Box<dyn Session>> {
         DbKind::Postgres => Box::new(postgres::PgSession::connect(opts).await?),
         DbKind::Sqlite => Box::new(sqlite::SqliteSession::open(opts).await?),
         DbKind::Oracle => Box::new(oracle::OracleSession::connect(opts).await?),
+        DbKind::Dameng => Box::new(dameng::DmSession::connect(opts).await?),
+        DbKind::Mssql => Box::new(mssql::MssqlSession::connect(opts).await?),
+        DbKind::Clickhouse => Box::new(clickhouse::ChSession::connect(opts).await?),
         DbKind::Redis => return Err(DbError::new("Redis does not support SQL sessions")),
         DbKind::Elasticsearch | DbKind::Opensearch => {
             return Err(DbError::new(
@@ -1362,6 +1632,15 @@ pub fn init_statements(opts: &ConnectOptions) -> Vec<String> {
         let lit = crate::core::sql::dml::text_literal(opts.kind, tz, true);
         out.push(match opts.kind {
             DbKind::Postgres => format!("SET TIME ZONE {lit}"),
+            // 只认 `+08:00` 这种偏移。
+            DbKind::Dameng
+                if ["UTC", "GMT", "Z"]
+                    .iter()
+                    .any(|z| tz.eq_ignore_ascii_case(z)) =>
+            {
+                "SET TIME ZONE '+00:00'".into()
+            }
+            DbKind::Dameng => format!("SET TIME ZONE {lit}"),
             DbKind::Oracle => format!("ALTER SESSION SET TIME_ZONE = {lit}"),
             _ => format!("SET time_zone = {lit}"),
         });
@@ -1496,6 +1775,9 @@ mod tests {
             dialer: None,
             forward: None,
             prepared: None,
+            mssql: Default::default(),
+            token: None,
+            path: String::new(),
             sentinel: None,
             cluster: None,
             oracle: Default::default(),
@@ -1509,6 +1791,8 @@ mod tests {
         assert_eq!(init_statements(&o), ["SET time_zone = 'UTC'"]);
         o.kind = DbKind::Oracle;
         assert_eq!(init_statements(&o), ["ALTER SESSION SET TIME_ZONE = 'UTC'"]);
+        o.kind = DbKind::Dameng;
+        assert_eq!(init_statements(&o), ["SET TIME ZONE '+00:00'"]);
         o.kind = DbKind::Sqlite;
         assert!(init_statements(&o).is_empty());
     }

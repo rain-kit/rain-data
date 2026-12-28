@@ -30,7 +30,7 @@ import BulkRunDialog, { BULK_MIN } from "../components/BulkRunDialog";
 import { Button, Confirm, cx, Select, Switch } from "../components/ui";
 import { dbApi, ErrorCode, errorCode, errorMessage, tabApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { formatDuration, quoteIdent } from "../lib/format";
+import { formatBytes, formatDuration, formatNumber, quoteIdent, upperNames } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { hotkey, useKeymap, withHotkey } from "../lib/keys";
 import { isRelation } from "../lib/objects";
@@ -39,7 +39,7 @@ import { savedQueries, type SavedRef } from "../lib/savedQueries";
 import { isCancelled, useTabSession } from "../lib/session";
 import { formatScript } from "../lib/sqlFormat";
 import { useConns, useSettings, useToast } from "../lib/store";
-import type { ApiErrorBody, BulkOpts, Cell, Column, ConnView, Danger, DbKind, Plan, QueryEvent, Relation } from "../lib/types";
+import type { ApiErrorBody, BulkOpts, Cell, Column, ConnView, Danger, DbKind, Plan, QueryEvent, ReadProgress, Relation } from "../lib/types";
 
 const RESULTS: SizeSpec = { key: "query.results", initial: 0.45, min: 0.15, max: 0.85 };
 
@@ -66,6 +66,8 @@ interface StmtResult {
   name?: string;
   /** 执行时数据库输出的文字，按顺序。 */
   messages?: string[];
+  /** 服务器读取了多少数据，执行中不断更新。 */
+  read?: ReadProgress;
 }
 
 interface Summary {
@@ -133,10 +135,11 @@ interface Props {
 /** 一次执行的语句超过这么多条时，底部栏显示进度和条数。 */
 const PROGRESS_MIN = 10;
 
-/** 去掉引号；Oracle 里没加引号的名称按大写查找。 */
+/** 去掉引号；Oracle 和达梦里没加引号的名称按大写查找。 */
 const unquote = (name: string, kind: DbKind) => {
   const s = name.trim();
-  return kind === "oracle" && !s.startsWith('"') ? s.toUpperCase() : s.replace(/^[`"[]|[`"\]]$/g, "");
+  if (kind === "mssql" && s.startsWith("[")) return s.slice(1).replace(/\]$/, "").replaceAll("]]", "]");
+  return upperNames(kind) && !s.startsWith('"') ? s.toUpperCase() : s.replace(/^[`"[]|[`"\]]$/g, "");
 };
 
 /** 语句里引用的表（FROM、JOIN、UPDATE、INTO 后面）：[库名或模式名前缀, 表名]，去掉引号，没有前缀时前缀为空。 */
@@ -170,7 +173,7 @@ function commentName(doc: string, start: number, kind: DbKind): string {
   const head = doc.slice(0, start).trimEnd();
   const line = head.slice(head.lastIndexOf("\n") + 1).trim();
   if (line.startsWith("--")) return line.slice(2).trim();
-  if (kind === "mysql" && line.startsWith("#")) return line.slice(1).trim();
+  if ((kind === "mysql" || kind === "clickhouse") && line.startsWith("#")) return line.slice(1).trim();
   if (!head.endsWith("*/")) return "";
   const open = head.lastIndexOf("/*");
   if (open < 0 || head.slice(head.lastIndexOf("\n", open) + 1, open).trim()) return "";
@@ -399,7 +402,8 @@ export default function QueryTab({
       .then((list) => list.map((d) => ({ from: d.from, to: d.to, severity: d.severity, message: tm(d.message), cause: d.cause })));
   const lintKey = `${lintMode}|${database}|${lintVer}|${loose}|${Object.keys(columns).length}|${Object.keys(otherColumns).length}`;
 
-  const [manual, setManual] = useState(false);
+  const [manualOn, setManual] = useState(false);
+  const manual = manualOn && conn.caps.transactions;
   const [inTx, setInTx] = useState(false);
   // 事务只在原会话里有效，不能在新会话上重试写入、提交或回滚。
   const callQuery = useCallback(async <T,>(fn: (id: string) => Promise<T>) => {
@@ -621,6 +625,9 @@ export default function QueryTab({
             break;
           case "message":
             if (cur) (cur.messages ??= []).push(e.text);
+            break;
+          case "read":
+            if (cur) cur.read = e;
             break;
           case "done":
             if (cur) Object.assign(cur, { affected: e.affected, rowCount: e.rows, truncated: e.truncated, elapsedMs: e.elapsedMs });
@@ -946,11 +953,19 @@ export default function QueryTab({
     });
   }, [results, view, plan, running, bulk]);
 
+  /** 服务器读取的行数和字节数；没有读完就停下的查询只知道下限。 */
+  const readText = (r: ReadProgress, done = false) =>
+    !done && r.totalRows > r.readRows
+      ? t("query.readOf", { n: formatNumber(r.readRows), total: formatNumber(r.totalRows), size: formatBytes(r.readBytes) })
+      : t(done && !r.exact ? "query.readAtLeast" : "query.read", { n: formatNumber(r.readRows), size: formatBytes(r.readBytes) });
+  const reading = running && !cancelling ? results[results.length - 1]?.read : undefined;
+
   const status = () =>
     running && (
       <span className="flex items-center gap-1.5">
         <Loader2 size={12} className="animate-spin" />
         {cancelling ? t("query.cancelling") : t("query.running")}
+        {reading && readText(reading)}
       </span>
     );
 
@@ -1009,13 +1024,15 @@ export default function QueryTab({
             {t("common.save")}
           </Button>
           <span className="mx-1 h-4 w-px bg-line" />
-          <label
-            className="flex shrink-0 items-center gap-1.5 text-xs text-muted select-none"
-            title={inTx ? t("query.txOpenHint") : t("query.manualCommitHint")}
-          >
-            <Switch checked={manual} disabled={running || inTx} onChange={setManual} label={t("query.manualCommit")} />
-            {t("query.manualCommit")}
-          </label>
+          {conn.caps.transactions && (
+            <label
+              className="flex shrink-0 items-center gap-1.5 text-xs text-muted select-none"
+              title={inTx ? t("query.txOpenHint") : t("query.manualCommitHint")}
+            >
+              <Switch checked={manual} disabled={running || inTx} onChange={setManual} label={t("query.manualCommit")} />
+              {t("query.manualCommit")}
+            </label>
+          )}
           {(manual || inTx) && (
             <>
               <Button size="sm" icon={<Check size={13} />} disabled={running || !inTx} onClick={() => endTx(true)}>
@@ -1026,7 +1043,7 @@ export default function QueryTab({
               </Button>
             </>
           )}
-          <span className="mx-1 h-4 w-px bg-line" />
+          {conn.caps.transactions && <span className="mx-1 h-4 w-px bg-line" />}
           <Button size="sm" className="shrink-0" icon={<WandSparkles size={13} />} onClick={formatSql} title={withHotkey(t("query.format"), km, "format")}>
             {t("query.formatShort")}
           </Button>
@@ -1129,6 +1146,7 @@ export default function QueryTab({
             <span className="flex shrink-0 items-center gap-3">
               <span>{t("query.rows", { n: shown.rows.length })}</span>
               {shown.elapsedMs !== null && <span>{formatDuration(shown.elapsedMs)}</span>}
+              {shown.elapsedMs !== null && shown.read && <span>{readText(shown.read, true)}</span>}
               {shown.truncated && (
                 <span className="flex items-center gap-1 text-amber-600 dark:text-amber-400">
                   <AlertTriangle size={12} />
@@ -1164,11 +1182,14 @@ export default function QueryTab({
                       : r.cancelled
                         ? t("query.cancelled")
                         : r.elapsedMs === null
-                        ? t("query.running")
+                        ? [t("query.running"), r.read && readText(r.read)].filter(Boolean).join(" · ")
                         : [
                             r.columns ? t("query.rows", { n: r.rowCount }) : r.affected !== null ? t("query.affected", { n: r.affected }) : t("query.ok"),
                             formatDuration(r.elapsedMs),
-                          ].join(" · ")}
+                            r.read && readText(r.read, true),
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
                   </div>
                   {r.messages && <div className="mt-1 whitespace-pre-wrap break-words text-ink">{r.messages.join("\n")}</div>}
                 </div>
@@ -1187,6 +1208,7 @@ export default function QueryTab({
         name={referencedTables(exporting?.sql ?? "", conn.kind)[0] ?? "result"}
         fileName={exporting?.name}
         source={{ sql: exporting?.sql ?? "" }}
+        serverFormats={conn.caps.serverFormats}
       />
       <Confirm
         open={!!confirm}

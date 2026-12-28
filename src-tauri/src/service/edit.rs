@@ -3,12 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::pool::{DbPool, Tab, TabState};
 use super::query::QueryService;
-use crate::core::db::{Cell, Collect, DbError, DbKind, Session, parse_hex, query_scalar};
+use crate::core::db::ResultSink;
+use crate::core::db::{Cell, Collect, Column, DbError, DbKind, Session, parse_hex, query_scalar};
+use crate::core::sql::design;
 use crate::core::sql::dml::{self, Assign, Change, DmlError, KeyPart, Target, Value};
 use crate::core::sync::type_map::is_bit;
 use crate::error::{self, ApiError, ApiResult};
@@ -36,6 +39,8 @@ pub struct ApplyResult {
     pub in_tx: bool,
     /// 按顺序每条新增行在 returning 列上的值；没有要求 returning 或不知道值（如 MySQL 非自增列的默认值）时为 None。
     pub inserted: Vec<Option<Vec<Cell>>>,
+    /// 有修改在后台进行，还没有生效（ClickHouse）。
+    pub mutation: bool,
 }
 
 /// 按键重新读取几行，查询结果里修改过的行提交后用它刷新。
@@ -81,23 +86,32 @@ fn check_database(tab: &Tab, st: &TabState, database: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// SQLite 修改为默认值时要写出默认值表达式，其他数据库直接用 DEFAULT。
-async fn defaults(
+/// 生成语句时要用到的各列的默认值和类型。
+#[derive(Default)]
+struct ColumnFacts {
+    defaults: HashMap<String, Option<String>>,
+    types: HashMap<String, String>,
+}
+
+/// SQLite 和 ClickHouse 修改为默认值时要写出默认值表达式，其他数据库直接用 DEFAULT，不用查。
+/// ClickHouse 还要看列的类型。
+async fn column_facts(
     pool: &DbPool,
     tab: &Tab,
-    req: &EditReq,
-) -> ApiResult<HashMap<String, Option<String>>> {
-    if tab.kind != DbKind::Sqlite {
-        return Ok(HashMap::new());
+    database: &str,
+    schema: &str,
+    table: &str,
+) -> ApiResult<ColumnFacts> {
+    let mut out = ColumnFacts::default();
+    if !matches!(tab.kind, DbKind::Sqlite | DbKind::Clickhouse) {
+        return Ok(out);
     }
-    let meta = pool
-        .table_meta(&tab.conn_id, &req.database, &req.schema, &req.table)
-        .await?;
-    Ok(meta
-        .columns
-        .into_iter()
-        .map(|c| (c.name, c.default))
-        .collect())
+    let columns = pool.columns(&tab.conn_id, database, schema, table).await?;
+    for c in columns {
+        out.types.insert(c.name.clone(), c.type_name);
+        out.defaults.insert(c.name, c.default);
+    }
+    Ok(out)
 }
 
 /// MySQL 的 BIT 列。没有写入文本时不用查。
@@ -122,34 +136,51 @@ async fn bit_columns(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<HashS
         .collect())
 }
 
-fn statements<'a>(
+fn target<'a>(
     tab: &Tab,
     req: &'a EditReq,
     backslash_escapes: bool,
-    defaults: &HashMap<String, Option<String>>,
-    bits: &HashSet<String>,
+    facts: &'a ColumnFacts,
+    bits: &'a HashSet<String>,
     preview: bool,
-) -> ApiResult<Vec<(String, &'a Change)>> {
-    let target = Target {
+) -> Target<'a> {
+    Target {
         kind: tab.kind,
         database: &req.database,
         schema: &req.schema,
         table: &req.table,
         backslash_escapes,
-        defaults,
+        defaults: &facts.defaults,
+        types: &facts.types,
         bits,
         preview,
-    };
+    }
+}
+
+fn statements<'a>(
+    tab: &Tab,
+    req: &'a EditReq,
+    backslash_escapes: bool,
+    facts: &ColumnFacts,
+    bits: &HashSet<String>,
+    preview: bool,
+) -> ApiResult<Vec<(String, &'a Change)>> {
+    let target = target(tab, req, backslash_escapes, facts, bits, preview);
     dml::ordered(&req.changes)
         .into_iter()
         .map(|c| target.statement(c).map(|s| (s, c)).map_err(dml_error))
         .collect()
 }
 
-/// MySQL 的自增列：新增行时这一列用默认值，用 LAST_INSERT_ID() 取到它的值。
+/// MySQL、达梦、SQL Server 的自增列。MySQL 新增行时这一列用默认值，用 LAST_INSERT_ID() 取到它的值；
+/// 达梦和 SQL Server 给它指定值时要先打开 IDENTITY_INSERT。
 async fn auto_columns(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<HashSet<String>> {
-    if tab.kind != DbKind::Mysql
-        || req.returning.is_empty()
+    let needed = match tab.kind {
+        DbKind::Mysql => !req.returning.is_empty(),
+        DbKind::Dameng | DbKind::Mssql => true,
+        _ => false,
+    };
+    if !needed
         || !req
             .changes
             .iter()
@@ -168,8 +199,17 @@ async fn auto_columns(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<Hash
         .collect())
 }
 
+/// 达梦、SQL Server 的这条 INSERT 给自增列指定了值。
+fn sets_identity(kind: DbKind, change: &Change, auto: &HashSet<String>) -> bool {
+    matches!(kind, DbKind::Dameng | DbKind::Mssql)
+        && matches!(change, Change::Insert { values } if values.iter().any(|a| {
+            auto.contains(&a.column) && !matches!(a.value, Value::Default | Value::Null)
+        }))
+}
+
 /// 执行一条 INSERT，带回新行在 returning 列上的值。
-/// PostgreSQL 和 SQLite 用 RETURNING；MySQL 取写入的值，用默认值的自增列取 LAST_INSERT_ID()，其他用默认值的列不知道值。
+/// PostgreSQL 和 SQLite 用 RETURNING，SQL Server 用 OUTPUT；MySQL 和有触发器的 SQL Server 表取写入的值，
+/// 用默认值的自增列取 LAST_INSERT_ID()、SCOPE_IDENTITY()，其他用默认值的列不知道值。
 #[allow(clippy::too_many_arguments)]
 async fn insert_returning(
     s: &mut dyn Session,
@@ -207,7 +247,62 @@ async fn insert_returning(
         exec(s, sql).await?;
         return Ok(None);
     }
-    if kind != DbKind::Mysql {
+    if kind == DbKind::Dameng {
+        // RETURNING 只能写到变量里：放在语句块里取出 ROWID，再按它读回这一行。
+        let block = format!(
+            "DECLARE\n  rd_id BIGINT;\nBEGIN\n  {sql} RETURNING ROWID INTO rd_id;\n  SELECT rd_id;\nEND;"
+        );
+        let mut c = Collect::with_limit(2);
+        s.execute(&block, &mut c).await?;
+        let Some(Cell::Text(id)) = c.rows.first().and_then(|r| r.first()) else {
+            return Ok(None);
+        };
+        let cols: Vec<String> = returning.iter().map(|c| kind.quote_ident(c)).collect();
+        let sql = format!("SELECT {} FROM {table} WHERE ROWID = {id}", cols.join(", "));
+        let mut c = Collect::with_limit(2);
+        c.binary = Some(usize::MAX);
+        s.execute(&sql, &mut c).await?;
+        return Ok(c.rows.pop());
+    }
+    let mut last_id = None;
+    if kind == DbKind::Mssql {
+        let cols: Vec<String> = returning
+            .iter()
+            .map(|c| format!("INSERTED.{}", kind.quote_ident(c)))
+            .collect();
+        let given: Vec<String> = values
+            .iter()
+            .filter(|a| a.value != Value::Default)
+            .map(|a| kind.quote_ident(&a.column))
+            .collect();
+        let head = if given.is_empty() {
+            format!("INSERT INTO {table}")
+        } else {
+            format!("INSERT INTO {table} ({})", given.join(", "))
+        };
+        let rest = sql.strip_prefix(&head).unwrap_or_default();
+        let mut c = Collect::with_limit(2);
+        c.binary = Some(usize::MAX);
+        let output = format!("{head} OUTPUT {}{rest}", cols.join(", "));
+        match s.execute(&output, &mut c).await {
+            Ok(()) => {
+                return Ok(if c.rows.len() == 1 {
+                    c.rows.pop()
+                } else {
+                    None
+                });
+            }
+            // 表上有触发器时不能用 OUTPUT。
+            Err(e) if e.message.starts_with("[334]") => {}
+            Err(e) => return Err(e),
+        }
+        let mut c = LastRow::default();
+        let sql = format!("{sql};\nSELECT CAST(SCOPE_IDENTITY() AS varchar(40))");
+        s.execute(&sql, &mut c).await?;
+        if let Some(Cell::Text(id)) = c.0.and_then(|r| r.into_iter().next()) {
+            last_id = Some(id);
+        }
+    } else if kind != DbKind::Mysql {
         let cols = returning
             .iter()
             .map(|c| kind.quote_ident(c))
@@ -223,8 +318,9 @@ async fn insert_returning(
             None
         });
     }
-    exec(s, sql).await?;
-    let mut last_id = None;
+    if kind == DbKind::Mysql {
+        exec(s, sql).await?;
+    }
     let mut out = Vec::with_capacity(returning.len());
     for col in returning {
         let cell = match values.iter().find(|a| &a.column == col).map(|a| &a.value) {
@@ -235,6 +331,9 @@ async fn insert_returning(
             Some(Value::File(_)) => return Ok(None),
             Some(Value::Default) | None if auto.contains(col) => {
                 if last_id.is_none() {
+                    if kind != DbKind::Mysql {
+                        return Ok(None);
+                    }
                     last_id = Some(query_scalar(s, "SELECT LAST_INSERT_ID()").await?);
                 }
                 Cell::Text(last_id.clone().unwrap_or_default())
@@ -248,12 +347,21 @@ async fn insert_returning(
 
 /// 预览要执行的语句。MySQL 按默认的 sql_mode（反斜杠是转义字符）生成。
 pub async fn preview(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<Vec<String>> {
-    let defaults = defaults(pool, tab, req).await?;
+    let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
     let bits = bit_columns(pool, tab, req).await?;
-    Ok(statements(tab, req, true, &defaults, &bits, true)?
-        .into_iter()
-        .map(|(s, _)| s)
-        .collect())
+    let auto = auto_columns(pool, tab, req).await?;
+    let table = tab.kind.qualified(&req.database, &req.schema, &req.table);
+    let mut out = Vec::new();
+    for (sql, change) in statements(tab, req, true, &facts, &bits, true)? {
+        if sets_identity(tab.kind, change, &auto) {
+            out.push(design::identity_insert(&table, true));
+            out.push(sql);
+            out.push(design::identity_insert(&table, false));
+        } else {
+            out.push(sql);
+        }
+    }
+    Ok(out)
 }
 
 /// MySQL 的反斜杠是否为转义字符（sql_mode 没有 NO_BACKSLASH_ESCAPES）。
@@ -278,6 +386,7 @@ pub struct CellReq {
 
 /// 读取单元格，二进制值最多转换 limit 字节。PostgreSQL 的 bytea 以 \x 开头的文本返回，转成二进制。
 pub async fn read_cell(
+    pool: &DbPool,
     query: &QueryService,
     tab: &Tab,
     req: &CellReq,
@@ -286,7 +395,7 @@ pub async fn read_cell(
     if query.is_running(&tab.id) {
         return Err(error::SESSION_BUSY.err());
     }
-    let defaults = HashMap::new();
+    let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
     let mut st = tab.state.lock().await;
     check_database(tab, &st, &req.database)?;
     let s = st.session(tab).await?;
@@ -296,7 +405,8 @@ pub async fn read_cell(
         schema: &req.schema,
         table: &req.table,
         backslash_escapes: backslash_escapes(tab, &mut **s).await?,
-        defaults: &defaults,
+        defaults: &facts.defaults,
+        types: &facts.types,
         bits: &HashSet::new(),
         preview: false,
     };
@@ -325,6 +435,7 @@ pub async fn read_cell(
 
 /// 按键读取 req.columns，每个键一行；找不到或找到不止一行时为 None。
 pub async fn read_rows(
+    pool: &DbPool,
     query: &QueryService,
     tab: &Tab,
     req: &RowsReq,
@@ -332,7 +443,7 @@ pub async fn read_rows(
     if query.is_running(&tab.id) {
         return Err(error::SESSION_BUSY.err());
     }
-    let defaults = HashMap::new();
+    let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
     let columns: Vec<&str> = req.columns.iter().map(String::as_str).collect();
     let mut st = tab.state.lock().await;
     check_database(tab, &st, &req.database)?;
@@ -343,7 +454,8 @@ pub async fn read_rows(
         schema: &req.schema,
         table: &req.table,
         backslash_escapes: backslash_escapes(tab, &mut **s).await?,
-        defaults: &defaults,
+        defaults: &facts.defaults,
+        types: &facts.types,
         bits: &HashSet::new(),
         preview: false,
     };
@@ -362,14 +474,64 @@ pub async fn read_rows(
 }
 
 /// 单元格的完整内容，NULL 时报错。
-pub async fn read_bytes(query: &QueryService, tab: &Tab, req: &CellReq) -> ApiResult<Vec<u8>> {
-    match read_cell(query, tab, req, usize::MAX).await? {
+pub async fn read_bytes(
+    pool: &DbPool,
+    query: &QueryService,
+    tab: &Tab,
+    req: &CellReq,
+) -> ApiResult<Vec<u8>> {
+    match read_cell(pool, query, tab, req, usize::MAX).await? {
         Cell::Null => Err(error::EDIT_VALUE_NULL.err()),
         Cell::Text(t) => Ok(t.into_bytes()),
         Cell::Bin { hex, .. } => {
             parse_hex(&hex).ok_or_else(|| error::SERVICE_ERROR.cause("invalid hex"))
         }
     }
+}
+
+/// 最后一行。触发器里也可能返回结果集，要的结果在最后。
+#[derive(Default)]
+struct LastRow(Option<Vec<Cell>>);
+
+#[async_trait]
+impl ResultSink for LastRow {
+    async fn columns(&mut self, _columns: Vec<Column>) {}
+
+    async fn rows(&mut self, mut rows: Vec<Vec<Cell>>) -> bool {
+        self.0 = rows.pop();
+        true
+    }
+
+    async fn done(&mut self, _affected: Option<u64>) {}
+}
+
+/// 最后一个影响行数。SQL Server 先报告触发器里各条语句的，最后才是这条语句自己的。
+#[derive(Default)]
+struct LastCount(Option<u64>);
+
+#[async_trait]
+impl ResultSink for LastCount {
+    async fn columns(&mut self, _columns: Vec<Column>) {}
+
+    async fn rows(&mut self, _rows: Vec<Vec<Cell>>) -> bool {
+        true
+    }
+
+    async fn done(&mut self, affected: Option<u64>) {
+        if affected.is_some() {
+            self.0 = affected;
+        }
+    }
+}
+
+/// 执行修改或删除一行的语句，返回影响的行数。
+async fn exec_change(s: &mut dyn Session, kind: DbKind, sql: &str) -> Result<Option<u64>, DbError> {
+    if kind != DbKind::Mssql {
+        return exec(s, sql).await;
+    }
+    let mut c = LastCount::default();
+    s.execute(sql, &mut c).await?;
+    Ok(c.0)
 }
 
 async fn exec(s: &mut dyn Session, sql: &str) -> Result<Option<u64>, DbError> {
@@ -379,6 +541,98 @@ async fn exec(s: &mut dyn Session, sql: &str) -> Result<Option<u64>, DbError> {
 }
 
 const SAVEPOINT: &str = "rain_edit";
+
+/// 提交前数出的影响行数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Impact {
+    /// 在请求的 changes 里的位置。
+    pub index: usize,
+    pub rows: u64,
+}
+
+/// 主键不保证唯一时（ClickHouse），数出每处修改和删除会影响几行，只返回不是正好一行的。
+pub async fn impact(
+    pool: &DbPool,
+    query: &QueryService,
+    tab: &Tab,
+    req: &EditReq,
+) -> ApiResult<Vec<Impact>> {
+    if query.is_running(&tab.id) {
+        return Err(error::SESSION_BUSY.err());
+    }
+    let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
+    let bits = HashSet::new();
+    let target = target(tab, req, false, &facts, &bits, false);
+    let mut st = tab.state.lock().await;
+    let s = st.session(tab).await?;
+    let mut out = Vec::new();
+    for (index, change) in req.changes.iter().enumerate() {
+        let Some(sql) = target.count(change).map_err(dml_error)? else {
+            continue;
+        };
+        let rows = query_scalar(&mut **s, &sql).await?.parse().unwrap_or(0);
+        if rows != 1 {
+            out.push(Impact { index, rows });
+        }
+    }
+    Ok(out)
+}
+
+/// 没有事务的数据库（ClickHouse）：按先删除、再修改、最后新增的顺序逐条执行，出错时前面的已经生效。
+/// 修改是在后台完成的变更；删除先用轻量删除，用不了时改用 ALTER TABLE ... DELETE。
+async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<ApplyResult> {
+    let started = Instant::now();
+    let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
+    let bits = HashSet::new();
+    let target = target(tab, req, false, &facts, &bits, false);
+    let mut st = tab.state.lock().await;
+    let s = st.session(tab).await?;
+    let changes = dml::ordered(&req.changes);
+    let total = changes.len();
+    let mut mutation = false;
+    for (n, change) in changes.into_iter().enumerate() {
+        let sql = target.statement(change).map_err(dml_error)?;
+        let mut r = exec(&mut **s, &sql).await;
+        mutation |= matches!(change, Change::Update { .. });
+        if let (Err(e), Change::Delete { key }) = (&r, change)
+            && !e.connection_lost
+        {
+            // 原来的错误可能只是不支持轻量删除，换一种还不行时报后一种的。
+            let sql = target.delete_mutation(key).map_err(dml_error)?;
+            r = exec(&mut **s, &sql).await;
+            mutation |= r.is_ok();
+        }
+        let Err(e) = r else { continue };
+        warn!(table = %req.table, done = n, total, "提交修改失败");
+        if e.connection_lost {
+            st.discard();
+        }
+        // 前面的已经生效，不能当成什么都没改。
+        return Err(if n > 0 {
+            error::EDIT_PARTIAL.msg(
+                msg!(
+                    "err.edit.partial",
+                    "共 {total} 处修改，前 {done} 处已经提交，第 {next} 处失败，后面的没有执行",
+                    total,
+                    done = n,
+                    next = n + 1
+                )
+                .with_cause(&e.message),
+            )
+        } else {
+            e.into()
+        });
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    info!(table = %req.table, statements = total, elapsed_ms, "已提交修改");
+    Ok(ApplyResult {
+        statements: total,
+        elapsed_ms,
+        in_tx: false,
+        inserted: Vec::new(),
+        mutation,
+    })
+}
 
 /// 在一个事务里依次执行：先删除、再修改、最后新增。修改和删除必须正好影响一行，否则回滚。
 /// 会话上已经有事务（查询标签的手动提交模式）时改用保存点，出错只撤销这次的修改；
@@ -396,17 +650,20 @@ pub async fn apply(
     if query.is_running(&tab.id) {
         return Err(error::SESSION_BUSY.err());
     }
+    if !tab.kind.caps().transactions {
+        return apply_mutations(pool, tab, req).await;
+    }
     let started = Instant::now();
-    let defaults = defaults(pool, tab, req).await?;
+    let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
     let bits = bit_columns(pool, tab, req).await?;
     let mut st = tab.state.lock().await;
     check_database(tab, &st, &req.database)?;
     let in_tx = st.tx;
     let (begin, rollback, commit) = if in_tx {
         (
-            format!("SAVEPOINT {SAVEPOINT}"),
-            format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"),
-            Some(format!("RELEASE SAVEPOINT {SAVEPOINT}")),
+            dml::savepoint(tab.kind, SAVEPOINT),
+            dml::rollback_to(tab.kind, SAVEPOINT),
+            dml::release(tab.kind, SAVEPOINT),
         )
     } else {
         let commit = (!keep_tx).then(|| "COMMIT".to_string());
@@ -421,15 +678,20 @@ pub async fn apply(
     let r = async {
         let s = st.session(tab).await?;
         let backslash = backslash_escapes(tab, &mut **s).await?;
-        let stmts = statements(tab, req, backslash, &defaults, &bits, false)?;
+        let stmts = statements(tab, req, backslash, &facts, &bits, false)?;
+        let table = tab.kind.qualified(&req.database, &req.schema, &req.table);
         exec(&mut **s, &begin).await?;
         for (i, (sql, change)) in stmts.iter().enumerate() {
             let n = i + 1;
+            let identity = sets_identity(tab.kind, change, &auto);
+            if identity {
+                exec(&mut **s, &design::identity_insert(&table, true)).await?;
+            }
             let r = match change {
                 Change::Insert { values } if !req.returning.is_empty() => insert_returning(
                     &mut **s,
                     tab.kind,
-                    &tab.kind.qualified(&req.database, &req.schema, &req.table),
+                    &table,
                     sql,
                     values,
                     &req.returning,
@@ -445,8 +707,12 @@ pub async fn apply(
                     inserted.push(None);
                     Some(1)
                 }),
-                _ => exec(&mut **s, sql).await,
+                _ => exec_change(&mut **s, tab.kind, sql).await,
             };
+            if identity && !r.as_ref().is_err_and(|e| e.connection_lost) {
+                // SQL Server 的开关不受事务影响，出错后也要关闭。
+                exec(&mut **s, &design::identity_insert(&table, false)).await?;
+            }
             let failed = match r {
                 Ok(affected) if affected != Some(1) => Some(error::EDIT_ROW_CHANGED.msg(msg!(
                     "err.edit.rowChanged",
@@ -488,6 +754,7 @@ pub async fn apply(
                 elapsed_ms,
                 in_tx: st.tx,
                 inserted,
+                mutation: false,
             })
         }
         Err(e) => {

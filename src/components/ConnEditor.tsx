@@ -2,12 +2,12 @@ import { ArrowLeft, Check, FolderOpen, Loader2, Lock, Network, PlugZap, Settings
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { connApi, errorMessage, settingsApi } from "../lib/api";
 import { loadGroups } from "../lib/groups";
-import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, isLinux, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, type ConnColor } from "../lib/format";
+import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, isLinux, KIND_LABEL, KINDS, MAX_CONNECT_TIMEOUT, MAX_KEEPALIVE, TLS_PORT, type ConnColor } from "../lib/format";
 import { tm, useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
 import { awsRegionOf } from "../lib/search";
-import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type OracleRole, type SaveConnReq, type SearchAuth, type SslMode, type TnsEntry, type TnsNames } from "../lib/types";
-import { netFromConn, netToReq, OracleSslPanel, ProxyFields, SecretInput, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
+import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type MssqlAuth, type OracleRole, type SaveConnReq, type SearchAuth, type SslMode, type TnsEntry, type TnsNames } from "../lib/types";
+import { netFromConn, netToReq, OracleSslPanel, ProxyFields, SecretInput, Section, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
 import KindIcon from "./KindIcon";
 import { SshPanel } from "./SshEditor";
 import { Button, ComboInput, cx, Dialog, Field, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
@@ -36,6 +36,8 @@ const loadKinds = () =>
     throw e;
   }));
 
+/** 达梦的时区只能写成偏移。 */
+const OFFSET_ZONE_RE = /^([+-]\d{1,2}:\d{2}|UTC|GMT|Z)?$/i;
 const TIME_ZONE_RE = /^[A-Za-z0-9+\-:/_]*$/;
 
 interface Form {
@@ -94,6 +96,14 @@ interface Form {
   oracleDescriptor: string;
   oracleWallet: string;
   oracleCertDn: string;
+  /** SQL Server 的实例名、登录方式和加密选项。 */
+  mssqlInstance: string;
+  mssqlAuth: MssqlAuth;
+  mssqlTenant: string;
+  mssqlClientId: string;
+  mssqlSpn: string;
+  mssqlStrict: boolean;
+  mssqlReadIntent: boolean;
   net: NetForm;
 }
 
@@ -111,6 +121,11 @@ function oracleSslMode(f: Form): SslMode {
   if (verify) return m;
   return /SSL_SERVER_DN_MATCH\s*=\s*"?(NO|OFF|FALSE)\b/i.test(f.oracleDescriptor) ? "verifyCa" : "verifyFull";
 }
+
+/** SQL Server 的实例名可以写在主机里：`主机\实例`。 */
+const mssqlInstance = (f: Form) => f.mssqlInstance.trim() || (f.host.split("\\")[1] ?? "").split(",")[0].trim();
+/** 端口写在主机里：`主机,端口`。 */
+const mssqlHostPort = (f: Form) => /,\s*\d+\s*$/.test(f.host);
 
 const isSearchKind = (k: DbKind) => k === "elasticsearch" || k === "opensearch";
 /** 新建搜索引擎连接时的默认值：Elasticsearch 用 HTTP、不认证；OpenSearch 默认开启安全插件，用 HTTPS 和 admin。 */
@@ -212,10 +227,13 @@ type Errors = Record<string, string | undefined>;
 
 const isInt = (v: string, min: number, max: number) => /^\d+$/.test(v.trim()) && Number(v) >= min && Number(v) <= max;
 
+/** 默认端口，加密后用另一个端口的数据库（ClickHouse 的 HTTPS）按 SSL 方式决定。 */
+const portFor = (kind: DbKind, mode: SslMode) => (isHttps(mode) ? TLS_PORT[kind] : undefined) ?? DEFAULT_PORT[kind];
+
 /** 表单里显示的端口。没保存过端口时用该数据库的默认端口，SQLite 没有端口。 */
-function portText(kind: DbKind, port?: number): string {
+function portText(kind: DbKind, mode: SslMode, port?: number): string {
   if (port) return String(port);
-  return kind === "sqlite" ? "" : String(DEFAULT_PORT[kind]);
+  return kind === "sqlite" ? "" : String(portFor(kind, mode));
 }
 
 function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
@@ -228,7 +246,8 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     color: c?.color ?? "",
     note: c?.note ?? "",
     host: c?.host ?? (k === "sqlite" ? "" : "localhost"),
-    port: portText(k, c?.port),
+    // 有实例名、没有端口时由 SQL Server Browser 查询。
+    port: c?.mssql?.instance && !c.port ? "" : portText(k, c?.ssl?.mode ?? "disable", c?.port),
     user: c?.user ?? DEFAULT_USER[k],
     password: "",
     savePassword: c?.savePassword ?? true,
@@ -254,7 +273,7 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     cluster: !kvConf.sentinel?.master && !!kvConf.cluster?.enabled,
     clusterNodes: (kvConf.cluster?.nodes ?? []).join("\n"),
     searchAuth: c ? (c.search?.auth ?? "basic") : (SEARCH_DEFAULTS[k]?.auth ?? "basic"),
-    searchPath: c?.search?.path ?? "",
+    searchPath: c?.search?.path ?? c?.clickhouse?.path ?? "",
     searchUrlMode: !c?.search?.hostPort,
     searchUrl: "",
     awsRegion: c?.search?.aws?.region ?? "",
@@ -268,6 +287,13 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     oracleDescriptor: c?.oracle?.descriptor ?? "",
     oracleWallet: c?.oracle?.walletDir ?? "",
     oracleCertDn: c?.oracle?.certDn ?? "",
+    mssqlInstance: c?.mssql?.instance ?? "",
+    mssqlAuth: c?.mssql?.auth ?? "sql",
+    mssqlTenant: c?.mssql?.tenant ?? "",
+    mssqlClientId: c?.mssql?.clientId ?? "",
+    mssqlSpn: c?.mssql?.spn ?? "",
+    mssqlStrict: !!c?.mssql?.strict,
+    mssqlReadIntent: !!c?.mssql?.readIntent,
     net: withSearchSsl(netFromConn(c), c ? null : k),
   };
   return isSearchKind(k) && form.searchUrlMode ? { ...form, searchUrl: searchUrlOf(form) } : form;
@@ -341,6 +367,7 @@ function toReq(form: Form, id: string): SaveConnReq {
               : undefined,
         }
       : undefined,
+    clickhouse: f.kind === "clickhouse" ? { path: f.searchPath.trim() } : undefined,
     oracle:
       f.kind === "oracle"
         ? {
@@ -351,6 +378,18 @@ function toReq(form: Form, id: string): SaveConnReq {
             descriptor: f.oracleTns ? f.oracleDescriptor.trim() : undefined,
             walletDir: f.oracleWallet.trim(),
             certDn: f.oracleCertDn.trim(),
+          }
+        : undefined,
+    mssql:
+      f.kind === "mssql"
+        ? {
+            instance: f.mssqlInstance.trim(),
+            auth: f.mssqlAuth,
+            tenant: f.mssqlTenant.trim(),
+            clientId: f.mssqlClientId.trim(),
+            spn: f.mssqlSpn.trim(),
+            strict: f.mssqlStrict,
+            readIntent: f.mssqlReadIntent,
           }
         : undefined,
     ...netToReq(f.kind === "oracle" ? { ...f.net, ssl: { ...f.net.ssl, mode: oracleSslMode(f), caFile: "", certFile: "", keyFile: "" } } : f.net, f.kind),
@@ -410,6 +449,13 @@ export default function ConnEditor({
   const search = isSearchKind(f.kind);
   const sql = !kv && !search;
   const oracle = f.kind === "oracle";
+  const dameng = f.kind === "dameng";
+  const mssql = f.kind === "mssql";
+  /** Windows 身份验证不填用户名和密码，在浏览器里登录不填密码。 */
+  const noUser = mssql && f.mssqlAuth === "windows";
+  const noPassword = noUser || (mssql && f.mssqlAuth === "entraInteractive");
+  const principal = mssql && f.mssqlAuth === "entraPrincipal";
+  const asSchema = !!info?.caps.databasesAreSchemas;
   const https = isHttps(f.net.ssl.mode);
   const aws = search && f.searchAuth === "aws";
   const detectedRegion = aws ? awsRegionOf(f.searchUrlMode ? (parseFormUrl(f)?.host ?? "") : f.host) : "";
@@ -419,10 +465,11 @@ export default function ConnEditor({
     setErrors((cur) => (cur[k] ? { ...cur, [k]: undefined } : cur));
   };
 
-  /** 按完整地址填写时，在 SSL 页换了 HTTP 或 HTTPS 也改掉地址里的协议。 */
+  /** 按完整地址填写时，在 SSL 页换了 HTTP 或 HTTPS 也改掉地址里的协议；端口还是默认值时跟着换。 */
   const setNet = (net: NetForm, key?: string) => {
     setF((cur) => {
       const on = isHttps(net.ssl.mode);
+      if (TLS_PORT[cur.kind] && Number(cur.port) === portFor(cur.kind, cur.net.ssl.mode)) return { ...cur, net, port: String(portFor(cur.kind, net.ssl.mode)) };
       if (!isSearchKind(cur.kind) || !cur.searchUrlMode || on === isHttps(cur.net.ssl.mode) || !cur.searchUrl.trim()) return { ...cur, net };
       const rest = cur.searchUrl.trim().replace(/^https?:\/\//i, "");
       return { ...cur, net, searchUrl: `${on ? "https" : "http"}://${rest}` };
@@ -439,15 +486,16 @@ export default function ConnEditor({
       const was = SEARCH_DEFAULTS[cur.kind];
       // 认证方式和协议还是上一种的默认值时跟着换；在两种搜索引擎之间按完整地址填写时协议由地址决定。
       const keepNet = (!!was && !!d && cur.searchUrlMode) || (was ? cur.net.ssl.mode !== was.ssl : !d);
+      const net: NetForm = keepNet ? cur.net : d ? withSearchSsl(cur.net, k) : { ...cur.net, ssl: { ...cur.net.ssl, mode: "prefer" } };
       const next: Form = {
         ...cur,
         kind: k,
         // 用户名、端口还是上一种数据库的默认值时跟着换。
         user: cur.user === DEFAULT_USER[cur.kind] ? DEFAULT_USER[k] : cur.user,
-        port: !cur.port.trim() || Number(cur.port) === DEFAULT_PORT[cur.kind] ? portText(k) : cur.port,
+        port: !cur.port.trim() || Number(cur.port) === portFor(cur.kind, cur.net.ssl.mode) ? portText(k, net.ssl.mode) : cur.port,
         host: k !== "sqlite" && !cur.host ? "localhost" : cur.host,
         searchAuth: d && (!was || cur.searchAuth === was.auth) ? d.auth : cur.searchAuth === "apiKey" && k !== "elasticsearch" ? "basic" : cur.searchAuth,
-        net: keepNet ? cur.net : d ? withSearchSsl(cur.net, k) : { ...cur.net, ssl: { ...cur.net.ssl, mode: "prefer" } },
+        net,
       };
       // 地址填不对时保留原文；从别的数据库换过来时按主机和端口拼出地址。
       return d && next.searchUrlMode && (parsed || !was) ? { ...next, searchUrl: searchUrlOf(next) } : next;
@@ -510,9 +558,15 @@ export default function ConnEditor({
         if (!f.host.trim()) e.host = t("err.conn.hostRequired");
         else if (search && /[/\s]/.test(f.host.trim())) e.host = t("err.conn.searchHostInvalid");
         if (f.port.trim() && !isInt(f.port, 1, 65535)) e.port = t("editor.portInvalid");
-        if (search && !SEARCH_PATH_RE.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
+        if ((search || f.kind === "clickhouse") && !SEARCH_PATH_RE.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
       }
       if (!f.user.trim() && !info?.caps.optionalUser) e.user = t("err.conn.userRequired");
+      if (mssql) {
+        if (!f.user.trim() && (principal || f.mssqlAuth === "sql")) e.user = t("err.conn.userRequired");
+        if (principal && !f.mssqlTenant.trim()) e.mssqlTenant = t("err.conn.mssqlTenant");
+        const tunneled = f.net.ssh.enabled || f.net.proxy.mode !== "none";
+        if (mssqlInstance(f) && !f.port.trim() && !mssqlHostPort(f) && tunneled) e.port = t("err.conn.mssqlPort");
+      }
       if (oracle && f.oracleTns) {
         const d = f.oracleDescriptor.trim();
         if (!d) e.oracleDescriptor = t("editor.oracle.descriptorRequired");
@@ -555,7 +609,7 @@ export default function ConnEditor({
       if (!isInt(f.keepalive, 0, MAX_KEEPALIVE)) e.keepalive = t("editor.keepaliveInvalid", { max: MAX_KEEPALIVE });
     }
     if (!isInt(f.connectTimeout, 1, MAX_CONNECT_TIMEOUT)) e.connectTimeout = t("editor.timeoutInvalid", { max: MAX_CONNECT_TIMEOUT });
-    if (info?.caps.timeZone && !TIME_ZONE_RE.test(f.timeZone.trim())) e.timeZone = t("editor.timeZoneInvalid");
+    if (info?.caps.timeZone && !(dameng ? OFFSET_ZONE_RE : TIME_ZONE_RE).test(f.timeZone.trim())) e.timeZone = t(dameng ? "editor.timeZoneOffsetInvalid" : "editor.timeZoneInvalid");
     return e;
   };
 
@@ -777,7 +831,14 @@ export default function ConnEditor({
             onCertDn={(v) => set("oracleCertDn", v)}
           />
         ) : tab === "ssl" ? (
-          <SslPanel kind={f.kind} prefer={info?.caps.sslPrefer ?? true} {...netProps} />
+          <>
+            {mssql && (
+              <Section>
+                <SwitchRow title={t("editor.mssql.strict")} desc={t("editor.mssql.strictDesc")} checked={f.mssqlStrict} onChange={(v) => set("mssqlStrict", v)} />
+              </Section>
+            )}
+            <SslPanel kind={f.kind} prefer={info?.caps.sslPrefer ?? true} verify={mssql && f.mssqlStrict} {...netProps} />
+          </>
         ) : tab === "general" ? (
           <>
             <div className="flex flex-col gap-3 rounded-xl border border-line bg-subtle/30 p-3.5">
@@ -929,7 +990,7 @@ export default function ConnEditor({
                       <Field label={t("editor.port")} error={errors.port} className="w-28">
                         <Input
                           mono
-                          placeholder={String(f.sentinel ? SENTINEL_PORT : DEFAULT_PORT[f.kind])}
+                          placeholder={mssql && mssqlInstance(f) ? t("editor.mssql.portAuto") : String(f.sentinel ? SENTINEL_PORT : portFor(f.kind, f.net.ssl.mode))}
                           value={f.port}
                           invalid={!!errors.port}
                           onChange={(e) => set("port", e.target.value)}
@@ -937,6 +998,72 @@ export default function ConnEditor({
                         />
                       </Field>
                     </div>
+                  )}
+                  {f.kind === "clickhouse" && (
+                    <Field label={t("search.editor.path")} error={errors.searchPath} hint={t("editor.clickhouse.pathHint")}>
+                      <Input
+                        mono
+                        placeholder="/"
+                        value={f.searchPath}
+                        invalid={!!errors.searchPath}
+                        onChange={(e) => set("searchPath", e.target.value)}
+                        onKeyDown={onEnter}
+                      />
+                    </Field>
+                  )}
+                  {mssql && (
+                    <>
+                      <Field label={t("editor.mssql.instance")} hint={t("editor.mssql.instanceHint")}>
+                        <Input
+                          mono
+                          placeholder={t("editor.mssql.instancePlaceholder")}
+                          value={f.mssqlInstance}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            // 填了实例名时端口由 SQL Server Browser 查询，去掉默认的端口。
+                            setF((cur) => ({ ...cur, mssqlInstance: v, port: v.trim() && !cur.mssqlInstance.trim() && cur.port.trim() === String(DEFAULT_PORT.mssql) ? "" : cur.port }));
+                          }}
+                          onKeyDown={onEnter}
+                        />
+                      </Field>
+                      <Field label={t("editor.mssql.auth")} hint={t(`editor.mssql.auth.${f.mssqlAuth}Desc`)}>
+                        <Select<MssqlAuth>
+                          value={f.mssqlAuth}
+                          options={(["sql", "windows", "entraInteractive", "entraPrincipal"] as const).map((v) => ({ value: v, label: t(`editor.mssql.auth.${v}`) }))}
+                          onChange={(v) => {
+                            // 默认的 sa 只用于 SQL Server 身份验证。
+                            setF((cur) => ({
+                              ...cur,
+                              mssqlAuth: v,
+                              user: v === "sql" ? cur.user || DEFAULT_USER.mssql : cur.mssqlAuth === "sql" && cur.user === DEFAULT_USER.mssql ? "" : cur.user,
+                            }));
+                            setErrors((cur) => ({ ...cur, user: undefined, mssqlTenant: undefined }));
+                          }}
+                        />
+                      </Field>
+                      {(principal || f.mssqlAuth === "entraInteractive") && (
+                        <div className="flex items-start gap-3">
+                          <Field
+                            label={t("editor.mssql.tenant")}
+                            error={errors.mssqlTenant}
+                            hint={principal ? t("editor.mssql.tenantHint") : t("editor.mssql.tenantOptional")}
+                            className="min-w-0 flex-1"
+                          >
+                            <Input mono value={f.mssqlTenant} invalid={!!errors.mssqlTenant} onChange={(e) => set("mssqlTenant", e.target.value)} onKeyDown={onEnter} />
+                          </Field>
+                          {!principal && (
+                            <Field label={t("editor.mssql.clientId")} hint={t("editor.mssql.clientIdHint")} className="min-w-0 flex-1">
+                              <Input mono value={f.mssqlClientId} onChange={(e) => set("mssqlClientId", e.target.value)} onKeyDown={onEnter} />
+                            </Field>
+                          )}
+                        </div>
+                      )}
+                      {noUser && (
+                        <Field label={t("editor.mssql.spn")} hint={t("editor.mssql.spnHint")}>
+                          <Input mono placeholder="MSSQLSvc/db.example.com:1433" value={f.mssqlSpn} onChange={(e) => set("mssqlSpn", e.target.value)} onKeyDown={onEnter} />
+                        </Field>
+                      )}
+                    </>
                   )}
                   {oracle && !f.oracleTns && (
                     <Field
@@ -1052,14 +1179,14 @@ export default function ConnEditor({
                       />
                     </Field>
                   )}
-                  {!(search && f.searchAuth === "none") && (
+                  {!(search && f.searchAuth === "none") && !noUser && (
                     <>
                       <div className="flex items-start gap-3">
                         {!(search && f.searchAuth !== "basic" && !aws) && (
-                          <Field label={aws ? "Access Key ID" : t("editor.user")} error={errors.user} className="min-w-0 flex-1">
+                          <Field label={aws ? "Access Key ID" : t(principal ? "editor.mssql.appId" : "editor.user")} error={errors.user} className="min-w-0 flex-1">
                             <Input
                               mono
-                              placeholder={info?.caps.optionalUser ? t("editor.userOptional") : undefined}
+                              placeholder={info?.caps.optionalUser && !(mssql && !noPassword) ? t("editor.userOptional") : undefined}
                               value={f.user}
                               invalid={!!errors.user}
                               onChange={(e) => set("user", e.target.value)}
@@ -1067,7 +1194,7 @@ export default function ConnEditor({
                             />
                           </Field>
                         )}
-                        <Field
+                        {!noPassword && <Field
                           label={
                             search && f.searchAuth === "apiKey"
                               ? "API Key"
@@ -1075,7 +1202,7 @@ export default function ConnEditor({
                                 ? t("search.auth.token")
                                 : aws
                                   ? "Secret Access Key"
-                                  : t("conn.password")
+                                  : t(principal ? "editor.mssql.appSecret" : "conn.password")
                           }
                           className="min-w-0 flex-1"
                           hint={
@@ -1093,7 +1220,7 @@ export default function ConnEditor({
                             onChange={(e) => set("password", e.target.value)}
                             onKeyDown={onEnter}
                           />
-                        </Field>
+                        </Field>}
                       </div>
                       {aws && (
                         <>
@@ -1114,13 +1241,15 @@ export default function ConnEditor({
                           )}
                         </>
                       )}
-                      <SwitchRow
-                        title={t("editor.savePassword")}
-                        desc={t(f.savePassword ? "editor.savePasswordDesc" : "editor.askPasswordDesc")}
-                        checked={f.savePassword}
-                        onChange={(v) => set("savePassword", v)}
-                      />
-                      {conn?.hasPassword && f.savePassword && (
+                      {!noPassword && (
+                        <SwitchRow
+                          title={t("editor.savePassword")}
+                          desc={t(f.savePassword ? "editor.savePasswordDesc" : "editor.askPasswordDesc")}
+                          checked={f.savePassword}
+                          onChange={(v) => set("savePassword", v)}
+                        />
+                      )}
+                      {!noPassword && conn?.hasPassword && f.savePassword && (
                         <SwitchRow title={t("editor.clearPassword")} checked={f.clearPassword} onChange={(v) => set("clearPassword", v)} />
                       )}
                     </>
@@ -1191,9 +1320,15 @@ export default function ConnEditor({
                       />
                     </Field>
                   ) : (
-                    <Field label={t("editor.database")} hint={t(f.kind === "postgres" ? "editor.databaseHintPg" : "editor.databaseHint")}>
+                    <Field
+                      label={t(asSchema ? "editor.defaultSchema" : "editor.database")}
+                      hint={t(asSchema ? "editor.defaultSchemaHint" : f.kind === "postgres" ? "editor.databaseHintPg" : mssql ? "editor.databaseHintMssql" : "editor.databaseHint")}
+                    >
                       <Input mono placeholder={f.kind === "postgres" ? "postgres" : ""} value={f.database} onChange={(e) => set("database", e.target.value)} onKeyDown={onEnter} />
                     </Field>
+                  )}
+                  {mssql && (
+                    <SwitchRow title={t("editor.mssql.readIntent")} desc={t("editor.mssql.readIntentDesc")} checked={f.mssqlReadIntent} onChange={(v) => set("mssqlReadIntent", v)} />
                   )}
                 </>
               )}
@@ -1321,7 +1456,7 @@ export default function ConnEditor({
                   <Field label={t("editor.timeZone")} error={errors.timeZone} hint={t("editor.timeZoneHint")} className="min-w-0 flex-1">
                     <Input
                       mono
-                      placeholder={t("editor.timeZonePlaceholder")}
+                      placeholder={t(dameng ? "editor.timeZoneOffsetPlaceholder" : "editor.timeZonePlaceholder")}
                       value={f.timeZone}
                       invalid={!!errors.timeZone}
                       onChange={(e) => set("timeZone", e.target.value)}
@@ -1344,9 +1479,9 @@ export default function ConnEditor({
             )}
             {!file && !search && (
               <Field
-                label={t(oracle ? "editor.showSchemas" : "editor.showDatabases")}
+                label={t(asSchema ? "editor.showSchemas" : "editor.showDatabases")}
                 error={errors.showDatabases}
-                hint={t(kv ? "editor.showDatabasesHintKv" : oracle ? "editor.showSchemasHint" : "editor.showDatabasesHint")}
+                hint={t(kv ? "editor.showDatabasesHintKv" : asSchema ? "editor.showSchemasHint" : "editor.showDatabasesHint")}
               >
                 <textarea
                   rows={4}

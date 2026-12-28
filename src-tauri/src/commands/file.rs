@@ -209,7 +209,7 @@ pub struct BinFile {
 #[tauri::command]
 pub async fn data_cell(s: S<'_>, id: String, req: CellReq, limit: usize) -> ApiResult<Cell> {
     let tab = s.pool.tab(&id)?;
-    edit::read_cell(&s.queries, &tab, &req, limit.max(1)).await
+    edit::read_cell(&s.pool, &s.queries, &tab, &req, limit.max(1)).await
 }
 
 /// 把单元格的完整内容保存到文件，返回保存的路径，取消时返回 None。
@@ -222,7 +222,7 @@ pub async fn data_cell_save(
     name: String,
 ) -> ApiResult<Option<String>> {
     let tab = s.pool.tab(&id)?;
-    let bytes = edit::read_bytes(&s.queries, &tab, &req).await?;
+    let bytes = edit::read_bytes(&s.pool, &s.queries, &tab, &req).await?;
     let dlg = app
         .dialog()
         .file()

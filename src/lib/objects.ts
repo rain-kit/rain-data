@@ -5,6 +5,7 @@ export const OBJECT_KINDS: ObjectKind[] = [
   "table",
   "view",
   "materializedView",
+  "dictionary",
   "function",
   "procedure",
   "package",
@@ -17,10 +18,10 @@ export const OBJECT_KINDS: ObjectKind[] = [
 
 /** 只有部分数据库有的对象种类，这种数据库没有时不列出来供选择。 */
 export const kindSupported = (caps: Capabilities | undefined, kind: ObjectKind) =>
-  kind === "package" ? !!caps?.packages : kind === "type" ? !!caps?.types : kind === "synonym" ? !!caps?.synonyms : true;
+  kind === "package" ? !!caps?.packages : kind === "type" ? !!caps?.types : kind === "synonym" ? !!caps?.synonyms : kind === "dictionary" ? !!caps?.mutations : true;
 
 /** 能像表一样查询数据的对象。 */
-export const isRelation = (kind: ObjectKind) => kind === "table" || kind === "view" || kind === "materializedView";
+export const isRelation = (kind: ObjectKind) => kind === "table" || kind === "view" || kind === "materializedView" || kind === "dictionary";
 
 export const objRef = (o: DbObject): ObjRef => ({ kind: o.kind, name: o.name, table: o.table, args: o.args });
 

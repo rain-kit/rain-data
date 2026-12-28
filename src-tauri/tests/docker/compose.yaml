@@ -40,7 +40,181 @@ x-search-env: &search-env
   ES_JAVA_OPTS: -Xms512m -Xmx512m
   OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
 
+# 达梦 DM8，只在 dameng 和 dameng-gm profile 里（tests/dameng/flow.rs 用单独的项目名启动）。SYSDBA / Rain_12345。
+# 镜像不能从仓库拉取，要先下载再导入，本机没有时跳过测试：
+# https://download.dameng.com/eco/dm8/dm8_20241022_x86_rh6_64_single.tar
+x-dameng: &dameng
+  image: ${RAIN_DATA_DAMENG_IMAGE:-dm8_single:dm8_20241022_rev244896_x86_rh6_64}
+  pull_policy: never
+  profiles: [dameng]
+  entrypoint: ["bash", "/dm/start.sh"]
+  volumes:
+    - ./dameng:/dm:ro
+    - ../../crates/dm/tests/gm:/gm:ro
+  ports: ["127.0.0.1::5236"]
+  healthcheck:
+    test: ["CMD-SHELL", "grep -q 'SYSTEM IS READY' /tmp/dm.log"]
+    interval: 2s
+    retries: 90
+x-dameng-env: &dameng-env
+  INSTANCE_NAME: RAINDATA
+  SYSDBA_PWD: Rain_12345
+  UNICODE_FLAG: "1"
+  CASE_SENSITIVE: "1"
+
+# 国密 SSL 要用自己编译的 GmSSL。
+x-gmssl-build: &gmssl-build
+  context: .
+  args:
+    IMAGE: ${RAIN_DATA_DAMENG_IMAGE:-dm8_single:dm8_20241022_rev244896_x86_rh6_64}
+  dockerfile_inline: |
+    ARG IMAGE
+    FROM ubuntu:20.04 AS gmssl
+    RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake curl g++ gcc make
+    RUN mkdir /src && curl -fsSL --retry 3 https://github.com/guanzhi/GmSSL/archive/refs/tags/v3.1.1.tar.gz | tar xz -C /src --strip-components 1 \
+      && cmake -S /src -B /src/build -DCMAKE_BUILD_TYPE=Release && make -C /src/build -j4
+    FROM $$IMAGE AS dameng
+    RUN mkdir -p /opt/dmdbms/bin/lib
+    COPY --from=gmssl /src/build/bin/libgmssl.so /opt/dmdbms/bin/lib/libgmssl.so
+
+# SQL Server，只在 mssql profile 里（tests/mssql/flow.rs 用单独的项目名启动），镜像只有 x64。sa / Rain_12345。
+# 证书在构建时生成，签给 localhost 和 mssql，CA 是 /certs/ca.crt。没有强制加密，客户端可以选择不加密。
+x-mssql: &mssql
+  profiles: [mssql]
+  environment:
+    ACCEPT_EULA: "Y"
+    MSSQL_PID: Developer
+    MSSQL_SA_PASSWORD: Rain_12345
+    MSSQL_AGENT_ENABLED: "true"
+    MSSQL_MEMORY_LIMIT_MB: "2048"
+  ports: ["127.0.0.1::1433"]
+  healthcheck:
+    test: ["CMD-SHELL", "$$(ls /opt/mssql-tools*/bin/sqlcmd | tail -n 1) -C -S localhost -U sa -P Rain_12345 -b -Q 'SELECT 1'"]
+    interval: 3s
+    retries: 80
+x-mssql-build: &mssql-build
+  context: .
+  dockerfile_inline: |
+    ARG VERSION
+    FROM alpine:3.20 AS certs
+    RUN apk add --no-cache openssl && mkdir /certs && cd /certs \
+      && openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes -keyout ca.key -out ca.crt -subj "/CN=Rain Data Test CA" \
+      && printf 'subjectAltName=DNS:localhost,DNS:mssql,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > san.cnf \
+      && openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost" \
+      && openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.pem -days 3650 -sha256 -extfile san.cnf \
+      && printf '[network]\ntlscert = /certs/server.pem\ntlskey = /certs/server.key\ntlsprotocols = 1.2\n' > mssql.conf \
+      && chmod 400 server.key
+    FROM mcr.microsoft.com/mssql/server:$$VERSION
+    COPY --from=certs --chown=10001:0 /certs /certs
+    COPY --from=certs --chown=10001:0 /certs/mssql.conf /var/opt/mssql/mssql.conf
+
+# ClickHouse，只在 clickhouse profile 里（tests/clickhouse/flow.rs 用单独的项目名启动）。rain / Rain_12345。
+# 8123 是 HTTP，8443 是 HTTPS。证书在构建时生成，签给 localhost 和 clickhouse，CA 是 /certs/ca.crt。
+x-clickhouse: &clickhouse
+  profiles: [clickhouse]
+  environment:
+    CLICKHOUSE_USER: rain
+    CLICKHOUSE_PASSWORD: Rain_12345
+    CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+  ulimits:
+    nofile: 262144
+  ports: ["127.0.0.1::8123", "127.0.0.1::8443"]
+  healthcheck:
+    test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8123/ping | grep -q Ok"]
+    interval: 1s
+    retries: 90
+x-clickhouse-build: &clickhouse-build
+  context: .
+  dockerfile_inline: |
+    ARG VERSION
+    FROM alpine:3.20 AS certs
+    RUN apk add --no-cache openssl && mkdir /certs && cd /certs \
+      && openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes -keyout ca.key -out ca.crt -subj "/CN=Rain Data Test CA" \
+      && printf 'subjectAltName=DNS:localhost,DNS:clickhouse,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > san.cnf \
+      && openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost" \
+      && openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.pem -days 3650 -sha256 -extfile san.cnf \
+      && printf '<clickhouse><https_port>8443</https_port><openSSL><server><certificateFile>/certs/server.pem</certificateFile><privateKeyFile>/certs/server.key</privateKeyFile><verificationMode>none</verificationMode></server></openSSL></clickhouse>\n' > https.xml \
+      && rm ca.key && chmod 400 server.key
+    FROM clickhouse/clickhouse-server:$$VERSION
+    COPY --from=certs --chown=clickhouse:clickhouse /certs /certs
+    COPY --from=certs --chown=clickhouse:clickhouse /certs/https.xml /etc/clickhouse-server/config.d/https.xml
+
 services:
+  clickhouse:
+    <<: *clickhouse
+    image: rain-data-it-clickhouse:26.8
+    build:
+      <<: *clickhouse-build
+      args: { VERSION: "26.8" }
+  clickhouse-prev:
+    <<: *clickhouse
+    image: rain-data-it-clickhouse:26.3
+    build:
+      <<: *clickhouse-build
+      args: { VERSION: "26.3" }
+
+  mssql:
+    <<: *mssql
+    image: rain-data-it-mssql:2022
+    build:
+      <<: *mssql-build
+      args: { VERSION: 2022-latest }
+  mssql-2019:
+    <<: *mssql
+    image: rain-data-it-mssql:2019
+    build:
+      <<: *mssql-build
+      args: { VERSION: 2019-latest }
+  mssql-2017:
+    <<: *mssql
+    image: rain-data-it-mssql:2017
+    build:
+      <<: *mssql-build
+      args: { VERSION: 2017-latest }
+
+  # UTF-8，区分大小写。
+  dameng:
+    <<: *dameng
+    environment: *dameng-env
+  # GB18030，不区分大小写。
+  dameng-gbk:
+    <<: *dameng
+    environment:
+      <<: *dameng-env
+      UNICODE_FLAG: "0"
+      CASE_SENSITIVE: "0"
+  # SSL 加密和认证，再加一层 SM4 通信加密。证书是镜像里自带的，签给 server。
+  dameng-tls:
+    <<: *dameng
+    environment:
+      <<: *dameng-env
+      ENCRYPT: "1"
+      CIPHER: SM4_CBC
+  # 国密 SSL，证书在 crates/dm/tests/gm 里，签给 localhost，私钥密码 1234。
+  dameng-gm:
+    <<: *dameng
+    image: rain-data-it-dameng-gm
+    pull_policy: build
+    profiles: [dameng-gm]
+    build:
+      <<: *gmssl-build
+      target: dameng
+    environment:
+      <<: *dameng-env
+      ENCRYPT: "3"
+  # 会要求客户端证书的 TLCP 服务器（达梦不要求），crates/dm 的 client_certificate 用。握手失败时它会退出。
+  tlcp:
+    image: rain-data-it-gmssl
+    profiles: [dameng-gm]
+    build:
+      <<: *gmssl-build
+      target: gmssl
+    working_dir: /gm
+    command: /src/build/bin/gmssl tlcp_server -port 4433 -cert server.pem -key sign-key.pem -pass 1234 -ex_key enc-key.pem -ex_pass 1234 -cacert root.pem
+    volumes: ["../../crates/dm/tests/gm:/gm:ro"]
+    ports: ["127.0.0.1::4433"]
+    restart: always
+
   # 8.x 默认开启认证和 HTTPS，证书在首次启动时生成（config/certs/http_ca.crt），包含主机名 es8 和 127.0.0.1。
   # elastic / espw。
   es8:

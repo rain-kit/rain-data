@@ -1,6 +1,7 @@
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
+use crate::core::db::mssql::{MssqlAuth, MssqlOptions};
 use crate::core::db::{Capabilities, DataModel, DbKind, OracleOptions, SslConfig, SslMode, oracle};
 use crate::core::proxy::ProxyConfig;
 use crate::core::ssh::{MAX_JUMPS, SshAuth, SshHost};
@@ -109,8 +110,37 @@ pub struct Connection {
     /// Oracle 的服务名、登录身份和客户端库目录。
     #[serde(default, skip_serializing_if = "OracleOptions::is_default")]
     pub oracle: OracleOptions,
+    /// SQL Server 的实例名、登录方式和加密选项。
+    #[serde(default, skip_serializing_if = "MssqlOptions::is_default")]
+    pub mssql: MssqlOptions,
+    /// ClickHouse 的路径前缀。
+    #[serde(default, skip_serializing_if = "ClickhouseConfig::is_default")]
+    pub clickhouse: ClickhouseConfig,
     #[serde(default)]
     pub created_at: Option<DateTime<Local>>,
+}
+
+/// ClickHouse 连接的选项。是否用 HTTPS 由 SSL 决定：关闭 SSL 时用 HTTP。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClickhouseConfig {
+    /// 经反向代理访问时的路径前缀，如 /ch，为空表示根路径。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+}
+
+impl ClickhouseConfig {
+    pub fn is_default(&self) -> bool {
+        *self == ClickhouseConfig::default()
+    }
+}
+
+/// 路径前缀写成 /a/b，根路径为空。
+fn normalize_path(path: &str) -> String {
+    match path.trim().trim_matches('/') {
+        "" => String::new(),
+        p => format!("/{p}"),
+    }
 }
 
 /// 搜索引擎的认证方式。API Key 和 Bearer 令牌存在 password 里，和数据库密码一样加密保存。
@@ -562,10 +592,18 @@ impl Connection {
     /// 实际使用的端口。
     pub fn port(&self) -> u16 {
         if self.port == 0 {
-            self.kind.default_port()
+            self.default_port()
         } else {
             self.port
         }
+    }
+
+    /// 没有填写端口时用的端口，ClickHouse 加密和不加密的不一样。
+    fn default_port(&self) -> u16 {
+        self.kind
+            .tls_port()
+            .filter(|_| self.ssl.mode != SslMode::Disable)
+            .unwrap_or(self.kind.default_port())
     }
 
     /// 读取旧版本保存或导出的连接：那时没有 proxy_mode，填了代理就是自定义代理。
@@ -607,12 +645,7 @@ impl Connection {
         }
         if caps.model == DataModel::Search {
             let s = &mut self.search;
-            let path = s.path.trim().trim_matches('/');
-            s.path = if path.is_empty() {
-                String::new()
-            } else {
-                format!("/{path}")
-            };
+            s.path = normalize_path(&s.path);
             match s.auth {
                 SearchAuth::None => {
                     self.user.clear();
@@ -648,6 +681,16 @@ impl Connection {
             self.normalize_oracle();
         } else {
             self.oracle = OracleOptions::default();
+        }
+        if self.kind == DbKind::Mssql {
+            self.normalize_mssql();
+        } else {
+            self.mssql = MssqlOptions::default();
+        }
+        if self.kind == DbKind::Clickhouse {
+            self.clickhouse.path = normalize_path(&self.clickhouse.path);
+        } else {
+            self.clickhouse = ClickhouseConfig::default();
         }
         if caps.model == DataModel::KeyValue {
             if self.kv.scan_count == 0 {
@@ -706,7 +749,8 @@ impl Connection {
             self.proxy = ProxyConfig::default();
         } else {
             self.file.clear();
-            if self.port == self.kind.default_port() {
+            // 填了实例名时，端口为 0 表示向 SQL Server Browser 查询。
+            if self.port == self.default_port() && self.mssql.instance.is_empty() {
                 self.port = 0;
             }
             if let Some(p) = &mut self.ssh {
@@ -743,6 +787,56 @@ impl Connection {
         if self.name.is_empty() {
             self.name = self.default_name();
         }
+    }
+
+    /// 主机可以写成 `主机\实例名,端口`，拆开保存；清掉登录方式用不到的内容。
+    fn normalize_mssql(&mut self) {
+        if let Some((h, p)) = self.host.rsplit_once(',')
+            && let Ok(p) = p.trim().parse::<u16>()
+        {
+            self.port = p;
+            self.host = h.trim_end().to_string();
+        }
+        if let Some((h, i)) = self.host.split_once('\\') {
+            self.mssql.instance = i.to_string();
+            self.host = h.to_string();
+        }
+        let o = &mut self.mssql;
+        for s in [&mut o.instance, &mut o.tenant, &mut o.client_id, &mut o.spn] {
+            trim(s);
+        }
+        // 默认实例就是没有实例名。
+        if o.instance.eq_ignore_ascii_case("MSSQLSERVER") {
+            o.instance.clear();
+        }
+        match o.auth {
+            MssqlAuth::Windows => {
+                self.user.clear();
+                self.password.clear();
+                self.save_password = true;
+            }
+            MssqlAuth::EntraInteractive => {
+                self.password.clear();
+                self.save_password = true;
+            }
+            MssqlAuth::Sql | MssqlAuth::EntraPrincipal => {}
+        }
+        if !o.auth.entra() {
+            o.tenant.clear();
+        }
+        if o.auth != MssqlAuth::EntraInteractive {
+            o.client_id.clear();
+        }
+        if o.auth != MssqlAuth::Windows {
+            o.spn.clear();
+        }
+        // TDS 8.0 一定校验证书。
+        if o.strict && !self.ssl.mode.verify() {
+            self.ssl.mode = SslMode::VerifyFull;
+        }
+        self.ssl.cert_file.clear();
+        self.ssl.key_file.clear();
+        self.ssl.password.clear();
     }
 
     /// Oracle 的加密：校验 CA，或者再核对服务器名称。填了连接描述时，是否加密由里面的协议决定。
@@ -835,6 +929,23 @@ impl Connection {
             }
             if self.user.is_empty() && !self.kind.caps().optional_user {
                 return Err(msg!("err.conn.userRequired", "用户名不能为空"));
+            }
+            if self.kind == DbKind::Mssql {
+                let principal = self.mssql.auth == MssqlAuth::EntraPrincipal;
+                if self.user.is_empty() && (principal || self.mssql.auth == MssqlAuth::Sql) {
+                    return Err(msg!("err.conn.userRequired", "用户名不能为空"));
+                }
+                if principal && self.mssql.tenant.is_empty() {
+                    return Err(msg!("err.conn.mssqlTenant", "用服务主体登录时要填写租户"));
+                }
+                let tunneled =
+                    !self.ssh_id.is_empty() || self.ssh.is_some() || !self.proxy_mode.is_none();
+                if self.port == 0 && !self.mssql.instance.is_empty() && tunneled {
+                    return Err(msg!(
+                        "err.conn.mssqlPort",
+                        "经 SSH 隧道或代理连接时查询不到实例的端口，请填写端口"
+                    ));
+                }
             }
             if self.kind == DbKind::Oracle && self.oracle.cert_dn.contains('"') {
                 let value = &self.oracle.cert_dn;
@@ -955,7 +1066,7 @@ impl Connection {
                 value
             ));
         }
-        if self.kind.caps().model == DataModel::Search
+        if (self.kind.caps().model == DataModel::Search || self.kind == DbKind::Clickhouse)
             && self.host.contains(|c: char| c == '/' || c.is_whitespace())
         {
             return Err(msg!(
@@ -963,13 +1074,16 @@ impl Connection {
                 "主机只填写主机名或 IP，不带 http:// 和路径；要填写完整地址请切换到 URL"
             ));
         }
-        if !self
-            .search
-            .path
+        let path = if self.kind == DbKind::Clickhouse {
+            &self.clickhouse.path
+        } else {
+            &self.search.path
+        };
+        if !path
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/-_.~%".contains(c))
         {
-            let value = &self.search.path;
+            let value = path;
             return Err(msg!(
                 "err.conn.searchPathInvalid",
                 "路径前缀只能包含字母、数字和 /-_.~%：{value}",

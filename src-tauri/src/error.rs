@@ -179,6 +179,11 @@ pub const EDIT_OTHER_DATABASE: Code = Code(
     "err.editOtherDatabase",
     "这个结果来自另一个数据库，请切换回去或重新执行查询",
 );
+pub const EDIT_PARTIAL: Code = Code(
+    500009,
+    "err.editPartial",
+    "提交到一半出错，前面的修改已经生效",
+);
 pub const EDIT_VALUE_NULL: Code = Code(500008, "err.editValueNull", "值为 NULL，没有内容可以保存");
 
 // -------------------- 结构设计、DDL 600000 -------------------- //

@@ -61,6 +61,24 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "clickhouse/flow.rs"]
+mod clickhouse;
+#[path = "dameng/flow.rs"]
+mod dameng;
+#[path = "dameng/admin.rs"]
+mod dameng_admin;
+#[path = "dameng/ssl.rs"]
+mod dameng_ssl;
+#[path = "dameng/sync.rs"]
+mod dameng_sync;
+#[path = "dameng/units.rs"]
+mod dameng_units;
+#[path = "mssql/flow.rs"]
+mod mssql;
+#[path = "mssql/admin.rs"]
+mod mssql_admin;
+#[path = "mssql/sync.rs"]
+mod mssql_sync;
 #[path = "oracle/flow.rs"]
 mod oracle;
 #[path = "oracle/jobs.rs"]
@@ -661,6 +679,7 @@ async fn edit_result(f: &Fixture, id: &str, tab: &Tab, database: &str, schema: &
     assert_eq!(name_of(&other, 950).await.as_deref(), Some("sp"));
 
     let rows = edit::read_rows(
+        &f.pool,
         &f.queries,
         tab,
         &RowsReq {
@@ -1524,20 +1543,20 @@ async fn binary_cell(f: &Fixture, id: &str, database: &str, schema: &str) {
         key: serde_json::from_value(serde_json::json!([{ "column": "id", "value": id }])).unwrap(),
         column: column.into(),
     };
-    let head = edit::read_cell(&f.queries, &tab, &cell("902", "data"), 16)
+    let head = edit::read_cell(&f.pool, &f.queries, &tab, &cell("902", "data"), 16)
         .await
         .unwrap();
     assert_eq!(head, Cell::bin_upto(&bytes, 16));
-    let full = edit::read_bytes(&f.queries, &tab, &cell("902", "data"))
+    let full = edit::read_bytes(&f.pool, &f.queries, &tab, &cell("902", "data"))
         .await
         .unwrap();
     assert_eq!(full, bytes);
 
-    let err = edit::read_bytes(&f.queries, &tab, &cell("1", "data"))
+    let err = edit::read_bytes(&f.pool, &f.queries, &tab, &cell("1", "data"))
         .await
         .unwrap_err();
     assert_eq!(err.code, 500008, "{err}");
-    let err = edit::read_cell(&f.queries, &tab, &cell("999", "data"), 16)
+    let err = edit::read_cell(&f.pool, &f.queries, &tab, &cell("999", "data"), 16)
         .await
         .unwrap_err();
     assert_eq!(err.code, 500006, "{err}");

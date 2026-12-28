@@ -3,7 +3,7 @@ import { Copy, Loader2, PanelLeft, PanelRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { dbApi, errorMessage } from "../lib/api";
 import { useDb } from "../lib/db";
-import { DEFAULT_PORT, formatClock, formatLatency, formatPercent, hostPort } from "../lib/format";
+import { defaultPort, formatClock, formatLatency, formatPercent, hostPort } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { useRunStatus, useSelStats, useTabFacts } from "../lib/runStatus";
 import { useToast } from "../lib/store";
@@ -128,7 +128,7 @@ export default function StatusBar({
           : "";
 
   const dbLabel = conn?.caps.databases && database ? (conn.caps.model === "keyValue" ? t("kv.dbName", { n: database }) : database) : "";
-  const address = !conn ? "" : conn.kind === "sqlite" ? (conn.file ?? "") : hostPort(conn.host ?? "", conn.port || DEFAULT_PORT[conn.kind]);
+  const address = !conn ? "" : conn.kind === "sqlite" ? (conn.file ?? "") : hostPort(conn.host ?? "", conn.port || defaultPort(conn));
   const connTip = conn
     ? [
         [conn.name, dbLabel].filter(Boolean).join(" · "),

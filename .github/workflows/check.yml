@@ -59,10 +59,10 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       # 集成测试用 Docker 启动 MySQL、PostgreSQL 和 SSH 服务器，ubuntu 运行器自带 Docker。
-      # 这里没有 Instant Client，Oracle 的部分会跳过，由下面的 oracle 任务测试。
+      # 这里没有 Instant Client，Oracle 的部分会跳过，由下面的 oracle 任务测试；SQL Server 和 ClickHouse 由 mssql、clickhouse 任务测试。
       - name: Test
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --locked -- --skip mssql_server --skip clickhouse_server
 
   oracle:
     name: Oracle
@@ -105,3 +105,118 @@ jobs:
           mkdir -p dist
           cd src-tauri
           cargo test --locked --test db oracle_server -- --nocapture
+
+  dameng:
+    name: Dameng
+    runs-on: ubuntu-22.04
+    env:
+      # 指定了镜像就必须能用，测试不会跳过。
+      RAIN_DATA_DAMENG_IMAGE: dm8_single:dm8_20241022_rev244896_x86_rh6_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config file \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev libdbus-1-dev patchelf
+
+      # 许可不允许再分发，只缓存下载的文件，不推到镜像仓库。
+      - name: Cache Dameng image
+        id: image
+        uses: actions/cache@v4
+        with:
+          path: ~/dm8.tar
+          key: dm8_20241022_x86_rh6_64_single
+
+      - name: Download Dameng image
+        if: steps.image.outputs.cache-hit != 'true'
+        run: curl -fsSL --retry 3 -o ~/dm8.tar https://download.dameng.com/eco/dm8/dm8_20241022_x86_rh6_64_single.tar
+
+      - name: Load Dameng image
+        run: docker load -i ~/dm8.tar
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: dameng
+
+      # tauri 编译时要有前端目录，这个任务不用真正的前端。
+      - name: Test
+        run: |
+          mkdir -p dist
+          cd src-tauri
+          cargo test --locked -p dm
+          cargo test --locked --test db dameng_server -- --nocapture
+
+  mssql:
+    name: SQL Server
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config file \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev libdbus-1-dev patchelf
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: mssql
+
+      # tauri 编译时要有前端目录，这个任务不用真正的前端。
+      - name: Test
+        run: |
+          mkdir -p dist
+          cd src-tauri
+          cargo test --locked --test db mssql_server -- --nocapture
+
+  clickhouse:
+    name: ClickHouse
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config file \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev libdbus-1-dev patchelf
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: clickhouse
+
+      # tauri 编译时要有前端目录，这个任务不用真正的前端。
+      - name: Test
+        run: |
+          mkdir -p dist
+          cd src-tauri
+          cargo test --locked --test db clickhouse_server -- --nocapture

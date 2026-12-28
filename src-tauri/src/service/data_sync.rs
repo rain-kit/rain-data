@@ -160,7 +160,7 @@ struct TableData {
     values: Vec<ValueKind>,
     /// PostgreSQL 的自增列：插入指定的值，插入后重设序列。
     identity: Vec<String>,
-    /// Oracle 要写入的标识列：写入前放开，写完恢复。
+    /// Oracle、达梦要写入的标识列：写入前放开，写完恢复。
     identity_defs: Vec<ColumnDef>,
     /// 插入、更新、删除三个差异文件，比较失败的表为空。
     files: Vec<DiffFile>,
@@ -220,6 +220,8 @@ impl DataSyncs {
 struct RowSink {
     tx: mpsc::Sender<Vec<Vec<Cell>>>,
     first: bool,
+    /// 空字符串换成 NULL，见 [`Resolved::empty_null`]。
+    empty_null: bool,
 }
 
 #[async_trait]
@@ -230,7 +232,14 @@ impl ResultSink for RowSink {
 
     async fn columns(&mut self, _columns: Vec<Column>) {}
 
-    async fn rows(&mut self, rows: Vec<Vec<Cell>>) -> bool {
+    async fn rows(&mut self, mut rows: Vec<Vec<Cell>>) -> bool {
+        if self.empty_null {
+            for c in rows.iter_mut().flatten() {
+                if matches!(c, Cell::Text(s) if s.is_empty()) {
+                    *c = Cell::Null;
+                }
+            }
+        }
         self.first && self.tx.send(rows).await.is_ok()
     }
 
@@ -288,7 +297,13 @@ async fn setup(s: &mut dyn Session, kind: DbKind) -> DbResult<()> {
             "SET bytea_output = 'hex'",
         ],
         DbKind::Oracle => &["ALTER SESSION SET TIME_ZONE = '+00:00'"],
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &[],
+        DbKind::Dameng => &["SET TIME ZONE '+00:00'"],
+        DbKind::Mssql => &[],
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => &[],
     };
     for sql in stmts {
         s.execute(sql, &mut Discard).await?;
@@ -302,7 +317,13 @@ fn snapshot(kind: DbKind) -> &'static str {
         DbKind::Mysql => "START TRANSACTION WITH CONSISTENT SNAPSHOT",
         DbKind::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
         DbKind::Oracle => "SET TRANSACTION READ ONLY",
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "BEGIN",
+        DbKind::Dameng => "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        DbKind::Mssql => crate::core::sql::dml::MSSQL_SNAPSHOT,
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => "BEGIN",
     }
 }
 
@@ -367,8 +388,10 @@ struct Resolved {
     segmentable: bool,
     swap_sets: Vec<Vec<usize>>,
     identity: Vec<String>,
-    /// Oracle 要写入的标识列。
+    /// Oracle、达梦要写入的标识列。
     identity_defs: Vec<ColumnDef>,
+    /// 目标把空字符串存成 NULL，源不是（达梦由实例的兼容模式决定）：源的空字符串按 NULL 比较，否则每次比较都不同。
+    empty_null: bool,
     def: TableDef,
 }
 
@@ -494,6 +517,7 @@ async fn merge_range(
         let mut sink = RowSink {
             tx: stx,
             first: true,
+            empty_null: r.empty_null,
         };
         let r = src.execute(&qs, &mut sink).await;
         drop(sink);
@@ -503,6 +527,7 @@ async fn merge_range(
         let mut sink = RowSink {
             tx: ttx,
             first: true,
+            empty_null: false,
         };
         let r = dst.execute(&qt, &mut sink).await;
         drop(sink);
@@ -685,7 +710,10 @@ impl Comparer<'_> {
             .enumerate()
             .filter_map(|(i, c)| {
                 find(&tdef.columns, &c.name)
-                    .filter(|&j| tdef.columns[j].generated.is_empty())
+                    .filter(|&j| {
+                        let c = &tdef.columns[j];
+                        c.generated.is_empty() && !design::row_version(kind, &c.data_type)
+                    })
                     .map(|j| (i, j))
             })
             .collect();
@@ -815,9 +843,16 @@ impl Comparer<'_> {
         let identity_defs = tdef
             .columns
             .iter()
-            .filter(|c| kind == DbKind::Oracle && c.auto_increment && dst_cols.contains(&c.name))
+            .filter(|_| kind.plsql() || kind == DbKind::Mssql)
+            .filter(|c| c.auto_increment && dst_cols.contains(&c.name))
             .cloned()
             .collect();
+        let empty_null = if kind == DbKind::Dameng {
+            let sql = "SELECT COUNT(*) FROM DUAL WHERE '' IS NULL";
+            query_scalar(dst, sql).await? != "0" && query_scalar(src, sql).await? == "0"
+        } else {
+            false
+        };
         Ok(Resolved {
             src_table: kind.qualified(&se.database, &se.schema, &sdef.name),
             dst_table: kind.qualified(&te.database, &te.schema, &tdef.name),
@@ -828,6 +863,7 @@ impl Comparer<'_> {
             swap_sets,
             identity,
             identity_defs,
+            empty_null,
             def: tdef,
         })
     }
@@ -903,8 +939,10 @@ impl Comparer<'_> {
     ) -> ApiResult<()> {
         let kind = self.kind;
         let k = r.spec.orders.len();
-        if !matches!(kind, DbKind::Sqlite | DbKind::Oracle)
-            && r.segmentable
+        if !matches!(
+            kind,
+            DbKind::Sqlite | DbKind::Oracle | DbKind::Dameng | DbKind::Mssql
+        ) && r.segmentable
             && estimate.is_none_or(|n| n >= SEGMENT_MIN_ROWS)
         {
             let mut keys = KeySink {
@@ -952,9 +990,9 @@ impl Comparer<'_> {
                     let hi = bounds.get(seg).map(Vec::as_slice);
                     let (cs, ct) = (sw.range(lo, hi), tw.range(lo, hi));
                     let qs = checksum_sql(kind, &r.src_table, &r.src_cols[..sum_cols], &cs)
-                        .expect("SQLite、Oracle 不分段");
+                        .expect("SQLite、Oracle、达梦不分段");
                     let qt = checksum_sql(kind, &r.dst_table, &r.dst_cols[..sum_cols], &ct)
-                        .expect("SQLite、Oracle 不分段");
+                        .expect("SQLite、Oracle、达梦不分段");
                     let (a, b) = tokio::join!(query_strings(src, &qs), query_strings(dst, &qt));
                     let a = a?;
                     if a == b? {
@@ -1228,7 +1266,8 @@ struct Planner<'a> {
     step: usize,
     iter: Option<crate::core::sync::diff_file::DiffIter>,
     /// 一次发送的 UPDATE 条数。SQLite 一次只能执行一条；不在事务里又出错停止时，
-    /// MySQL 一批里出错之前的语句已经生效，逐条执行才能准确统计。Oracle 由驱动改成数组绑定，出错时整批撤销。
+    /// MySQL 一批里出错之前的语句已经生效，逐条执行才能准确统计。Oracle 由驱动改成数组绑定，
+    /// 达梦放在匿名块里（见 [`Executor::batch`]），出错时整批撤销。
     update_rows: usize,
 }
 
@@ -1291,7 +1330,7 @@ impl<'a> Planner<'a> {
                 .map(|&t| (Op::Insert, t)),
         );
         let opts = &req.options;
-        let update_rows = if data.kind == DbKind::Oracle
+        let update_rows = if data.kind.plsql()
             || (data.kind != DbKind::Sqlite && (opts.transaction || opts.continue_on_error))
         {
             BATCH_ROWS
@@ -1430,8 +1469,28 @@ fn identity_sql(data: &SyncData, t: usize) -> Vec<String> {
         .collect()
 }
 
+/// 达梦、SQL Server 往自增列写入指定的值：开关不结束事务，同时只能对一张表打开。open 是已经打开的表，next 是接下来要插入的表。
+fn identity_switch(data: &SyncData, open: &mut Option<usize>, next: Option<usize>) -> Vec<String> {
+    let next = next.filter(|&t| {
+        matches!(data.kind, DbKind::Dameng | DbKind::Mssql)
+            && !data.tables[t].identity_defs.is_empty()
+    });
+    if *open == next {
+        return Vec::new();
+    }
+    let set = |t: usize, on: bool| design::identity_insert(&data.tables[t].table, on);
+    let mut out = Vec::new();
+    out.extend(open.map(|t| set(t, false)));
+    out.extend(next.map(|t| set(t, true)));
+    *open = next;
+    out
+}
+
 /// Oracle 写入指定的标识列值之前执行。是 DDL，会提交事务，要放在事务外面。
 fn identity_open(data: &SyncData, tables: &[usize]) -> Vec<String> {
+    if data.kind != DbKind::Oracle {
+        return Vec::new();
+    }
     let tables = tables.iter().map(|&t| &data.tables[t]);
     tables
         .flat_map(|d| {
@@ -1443,6 +1502,9 @@ fn identity_open(data: &SyncData, tables: &[usize]) -> Vec<String> {
 
 /// 写完后恢复标识列原来的写法，并设好下一个值。
 fn identity_close(data: &SyncData, tables: &[usize]) -> Vec<String> {
+    if data.kind != DbKind::Oracle {
+        return Vec::new();
+    }
     let tables = tables.iter().map(|&t| &data.tables[t]);
     tables
         .flat_map(|d| {
@@ -1459,6 +1521,9 @@ fn prelude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
             "SET SESSION sql_mode = TRIM(BOTH ',' FROM CONCAT(@@SESSION.sql_mode, ',NO_AUTO_VALUE_ON_ZERO'))",
         ],
         DbKind::Postgres => vec!["SET TIME ZONE 'UTC'"],
+        DbKind::Dameng => vec!["SET TIME ZONE '+00:00'"],
+        // 日期写成年月日的顺序，不受登录名的语言影响。
+        DbKind::Mssql => vec!["SET DATEFORMAT ymd"],
         // 后面几句和会话的默认设置一样，写进脚本后在别处执行也能认出时间的格式。
         DbKind::Oracle => vec![
             "ALTER SESSION SET TIME_ZONE = '+00:00'",
@@ -1467,15 +1532,21 @@ fn prelude(kind: DbKind, opts: &ExecOptions) -> Vec<&'static str> {
             "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF TZR'",
             "ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'",
         ],
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => vec![],
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => vec![],
     };
     if opts.disable_fk_checks {
         match kind {
             DbKind::Mysql => v.push("SET FOREIGN_KEY_CHECKS = 0"),
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
-                v.push("PRAGMA foreign_keys = OFF")
-            }
-            DbKind::Postgres | DbKind::Oracle => {}
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Clickhouse => v.push("PRAGMA foreign_keys = OFF"),
+            DbKind::Postgres | DbKind::Oracle | DbKind::Dameng | DbKind::Mssql => {}
         }
     }
     v
@@ -1498,6 +1569,12 @@ fn write_script(
 ) -> io::Result<bool> {
     let kind = data.kind;
     let opts = &req.options;
+    // SQL Server 每条语句单独一个批次，否则整个脚本会作为一个批次编译。
+    let end = if kind == DbKind::Mssql {
+        ";\nGO\n"
+    } else {
+        ";\n"
+    };
     let mut written = 0usize;
     let mut put = |s: &str| -> io::Result<bool> {
         out.write_all(s.as_bytes())?;
@@ -1519,18 +1596,22 @@ fn write_script(
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     ))?;
     for s in prelude(kind, opts) {
-        put(&format!("{s};\n"))?;
+        put(&format!("{s}{end}"))?;
     }
     let mut planner = Planner::new(data, req);
     let inserted = planner.inserted();
     for s in identity_open(data, &inserted) {
-        put(&format!("{s};\n"))?;
+        put(&format!("{s}{end}"))?;
     }
     if opts.transaction {
-        put(&format!("{};\n", dml::begin(kind)))?;
+        put(&format!("{}{end}", dml::begin(kind)))?;
     }
     put("\n")?;
+    let mut open = None;
     while let Some(b) = planner.next()? {
+        for s in identity_switch(data, &mut open, (b.op == Op::Insert).then_some(b.table)) {
+            put(&format!("{s}{end}"))?;
+        }
         if b.op == Op::Insert && !dml::multi_row_files(kind) {
             for r in &b.records {
                 if !put(&format!("{};\n", planner.single(&b, r)))? {
@@ -1539,23 +1620,26 @@ fn write_script(
             }
             continue;
         }
-        if !put(&format!("{};\n", b.sql))? {
+        if !put(&format!("{}{end}", b.sql))? {
             return Ok(true);
         }
     }
+    for s in identity_switch(data, &mut open, None) {
+        put(&format!("{s}{end}"))?;
+    }
     for t in planner.inserted() {
         for s in identity_sql(data, t) {
-            put(&format!("{s};\n"))?;
+            put(&format!("{s}{end}"))?;
         }
     }
     if opts.transaction {
-        put("COMMIT;\n")?;
+        put(&format!("COMMIT{end}"))?;
     }
     for s in identity_close(data, &inserted) {
-        put(&format!("{s};\n"))?;
+        put(&format!("{s}{end}"))?;
     }
     for s in postlude(kind, opts) {
-        put(&format!("{s};\n"))?;
+        put(&format!("{s}{end}"))?;
     }
     Ok(false)
 }
@@ -1657,6 +1741,11 @@ impl Executor<'_> {
         self.halted || self.ctl.stopped()
     }
 
+    /// SQL Server 的类型转换错误会回滚整个事务，保存点也撤销不了：出错继续时每条语句各自提交。
+    fn in_tx(&self) -> bool {
+        self.opts.transaction && !(self.data.kind == DbKind::Mssql && self.opts.continue_on_error)
+    }
+
     fn progress(&self) {
         let _ = self.channel.send(RunEvent::Progress {
             insert: self.done[0],
@@ -1689,19 +1778,19 @@ impl Executor<'_> {
         if !guarded {
             return self.s.execute(sql, &mut Discard).await;
         }
+        let kind = self.data.kind;
         self.s
-            .execute(&format!("SAVEPOINT {SAVEPOINT}"), &mut Discard)
+            .execute(&dml::savepoint(kind, SAVEPOINT), &mut Discard)
             .await?;
         match self.s.execute(sql, &mut Discard).await {
-            Ok(()) => {
-                self.s
-                    .execute(&format!("RELEASE SAVEPOINT {SAVEPOINT}"), &mut Discard)
-                    .await
-            }
+            Ok(()) => match dml::release(kind, SAVEPOINT) {
+                Some(sql) => self.s.execute(&sql, &mut Discard).await,
+                None => Ok(()),
+            },
             Err(e) => {
                 if !e.connection_lost {
                     self.s
-                        .execute(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"), &mut Discard)
+                        .execute(&dml::rollback_to(kind, SAVEPOINT), &mut Discard)
                         .await?;
                 }
                 Err(e)
@@ -1710,8 +1799,11 @@ impl Executor<'_> {
     }
 
     async fn batch(&mut self, planner: &Planner<'_>, b: &Batch) {
-        let guarded = self.opts.transaction && self.opts.continue_on_error;
-        match self.exec(&b.sql, guarded).await {
+        let guarded = self.in_tx() && self.opts.continue_on_error;
+        // 达梦一次只能执行一条语句，多条 UPDATE 放在匿名块里。
+        let block = (self.data.kind == DbKind::Dameng && b.op == Op::Update && b.records.len() > 1)
+            .then(|| format!("BEGIN\n{};\nEND;", b.sql));
+        match self.exec(block.as_deref().unwrap_or(&b.sql), guarded).await {
             Ok(()) => self.done[b.op.slot()] += b.records.len() as u64,
             Err(e) if !self.opts.continue_on_error || e.connection_lost || b.records.len() == 1 => {
                 self.fail(b.table, b.op, &b.sql, e)
@@ -1747,14 +1839,24 @@ impl Executor<'_> {
         for sql in identity_open(self.data, &inserted) {
             self.s.execute(&sql, &mut Discard).await?;
         }
-        let tx = self.opts.transaction;
+        let tx = self.in_tx();
         if tx {
             self.s.execute(dml::begin(kind), &mut Discard).await?;
         }
+        let mut open = None;
         while !self.stopped() {
             let Some(b) = planner.next().map_err(|e| error::FILE_IO.cause(e))? else {
                 break;
             };
+            let next = (b.op == Op::Insert).then_some(b.table);
+            for sql in identity_switch(self.data, &mut open, next) {
+                if let Err(e) = self.s.execute(&sql, &mut Discard).await {
+                    self.fail(b.table, b.op, &sql, e);
+                }
+            }
+            if self.stopped() {
+                break;
+            }
             self.batch(&planner, &b).await;
             if self.throttle.ready() {
                 self.progress();

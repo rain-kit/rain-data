@@ -145,12 +145,14 @@ impl Runner<'_> {
         let chunk = split_complete(buf, self.kind, delimiter, eof);
         let mut cursor = 0;
         let mut line = line;
-        for &(s, e) in &chunk.stmts {
+        'stmts: for (i, &(s, e)) in chunk.stmts.iter().enumerate() {
             line += buf[cursor..s].bytes().filter(|&b| b == b'\n').count() as u64;
             cursor = s;
-            self.exec(&buf[s..e], line).await;
-            if self.halted {
-                break;
+            for _ in 0..chunk.repeats.get(i).copied().unwrap_or(1) {
+                self.exec(&buf[s..e], line).await;
+                if self.halted {
+                    break 'stmts;
+                }
             }
         }
         *delimiter = chunk.delimiter;

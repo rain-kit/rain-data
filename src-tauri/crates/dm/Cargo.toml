@@ -1,0 +1,34 @@
+[package]
+name = "dm"
+version = "0.1.0"
+description = "达梦 DM8 的异步客户端，改自 dm-rust 0.1.1"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aes = "0.9.4"
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+cipher = "0.5.3"
+crc32fast = "1.5.6"
+des = "0.9.0"
+encoding_rs = "0.8.44"
+flate2 = "1.1.11"
+hmac = "0.13.0"
+md-5 = "0.11.0"
+native-tls = "0.2.18"
+num-bigint = "0.4.8"
+ring = "0.17.14"
+sm2 = { version = "0.14.0", default-features = false, features = ["dsa", "pke", "pkcs8", "std"] }
+sm3 = "0.5.0"
+sm4 = "0.6.0"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["net", "io-util"] }
+tokio-native-tls = "0.3"
+tracing = "0.1.45"
+x509-cert = "0.3.2"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }

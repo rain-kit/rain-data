@@ -43,17 +43,23 @@ impl Scope<'_> {
 
     /// 删除对象，数据库没有这种对象时返回 None。
     pub fn drop_object(&self, obj: &ObjRef) -> Option<String> {
-        use DbKind::{Mysql, Oracle, Postgres};
+        use DbKind::{Clickhouse, Dameng, Mssql, Mysql, Oracle, Postgres};
         use ObjectKind::*;
         let name = self.name(&obj.name);
         Some(match (obj.kind, self.kind) {
             (Table, _) => format!("DROP TABLE {name}"),
             (View, _) => format!("DROP VIEW {name}"),
-            (MaterializedView, Postgres | Oracle) => format!("DROP MATERIALIZED VIEW {name}"),
+            (MaterializedView, Postgres | Oracle | Dameng) => {
+                format!("DROP MATERIALIZED VIEW {name}")
+            }
+            (MaterializedView, Clickhouse) => format!("DROP VIEW {name}"),
+            (Dictionary, Clickhouse) => format!("DROP DICTIONARY {name}"),
             (Function, Postgres) => format!("DROP FUNCTION {name}({})", obj.args),
             (Procedure, Postgres) => format!("DROP PROCEDURE {name}({})", obj.args),
-            (Function, Mysql | Oracle) => format!("DROP FUNCTION {name}"),
-            (Procedure, Mysql | Oracle) => format!("DROP PROCEDURE {name}"),
+            (Function, Mysql | Oracle | Dameng | Mssql) => format!("DROP FUNCTION {name}"),
+            (Procedure, Mysql | Oracle | Dameng | Mssql) => {
+                format!("DROP PROCEDURE {name}")
+            }
             (Trigger, Postgres) => format!(
                 "DROP TRIGGER {} ON {}",
                 self.quote(&obj.name),
@@ -61,10 +67,13 @@ impl Scope<'_> {
             ),
             (Trigger, _) => format!("DROP TRIGGER {name}"),
             (Event, Mysql) => format!("DROP EVENT {name}"),
-            (Sequence, Postgres | Mysql | Oracle) => format!("DROP SEQUENCE {name}"),
-            (Package, Oracle) => format!("DROP PACKAGE {name}"),
-            (Type, Oracle) => format!("DROP TYPE {name}"),
-            (Synonym, Oracle) => super::plsql::drop_synonym(*self, &obj.name, &obj.args),
+            (Sequence, Postgres | Mysql | Oracle | Dameng | Mssql) => {
+                format!("DROP SEQUENCE {name}")
+            }
+            (Package, Oracle | Dameng) => format!("DROP PACKAGE {name}"),
+            (Type, Oracle | Dameng | Mssql) => format!("DROP TYPE {name}"),
+            (Synonym, Mssql) => format!("DROP SYNONYM {name}"),
+            (Synonym, Oracle | Dameng) => super::plsql::drop_synonym(*self, &obj.name, &obj.args),
             _ => return None,
         })
     }
@@ -72,7 +81,10 @@ impl Scope<'_> {
     /// 重命名表，新表在同一个数据库（模式）里。
     pub fn rename_table(&self, from: &str, to: &str) -> String {
         match self.kind {
-            DbKind::Mysql => format!("RENAME TABLE {} TO {}", self.name(from), self.name(to)),
+            DbKind::Mysql | DbKind::Clickhouse => {
+                format!("RENAME TABLE {} TO {}", self.name(from), self.name(to))
+            }
+            DbKind::Mssql => super::design::mssql::rename(&self.name(from), to, "OBJECT"),
             _ => format!(
                 "ALTER TABLE {} RENAME TO {}",
                 self.name(from),
@@ -88,6 +100,10 @@ impl Scope<'_> {
 
     /// 清空表：逐行删除，会触发触发器，自增值不重置。
     pub fn empty(&self, table: &str) -> String {
+        // ClickHouse 的 DELETE 必须有 WHERE，整张表清空和截断是一回事。
+        if self.kind == DbKind::Clickhouse {
+            return format!("TRUNCATE TABLE {}", self.name(table));
+        }
         format!("DELETE FROM {}", self.name(table))
     }
 
@@ -124,7 +140,14 @@ impl Scope<'_> {
                     out.push(insert(" OVERRIDING SYSTEM VALUE"));
                 }
             }
-            DbKind::Oracle => return None,
+            // 引擎、排序键和索引都一样。
+            DbKind::Clickhouse => {
+                out.push(format!("CREATE TABLE {dst} AS {src}"));
+                if !columns.is_empty() {
+                    out.push(insert(""));
+                }
+            }
+            DbKind::Oracle | DbKind::Dameng | DbKind::Mssql => return None,
             DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {
                 let stmts: Vec<&str> = split(sqlite_ddl, DbKind::Sqlite)
                     .iter()
@@ -197,6 +220,12 @@ pub fn create_database(kind: DbKind, name: &str, charset: &str, collation: &str)
     }
     let mut sql = format!("CREATE DATABASE {}", kind.quote_ident(name));
     match kind {
+        DbKind::Clickhouse => {}
+        DbKind::Mssql => {
+            if !collation.is_empty() {
+                sql.push_str(&format!(" COLLATE {collation}"));
+            }
+        }
         DbKind::Mysql => {
             if !charset.is_empty() {
                 sql.push_str(&format!(" CHARACTER SET {charset}"));
@@ -221,7 +250,8 @@ pub fn create_database(kind: DbKind, name: &str, charset: &str, collation: &str)
         | DbKind::Redis
         | DbKind::Elasticsearch
         | DbKind::Opensearch
-        | DbKind::Oracle => return None,
+        | DbKind::Oracle
+        | DbKind::Dameng => return None,
     }
     Some(sql)
 }
@@ -234,9 +264,13 @@ pub fn create_schema(kind: DbKind, name: &str) -> String {
     format!("CREATE SCHEMA {}", kind.quote_ident(name))
 }
 
-/// cascade 时连同模式里的对象一起删除。
+/// cascade 时连同模式里的对象一起删除，SQL Server 没有这个选项。
 pub fn drop_schema(kind: DbKind, name: &str, cascade: bool) -> String {
-    let cascade = if cascade { " CASCADE" } else { "" };
+    let cascade = if cascade && kind != DbKind::Mssql {
+        " CASCADE"
+    } else {
+        ""
+    };
     format!("DROP SCHEMA {}{cascade}", kind.quote_ident(name))
 }
 

@@ -1,9 +1,11 @@
 //! 把一段 SQL 拆成多条语句：识别字符串、引号标识符、注释、PostgreSQL 的 $$ 字符串、
 //! MySQL 的 DELIMITER 命令、SQLite 触发器里的 BEGIN ... END、PostgreSQL 函数的 BEGIN ATOMIC ... END，
 //! 以及 Oracle 的 PL/SQL（见 [`PlSql`]）、单独一行的 `/` 和 q'[...]' 字符串。
+//! SQL Server 以 GO 分隔的批次为单位，见 [`super::tsql::batches`]。
 
 use serde::Serialize;
 
+use super::tsql;
 use crate::core::db::{DbKind, terminate};
 
 /// 一条语句在原文中的位置，不含结尾的分隔符和前后空白。
@@ -20,6 +22,9 @@ pub struct Stmt {
     pub start16: usize,
     #[serde(rename = "end")]
     pub end16: usize,
+    /// 执行的次数，只有 SQL Server 的 `GO n` 不是 1。
+    #[serde(skip)]
+    pub repeat: u32,
 }
 
 impl Stmt {
@@ -43,6 +48,8 @@ struct Splitter<'a> {
     body: bool,
     /// 上一个单词是 BEGIN，用来识别 PostgreSQL 的 BEGIN ATOMIC。
     begin: bool,
+    /// 上一个单词是 ClickHouse 的 INSERT 语句里的 FORMAT，下一个是格式名。
+    format: bool,
     /// 主体内 BEGIN/CASE 与 END 的嵌套深度。
     depth: usize,
     /// Oracle 的 PL/SQL 主体。
@@ -161,7 +168,7 @@ impl PlSql {
                         self.unit = true;
                         self.pending = Some(Frame::Declare);
                     }
-                    ["PACKAGE"] | ["TYPE", "BODY"] => {
+                    ["PACKAGE"] | ["TYPE", "BODY"] | ["CLASS"] => {
                         self.unit = true;
                         self.pending = Some(Frame::Package);
                     }
@@ -184,10 +191,21 @@ impl PlSql {
     }
 }
 
-/// 写进脚本时给语句加上结尾：分号，Oracle 的 PL/SQL 再加单独一行的 `/`。
+/// 写进脚本时给语句加上结尾：分号，Oracle、达梦的 PL/SQL 再加单独一行的 `/`，SQL Server 再加单独一行的 GO。
 pub fn finish(sql: &str, kind: DbKind) -> String {
     let s = sql.trim_end();
-    if kind == DbKind::Oracle {
+    if kind == DbKind::Mssql {
+        if s.lines().next_back().is_some_and(|l| l.trim() == "GO") {
+            return s.to_string();
+        }
+        // 过程等的定义原样保留，加上分号会成为定义的一部分。
+        return if tsql::is_module_sql(s) {
+            format!("{s}\nGO")
+        } else {
+            format!("{}\nGO", terminate(s))
+        };
+    }
+    if kind.plsql() {
         if s.ends_with("\n/") {
             return s.to_string();
         }
@@ -199,7 +217,7 @@ pub fn finish(sql: &str, kind: DbKind) -> String {
     terminate(s)
 }
 
-/// Oracle 的 PL/SQL：匿名块，或主体是 PL/SQL 的 CREATE 语句。执行时要保留结尾的分号。
+/// Oracle 和达梦的 PL/SQL：匿名块，或主体是 PL/SQL 的 CREATE 语句。执行时要保留结尾的分号。
 pub fn is_plsql(sql: &str) -> bool {
     let mut s = Splitter::new(sql, DbKind::Oracle, ";");
     s.stop_at_unit = true;
@@ -223,6 +241,7 @@ impl<'a> Splitter<'a> {
             words: Vec::new(),
             body: false,
             begin: false,
+            format: false,
             depth: 0,
             plsql: PlSql::default(),
             consumed: 0,
@@ -256,6 +275,7 @@ impl<'a> Splitter<'a> {
         self.words.clear();
         self.body = false;
         self.begin = false;
+        self.format = false;
         self.depth = 0;
         self.plsql = PlSql::default();
     }
@@ -313,7 +333,7 @@ impl<'a> Splitter<'a> {
     }
 
     fn skip_block_comment(&mut self) {
-        let nested = self.kind == DbKind::Postgres;
+        let nested = matches!(self.kind, DbKind::Postgres | DbKind::Clickhouse);
         let mut level = 0usize;
         while self.i < self.b.len() {
             if self.starts_with("/*") {
@@ -403,9 +423,12 @@ impl<'a> Splitter<'a> {
         while self.peek(0).is_some_and(is_ident) {
             self.i += 1;
         }
-        if self.kind == DbKind::Oracle {
+        if self.kind.plsql() {
             self.plsql.word(&self.src[s..self.i]);
             return;
+        }
+        if self.kind == DbKind::Clickhouse {
+            return self.insert_format(&self.src[s..self.i]);
         }
         if !matches!(self.kind, DbKind::Sqlite | DbKind::Postgres) {
             return;
@@ -433,6 +456,49 @@ impl<'a> Splitter<'a> {
         }
     }
 
+    /// ClickHouse 的 `INSERT INTO t FORMAT CSV 数据`：格式名后面的数据不是 SQL，里面的引号和分号不算数。
+    /// 数据到空行或以分号结尾的行为止。VALUES 的数据照常拆分。
+    fn insert_format(&mut self, w: &str) {
+        if self.words.is_empty() {
+            self.words.push(w.to_ascii_uppercase());
+        }
+        if self.words[0] != "INSERT" || self.plsql.parens > 0 {
+            return;
+        }
+        if !std::mem::take(&mut self.format) {
+            self.format = w.eq_ignore_ascii_case("FORMAT");
+            return;
+        }
+        if w.eq_ignore_ascii_case("VALUES") {
+            return;
+        }
+        while self.peek(0).is_some_and(|c| c.is_ascii_whitespace()) {
+            self.i += 1;
+        }
+        if matches!(self.peek(0), None | Some(b';')) {
+            return;
+        }
+        loop {
+            let rest = &self.src[self.i..];
+            let line = rest.split('\n').next().unwrap_or_default();
+            let text = line.trim_end();
+            if text.ends_with(';') {
+                self.i += text.len() - 1;
+                return;
+            }
+            if text.is_empty() || line.len() == rest.len() {
+                // 空行：语句到这里结束；没有空行时到末尾。
+                self.i += line.len();
+                if self.i < self.b.len() {
+                    self.finish(self.i);
+                    self.consumed = self.i;
+                }
+                return;
+            }
+            self.i += line.len() + 1;
+        }
+    }
+
     /// SQLite 的触发器，PostgreSQL 的函数和存储过程（主体可以写成 BEGIN ATOMIC ... END）。
     fn has_body(&self) -> bool {
         let w: Vec<&str> = self.words.iter().map(String::as_str).collect();
@@ -453,7 +519,8 @@ impl<'a> Splitter<'a> {
     /// eof 为 false 时，最后一段没有分隔符结尾的内容不算语句，留给调用方和后面的内容一起再拆。
     fn run(mut self, eof: bool) -> Self {
         let mysql = self.kind == DbKind::Mysql;
-        let oracle = self.kind == DbKind::Oracle;
+        let clickhouse = self.kind == DbKind::Clickhouse;
+        let oracle = self.kind.plsql();
         while self.i < self.b.len() {
             let c = self.b[self.i];
             if oracle && self.stop_at_unit && (self.plsql.unit || self.plsql.head.len() >= 8) {
@@ -495,7 +562,12 @@ impl<'a> Splitter<'a> {
                 {
                     self.skip_line()
                 }
-                b'#' if mysql => self.skip_line(),
+                b'#' if mysql || (clickhouse && matches!(self.peek(1), Some(b' ' | b'!'))) => {
+                    self.skip_line()
+                }
+                b'/' if self.kind == DbKind::Dameng && self.peek(1) == Some(b'/') => {
+                    self.skip_line()
+                }
                 // MySQL 的 /*! ... */ 是会执行的条件注释，当作语句内容。
                 b'/' if self.peek(1) == Some(b'*') && !(mysql && self.peek(2) == Some(b'!')) => {
                     self.skip_block_comment()
@@ -504,6 +576,7 @@ impl<'a> Splitter<'a> {
                 b'\'' => {
                     self.mark_content();
                     let backslash = mysql
+                        || clickhouse
                         || (self.kind == DbKind::Postgres
                             && self.i > 0
                             && matches!(self.b[self.i - 1], b'e' | b'E')
@@ -512,17 +585,17 @@ impl<'a> Splitter<'a> {
                 }
                 b'"' => {
                     self.mark_content();
-                    self.skip_quoted(b'"', mysql);
+                    self.skip_quoted(b'"', mysql || clickhouse);
                 }
-                b'`' if !matches!(self.kind, DbKind::Postgres | DbKind::Oracle) => {
+                b'`' if self.kind != DbKind::Postgres && !oracle => {
                     self.mark_content();
-                    self.skip_quoted(b'`', false);
+                    self.skip_quoted(b'`', clickhouse);
                 }
                 b'[' if self.kind == DbKind::Sqlite => {
                     self.mark_content();
                     self.skip_quoted(b']', false);
                 }
-                b'$' if self.kind == DbKind::Postgres => {
+                b'$' if self.kind == DbKind::Postgres || clickhouse => {
                     self.mark_content();
                     if !self.try_dollar() {
                         self.i += 1;
@@ -558,6 +631,8 @@ impl<'a> Splitter<'a> {
 pub struct Chunk {
     /// 完整语句的字节范围。
     pub stmts: Vec<(usize, usize)>,
+    /// 和 stmts 对应的执行次数（SQL Server 的 `GO n`），其他数据库为空，都执行一次。
+    pub repeats: Vec<u32>,
     /// 这个位置之前的内容已经处理完，之后的内容要和后面读到的内容一起再拆。
     pub consumed: usize,
     /// 处理到 consumed 时的分隔符（MySQL 的 DELIMITER 命令会改变它），下一段从它开始。
@@ -567,9 +642,19 @@ pub struct Chunk {
 /// 拆分大文件的一段。delimiter 是上一段结束时的分隔符，开始时为 ";"。
 /// eof 为 false 时只返回以分隔符结尾的语句；调用方应在换行处截断，保证 DELIMITER 命令所在的行是完整的。
 pub fn split_complete(sql: &str, kind: DbKind, delimiter: &str, eof: bool) -> Chunk {
+    if kind == DbKind::Mssql {
+        let b = tsql::batches(sql, eof);
+        return Chunk {
+            stmts: b.list.iter().map(|b| (b.start, b.end)).collect(),
+            repeats: b.list.iter().map(|b| b.repeat).collect(),
+            consumed: b.consumed,
+            delimiter: delimiter.into(),
+        };
+    }
     let s = Splitter::new(sql, kind, delimiter).run(eof);
     Chunk {
         stmts: s.out,
+        repeats: Vec::new(),
         consumed: s.consumed,
         delimiter: s.delimiter,
     }
@@ -577,10 +662,14 @@ pub fn split_complete(sql: &str, kind: DbKind, delimiter: &str, eof: bool) -> Ch
 
 /// 拆分语句，空语句和只有注释的部分不算。
 pub fn split(sql: &str, kind: DbKind) -> Vec<Stmt> {
-    let ranges = Splitter::new(sql, kind, ";").run(true).out;
+    let Chunk {
+        stmts: ranges,
+        repeats,
+        ..
+    } = split_complete(sql, kind, ";", true);
     let mut out = Vec::with_capacity(ranges.len());
     let (mut pos, mut pos16) = (0usize, 0usize);
-    for (start, end) in ranges {
+    for (i, (start, end)) in ranges.into_iter().enumerate() {
         let start16 = pos16 + super::utf16_len(&sql[pos..start]);
         let end16 = start16 + super::utf16_len(&sql[start..end]);
         out.push(Stmt {
@@ -588,6 +677,7 @@ pub fn split(sql: &str, kind: DbKind) -> Vec<Stmt> {
             end,
             start16,
             end16,
+            repeat: repeats.get(i).copied().unwrap_or(1),
         });
         (pos, pos16) = (end, end16);
     }
@@ -603,6 +693,45 @@ mod tests {
             .iter()
             .map(|s| s.text(sql).to_string())
             .collect()
+    }
+
+    #[test]
+    fn clickhouse() {
+        let k = DbKind::Clickhouse;
+        assert_eq!(
+            texts(
+                "SELECT 'a\\';b', `c\\`;`; # 注释; x\nSELECT $$;$$; /* a /* ; */ ; */ SELECT 2",
+                k
+            ),
+            ["SELECT 'a\\';b', `c\\`;`", "SELECT $$;$$", "SELECT 2"]
+        );
+        // 内联数据里的引号和分号。
+        assert_eq!(
+            texts(
+                "INSERT INTO t (format, a) FORMAT CSV\n1,it's;x\n2,b\n\nSELECT 1; INSERT INTO t FORMAT TSV 1\t';\nSELECT 2",
+                k
+            ),
+            [
+                "INSERT INTO t (format, a) FORMAT CSV\n1,it's;x\n2,b",
+                "SELECT 1",
+                "INSERT INTO t FORMAT TSV 1\t'",
+                "SELECT 2"
+            ]
+        );
+        assert_eq!(
+            texts(
+                "INSERT INTO t FORMAT Values (';'); SELECT 1 FORMAT CSV; SELECT 2",
+                k
+            ),
+            [
+                "INSERT INTO t FORMAT Values (';')",
+                "SELECT 1 FORMAT CSV",
+                "SELECT 2"
+            ]
+        );
+        // 读到一半时留给后面的内容。
+        let c = split_complete("SELECT 1; INSERT INTO t FORMAT CSV\n1,'", k, ";", false);
+        assert_eq!((c.stmts.len(), c.consumed), (1, 9));
     }
 
     #[test]
@@ -729,6 +858,28 @@ mod tests {
                 "CREATE FUNCTION g() RETURNS int RETURN 1",
                 "SELECT 2"
             ]
+        );
+    }
+
+    #[test]
+    fn mssql_batches() {
+        let sql = "DECLARE @a int = 1;\nSELECT @a, '中';\nGO 3\nCREATE PROC p AS\nSELECT 1;\nSELECT 2;\nGO\nSELECT 3";
+        let want = [
+            "DECLARE @a int = 1;\nSELECT @a, '中';",
+            "CREATE PROC p AS\nSELECT 1;\nSELECT 2;",
+            "SELECT 3",
+        ];
+        assert_eq!(texts(sql, DbKind::Mssql), want);
+        assert_eq!(split(sql, DbKind::Mssql)[0].repeat, 3);
+        for cut in 1..12 {
+            assert_eq!(streamed(sql, DbKind::Mssql, cut), want, "cut = {cut}");
+        }
+        let f = |s: &str| finish(s, DbKind::Mssql);
+        assert_eq!(f("DROP TABLE t"), "DROP TABLE t;\nGO");
+        assert_eq!(f("DROP TABLE t;\nGO\n"), "DROP TABLE t;\nGO");
+        assert_eq!(
+            f("CREATE VIEW v AS SELECT 1 a"),
+            "CREATE VIEW v AS SELECT 1 a\nGO"
         );
     }
 

@@ -16,7 +16,7 @@ use crate::core::sql::ddl::Scope;
 use crate::core::sql::design;
 use crate::core::sql::lexer::Lexer;
 use crate::core::sql::split::{finish, split};
-use crate::core::sql::{partition, plsql};
+use crate::core::sql::{partition, plsql, tsql_objects};
 use crate::i18n::Msg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,9 +254,13 @@ impl Side<'_> {
     /// 定义里引用本库（模式）对象时的前缀名。
     fn qualifier(&self, kind: DbKind) -> &str {
         match kind {
-            DbKind::Mysql | DbKind::Oracle => self.database,
-            DbKind::Postgres => self.schema,
-            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => "",
+            DbKind::Mysql | DbKind::Oracle | DbKind::Dameng => self.database,
+            DbKind::Postgres | DbKind::Mssql => self.schema,
+            DbKind::Sqlite
+            | DbKind::Redis
+            | DbKind::Elasticsearch
+            | DbKind::Opensearch
+            | DbKind::Clickhouse => "",
         }
     }
 }
@@ -495,7 +499,11 @@ pub fn script(kind: DbKind, database: &str, schema: &str, steps: &[Step]) -> Str
     let body: Vec<String> = steps
         .into_iter()
         .filter(|s| seen.insert((s.phase, s.sql.as_str())))
-        .map(|s| one_line(&s.sql))
+        .map(|s| match kind {
+            // 每条语句单独一个批次，语句保持原样：方括号里可能有引号，过程的定义要保留换行。
+            DbKind::Mssql => finish(&s.sql, kind),
+            _ => one_line(&s.sql),
+        })
         .collect();
     if body.is_empty() {
         return String::new();
@@ -517,7 +525,17 @@ pub fn script(kind: DbKind, database: &str, schema: &str, steps: &[Step]) -> Str
             format!("ALTER SESSION SET CURRENT_SCHEMA = {};\n\n", q(database)),
             "\n".to_string(),
         ),
-        DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => (
+        DbKind::Dameng => (format!("SET SCHEMA {};\n\n", q(database)), "\n".to_string()),
+        // 过滤索引和计算列要求这两项都打开。
+        DbKind::Mssql => (
+            "SET ANSI_NULLS ON;\nSET QUOTED_IDENTIFIER ON;\nGO\n\n".to_string(),
+            "\n".to_string(),
+        ),
+        DbKind::Sqlite
+        | DbKind::Redis
+        | DbKind::Elasticsearch
+        | DbKind::Opensearch
+        | DbKind::Clickhouse => (
             "PRAGMA foreign_keys = OFF;\n\n".to_string(),
             "\n\nPRAGMA foreign_keys = ON;\n".to_string(),
         ),
@@ -538,6 +556,7 @@ fn kind_rank(k: ObjectKind) -> u8 {
         ObjectKind::Package => 8,
         ObjectKind::Type => 9,
         ObjectKind::Synonym => 10,
+        ObjectKind::Dictionary => 11,
     }
 }
 
@@ -608,6 +627,14 @@ impl Ctx<'_> {
         } else {
             a == b
         }
+    }
+
+    /// 约束的名称相同；SQL Server 两边都由数据库命名时，名称里的随机部分不算差异。
+    fn same_constraint(&self, a: &str, b: &str) -> bool {
+        self.same_name(a, b)
+            || self.kind == DbKind::Mssql
+                && design::mssql_generated_name(a)
+                && design::mssql_generated_name(b)
     }
 
     fn compared(&self, k: ObjectKind) -> bool {
@@ -1315,9 +1342,9 @@ impl Ctx<'_> {
                 .iter()
                 .any(|c| c.name == merged.primary_key[0] && c.auto_increment);
 
-        // 模拟列的相对顺序，找出位置变动的已有列（PostgreSQL、Oracle 不能调整列顺序）。
+        // 模拟列的相对顺序，找出位置变动的已有列（PostgreSQL、Oracle、达梦、SQL Server 不能调整列顺序）。
         let mut moved_origs: HashSet<String> = HashSet::new();
-        if !pg && self.kind != DbKind::Oracle {
+        if !pg && !self.kind.plsql() && self.kind != DbKind::Mssql {
             let mut order: Vec<String> = old
                 .columns
                 .iter()
@@ -1485,6 +1512,7 @@ impl Ctx<'_> {
         let old_pk_mapped: Vec<String> = old.primary_key.iter().map(full_mapc).collect();
         let pk_changed = old_pk_mapped != merged.primary_key
             || !design::same_text(&old.primary_key_partition, &merged.primary_key_partition)
+            || old.primary_key_cluster != merged.primary_key_cluster
             || (pg && old.primary_key_name != merged.primary_key_name);
         if pk_changed {
             let status = match (old.primary_key.is_empty(), merged.primary_key.is_empty()) {
@@ -2063,6 +2091,7 @@ impl Ctx<'_> {
                 new.primary_key = pk;
                 new.primary_key_name = merged.primary_key_name.clone();
                 new.primary_key_partition = merged.primary_key_partition.clone();
+                new.primary_key_cluster = merged.primary_key_cluster;
             } else {
                 new.primary_key.clear();
                 new.primary_key_name.clear();
@@ -2077,6 +2106,7 @@ impl Ctx<'_> {
                 new.primary_key = pk;
                 new.primary_key_name = old.primary_key_name.clone();
                 new.primary_key_partition = old.primary_key_partition.clone();
+                new.primary_key_cluster = old.primary_key_cluster;
             } else {
                 new.primary_key.clear();
                 new.primary_key_name.clear();
@@ -2565,6 +2595,9 @@ impl Ctx<'_> {
         } else {
             new.primary_key = s.primary_key.iter().map(|c| fix_col(c)).collect();
         }
+        if !o.primary_key {
+            new.primary_key_cluster = t.primary_key_cluster;
+        }
         if !o.primary_key || !o.partitions {
             new.primary_key_partition = t.primary_key_partition.clone();
         }
@@ -2599,7 +2632,8 @@ impl Ctx<'_> {
                     t.indexes
                         .iter()
                         .find(|ti| {
-                            self.same_name(&ti.name, &si.name) && self.same_index(si, ti, &mapc)
+                            self.same_constraint(&ti.name, &si.name)
+                                && self.same_index(si, ti, &mapc)
                         })
                         .map_or_else(
                             || {
@@ -2648,7 +2682,7 @@ impl Ctx<'_> {
                     t.foreign_keys
                         .iter()
                         .find(|tf| {
-                            self.same_name(&tf.name, &sf.name)
+                            self.same_constraint(&tf.name, &sf.name)
                                 && same_cols(&sf.columns, &tf.columns)
                                 && self.same_name(&sf.ref_schema, &tf.ref_schema)
                                 && self.same_name(&sf.ref_table, &tf.ref_table)
@@ -2696,7 +2730,8 @@ impl Ctx<'_> {
                     t.checks
                         .iter()
                         .find(|tc| {
-                            self.same_name(&tc.name, &sc.name) && self.eq_expr(&sc.expr, &tc.expr)
+                            self.same_constraint(&tc.name, &sc.name)
+                                && self.eq_expr(&sc.expr, &tc.expr)
                         })
                         .unwrap_or(sc)
                         .clone()
@@ -2899,6 +2934,10 @@ impl Ctx<'_> {
         } else {
             s
         };
+        // 执行时加上的分号会成为定义的一部分，不算差异。
+        if self.kind == DbKind::Mssql {
+            return self.canonical(s.trim_end().trim_end_matches(';').trim_end());
+        }
         self.canonical(&s)
     }
 
@@ -2912,7 +2951,7 @@ impl Ctx<'_> {
         );
         match self.kind {
             DbKind::Mysql => terminate(&strip_definer(&sql)),
-            DbKind::Oracle => finish(&sql, self.kind),
+            DbKind::Oracle | DbKind::Dameng => finish(&sql, self.kind),
             _ => terminate(&sql),
         }
     }
@@ -2939,7 +2978,8 @@ impl Ctx<'_> {
             | ObjectKind::Procedure
             | ObjectKind::Event
             | ObjectKind::Package
-            | ObjectKind::Synonym => DROP_ROUTINE,
+            | ObjectKind::Synonym
+            | ObjectKind::Dictionary => DROP_ROUTINE,
         }
     }
 
@@ -2953,13 +2993,19 @@ impl Ctx<'_> {
             ObjectKind::Function
             | ObjectKind::Procedure
             | ObjectKind::Package
-            | ObjectKind::Synonym => ROUTINE,
+            | ObjectKind::Synonym
+            | ObjectKind::Dictionary => ROUTINE,
         }
     }
 
-    /// Oracle 可以直接替换的对象：保留授权，用到它的表和其他对象也不会挡住修改。
+    /// Oracle、达梦可以直接替换的对象：保留授权，用到它的表和其他对象也不会挡住修改。
     fn replace_unit(&self, s: &ObjectDef, t: &ObjectDef, create: &str) -> Option<Vec<String>> {
-        if self.kind != DbKind::Oracle
+        // SQL Server 用 ALTER 修改，保留权限。
+        if self.kind == DbKind::Mssql {
+            let name = self.tscope().name(&t.name);
+            return tsql_objects::alter_module(&t.ddl, create, &name).map(|s| vec![s]);
+        }
+        if !self.kind.plsql()
             || !matches!(
                 s.kind,
                 ObjectKind::Function
@@ -3100,7 +3146,19 @@ impl Ctx<'_> {
                 let (sa, sb) = (a.sequence.as_ref()?, b.sequence.as_ref()?);
                 let name = self.tscope().name(&t.name);
                 let mut stmts = Vec::new();
-                let clauses = sa.alter_clauses(sb);
+                let mut clauses = sa.alter_clauses(sb);
+                if self.kind == DbKind::Mssql {
+                    // 类型不能修改，要重建。
+                    if sa.data_type != sb.data_type {
+                        return None;
+                    }
+                    if sa.cache.is_none() && sb.cache.is_some() {
+                        clauses.push("CACHE".into());
+                    }
+                    for c in clauses.iter_mut().filter(|c| *c == "CACHE 0") {
+                        *c = "NO CACHE".into();
+                    }
+                }
                 if !clauses.is_empty() {
                     stmts.push(format!("ALTER SEQUENCE {name} {}", clauses.join(" ")));
                 }
@@ -3342,6 +3400,9 @@ fn auto_inc_text(kind: DbKind, c: &ColumnDef) -> String {
     }
     match kind {
         DbKind::Postgres | DbKind::Oracle => format!("IDENTITY ({})", design::identity(c)),
+        DbKind::Dameng => design::dm_identity(c),
+        DbKind::Mssql if c.identity.is_empty() => "IDENTITY (1, 1)".into(),
+        DbKind::Mssql => format!("IDENTITY ({})", c.identity),
         DbKind::Sqlite => "AUTOINCREMENT".into(),
         _ => "AUTO_INCREMENT".into(),
     }
@@ -3393,6 +3454,7 @@ fn column_changes(
         || (mc.auto_increment
             && matches!(kind, DbKind::Postgres | DbKind::Oracle)
             && mc.always != oc.always)
+        || (mc.auto_increment && !design::same_text(&mc.identity, &oc.identity))
     {
         out.push(chg(
             "autoIncrement",
@@ -3428,7 +3490,7 @@ fn column_changes(
 
 fn pk_changes(kind: DbKind, old: &TableDef, merged: &TableDef) -> Vec<ItemChange> {
     let mut out = Vec::new();
-    if matches!(kind, DbKind::Postgres | DbKind::Oracle)
+    if (matches!(kind, DbKind::Postgres | DbKind::Mssql) || kind.plsql())
         && !merged.primary_key_name.is_empty()
         && !old.primary_key_name.is_empty()
         && merged.primary_key_name != old.primary_key_name
@@ -3441,6 +3503,10 @@ fn pk_changes(kind: DbKind, old: &TableDef, merged: &TableDef) -> Vec<ItemChange
             &merged.primary_key.join(", "),
             &old.primary_key.join(", "),
         ));
+    }
+    if merged.primary_key_cluster != old.primary_key_cluster {
+        let text = |t: &TableDef| if t.primary_key_cluster { "CLUSTER" } else { "" };
+        out.push(chg("unique", text(merged), text(old)));
     }
     if !design::same_text(&merged.primary_key_partition, &old.primary_key_partition) {
         out.push(chg(
@@ -3670,7 +3736,7 @@ fn partition_text(t: &TableDef) -> String {
 }
 
 /// 把定义里 from 库（模式）的前缀换成 to；to 为空时去掉前缀。
-/// 识别带引号的写法，PostgreSQL 还识别不带引号的小写名称。
+/// 识别带引号的写法，PostgreSQL 还识别不带引号的小写名称，SQL Server 识别不带引号的名称，不区分大小写。
 pub fn requalify(kind: DbKind, text: &str, from: &str, to: &str) -> String {
     if from.is_empty() || from == to {
         return text.to_string();
@@ -3683,7 +3749,9 @@ pub fn requalify(kind: DbKind, text: &str, from: &str, to: &str) -> String {
         && from
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
-    let plain = (kind == DbKind::Postgres && simple).then(|| format!("{from}."));
+    let mssql = kind == DbKind::Mssql;
+    let word = from.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let plain = (kind == DbKind::Postgres && simple || mssql && word).then(|| format!("{from}."));
     let repl = if to.is_empty() {
         String::new()
     } else {
@@ -3698,7 +3766,14 @@ pub fn requalify(kind: DbKind, text: &str, from: &str, to: &str) -> String {
             let hit = [Some(quoted.as_str()), plain.as_deref()]
                 .into_iter()
                 .flatten()
-                .find(|p| rest.starts_with(p));
+                .find(|p| {
+                    if mssql {
+                        rest.get(..p.len())
+                            .is_some_and(|h| h.eq_ignore_ascii_case(p))
+                    } else {
+                        rest.starts_with(p)
+                    }
+                });
             if let Some(p) = hit {
                 out.push_str(&repl);
                 i += p.len();
@@ -3793,6 +3868,18 @@ pub fn type_narrows(kind: DbKind, from: &str, to: &str) -> bool {
     }
     let (ba, pa) = split_type(&a);
     let (bb, pb) = split_type(&b);
+    // 长度从字符改成字节，中文等多字节的文本可能放不下。
+    let chars = |p: &[String]| p.first().is_some_and(|x| x.ends_with(" char"));
+    if kind.plsql() && chars(&pa) && !chars(&pb) && num(&pb, 0).is_some() {
+        return num(&pb, 0) < num(&pa, 0).map(|n| n * 4);
+    }
+    // 改成按代码页存放的类型，其他语言的字符会变成问号。
+    if kind == DbKind::Mssql
+        && matches!(ba.as_str(), "nchar" | "nvarchar" | "ntext")
+        && matches!(bb.as_str(), "char" | "varchar" | "text")
+    {
+        return true;
+    }
     if let (Some(x), Some(y)) = (int_digits(&ba), int_digits(&bb)) {
         return y < x;
     }
@@ -3801,7 +3888,7 @@ pub fn type_narrows(kind: DbKind, from: &str, to: &str) -> bool {
             let p = num(&pb, 0).unwrap_or(if kind == DbKind::Mysql { 10 } else { u64::MAX });
             return p.saturating_sub(num(&pb, 1).unwrap_or(0)) < x;
         }
-        if let Some(y) = float_rank(&bb) {
+        if let Some(y) = float_rank(kind, &bb) {
             return x > 10 || y == 0 && x > 5;
         }
         if let Some(cap) = text_cap(kind, &bb, &pb) {
@@ -3814,7 +3901,7 @@ pub fn type_narrows(kind: DbKind, from: &str, to: &str) -> bool {
         let (p2, s2) = (num(&pb, 0).unwrap_or(u64::MAX), num(&pb, 1).unwrap_or(0));
         return s2 < s1 || p2.saturating_sub(s2) < p1.saturating_sub(s1);
     }
-    if let (Some(x), Some(y)) = (float_rank(&ba), float_rank(&bb)) {
+    if let (Some(x), Some(y)) = (float_rank(kind, &ba), float_rank(kind, &bb)) {
         return y < x;
     }
     if let (Some(x), Some(y)) = (text_cap(kind, &ba, &pa), text_cap(kind, &bb, &pb)) {
@@ -3884,9 +3971,11 @@ fn is_decimal(base: &str) -> bool {
     matches!(base, "decimal" | "numeric" | "dec" | "fixed" | "number")
 }
 
-fn float_rank(base: &str) -> Option<u8> {
+fn float_rank(kind: DbKind, base: &str) -> Option<u8> {
     match base {
-        "real" | "float4" | "float" | "binary_float" => Some(0),
+        "real" | "float4" | "binary_float" => Some(0),
+        "float" if !matches!(kind, DbKind::Dameng | DbKind::Mssql) => Some(0),
+        "float" => Some(1),
         "double" | "double precision" | "float8" | "binary_double" => Some(1),
         _ => None,
     }
@@ -3902,7 +3991,9 @@ fn text_cap(kind: DbKind, base: &str, p: &[String]) -> Option<u64> {
         "tinytext" | "tinyblob" => 255,
         "text" | "blob" if kind == DbKind::Mysql => 65_535,
         "mediumtext" | "mediumblob" => 16_777_215,
+        "ntext" | "image" if kind == DbKind::Mssql => u64::MAX,
         "text" | "blob" | "bytea" | "longtext" | "longblob" | "clob" | "nclob" => u64::MAX,
+        "longvarchar" | "longvarbinary" | "image" | "long" if kind == DbKind::Dameng => u64::MAX,
         _ => return None,
     })
 }

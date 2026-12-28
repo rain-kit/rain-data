@@ -30,10 +30,11 @@ import ExportDialog from "../components/ExportDialog";
 import FilterBuilder from "../components/FilterBuilder";
 import { useGridFind } from "../components/FindBar";
 import FkPicker, { type FkTarget } from "../components/FkPicker";
+import MutationBar from "../components/MutationBar";
 import RecordForm from "../components/RecordForm";
 import { SqlText } from "../components/SqlEditor";
 import ResultGrid, { type CellMark, type GridEdit, type GridHandle, type GridLayout, type RowMark } from "../components/ResultGrid";
-import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Menu, type MenuItem } from "../components/ui";
+import { Button, Confirm, ContextMenu, cx, Dialog, IconButton, Menu, Switch, type MenuItem } from "../components/ui";
 import { dbApi, ErrorCode, errorCode, errorMessage, fileApi, tabApi } from "../lib/api";
 import { useDb } from "../lib/db";
 import {
@@ -44,6 +45,8 @@ import {
   dateKind,
   editChoice,
   filterSql,
+  isNumericType,
+  needsCast,
   newCond,
   newGroup,
   newSort,
@@ -61,7 +64,7 @@ import { isHotkey, useKeymap } from "../lib/keys";
 import type { RunStatus } from "../lib/runStatus";
 import { isCancelled, useTabSession } from "../lib/session";
 import { useSettings, useToast } from "../lib/store";
-import type { Cell, CellReq, Change, Column, ConnView, EditReq, EditValue, ForeignKeyDef, PageReq, PageResult, Sort, TableMeta } from "../lib/types";
+import type { ApiErrorBody, Cell, CellReq, Change, Column, ConnView, EditImpact, EditReq, EditValue, ForeignKeyDef, PageReq, PageResult, Sort, TableMeta } from "../lib/types";
 
 interface Props {
   conn: ConnView;
@@ -86,6 +89,12 @@ interface Props {
 function missingDatabase(e: unknown): boolean {
   const text = errorMessage(e);
   return /\bERROR 1049\b/i.test(text) || /unknown database/i.test(text) || /database .+ does not exist/i.test(text) || /数据库.+不存在/.test(text);
+}
+
+/** 一处修改和它所在的行，顺序和 EditReq.changes 一致。 */
+interface ChangeRef {
+  op: Change["op"];
+  r: number;
 }
 
 const toCell = (v: EditValue): Cell => (v.t === "text" ? v.v : v.t === "file" ? { hex: v.v.hex, len: v.v.len } : null);
@@ -131,6 +140,12 @@ export default function TableTab({ conn, database, schema, table, active, filter
   const [preview, setPreview] = useState<string | null>(null);
   const [pending, setPending] = useState<(() => void) | null>(null);
   const [confirmCommit, setConfirmCommit] = useState(false);
+  /** 修改由服务器在后台进行的表（caps.mutations）默认只读，要先打开编辑。 */
+  const [editOn, setEditOn] = useState(false);
+  /** 这类表提交前的确认：影响的不是正好一行的修改，rows 是各处修改所在的行。 */
+  const [impact, setImpact] = useState<{ hits: EditImpact[]; refs: ChangeRef[] } | null>(null);
+  /** 每次提交了后台进行的修改加一，MutationBar 开始查看进度。 */
+  const [mutationTick, setMutationTick] = useState(0);
   const [form, setForm] = useState<number | null>(null);
   /** 切换到记录表单时表格里选中的列，表单打开后定位到这一列。 */
   const [formCol, setFormCol] = useState<number | undefined>();
@@ -297,7 +312,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
       meta?.columns.map((c) => ({
         name: c.name,
         typeName: c.typeName,
-        numeric: /int|dec|num|float|double|real|serial|bit|money/i.test(c.typeName),
+        numeric: isNumericType(c.typeName, conn.kind),
       })) ??
       [],
     [data, meta],
@@ -308,7 +323,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
     const byName = new Map(columns.map((c) => [c.name, c]));
     return (name: string): FilterColumn => {
       const col = byName.get(name);
-      return { numeric: !!col?.numeric, date: col ? dateKind(col.typeName, conn.kind) : null, set: choices.get(name)?.kind === "set" };
+      return { numeric: !!col?.numeric, date: col ? dateKind(col.typeName, conn.kind) : null, set: choices.get(name)?.kind === "set", cast: !!col && needsCast(col.typeName, conn.kind) };
     };
   }, [columns, choices]);
   const builderWhere = useMemo(() => filterSql(conn.kind, nodes, filterInfo), [conn.kind, nodes, filterInfo]);
@@ -401,8 +416,16 @@ export default function TableTab({ conn, database, schema, table, active, filter
   };
   const keyIdx = useMemo(() => (meta ? meta.key.map((k) => columns.findIndex((c) => c.name === k)) : []), [meta, columns]);
   const keyCols = useMemo(() => (keyIdx.every((i) => i >= 0) ? keyIdx : []), [keyIdx]);
-  const editable = !conn.readOnly && !!meta && meta.key.length > 0 && keyIdx.every((i) => i >= 0);
-  const readOnlyReason = conn.readOnly ? t("table.readOnlyConn") : (metaError ?? (meta && !editable ? t("table.noKey") : null));
+  const mutations = conn.caps.mutations;
+  const canEdit = !conn.readOnly && !!meta && meta.key.length > 0 && keyIdx.every((i) => i >= 0);
+  const editable = canEdit && (!mutations || editOn);
+  const readOnlyReason = conn.readOnly ? t("table.readOnlyConn") : (metaError ?? (meta && !canEdit ? t(mutations ? "table.noMutation" : "table.noKey") : null));
+  const lockedCols = useMemo(() => {
+    const locked = new Set(meta?.locked);
+    return columns.map((c) => locked.has(c.name));
+  }, [meta, columns]);
+  /** 已有的行里不能改的列（排序键、分区键），新增的行可以填。 */
+  const isLocked = (r: number, c: number) => r < n && !!lockedCols[c];
   const sqlTable = useMemo(
     () => ({ kind: conn.kind, name: qualified(conn.kind, database, schema, table), key: meta?.key ?? [] }),
     [conn.kind, database, schema, table, meta],
@@ -445,7 +468,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
       setAdded((a) => a.map((row, i) => (i === r - n ? row.map((x, j) => (j === c ? v : x)) : row)));
       return;
     }
-    if (deleted.has(r)) return;
+    if (deleted.has(r) || isLocked(r, c)) return;
     const orig = base[r][c];
     const same = (v.t === "null" && orig === null) || (v.t === "text" && orig === v.v);
     setEdits((m) => {
@@ -651,7 +674,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
     ? {
         rowMark,
         cellMark,
-        readOnly: () => refreshing,
+        readOnly: (c, r) => refreshing || isLocked(r, c),
         onEdit,
         onDeleteRows: deleteRows,
         loadCell: (r, c) => (unchanged(r, c) ? session.call((id) => tabApi.cell(id, cellReq(r, c), HEX_VIEW_BYTES)) : Promise.resolve(null)),
@@ -690,34 +713,68 @@ export default function TableTab({ conn, database, schema, table, active, filter
       }
     : undefined;
 
+  /** 先删除、再修改、最后新增，和后端执行的顺序一致。 */
+  const changeRefs = (): ChangeRef[] => [
+    ...[...deleted].sort((a, b) => a - b).map((r): ChangeRef => ({ op: "delete", r })),
+    ...[...edits.keys()].filter((r) => !deleted.has(r)).sort((a, b) => a - b).map((r): ChangeRef => ({ op: "update", r })),
+    ...added.map((_, i): ChangeRef => ({ op: "insert", r: n + i })),
+  ];
   const editReq = (): EditReq => {
-    const key = keyOf;
-    const changes: Change[] = [];
-    for (const r of [...deleted].sort((a, b) => a - b)) changes.push({ op: "delete", key: key(r) });
-    for (const [r, set] of [...edits].sort(([a], [b]) => a - b)) {
-      if (deleted.has(r)) continue;
-      changes.push({ op: "update", key: key(r), set: [...set].map(([c, value]) => ({ column: columns[c].name, value })) });
-    }
-    for (const vals of added) changes.push({ op: "insert", values: vals.map((value, c) => ({ column: columns[c].name, value })) });
+    const changes = changeRefs().map(({ op, r }): Change => {
+      if (op === "delete") return { op, key: keyOf(r) };
+      if (op === "update") return { op, key: keyOf(r), set: [...edits.get(r)!].map(([c, value]) => ({ column: columns[c].name, value })) };
+      return { op, values: added[r - n].map((value, c) => ({ column: columns[c].name, value })) };
+    });
     return { database, schema, table, changes };
   };
 
-  /** 生产连接上先确认。 */
-  const requestCommit = () => {
+  /** 生产连接上先确认；修改在后台进行的表先数出每处影响几行，主键不保证唯一。 */
+  const requestCommit = async () => {
     if (!dirty || saving) return;
-    if (conn.production) setConfirmCommit(true);
-    else commit();
+    const refs = changeRefs();
+    if (!mutations || refs.every((x) => x.op === "insert")) {
+      if (conn.production) setConfirmCommit(true);
+      else commit();
+      return;
+    }
+    setSaving(true);
+    try {
+      const hits = await session.call((id) => tabApi.impact(id, editReq()));
+      setImpact({ hits, refs });
+    } catch (e) {
+      if (!isCancelled(e)) toast.error(e);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  /** 提交到一半出错，前 done 处已经生效：去掉它们，留下其余的。 */
+  const dropApplied = (done: number) => {
+    const applied = changeRefs().slice(0, done);
+    const rowsOf = (op: Change["op"]) => new Set(applied.filter((x) => x.op === op).map((x) => x.r));
+    const [gone, updated, inserted] = [rowsOf("delete"), rowsOf("update"), rowsOf("insert")];
+    setDeleted((s) => new Set([...s].filter((r) => !gone.has(r))));
+    setEdits((m) => new Map([...m].filter(([r]) => !updated.has(r) && !gone.has(r))));
+    setAdded((a) => a.filter((_, i) => !inserted.has(n + i)));
   };
 
   const commit = async () => {
     setSaving(true);
     try {
       const r = await session.call((id) => tabApi.apply(id, editReq()));
-      toast.success(t("table.committed", { n: r.statements }));
+      if (r.mutation) {
+        toast.info(t("table.mutationStarted", { n: r.statements }));
+        setMutationTick((x) => x + 1);
+      } else toast.success(t("table.committed", { n: r.statements }));
       clearChanges();
       await load();
     } catch (e) {
       if (!isCancelled(e)) toast.error(e);
+      const done = (e as ApiErrorBody)?.params?.done;
+      if (errorCode(e) === ErrorCode.editPartial && typeof done === "string") {
+        dropApplied(Number(done));
+        setMutationTick((x) => x + 1);
+      }
     } finally {
       setSaving(false);
     }
@@ -746,7 +803,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
     form,
     setForm,
     reload: data,
-    replace: editable ? { replaceable: (h) => !refreshing && rowMark(h.r) !== "deleted" && !autoCols.gen[h.c], onEdit } : undefined,
+    replace: editable ? { replaceable: (h) => !refreshing && rowMark(h.r) !== "deleted" && !autoCols.gen[h.c] && !isLocked(h.r, h.c), onEdit } : undefined,
   });
 
   // Ctrl+S 提交。
@@ -850,7 +907,28 @@ export default function TableTab({ conn, database, schema, table, active, filter
         </div>
       )}
       <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b border-line px-2 py-1 text-xs">
-        {!editable && readOnlyReason && (
+        {mutations && canEdit && (
+          <>
+            <label className="flex shrink-0 items-center gap-1.5 px-1 text-muted select-none" title={t("table.editModeHint")}>
+              <Switch
+                checked={editOn}
+                disabled={refreshing}
+                onChange={(on) =>
+                  on
+                    ? setEditOn(true)
+                    : guard(() => {
+                        clearChanges();
+                        setEditOn(false);
+                      })
+                }
+                label={t("table.editMode")}
+              />
+              {t("table.editMode")}
+            </label>
+            <span className="mx-1 h-3.5 w-px bg-line" />
+          </>
+        )}
+        {!canEdit && readOnlyReason && (
           <>
             <span className="flex min-w-0 items-center gap-1.5 px-1 text-muted" title={readOnlyReason}>
               <Lock size={13} className="shrink-0" />
@@ -922,6 +1000,10 @@ export default function TableTab({ conn, database, schema, table, active, filter
         </span>
       </div>
 
+      {mutations && meta && (
+        <MutationBar conn={conn} database={database} table={table} tick={mutationTick} dirty={dirty} refreshing={refreshing} onReload={refresh} />
+      )}
+
       {panelOpen && (
         <FilterBuilder
           dbKind={conn.kind}
@@ -962,7 +1044,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
             edited={(r) => edits.has(r)}
             cellMark={(c) => cellMark(form, c)}
             onEdit={editable ? (c, v) => onEdit(form, c, v) : undefined}
-            readOnly={() => refreshing}
+            readOnly={(c) => refreshing || isLocked(form, c)}
             onMove={setForm}
             highlight={find.formHighlight}
             focusCol={formCol}
@@ -1127,6 +1209,7 @@ export default function TableTab({ conn, database, schema, table, active, filter
         session={session}
         name={table}
         source={{ table: { database, schema, table, sort: appliedSort, filter: appliedFilter } }}
+        serverFormats={conn.caps.serverFormats}
       />
       <Confirm
         open={!!pending}
@@ -1139,6 +1222,32 @@ export default function TableTab({ conn, database, schema, table, active, filter
           pending?.();
         }}
         onClose={() => setPending(null)}
+      />
+      <Confirm
+        open={!!impact}
+        title={t(conn.production ? "conn.productionConfirmTitle" : "table.mutationTitle")}
+        message={
+          <div className="flex flex-col gap-2">
+            {conn.production && <span>{t("conn.productionConfirmCommit", { name: conn.name, n: dirtyCount })}</span>}
+            <span>{t("table.mutationMessage")}</span>
+            {!!impact?.hits.length && (
+              <>
+                <span className="text-amber-600 dark:text-amber-400">{t("table.impactMessage")}</span>
+                <ul className="max-h-48 list-disc overflow-auto pl-5 text-ink">
+                  {impact.hits.map((h) => {
+                    const ref = impact.refs[h.index];
+                    const params = { row: from + (ref?.r ?? 0) + 1, n: h.rows };
+                    return <li key={h.index}>{t(h.rows === 0 ? "table.impactNone" : ref?.op === "delete" ? "table.impactDelete" : "table.impactUpdate", params)}</li>;
+                  })}
+                </ul>
+              </>
+            )}
+          </div>
+        }
+        confirmText={t("table.commit")}
+        danger={conn.production || !!impact?.hits.length}
+        onConfirm={commit}
+        onClose={() => setImpact(null)}
       />
       <Confirm
         open={confirmCommit}

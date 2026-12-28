@@ -3,7 +3,7 @@ import { Copy, Database, FolderTree, Info, Loader2, RefreshCw, X } from "lucide-
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { DEFAULT_PORT, formatBytes, formatNumber, hostPort, KIND_LABEL, sshAddress } from "../lib/format";
+import { defaultPort, formatBytes, formatNumber, hostPort, KIND_LABEL, sshAddress } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, isPublicSynonym, isRelation, OBJECT_KINDS } from "../lib/objects";
 import { awsRegionOf } from "../lib/search";
@@ -211,11 +211,14 @@ export default function InfoPanel({
       [t("info.deploy"), deploy && t(`kv.mode.${deploy}`)],
       [t("info.file"), c.kind === "sqlite" ? c.file : ""],
       [t("editor.host"), c.kind === "sqlite" ? "" : c.host],
-      [t("editor.port"), c.kind === "sqlite" ? "" : String(c.port || DEFAULT_PORT[c.kind])],
+      // 有实例名、没有端口时由 SQL Server Browser 查询。
+      [t("editor.port"), c.kind === "sqlite" || (c.mssql?.instance && !c.port) ? "" : String(c.port || defaultPort(c))],
+      [t("editor.mssql.instance"), c.mssql?.instance],
+      [t("editor.mssql.auth"), c.mssql && c.mssql.auth !== "sql" ? t(`editor.mssql.auth.${c.mssql.auth}`) : ""],
       [t(c.oracle?.sid ? "editor.oracle.sid" : "editor.oracle.service"), c.oracle?.service],
       [t("ssl.oracle.wallet"), c.oracle?.walletDir],
       [t("editor.oracle.role"), c.oracle && c.oracle.role !== "default" ? c.oracle.role.toUpperCase() : ""],
-      [t("search.editor.path"), c.search?.path],
+      [t("search.editor.path"), c.search?.path || c.clickhouse?.path],
       [t("search.editor.auth"), c.search && t(`search.auth.${c.search.auth}`)],
       [t("editor.user"), !c.search || c.search.auth === "basic" ? c.user : ""],
       ["Access Key ID", c.search?.auth === "aws" ? c.user : ""],

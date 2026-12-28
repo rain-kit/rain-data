@@ -14,6 +14,8 @@ pub struct TableDef {
     pub primary_key_name: String,
     /// Oracle 主键的索引怎么分区，写法同 `IndexDef.partition`。
     pub primary_key_partition: String,
+    /// 达梦的聚集主键：表按主键的顺序存放。
+    pub primary_key_cluster: bool,
     pub indexes: Vec<IndexDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
     pub checks: Vec<CheckDef>,
@@ -41,12 +43,29 @@ pub struct TableDef {
     pub inherits: Vec<String>,
     pub unlogged: bool,
     pub tablespace: String,
-    /// PostgreSQL 的存储参数，如 `fillfactor=70`。
+    /// PostgreSQL 的存储参数，如 `fillfactor=70`；达梦只有 `USING LONG ROW`（一行可以超过半页）。
     pub storage: Vec<String>,
     /// PostgreSQL 的排除约束，expr 是 `EXCLUDE USING ...` 的完整写法。
     pub exclusions: Vec<CheckDef>,
     /// Oracle 的全局临时表：ON COMMIT 后面的部分，`DELETE ROWS` 或 `PRESERVE ROWS`；普通表为空。
     pub temporary: String,
+    /// ClickHouse 引擎后面的各个子句。
+    pub merge_tree: MergeTree,
+}
+
+/// ClickHouse 表的排序键、TTL 等，都是表达式原文。分区键在 `TableDef.partition_by`。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MergeTree {
+    pub order_by: String,
+    /// 和排序键一样时为空。
+    pub primary_key: String,
+    pub sample_by: String,
+    pub ttl: String,
+    /// 如 `index_granularity = 8192`，逗号分隔。
+    pub settings: String,
+    /// 投影，expr 是括号里的查询。
+    pub projections: Vec<CheckDef>,
 }
 
 impl TableDef {
@@ -67,6 +86,8 @@ pub struct ColumnDef {
     pub default: String,
     /// MySQL AUTO_INCREMENT、PostgreSQL 标识列、SQLite AUTOINCREMENT。
     pub auto_increment: bool,
+    /// 达梦自增列的起始值和增量，如 `100, 10`；为空时都是 1。
+    pub identity: String,
     /// 生成列的表达式，为空表示不是生成列。
     pub generated: String,
     /// 生成列存储在表里（STORED），否则是虚拟列。
@@ -82,6 +103,12 @@ pub struct ColumnDef {
     pub always: bool,
     /// PostgreSQL 从父表继承来的列（分区的列全部继承）。
     pub inherited: bool,
+    /// ClickHouse 的压缩方式，不含外层的 CODEC( )。
+    pub codec: String,
+    /// ClickHouse 列的 TTL 表达式。
+    pub ttl: String,
+    /// ClickHouse 的 EPHEMERAL 列：只在写入时使用，不存储。
+    pub ephemeral: bool,
 }
 
 /// 普通索引和唯一索引（主键单独放在 TableDef 里）。
@@ -104,6 +131,8 @@ pub struct IndexDef {
     pub attach_to: String,
     /// Oracle 分区索引写在列清单后面的部分：`LOCAL` 或 `GLOBAL PARTITION BY ...`。
     pub partition: String,
+    /// ClickHouse 跳数索引的 GRANULARITY，类型在 kind 里。
+    pub granularity: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -158,6 +187,10 @@ pub struct DesignInfo {
     pub fk_delete_only: bool,
     /// 生成列只能是虚拟列，不能存储。
     pub virtual_only: bool,
+    /// 自增列可以指定起始值和增量，写在列里（达梦的 `IDENTITY(1, 1)`）。
+    pub identity_options: bool,
+    /// 表有排序键、分区键、TTL 和设置，列有压缩方式和 TTL，索引是跳数索引（ClickHouse）。
+    pub merge_tree: bool,
 }
 
 /// 类型的默认长度和小数位，length 为 None 时换成这个类型会清空长度。
@@ -286,6 +319,8 @@ pub struct UnitError {
 #[serde(rename_all = "camelCase", default)]
 pub struct SequenceDef {
     pub name: String,
+    /// SQL Server 序列的类型，如 `bigint`，建好后不能改；其他数据库为空。
+    pub data_type: String,
     /// 新建时是起始值；修改时不为空表示从这个值重新开始。
     pub start: String,
     pub increment: String,
@@ -314,6 +349,8 @@ pub struct RoutineParam {
     pub has_default: bool,
     /// 能不能直接作为查询的列返回。
     pub shape: ParamShape,
+    /// 对象类型的各个属性（达梦），返回的对象按属性分列显示。
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -390,8 +427,10 @@ pub struct Grant {
     pub privileges: Vec<String>,
     /// 可以把这些权限转授给别人（WITH GRANT OPTION）。
     pub grant_option: bool,
-    /// Oracle 的每项权限各自能不能转授，这里是能转授的，不用 grant_option。
+    /// Oracle、SQL Server 的每项权限各自能不能转授，这里是能转授的，不用 grant_option。
     pub grantable: Vec<String>,
+    /// SQL Server 明确拒绝（DENY）的权限，不在 privileges 里。
+    pub denied: Vec<String>,
 }
 
 /// Oracle 用户在一个表空间上的配额。
@@ -541,6 +580,20 @@ pub struct UserDef {
     pub inherited: Inherited,
     /// 界面上不能编辑的授权，是完整的 GRANT 语句，只用于显示和导出。
     pub others: Vec<String>,
+    /// SQL Server：下面的用户、角色和 grants 属于哪个数据库。
+    pub database: String,
+    /// SQL Server 登录名的默认数据库。
+    pub default_database: String,
+    /// 登录名在 database 里对应的用户，为空表示不能进入这个库。
+    pub db_user: String,
+    /// 数据库用户的默认模式。
+    pub default_schema: String,
+    /// SQL Server 服务器一级拒绝的权限，不在 global 里。
+    pub global_denied: Vec<String>,
+    /// SQL Server 登录名：按 Windows 的密码策略检查、密码会过期、下次登录要改密码。
+    pub check_policy: bool,
+    pub check_expiration: bool,
+    pub must_change: bool,
 }
 
 impl Default for UserDef {
@@ -584,6 +637,14 @@ impl Default for UserDef {
             scope: String::new(),
             inherited: Inherited::default(),
             others: Vec::new(),
+            database: String::new(),
+            default_database: String::new(),
+            db_user: String::new(),
+            default_schema: String::new(),
+            global_denied: Vec::new(),
+            check_policy: false,
+            check_expiration: false,
+            must_change: false,
         }
     }
 }
@@ -653,10 +714,17 @@ pub struct UserInfo {
     pub default_privileges: Vec<DefaultInfo>,
     /// 有资源限制（MySQL）。
     pub resource_limits: bool,
-    /// 可以选的表空间、临时表空间和概要文件（Oracle），为空时没有这些选项。
+    /// 可以选的表空间、临时表空间和概要文件（Oracle、达梦），为空时没有这一项。
     pub tablespaces: Vec<String>,
     pub temp_tablespaces: Vec<String>,
     pub profiles: Vec<String>,
+    /// 没有写配额的表空间不限制用量，概要文件可以不设（达梦）；Oracle 没有配额就不能使用。
+    pub unlimited_quotas: bool,
+    /// 可以让密码立即过期，下次登录时必须修改（Oracle）。
+    pub expire_now: bool,
+    /// 新建的用户自动带有的权限和角色（达梦），界面上默认选中，没有选的建好后撤销。
+    pub auto_privileges: Vec<String>,
+    pub auto_roles: Vec<String>,
     /// 每项权限单独设置能不能转授（Oracle）。
     pub privilege_options: bool,
     /// 账户不能改名，新建时名称转成大写（Oracle）。
@@ -669,6 +737,17 @@ pub struct UserInfo {
     pub scopes: bool,
     /// 用户可以没有密码，这样的用户不能登录（Oracle 18c 起）。
     pub no_authentication: bool,
+    /// 权限可以明确拒绝（SQL Server 的 DENY），比其他途径得到的授权优先。
+    pub deny: bool,
+    /// 账户分服务器一级的登录名和各个数据库里的用户、角色（SQL Server），`host` 是所在的数据库。
+    pub logins: bool,
+    /// 可以选的数据库：登录名的默认数据库，新建用户和角色所在的库（SQL Server）。
+    pub account_databases: Vec<String>,
+    /// 登录名有密码策略和默认数据库；Azure SQL Database 没有。
+    pub password_policy: bool,
+    /// 用 `USE` 切换到要修改的数据库；Azure SQL Database 不能切换。
+    #[serde(skip)]
+    pub switch_database: bool,
     /// MySQL 语法上是 MariaDB。
     #[serde(skip)]
     pub mariadb: bool,

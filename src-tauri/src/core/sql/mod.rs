@@ -1,4 +1,5 @@
 pub mod classify;
+pub mod clickhouse;
 pub mod ddl;
 pub mod design;
 pub mod dml;
@@ -10,6 +11,8 @@ pub mod plsql;
 pub mod routine;
 pub mod source;
 pub mod split;
+pub mod tsql;
+pub mod tsql_objects;
 pub mod user;
 pub mod view;
 

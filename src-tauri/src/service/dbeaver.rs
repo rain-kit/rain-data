@@ -9,7 +9,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
 use super::navicat::aes128_cbc_decrypt;
-use crate::core::db::{DbKind, OracleRole, SslMode, oracle::net};
+use crate::core::db::{DbKind, OracleRole, SslMode, mssql::MssqlAuth, oracle::net};
 use crate::core::proxy::{ProxyConfig, ProxyKind};
 use crate::core::ssh::SshAuth;
 use crate::model::{Connection, MAX_KEEPALIVE, ProxyMode, SshProfile, parse_addr};
@@ -175,6 +175,92 @@ fn oracle(c: &mut Connection, cfg: &Value) {
     }
 }
 
+/// SQL Server 连接的地址、登录方式和加密。地址是 `jdbc:sqlserver://主机\实例:端口;属性=值`。
+fn mssql(c: &mut Connection, cfg: &Value) {
+    let url = text(cfg.get("url"));
+    let mut parts = url.split(';');
+    let addr = parts.next().unwrap_or("");
+    let options: Vec<(String, &str)> = parts
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim()))
+        .collect();
+    let prop = |group: &str, k: &str| text(cfg.get(group).and_then(|g| g.get(k)));
+    let option = |k: &str| {
+        let found = options.iter().find(|(n, _)| n.eq_ignore_ascii_case(k));
+        first([
+            prop("properties", k),
+            found.map_or(String::new(), |(_, v)| v.to_string()),
+        ])
+    };
+    if c.host.is_empty()
+        && let Some((_, addr)) = addr.split_once("://")
+    {
+        let (host, port) = addr.rsplit_once(':').unwrap_or((addr, ""));
+        c.host = host.to_string();
+        c.port = port.parse().unwrap_or(0);
+    }
+    if c.database.is_empty() {
+        c.database = first([option("databaseName"), option("database")]);
+    }
+    // 命名实例不填端口，向 SQL Server Browser 查询。
+    if c.port == 0 && !c.host.contains(['\\', ',']) {
+        c.port = DbKind::Mssql.default_port();
+    }
+    let auth = [
+        text(cfg.get("auth-model")),
+        prop("provider-properties", "@dbeaver-authentication@"),
+    ]
+    .join(" ")
+    .to_ascii_lowercase();
+    c.mssql.auth =
+        if auth.contains("windows") || option("integratedSecurity").eq_ignore_ascii_case("true") {
+            MssqlAuth::Windows
+        } else if auth.contains("interactive")
+            || option("authentication").eq_ignore_ascii_case("ActiveDirectoryInteractive")
+        {
+            MssqlAuth::EntraInteractive
+        } else if option("authentication").eq_ignore_ascii_case("ActiveDirectoryServicePrincipal") {
+            MssqlAuth::EntraPrincipal
+        } else {
+            MssqlAuth::Sql
+        };
+    if option("encrypt").eq_ignore_ascii_case("true") {
+        c.ssl.mode = match option("trustServerCertificate").eq_ignore_ascii_case("false") {
+            true => SslMode::VerifyFull,
+            false => SslMode::Require,
+        };
+    }
+    c.mssql.strict = option("encrypt").eq_ignore_ascii_case("strict");
+}
+
+/// ClickHouse 连接的加密和路径前缀，写在驱动属性或连接地址的参数里。
+fn clickhouse(c: &mut Connection, cfg: &Value) {
+    let url = text(cfg.get("url"));
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    let option = |k: &str| {
+        let set = text(cfg.get("properties").and_then(|p| p.get(k)));
+        let found = query
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .find(|(n, _)| n.eq_ignore_ascii_case(k));
+        first([set, found.map_or(String::new(), |(_, v)| v.to_string())])
+    };
+    let scheme = url.split("://").next().unwrap_or("");
+    if option("ssl").eq_ignore_ascii_case("true")
+        || option("protocol").eq_ignore_ascii_case("https")
+        || scheme.ends_with(":https")
+    {
+        c.ssl.mode = match option("sslmode").to_ascii_lowercase().as_str() {
+            "none" => SslMode::Require,
+            _ => SslMode::VerifyFull,
+        };
+        c.ssl.ca_file = option("sslrootcert");
+    } else {
+        c.ssl.mode = SslMode::Disable;
+    }
+    c.clickhouse.path = option("http_path").trim_matches('/').to_string();
+}
+
 /// 解析 data-sources.json。只取 Rain Data 支持的数据库类型，其他类型的连接跳过。
 pub fn parse(
     json: &str,
@@ -188,6 +274,8 @@ pub fn parse(
     for (id, obj) in entries.0 {
         let a = |k: &str| text(obj.get(k));
         let driver = a("driver").to_ascii_lowercase();
+        let cfg = obj.get("configuration").unwrap_or(&Value::Null);
+        let cf = |k: &str| text(cfg.get(k));
         let kind = match a("provider").to_ascii_lowercase().as_str() {
             "mysql" => DbKind::Mysql,
             "postgresql" => DbKind::Postgres,
@@ -195,10 +283,13 @@ pub fn parse(
             "generic" if driver.contains("sqlite") => DbKind::Sqlite,
             "redis" => DbKind::Redis,
             "oracle" => DbKind::Oracle,
+            // 只支持 HTTP 接口，旧的原生协议驱动连的是另一个端口。
+            "clickhouse" if !driver.contains("native") => DbKind::Clickhouse,
+            "sqlserver" | "mssql" if !driver.contains("sybase") => DbKind::Mssql,
+            // 达梦没有自己的驱动类别，自己添加的驱动名称不固定，看连接地址。
+            _ if driver.contains("dameng") || cf("url").starts_with("jdbc:dm:") => DbKind::Dameng,
             _ => continue,
         };
-        let cfg = obj.get("configuration").unwrap_or(&Value::Null);
-        let cf = |k: &str| text(cfg.get(k));
         let cred = |k: &str| credentials.and_then(|c| c.get(&id)).and_then(|c| c.get(k));
         let mut c = Connection {
             name: a("name"),
@@ -223,6 +314,9 @@ pub fn parse(
         c.host = cf("host");
         c.port = cf("port").parse().unwrap_or(0);
         c.database = cf("database");
+        if kind == DbKind::Mssql {
+            mssql(&mut c, cfg);
+        }
         if kind == DbKind::Oracle {
             oracle(&mut c, cfg);
         } else if c.host.is_empty()
@@ -233,6 +327,9 @@ pub fn parse(
             if c.database.is_empty() {
                 c.database = db;
             }
+        }
+        if kind == DbKind::Clickhouse {
+            clickhouse(&mut c, cfg);
         }
         let main = cred("#connection");
         c.user = first([text(main.and_then(|m| m.get("user"))), cf("user")]);
@@ -457,6 +554,80 @@ mod tests {
         assert!(parse(json, None).unwrap()[0].password.is_empty());
         assert!(parse(r#"{"a": 1}"#, None).is_err());
         assert!(parse("[]", None).is_err());
+    }
+
+    #[test]
+    fn parse_dameng() {
+        let json = r#"{"connections": {
+    "d1": {"provider": "generic", "driver": "dameng", "name": "a", "configuration": {
+      "host": "db", "port": "5237", "database": "APP", "url": "jdbc:dm://db:5237"}},
+    "d2": {"provider": "generic", "driver": "3F2A", "name": "b", "configuration": {"url": "jdbc:dm://h:5236?schema=X"}},
+    "x": {"provider": "generic", "driver": "h2", "name": "c", "configuration": {"url": "jdbc:h2:mem"}}
+  }}"#;
+        let list = parse(json, None).unwrap();
+        let got: Vec<_> = list
+            .iter()
+            .map(|c| (c.kind, c.host.as_str(), c.port, c.database.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (DbKind::Dameng, "db", 5237, "APP"),
+                (DbKind::Dameng, "h", 5236, "")
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_mssql() {
+        let json = r#"{"connections": {
+    "s1": {"provider": "sqlserver", "driver": "microsoft", "name": "a", "configuration": {
+      "host": "db", "port": "1434", "database": "app", "url": "jdbc:sqlserver://;serverName=db;databaseName=app",
+      "auth-model": "sqlserver_database", "properties": {"encrypt": "true", "trustServerCertificate": "false"}}},
+    "s2": {"provider": "sqlserver", "driver": "microsoft", "name": "b", "configuration": {
+      "url": "jdbc:sqlserver://h\\EXPRESS;databaseName=x;integratedSecurity=true"}},
+    "s3": {"provider": "mssql", "driver": "sybase_jtds", "name": "c", "configuration": {"host": "h"}}
+  }}"#;
+        let mut list = parse(json, None).unwrap();
+        assert_eq!(list.len(), 2);
+        list.iter_mut().for_each(Connection::normalize);
+        let (a, b) = (&list[0], &list[1]);
+        assert_eq!(
+            (a.kind, a.port, a.database.as_str()),
+            (DbKind::Mssql, 1434, "app")
+        );
+        assert_eq!(
+            (a.ssl.mode, a.mssql.auth),
+            (SslMode::VerifyFull, MssqlAuth::Sql)
+        );
+        assert_eq!((b.host.as_str(), b.port), ("h", 0));
+        assert_eq!(
+            (b.mssql.instance.as_str(), b.database.as_str()),
+            ("EXPRESS", "x")
+        );
+        assert_eq!(b.mssql.auth, MssqlAuth::Windows);
+    }
+
+    #[test]
+    fn parse_clickhouse() {
+        let json = r#"{"connections": {
+    "c1": {"provider": "clickhouse", "driver": "com_clickhouse", "name": "a", "configuration": {
+      "host": "ch", "port": "8443", "database": "logs", "url": "jdbc:clickhouse://ch:8443/logs",
+      "properties": {"ssl": "true", "sslmode": "none"}}},
+    "c2": {"provider": "clickhouse", "driver": "yandex_clickhouse", "name": "b", "configuration": {
+      "url": "jdbc:clickhouse://h:8123/default?http_path=/ch"}}
+  }}"#;
+        let mut list = parse(json, None).unwrap();
+        list.iter_mut().for_each(Connection::normalize);
+        let (a, b) = (&list[0], &list[1]);
+        assert_eq!(
+            (a.kind, a.host.as_str(), a.port, a.database.as_str()),
+            (DbKind::Clickhouse, "ch", 8443, "logs")
+        );
+        assert_eq!(a.ssl.mode, SslMode::Require);
+        assert_eq!((b.host.as_str(), b.port), ("h", 8123));
+        assert_eq!(b.ssl.mode, SslMode::Disable);
+        assert_eq!(b.clickhouse.path, "/ch");
     }
 
     #[test]

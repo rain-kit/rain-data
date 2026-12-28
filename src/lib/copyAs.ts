@@ -32,14 +32,14 @@ const isNumber = (s: string) => /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(s);
 /** 能直接写进 JSON 的数字：不能有前导零（MySQL 的 ZEROFILL 列）。 */
 const isJsonNumber = (s: string) => isNumber(s) && !/^-?0\d/.test(s);
 
-/** 字符串字面量，与后端 text_literal 一致；MySQL 按默认的 sql_mode 把反斜杠当转义字符。 */
+/** 字符串字面量，与后端 text_literal 一致；MySQL 按默认的 sql_mode 把反斜杠当转义字符，ClickHouse 也是。 */
 function textLiteral(kind: DbKind, s: string): string {
   const body = s.replaceAll("'", "''");
-  return `'${kind === "mysql" ? body.replaceAll("\\", "\\\\") : body}'`;
+  return `${kind === "mssql" ? "N" : ""}'${kind === "mysql" || kind === "clickhouse" ? body.replaceAll("\\", "\\\\") : body}'`;
 }
 
 const binLiteral = (kind: DbKind, hex: string) =>
-  kind === "postgres" ? `'\\x${hex}'` : kind === "oracle" ? `HEXTORAW('${hex}')` : `X'${hex}'`;
+  kind === "mssql" ? `0x${hex}` : kind === "postgres" ? `'\\x${hex}'` : kind === "oracle" ? `HEXTORAW('${hex}')` : kind === "dameng" ? (hex ? `0x${hex}` : "''") : kind === "clickhouse" ? `unhex('${hex}')` : `X'${hex}'`;
 
 /** 生成 SQL 语句。 */
 function sqlStatements(src: CopySource, table: SqlTable, op: "insert" | "update"): CopyResult {
@@ -70,7 +70,7 @@ function sqlStatements(src: CopySource, table: SqlTable, op: "insert" | "update"
   const lines = src.rows.map((row) => {
     const assigns = set.map((c) => `${ident(c)} = ${literal(row[c], c)}`).join(", ");
     const conds = where.map((c) => (row[c] === null ? `${ident(c)} IS NULL` : `${ident(c)} = ${literal(row[c], c)}`)).join(" AND ");
-    return `UPDATE ${table.name} SET ${assigns} WHERE ${conds};`;
+    return kind === "clickhouse" ? `ALTER TABLE ${table.name} UPDATE ${assigns} WHERE ${conds};` : `UPDATE ${table.name} SET ${assigns} WHERE ${conds};`;
   });
   return { text: lines.join("\n"), truncated };
 }

@@ -121,6 +121,19 @@ const MYSQL_NOT_COLUMNS: &[&str] = &[
     "SQL_BUFFER_RESULT",
 ];
 
+/// SQL Server 里第一个参数是日期部分或类型名的函数。
+const MSSQL_WORD_ARG: &[&str] = &[
+    "DATEADD",
+    "DATEDIFF",
+    "DATEDIFF_BIG",
+    "DATENAME",
+    "DATEPART",
+    "DATETRUNC",
+    "DATE_BUCKET",
+    "CONVERT",
+    "TRY_CONVERT",
+];
+
 /// 表里不显示在列清单中的隐藏列。
 fn implicit_column(kind: DbKind, name: &str) -> bool {
     match kind {
@@ -146,6 +159,32 @@ fn implicit_column(kind: DbKind, name: &str) -> bool {
                 | "DBTIMEZONE"
                 | "LOCALTIMESTAMP"
         ),
+        // 不区分大小写时名称统一成小写。
+        DbKind::Dameng => matches!(
+            name.to_ascii_uppercase().as_str(),
+            "ROWID"
+                | "ROWNUM"
+                | "LEVEL"
+                | "TRXID"
+                | "SYSDATE"
+                | "SYSTIMESTAMP"
+                | "USER"
+                | "UID"
+                | "SESSIONTIMEZONE"
+                | "DBTIMEZONE"
+                | "LOCALTIMESTAMP"
+                | "LOCALTIME"
+                | "CURDATE"
+                | "CURTIME"
+                | "CURRENT_SCHID"
+                | "PAGE"
+                | "SESSID"
+        ),
+        // `%%physloc%%` 和不带括号的函数。
+        DbKind::Mssql => matches!(
+            name,
+            "physloc" | "lockres" | "system_user" | "session_user" | "current_user"
+        ),
         _ => false,
     }
 }
@@ -164,7 +203,7 @@ struct Walker<'s, 'a> {
 }
 
 pub(super) fn check(scan: &Scan, kind: DbKind, ctx: &LintContext, script: &Script) -> Vec<Diag> {
-    if kind == DbKind::Oracle && unsupported(scan, kind) {
+    if (kind.plsql() || kind == DbKind::Clickhouse) && unsupported(scan, kind) {
         return Vec::new();
     }
     let mut w = Walker {
@@ -197,6 +236,25 @@ pub(super) fn check(scan: &Scan, kind: DbKind, ctx: &LintContext, script: &Scrip
 }
 
 impl<'s, 'a> Walker<'s, 'a> {
+    fn mssql(&self) -> bool {
+        self.kind == DbKind::Mssql
+    }
+
+    /// 括号外面后面还有 FROM。
+    fn later_from(&self, mut i: usize, end: usize) -> bool {
+        while i < end {
+            if self.scan.is(i, "FROM") {
+                return true;
+            }
+            i = if self.scan.punct(i, '(') {
+                self.scan.matching(i) + 1
+            } else {
+                i + 1
+            };
+        }
+        false
+    }
+
     fn upper(&self, i: usize) -> String {
         self.scan.text(i).to_ascii_uppercase()
     }
@@ -362,6 +420,34 @@ impl<'s, 'a> Walker<'s, 'a> {
                 }
             }
             match c {
+                C::From if self.mssql() && s.toks[i].t == T::Param => {
+                    // 表变量。
+                    self.add_derived(id);
+                    c = C::Factor;
+                    // `@x.nodes('…')`
+                    while s.punct(i + 1, '.') && s.is_name(i + 2) {
+                        i += 2;
+                    }
+                    named = s.punct(i + 1, '(');
+                    i += 1;
+                }
+                C::From if self.mssql() && s.is(i, "TOP") && s.punct(i + 1, '(') => {
+                    i = s.matching(i + 1) + 1;
+                    i += usize::from(s.is(i, "PERCENT"));
+                }
+                // `UPDATE c SET … FROM customer c`、`DELETE FROM c FROM customer c`：前面的可以是别名。
+                C::From
+                    if self.mssql()
+                        && s.is_name(i)
+                        && matches!(stmt.as_str(), "UPDATE" | "DELETE")
+                        && self.blocks[id].tables.is_empty()
+                        && self.later_from(i, end) =>
+                {
+                    self.add_derived(id);
+                    i = self.qualified(i).last().map_or(i, |&l| l) + 1;
+                    c = C::Factor;
+                    named = false;
+                }
                 C::From => {
                     if s.is_name(i) && !TABLE_MODIFIERS.iter().any(|m| s.is(i, m)) {
                         let parts = self.qualified(i);
@@ -401,6 +487,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                         self.blocks[id].uncertain = true;
                         c = C::Skip;
                         i += 1;
+                    } else if s.is(i + 1, "JOIN") && JOIN_WORDS.iter().any(|k| s.is(i - 1, k)) {
+                        // SQL Server 的 `INNER HASH JOIN`。
+                        i += 1;
                     } else if s.is_name(i) && !JOIN_WORDS.iter().any(|k| s.is(i, k)) {
                         self.set_alias(id, i);
                         named = false;
@@ -413,7 +502,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                     if s.is(i, "INTO") {
                         into = true;
                         i += 1;
-                    } else if into && s.is_name(i) {
+                    } else if s.is_name(i)
+                        && (into || (self.mssql() && i == start + 1 && !s.is(i, "TOP")))
+                    {
                         let parts = self.qualified(i);
                         let last = *parts.last().unwrap_or(&i);
                         self.insert_target(&parts);
@@ -451,6 +542,26 @@ impl<'s, 'a> Walker<'s, 'a> {
         let s = self.scan;
         let skipping = c == C::Skip;
         let tables = matches!(c, C::From | C::Factor);
+        if self.mssql() {
+            match w {
+                "APPLY" if tables => return Some(C::From),
+                "OPTION" => return Some(C::Stop),
+                "OUTPUT" if !stmt.is_empty() => return Some(C::Skip),
+                "PIVOT" | "UNPIVOT" if tables => {
+                    self.blocks[id].uncertain = true;
+                    return Some(C::Skip);
+                }
+                "FOR" if tables && s.is(i + 1, "SYSTEM_TIME") => {
+                    self.blocks[id].uncertain = true;
+                    return Some(C::Skip);
+                }
+                _ => {}
+            }
+        }
+        // `DELETE t WHERE t.a = 1` 没有 FROM，没读到表。
+        if w == "WHERE" && stmt == "DELETE" && self.blocks[id].tables.is_empty() {
+            self.blocks[id].uncertain = true;
+        }
         let next = match w {
             "SELECT" if !skipping => C::Select,
             "UPDATE" | "DELETE" | "INSERT" | "REPLACE" if first => {
@@ -513,6 +624,10 @@ impl<'s, 'a> Walker<'s, 'a> {
         let s = self.scan;
         let mut parts = vec![i];
         let mut j = i;
+        // `db..t` 省略了模式名，和写全三段的一样不检查。
+        if self.mssql() && s.punct(j + 1, '.') && s.punct(j + 2, '.') && s.is_name(j + 3) {
+            return vec![i, i, i + 3];
+        }
         while s.punct(j + 1, '.') && s.is_name(j + 2) {
             j += 2;
             parts.push(j);
@@ -567,6 +682,14 @@ impl<'s, 'a> Walker<'s, 'a> {
             return None;
         }
         if self.kind == DbKind::Mysql && parts.len() == 1 && lower == "dual" {
+            return None;
+        }
+        // SQL Server 的临时表。
+        if self.kind == DbKind::Mssql && lower.starts_with('#') {
+            return None;
+        }
+        // 达梦的动态视图不在数据字典里，普通用户也读不到清单。
+        if self.kind == DbKind::Dameng && lower.starts_with("v$") {
             return None;
         }
         let schema = (parts.len() == 2).then(|| {
@@ -630,7 +753,7 @@ impl<'s, 'a> Walker<'s, 'a> {
             return;
         }
         let t = self.scan.toks[tok];
-        let message = if self.kind != DbKind::Mysql && self.kind != DbKind::Sqlite {
+        let message = if self.kind.caps().schemas || self.kind.plsql() {
             msg!("lint.unknownSchema", "模式 {schema} 不存在", schema = name)
         } else {
             msg!(
@@ -702,6 +825,26 @@ impl<'s, 'a> Walker<'s, 'a> {
         {
             return i + 1;
         }
+        if self.mssql() && i > 0 {
+            let word_arg =
+                i > 1 && s.punct(i - 1, '(') && MSSQL_WORD_ARG.iter().any(|k| s.is(i - 2, k));
+            // `db..t.a`、`WHERE CURRENT OF c`。
+            let other = s.punct(i + 1, '.') || s.is(i - 1, "OF");
+            // `SELECT 别名 = 表达式`
+            let assigned = clause == C::Select
+                && depth == 0
+                && s.punct(i + 1, '=')
+                && (s.punct(i - 1, ',')
+                    || ["SELECT", "DISTINCT", "ALL", "PERCENT"]
+                        .iter()
+                        .any(|k| s.is(i - 1, k)));
+            if assigned {
+                self.blocks[id].aliases.insert(s.name(i).0.to_lowercase());
+            }
+            if word_arg || other || assigned {
+                return i + 1;
+            }
+        }
         if i > 0 && (s.is(i - 1, "AS") || self.alias_position(i)) {
             if clause == C::Select && depth == 0 {
                 self.blocks[id].aliases.insert(s.name(i).0.to_lowercase());
@@ -753,6 +896,16 @@ impl<'s, 'a> Walker<'s, 'a> {
         out
     }
 
+    /// 看得到的表里有这一列，或者不知道有哪些列。
+    fn maybe_column(&self, chain: &[usize], name: &str) -> bool {
+        chain.iter().any(|&b| {
+            self.blocks[b]
+                .tables
+                .iter()
+                .any(|t| t.cols.is_some_and(|c| c.contains(name)))
+        })
+    }
+
     fn complete(&self, b: usize) -> bool {
         let blk = &self.blocks[b];
         !blk.uncertain && blk.tables.iter().all(|t| t.cols.is_some())
@@ -795,6 +948,9 @@ impl<'s, 'a> Walker<'s, 'a> {
                                     }
                                 }
                             }
+                            // 列的属性：`geo.Lat`。
+                            None if self.mssql()
+                                && self.maybe_column(&chain, &names.column(&qn, qq)) => {}
                             None => {
                                 let tk = s.toks[q];
                                 out.push(Diag::new(

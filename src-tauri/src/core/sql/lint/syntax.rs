@@ -1,6 +1,9 @@
 //! 语法检查：用 sqlparser 按方言解析一条语句，只报第一个错误。
 
-use sqlparser::dialect::{Dialect, MySqlDialect, OracleDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{
+    ClickHouseDialect, Dialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
+    SQLiteDialect,
+};
 use sqlparser::parser::{Parser, ParserError};
 
 use super::token::{Scan, T};
@@ -11,8 +14,8 @@ use crate::core::db::DbKind;
 pub(super) fn checked(first: &str, kind: DbKind) -> bool {
     match first {
         "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" => true,
-        "VALUES" => kind != DbKind::Oracle,
-        "REPLACE" => !matches!(kind, DbKind::Postgres | DbKind::Oracle),
+        "VALUES" => !kind.plsql(),
+        "REPLACE" => kind != DbKind::Postgres && !kind.plsql(),
         _ => false,
     }
 }
@@ -219,6 +222,94 @@ const ORACLE_STARTS: &[&str] = &[
     "WITH",
 ];
 
+/// 达梦可以作为语句开头的关键字。过程可以不写 CALL 直接执行，见 [`unknown_start`]。
+const DAMENG_STARTS: &[&str] = &[
+    "ALTER",
+    "ASSOCIATE",
+    "AUDIT",
+    "BACKUP",
+    "BEGIN",
+    "CALL",
+    "CASE",
+    "CHECKPOINT",
+    "COMMENT",
+    "COMMIT",
+    "CREATE",
+    "DECLARE",
+    "DELETE",
+    "DISASSOCIATE",
+    "DROP",
+    "EXEC",
+    "EXECUTE",
+    "EXPLAIN",
+    "FLASHBACK",
+    "FOR",
+    "GRANT",
+    "IF",
+    "INSERT",
+    "LOCK",
+    "LOOP",
+    "MERGE",
+    "NOAUDIT",
+    "PRINT",
+    "PURGE",
+    "RELEASE",
+    "REPEAT",
+    "RESTORE",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "SELECT",
+    "SET",
+    "STAT",
+    "TRUNCATE",
+    "UPDATE",
+    "WHILE",
+    "WITH",
+];
+
+/// SQL Server 可以作为语句开头的常用关键字，只用来给出拼写建议：批次可以直接以过程名开头。
+const MSSQL_STARTS: &[&str] = &[
+    "ALTER", "BACKUP", "BEGIN", "BULK", "COMMIT", "CREATE", "DBCC", "DECLARE", "DELETE", "DENY",
+    "DROP", "EXEC", "EXECUTE", "GRANT", "IF", "INSERT", "KILL", "MERGE", "PRINT", "RESTORE",
+    "REVOKE", "ROLLBACK", "SELECT", "SET", "TRUNCATE", "UPDATE", "USE", "WHILE", "WITH",
+];
+
+/// 含有这些词的 SQL Server 语句不检查：解析器不认识，或者支持得不完整。
+const MSSQL_SKIPPED: &[&str] = &[
+    "BULK",
+    "CHANGES",
+    "CONTAINSTABLE",
+    "CURRENT",
+    "EXEC",
+    "EXECUTE",
+    "FREETEXTTABLE",
+    "GROUPING",
+    "HASH",
+    "LOOP",
+    "MATCH",
+    "MERGE",
+    "NEXT",
+    "OPENDATASOURCE",
+    "OPENQUERY",
+    "OPENROWSET",
+    "OPENXML",
+    "OPTION",
+    "OUTPUT",
+    "PIVOT",
+    "REMOTE",
+    "SYSTEM_TIME",
+    "TABLESAMPLE",
+    "TIES",
+    "UNPIVOT",
+    "WITHIN",
+    "WRITE",
+    "XMLNAMESPACES",
+];
+
+/// 达梦在 [`ORACLE_SKIPPED`] 之外解析器不认识的词。
+const DAMENG_SKIPPED: &[&str] = &["TOP", "PERCENT", "IDENTITY", "BULK", "REPLACE"];
+
 /// 含有这些词的 Oracle 语句不检查：解析器不认识，或者有表里没有的伪列和别名规则。
 const ORACLE_SKIPPED: &[&str] = &[
     "CONNECT",
@@ -251,12 +342,56 @@ const COMMON_STARTS: &[&str] = &[
     "EXPLAIN", "TRUNCATE",
 ];
 
+/// ClickHouse 可以作为语句开头的关键字。
+const CLICKHOUSE_STARTS: &[&str] = &[
+    "ALTER", "ANALYZE", "ATTACH", "BACKUP", "BEGIN", "CHECK", "COMMIT", "COPY", "CREATE", "DELETE",
+    "DESC", "DESCRIBE", "DETACH", "DROP", "EXCHANGE", "EXECUTE", "EXISTS", "EXPLAIN", "FROM",
+    "GRANT", "INSERT", "KILL", "MOVE", "OPTIMIZE", "PARALLEL", "RENAME", "REPLACE", "RESTORE",
+    "REVOKE", "ROLLBACK", "SELECT", "SET", "SHOW", "SYSTEM", "TRUNCATE", "UNDROP", "UPDATE", "USE",
+    "WATCH", "WITH",
+];
+
+/// 含有这些词的 ClickHouse 语句不检查：解析器不认识，或只认识一部分写法。
+const CLICKHOUSE_SKIPPED: &[&str] = &[
+    "ANTI",
+    "ANY",
+    "APPLY",
+    "ARRAY",
+    "ASOF",
+    "COLUMNS",
+    "CUBE",
+    "FILL",
+    "FINAL",
+    "FORMAT",
+    "GLOBAL",
+    "GROUPING",
+    "INTERPOLATE",
+    "INTERVAL",
+    "OFFSET",
+    "PARALLEL",
+    "PASTE",
+    "PREWHERE",
+    "QUALIFY",
+    "REPLACE",
+    "ROLLUP",
+    "SAMPLE",
+    "SEMI",
+    "SETTINGS",
+    "TOP",
+    "TOTALS",
+    "VIEW",
+    "WINDOW",
+];
+
 fn statement_starts(kind: DbKind) -> &'static [&'static str] {
     match kind {
+        DbKind::Clickhouse => CLICKHOUSE_STARTS,
         DbKind::Mysql => MYSQL_STARTS,
         DbKind::Postgres => POSTGRES_STARTS,
         DbKind::Sqlite => SQLITE_STARTS,
         DbKind::Oracle => ORACLE_STARTS,
+        DbKind::Dameng => DAMENG_STARTS,
+        DbKind::Mssql => MSSQL_STARTS,
         DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => &[],
     }
 }
@@ -294,8 +429,20 @@ pub(super) fn unknown_start(scan: &Scan, kind: DbKind) -> Option<Diag> {
     if t.t != T::Word || (kind == DbKind::Mysql && scan.punct(1, ':')) {
         return None;
     }
+    // 达梦直接执行过程：`SP_SET_PARA_VALUE(...)`、`模式.过程(...)`。
+    if kind == DbKind::Dameng && (scan.punct(1, '(') || scan.punct(1, '.')) {
+        return None;
+    }
+    // SQL Server 的批次可以直接写过程名和参数，后面的符号或 FROM 说明不是过程。
+    if kind == DbKind::Mssql {
+        let operator = scan.toks.get(1).is_some_and(|t| t.t == T::Punct)
+            && !matches!(scan.text(1), "." | ";" | "-");
+        if !operator && !scan.is(2, "FROM") {
+            return None;
+        }
+    }
     let word = scan.text(0).to_ascii_uppercase();
-    if starts.contains(&word.as_str()) {
+    if starts.contains(&word.as_str()) || (kind == DbKind::Mssql && is_keyword(&word)) {
         return None;
     }
     let token: String = scan.text(0).chars().take(40).collect();
@@ -444,8 +591,9 @@ pub(super) fn unsupported(scan: &Scan, kind: DbKind) -> bool {
                 || (any(i, &["ISNULL", "NOTNULL"]) && !scan.punct(i + 1, '('))
         }
         DbKind::Sqlite => any(i, &["ISNULL", "NOTNULL"]) && !scan.punct(i + 1, '('),
-        DbKind::Oracle => {
+        DbKind::Oracle | DbKind::Dameng => {
             any(i, ORACLE_SKIPPED)
+                || (kind == DbKind::Dameng && any(i, DAMENG_SKIPPED))
                 // 数据库链接 `t@link`、外连接 `a.id = b.id(+)`、闪回查询 `t AS OF …`。
                 || scan.punct(i, '@')
                 || scan.text(i).starts_with('@')
@@ -454,6 +602,32 @@ pub(super) fn unsupported(scan: &Scan, kind: DbKind) -> bool {
                 || (scan.is(i, "TABLE") && scan.punct(i + 1, '('))
                 || (scan.is(i, "INSERT") && any(i + 1, &["ALL", "FIRST"]))
                 || (scan.is(i, "WITH") && any(i + 1, &["FUNCTION", "PROCEDURE"]))
+        }
+        // WITH 可以写成 `WITH 表达式 AS 名称`，花括号是查询参数，`->` 是 lambda，`t.1` 取元组的元素。
+        DbKind::Clickhouse => {
+            any(i, CLICKHOUSE_SKIPPED)
+                || !query
+                || (scan.is(i, "WITH") && !(scan.is(i + 2, "AS") && scan.punct(i + 3, '(')))
+                || (scan.is(0, "WITH")
+                    && scan.is(i, "AS")
+                    && scan.is_name(i + 1)
+                    && (scan.punct(i + 2, ',') || scan.is(i + 2, "SELECT")))
+                || ['{', '[', '?'].into_iter().any(|c| scan.punct(i, c))
+                || (scan.punct(i, '-') && scan.punct(i + 1, '>'))
+                || (scan.is(i, "LIMIT") && (i + 1..n).any(|j| scan.is(j, "BY")))
+        }
+        DbKind::Mssql => {
+            let pair = |c: char| {
+                scan.punct(i, c)
+                    && scan.punct(i + 1, c)
+                    && scan.toks[i].end == scan.toks[i + 1].start
+            };
+            any(i, MSSQL_SKIPPED)
+                // `db..t`、`geography::Point(...)`、`%%physloc%%`。
+                || ['.', ':', '%'].into_iter().any(pair)
+                || (scan.is(i, "TOP") && any(0, &["INSERT", "UPDATE", "DELETE"]))
+                || (scan.is(i, "DEFAULT") && scan.is(i + 1, "VALUES"))
+                || (i == 0 && scan.is(0, "DELETE") && !(1..n).any(|j| scan.is(j, "FROM")))
         }
         _ => false,
     })
@@ -468,7 +642,9 @@ pub(super) fn check(text: &str, scan: &Scan, kind: DbKind) -> Result<(), Diag> {
         DbKind::Mysql => &MySqlDialect {},
         DbKind::Postgres => &PostgreSqlDialect {},
         DbKind::Sqlite => &SQLiteDialect {},
-        DbKind::Oracle => &OracleDialect {},
+        DbKind::Oracle | DbKind::Dameng => &OracleDialect {},
+        DbKind::Mssql => &MsSqlDialect {},
+        DbKind::Clickhouse => &ClickHouseDialect {},
         DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => return Ok(()),
     };
     let msg = match Parser::parse_sql(dialect, text) {

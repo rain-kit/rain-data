@@ -1046,7 +1046,7 @@ fn dict_type(kind: ObjectKind) -> &'static str {
         ObjectKind::Package => "PACKAGE",
         ObjectKind::Type => "TYPE",
         ObjectKind::Synonym => "SYNONYM",
-        ObjectKind::Event => "",
+        ObjectKind::Event | ObjectKind::Dictionary => "",
     }
 }
 
@@ -1182,6 +1182,7 @@ fn members(c: &Conn, owner: &str, obj: &ObjRef) -> Result<Vec<RoutineMember>> {
             data_type,
             has_default: yes(&r, 4),
             shape,
+            fields: Vec::new(),
         });
     }
     Ok(out.into_iter().map(|(_, m)| m).collect())
@@ -1347,6 +1348,7 @@ pub fn sequence_def(c: &Conn, major: u32, owner: &str, name: &str) -> Result<Opt
         cache: text(r, 5),
         last: text(r, 6),
         restartable: major >= 18,
+        data_type: String::new(),
     }))
 }
 
@@ -1414,7 +1416,7 @@ pub fn ddl(c: &Conn, major: u32, owner: &str, obj: &ObjRef) -> Result<Option<Str
         ObjectKind::Package => "PACKAGE",
         ObjectKind::Type => "TYPE",
         ObjectKind::Synonym => "SYNONYM",
-        ObjectKind::Event => return Ok(None),
+        ObjectKind::Event | ObjectKind::Dictionary => return Ok(None),
     };
     let name = obj.name.as_str();
     if obj.kind == ObjectKind::Table {

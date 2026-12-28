@@ -39,7 +39,7 @@ export default function BulkRunDialog({ ask, caps, inTx, onRun, onClose }: Props
           <Button onClick={() => start(null)} title={t("query.bulk.plainHint")}>
             {t("query.bulk.plain")}
           </Button>
-          <Button variant="primary" onClick={() => start({ ...opts, batch: canBatch && opts.batch, noAutocommit: inTx || opts.noAutocommit })}>
+          <Button variant="primary" onClick={() => start({ ...opts, batch: canBatch && opts.batch, noAutocommit: caps.transactions && (inTx || opts.noAutocommit) })}>
             {t("query.bulk.run")}
           </Button>
         </>
@@ -54,13 +54,15 @@ export default function BulkRunDialog({ ask, caps, inTx, onRun, onClose }: Props
           onChange={set("continueOnError")}
         />
         {canBatch && <SwitchRow title={t("query.bulk.batch")} desc={t("query.bulk.batchDesc")} checked={opts.batch} onChange={set("batch")} />}
-        <SwitchRow
-          title={t("query.bulk.noAutocommit")}
-          desc={t(inTx ? "query.bulk.inTxDesc" : "query.bulk.noAutocommitDesc")}
-          checked={inTx || opts.noAutocommit}
-          disabled={inTx}
-          onChange={set("noAutocommit")}
-        />
+        {caps.transactions && (
+          <SwitchRow
+            title={t("query.bulk.noAutocommit")}
+            desc={t(inTx ? "query.bulk.inTxDesc" : "query.bulk.noAutocommitDesc")}
+            checked={inTx || opts.noAutocommit}
+            disabled={inTx}
+            onChange={set("noAutocommit")}
+          />
+        )}
         <p className="text-xs text-muted">{t("query.bulk.note")}</p>
       </div>
     </Dialog>

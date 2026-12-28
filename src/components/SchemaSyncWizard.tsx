@@ -105,6 +105,7 @@ const FIELD_LABEL_KEY = {
   onDelete: "sync.field.onDelete",
   onUpdateRule: "sync.field.onUpdateRule",
   expr: "sync.field.expr",
+  partition: "sync.field.partition",
   value: "sync.field.value",
 } as const;
 

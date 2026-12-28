@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::type_map::{Family, base_name, family, map_type, mysql_unindexable, precision};
 use crate::core::db::DbKind;
 use crate::core::export::is_number;
-use crate::core::schema::{TableDef, strip_parens};
+use crate::core::schema::{IndexPart, TableDef, strip_parens};
 use crate::core::sql::dml::text_literal;
+use crate::core::sql::tsql::Tokens;
 use crate::core::sql::{design, partition};
 use crate::i18n::Msg;
 
@@ -41,6 +42,8 @@ pub struct ConvertOptions {
     /// 目标与源同类型、可以沿用读取时的索引定义原文（保留部分索引、ON ONLY 等写法）：
     /// PostgreSQL 换了模式和表名也可以；SQLite 要求同名、在同一个库里。
     pub keep_index_sql: bool,
+    /// 达梦两边的字符集不同：按字节算长度的文本列改成按字符算。
+    pub char_length: bool,
 }
 
 /// 源列和目标列的对应关系，界面上显示，导入数据时按它取值。
@@ -106,6 +109,11 @@ pub fn convert_table(
                 c.data_type = m.data_type;
                 exact = m.exact;
             }
+            None if opts.char_length => {
+                if let Some(ty) = by_chars(&c.data_type) {
+                    c.data_type = ty;
+                }
+            }
             None => {}
         }
         // Oracle 的 DEFAULT ON NULL：写入 NULL 时也用默认值，其他数据库没有。
@@ -167,6 +175,38 @@ pub fn convert_table(
                     c.data_type = "NUMBER(19)".into();
                     exact = false;
                 }
+                // 自增列只能是 INT、BIGINT 和没有小数的 DECIMAL。
+                DbKind::Dameng if !same => {
+                    let ty = match base_name(&c.data_type).as_str() {
+                        "int" | "bigint" => None,
+                        "tinyint" | "smallint" => Some("INT"),
+                        "decimal" if c.data_type.replace(' ', "").ends_with(",0)") => None,
+                        _ => {
+                            exact = false;
+                            Some("BIGINT")
+                        }
+                    };
+                    if let Some(ty) = ty {
+                        c.data_type = ty.into();
+                    }
+                }
+                // 标识列只能是整数和没有小数的 decimal，不能有默认值，也不能为空。
+                DbKind::Mssql if !same => {
+                    let ok = match base_name(&c.data_type).as_str() {
+                        "tinyint" | "smallint" | "int" | "bigint" => true,
+                        "decimal" | "numeric" => {
+                            let ty = c.data_type.replace(' ', "");
+                            ty.ends_with(",0)") || !ty.contains(',')
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        c.data_type = "bigint".into();
+                        exact = false;
+                    }
+                    c.default.clear();
+                    c.not_null = true;
+                }
                 DbKind::Sqlite if !same => {
                     if is_pk {
                         c.data_type = "INTEGER".into();
@@ -183,8 +223,13 @@ pub fn convert_table(
             source_type,
             target_type: c.data_type.clone(),
             exact,
-            copy: c.generated.trim().is_empty(),
+            copy: c.generated.trim().is_empty() && !design::row_version(to, &c.data_type),
         });
+    }
+    // SQL Server 一张表只能有一个标识列。
+    if to == DbKind::Mssql && !same {
+        let identities = out.columns.iter_mut().filter(|c| c.auto_increment);
+        identities.skip(1).for_each(|c| c.auto_increment = false);
     }
     let map_col = |n: &String| col_name(n);
     out.primary_key = t.primary_key.iter().map(map_col).collect();
@@ -213,13 +258,25 @@ pub fn convert_table(
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
                 .any(|w| w.eq_ignore_ascii_case("WHERE"));
         if !same {
+            // 达梦的聚集索引只影响存放顺序，建成普通索引。
+            if from == DbKind::Dameng && idx.kind == "CLUSTER"
+                || from == DbKind::Mssql && idx.kind == "CLUSTERED"
+            {
+                idx.kind.clear();
+            }
             let expr = idx.columns.iter().any(|p| !p.expr.trim().is_empty());
-            let json = to == DbKind::Mysql
-                && idx.columns.iter().any(|p| {
-                    out.columns
-                        .iter()
-                        .any(|c| c.name == col_name(&p.column) && base_name(&c.data_type) == "json")
-                });
+            // 这些类型的列不能建普通索引。
+            let unindexable: &[&str] = match to {
+                DbKind::Mysql => &["json"],
+                DbKind::Mssql => &["xml", "geometry", "geography", "json"],
+                _ => &[],
+            };
+            let json = idx.columns.iter().any(|p| {
+                out.columns.iter().any(|c| {
+                    c.name == col_name(&p.column)
+                        && unindexable.contains(&base_name(&c.data_type).as_str())
+                })
+            });
             if !idx.kind.is_empty() || expr || partial || json {
                 warnings.push(msg!(
                     "transfer.warn.index",
@@ -247,17 +304,20 @@ pub fn convert_table(
         } else {
             idx.name = case.apply(&idx.name);
         }
-        if to != DbKind::Mysql && !idx.name.is_empty() {
+        // SQL Server 的索引名只要在表里不重复，约束名在模式里不能重复。
+        if to != DbKind::Mysql && !idx.name.is_empty() && (to != DbKind::Mssql || idx.constraint) {
             idx.name = unique_name(&idx.name, used);
         }
         if !idx.attach_to.is_empty() {
             idx.attach_to = case.apply(&idx.attach_to);
         }
-        // PostgreSQL 建索引时会把定义里的表名和索引名换成目标的，改了名也能按定义建。
-        if !(keep_sql
-            && (to == DbKind::Postgres || (idx.name == original && target_name == t.name)))
+        // PostgreSQL 建索引时会把定义里的表名和索引名换成目标的，改了名也能按定义建；
+        // SQL Server 的列存储、XML、空间索引照原文建，改了名就不能用。
+        let verbatim = to == DbKind::Mssql && same && design::verbatim_index(&idx);
+        let renamed = idx.name != original || target_name != t.name;
+        if !(keep_sql && (to == DbKind::Postgres || (to == DbKind::Mssql && !verbatim) || !renamed))
         {
-            if partial {
+            if partial || verbatim {
                 warnings.push(msg!(
                     "transfer.warn.index",
                     "索引 {name} 无法转换，已去掉",
@@ -267,12 +327,39 @@ pub fn convert_table(
             }
             idx.sql.clear();
         }
+        // SQL Server 的唯一索引里只允许一个 NULL，其他数据库不限制：不包括有 NULL 的行。
+        if to == DbKind::Mssql && !same && idx.unique {
+            let nullable: Vec<String> = idx
+                .columns
+                .iter()
+                .filter(|p| {
+                    let col = out.columns.iter().find(|c| c.name == p.column);
+                    col.is_some_and(|c| !c.not_null)
+                })
+                .map(|p| format!("{} IS NOT NULL", to.quote_ident(&p.column)))
+                .collect();
+            if !nullable.is_empty() {
+                // 建索引时只取列清单后面的部分。
+                idx.sql = format!(
+                    "CREATE UNIQUE INDEX i ON t (c) WHERE {}",
+                    nullable.join(" AND ")
+                );
+                idx.constraint = false;
+            }
+        }
         indexes.push(idx);
     }
     out.indexes = indexes;
 
-    // MySQL 不能整列索引 TEXT、BLOB：主键和索引里的这类列改成可变长度的类型。
-    if to == DbKind::Mysql && !same {
+    // MySQL 不能整列索引 TEXT、BLOB，SQL Server 不能索引 max 类型：主键和索引里的这类列改成有长度的类型。
+    let long = |ty: &str| match to {
+        DbKind::Mysql => mysql_unindexable(ty),
+        _ => {
+            ty.to_ascii_lowercase().ends_with("(max)")
+                || matches!(base_name(ty).as_str(), "text" | "ntext" | "image")
+        }
+    };
+    if matches!(to, DbKind::Mysql | DbKind::Mssql) && !same {
         let keyed: HashSet<String> = out
             .primary_key
             .iter()
@@ -289,13 +376,13 @@ pub fn convert_table(
             )
             .collect();
         for (c, m) in out.columns.iter_mut().zip(maps.iter_mut()) {
-            if keyed.contains(&c.name)
-                && mysql_unindexable(&c.data_type)
-                && !overrides.contains_key(&m.name)
-            {
+            if keyed.contains(&c.name) && long(&c.data_type) && !overrides.contains_key(&m.name) {
                 let b = base_name(&c.data_type);
-                c.data_type = if b.ends_with("blob") {
+                c.data_type = if b.ends_with("blob") || matches!(b.as_str(), "varbinary" | "image")
+                {
                     "varbinary(255)"
+                } else if to == DbKind::Mssql {
+                    "nvarchar(255)"
                 } else {
                     "varchar(255)"
                 }
@@ -331,6 +418,18 @@ pub fn convert_table(
             let fresh = !seen.contains(&cols);
             if fresh {
                 seen.push(cols);
+            }
+            fresh
+        });
+    }
+
+    // 达梦同样的列上只能有一个普通索引，和主键、唯一索引重复的可以建。
+    if to == DbKind::Dameng && !same {
+        let mut seen: Vec<Vec<IndexPart>> = Vec::new();
+        out.indexes.retain(|i| {
+            let fresh = i.unique || !seen.contains(&i.columns);
+            if fresh && !i.unique {
+                seen.push(i.columns.clone());
             }
             fresh
         });
@@ -373,6 +472,7 @@ pub fn convert_table(
                     DbKind::Oracle => {
                         clause == "ON DELETE" && matches!(r.as_str(), "CASCADE" | "SET NULL")
                     }
+                    DbKind::Mssql => r != "RESTRICT",
                     _ => true,
                 };
                 if r.is_empty() || supported {
@@ -392,7 +492,9 @@ pub fn convert_table(
         let original = fk.name.clone();
         fk.name = case.apply(&fk.name);
         if !fk.name.is_empty()
-            && (matches!(to, DbKind::Mysql | DbKind::Oracle) || (same && target_name != t.name))
+            && (matches!(to, DbKind::Mysql | DbKind::Mssql)
+                || to.plsql()
+                || (same && target_name != t.name))
         {
             fk.name = unique_name(&fk.name, used);
         }
@@ -402,7 +504,7 @@ pub fn convert_table(
         fks.push(fk);
     }
     out.foreign_keys = fks;
-    if same && to == DbKind::Oracle {
+    if same && to.plsql() {
         if out.foreign_keys.is_empty() && partition::reference(&out.partition_by).is_some() {
             out.partition_by.clear();
             warnings.push(msg!(
@@ -468,10 +570,15 @@ pub fn convert_table(
         out.storage.clear();
         out.temporary.clear();
         out.primary_key_partition.clear();
+        out.primary_key_cluster = false;
+        if to == DbKind::Dameng && dm_row_bytes(&out) > DM_ROW {
+            out.storage = vec![design::LONG_ROW.into()];
+        }
         out.indexes.iter_mut().for_each(|i| i.partition.clear());
         for c in &mut out.columns {
             c.inherited = false;
             c.always = false;
+            c.identity.clear();
         }
         out.indexes.iter_mut().for_each(|i| i.attach_to.clear());
     } else {
@@ -497,6 +604,69 @@ pub fn convert_table(
         columns: maps,
         warnings,
     }
+}
+
+/// SQL Server 的表和索引不再指定文件组、分区方案（目标里不一定有），返回有没有去掉。
+pub fn drop_spaces(t: &mut TableDef) -> bool {
+    let mut found = !t.tablespace.is_empty();
+    t.tablespace.clear();
+    for i in t.indexes.iter_mut() {
+        if let Some(at) = space_clause(&i.sql) {
+            i.sql.truncate(at);
+            found = true;
+        }
+    }
+    found
+}
+
+/// 索引定义结尾 `ON [文件组]` 的位置：括号外面的第二个 ON，第一个后面是表名。
+fn space_clause(sql: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut on = Vec::new();
+    for t in Tokens::new(sql) {
+        if t.punct('(') {
+            depth += 1;
+        } else if t.punct(')') {
+            depth -= 1;
+        } else if depth == 0 && t.is("ON") {
+            on.push(t.start);
+        }
+    }
+    on.get(1).map(|&at| sql[..at].trim_end().len())
+}
+
+/// 达梦一行最多半页（默认的页是 8 KB），文本列加起来可能超过时建表要允许超长记录。
+const DM_ROW: u32 = 4000;
+
+/// `VARCHAR(20)` 改成 `VARCHAR(20 CHAR)`；已经按字符算的和其他类型返回 None。
+fn by_chars(ty: &str) -> Option<String> {
+    let (name, rest) = ty.split_once('(')?;
+    let text = ["VARCHAR", "VARCHAR2", "CHAR", "CHARACTER"];
+    if !text.iter().any(|t| name.trim().eq_ignore_ascii_case(t)) {
+        return None;
+    }
+    let args = rest.trim().strip_suffix(')')?.trim();
+    let digits = args.split_whitespace().next()?;
+    let unit = args[digits.len()..].trim();
+    (digits.bytes().all(|b| b.is_ascii_digit())
+        && (unit.is_empty() || unit.eq_ignore_ascii_case("BYTE")))
+    .then(|| format!("{}({digits} CHAR)", name.trim()))
+}
+
+/// 一行里文本和二进制列最多占的字节数，大字段不存在行里。
+fn dm_row_bytes(t: &TableDef) -> u32 {
+    t.columns
+        .iter()
+        .map(|c| {
+            let ty = c.data_type.to_ascii_lowercase();
+            let n = precision(&ty).unwrap_or(0);
+            match base_name(&ty).as_str() {
+                "char" | "varchar" | "varchar2" if ty.contains("char)") => n.saturating_mul(4),
+                "char" | "varchar" | "varchar2" | "binary" | "varbinary" => n,
+                _ => 8,
+            }
+        })
+        .fold(0, u32::saturating_add)
 }
 
 /// 名称已被使用时加上 _2、_3……
@@ -548,6 +718,24 @@ fn parse_default(from: DbKind, s: &str) -> Option<Lit> {
             break;
         }
     }
+    // 带类型的日期字面量：`DATE '2024-01-02'`。
+    if from.plsql() {
+        for ty in ["DATE", "TIMESTAMP", "TIME"] {
+            if let Some(head) = t.get(..ty.len())
+                && head.eq_ignore_ascii_case(ty)
+                && t[ty.len()..].trim_start().starts_with('\'')
+            {
+                t = t[ty.len()..].trim_start();
+                break;
+            }
+        }
+    }
+    if from == DbKind::Mssql
+        && let Some(rest) = t.strip_prefix(['N', 'n'])
+        && rest.starts_with('\'')
+    {
+        t = rest;
+    }
     let upper = t.to_ascii_uppercase();
     if upper == "NULL" {
         return Some(Lit::Null);
@@ -591,7 +779,14 @@ fn parse_default(from: DbKind, s: &str) -> Option<Lit> {
         | "LOCALTIMESTAMP"
         | "TRANSACTION_TIMESTAMP"
         | "STATEMENT_TIMESTAMP" => Now::Timestamp,
-        "SYSDATE" | "SYSTIMESTAMP" if from == DbKind::Oracle => Now::Timestamp,
+        "SYSDATE" | "SYSTIMESTAMP" if from.plsql() => Now::Timestamp,
+        "GETDATE" if matches!(from, DbKind::Dameng | DbKind::Mssql) => Now::Timestamp,
+        "SYSDATETIME" | "SYSDATETIMEOFFSET" | "GETUTCDATE" | "SYSUTCDATETIME"
+            if from == DbKind::Mssql =>
+        {
+            Now::Timestamp
+        }
+        "CURDATE" | "CURTIME" if from == DbKind::Oracle => return None,
         "LOCALTIME" if from == DbKind::Mysql => Now::Timestamp,
         "CURRENT_DATE" | "CURDATE" => Now::Date,
         "CURRENT_TIME" | "CURTIME" | "LOCALTIME" => Now::Time,
@@ -700,6 +895,8 @@ fn render_default(to: DbKind, lit: Lit, ty: &str) -> Option<String> {
             },
             Family::Integer | Family::Numeric if is_number(&s) => s,
             Family::Integer | Family::Numeric => return None,
+            // 文本不能隐式转换成二进制。
+            Family::Binary if to == DbKind::Mssql => return None,
             _ => quote(&s),
         },
         Lit::Now(now) => {
@@ -708,6 +905,14 @@ fn render_default(to: DbKind, lit: Lit, ty: &str) -> Option<String> {
             }
             let base = base_name(ty);
             match to {
+                // 没有 CURRENT_DATE。
+                DbKind::Mssql => match base.as_str() {
+                    "date" | "time" => format!("CAST(SYSDATETIME() AS {base})"),
+                    _ if now != Now::Timestamp => return None,
+                    "datetimeoffset" => "SYSDATETIMEOFFSET()".into(),
+                    "datetime2" => "SYSDATETIME()".into(),
+                    _ => "GETDATE()".into(),
+                },
                 DbKind::Oracle if now == Now::Time => return None,
                 DbKind::Oracle if base == "date" && now == Now::Timestamp => "SYSDATE".into(),
                 DbKind::Oracle if now == Now::Date => "TRUNC(SYSDATE)".into(),
@@ -744,6 +949,15 @@ mod tests {
             name: name.into(),
             data_type: ty.into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lengths_by_chars() {
+        assert_eq!(by_chars("VARCHAR(20)").unwrap(), "VARCHAR(20 CHAR)");
+        assert_eq!(by_chars("CHAR(3 BYTE)").unwrap(), "CHAR(3 CHAR)");
+        for ty in ["VARCHAR(20 CHAR)", "DECIMAL(10,2)", "VARBINARY(20)", "CLOB"] {
+            assert_eq!(by_chars(ty), None, "{ty}");
         }
     }
 
@@ -897,6 +1111,69 @@ mod tests {
         assert_eq!(r.table.columns[0].default, "'x'");
         let r = run(Oracle, Oracle, &t, &opts());
         assert_eq!(r.table.columns[0].default, "ON NULL 'x'");
+    }
+
+    #[test]
+    fn mssql_rules() {
+        let d = |from, to, s: &str, ty: &str| convert_default(from, to, s, ty);
+        assert_eq!(d(Mssql, Mysql, "N'a''b'", "varchar(10)").unwrap(), "'a''b'");
+        assert_eq!(
+            d(Mssql, Postgres, "getdate()", "timestamp").unwrap(),
+            "CURRENT_TIMESTAMP"
+        );
+        assert_eq!(d(Mssql, Mysql, "newid()", "char(36)"), None);
+        assert_eq!(
+            d(Mysql, Mssql, "CURRENT_TIMESTAMP(6)", "datetime2(6)").unwrap(),
+            "SYSDATETIME()"
+        );
+        assert_eq!(
+            d(Postgres, Mssql, "CURRENT_DATE", "date").unwrap(),
+            "CAST(SYSDATETIME() AS date)"
+        );
+        assert_eq!(d(Postgres, Mssql, "true", "bit").unwrap(), "1");
+        assert_eq!(d(Mysql, Mssql, "'x'", "varbinary(10)"), None);
+
+        let t = TableDef {
+            name: "t".into(),
+            columns: vec![
+                ColumnDef {
+                    auto_increment: true,
+                    ..col("id", "integer")
+                },
+                col("code", "text"),
+            ],
+            primary_key: vec!["id".into()],
+            indexes: vec![IndexDef {
+                name: "t_code".into(),
+                unique: true,
+                constraint: true,
+                columns: vec![IndexPart {
+                    column: "code".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let r = run(Postgres, Mssql, &t, &opts());
+        assert!(r.table.columns[0].auto_increment && r.table.columns[0].not_null);
+        assert_eq!(r.table.columns[1].data_type, "nvarchar(255)");
+        let i = &r.table.indexes[0];
+        assert!(!i.constraint && i.sql.ends_with("WHERE [code] IS NOT NULL"));
+    }
+
+    #[test]
+    fn mssql_spaces() {
+        let at = |sql: &str| space_clause(sql).map(|n| sql[..n].to_string());
+        assert_eq!(
+            at("CREATE INDEX [i] ON [dbo].[t] ([a]) WHERE ([a]=(1)) ON [FG]").unwrap(),
+            "CREATE INDEX [i] ON [dbo].[t] ([a]) WHERE ([a]=(1))"
+        );
+        assert_eq!(
+            at("CREATE CLUSTERED COLUMNSTORE INDEX [i] ON [dbo].[t] ON [ps]([d])").unwrap(),
+            "CREATE CLUSTERED COLUMNSTORE INDEX [i] ON [dbo].[t]"
+        );
+        assert_eq!(at("CREATE INDEX [i] ON [dbo].[t] ([a])"), None);
     }
 
     fn sample() -> TableDef {

@@ -8,7 +8,7 @@ import {
   type CompletionContext,
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, toggleComment } from "@codemirror/commands";
-import { keywordCompletionSource, MySQL, PLSQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite, type SQLNamespace } from "@codemirror/lang-sql";
+import { keywordCompletionSource, MSSQL as TSQL, MySQL, PLSQL, PostgreSQL, schemaCompletionSource, SQLDialect, SQLite, type SQLNamespace } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, indentOnInput, LanguageSupport, StreamLanguage, syntaxHighlighting, type StringStream } from "@codemirror/language";
 import { forceLinting, linter, type Diagnostic } from "@codemirror/lint";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
@@ -103,7 +103,43 @@ const ORACLE = SQLDialect.define({
     "abs add_months ascii asciistr bitand cast ceil chr coalesce concat convert count cume_dist current_date current_timestamp dbms_lob dbms_metadata dbms_output dbms_random dbms_scheduler dbms_session dbms_sql dbms_stats decode dense_rank dump empty_blob empty_clob extract first_value floor from_tz greatest hextoraw initcap instr json_arrayagg json_object json_objectagg json_query json_value lag last_day last_value lead least length lengthb listagg ln localtimestamp lower lpad ltrim max min mod months_between nchr new_time next_day ntile nullif numtodsinterval numtoyminterval nvl nvl2 ora_hash power put_line rank ratio_to_report rawtohex regexp_count regexp_instr regexp_like regexp_replace regexp_substr replace round row_number rpad rtrim sign soundex sqlcode sqlerrm sqrt standard_hash substr substrb sum sys_connect_by_path sys_context sys_extract_utc sys_guid to_binary_double to_char to_clob to_date to_dsinterval to_lob to_nclob to_number to_timestamp to_timestamp_tz to_yminterval translate treat trim trunc uid upper user userenv utl_raw vsize xmlagg xmlelement xmlforest xmlserialize",
 });
 
-const DIALECT: Record<DbKind, SQLDialect> = { mysql: MYSQL, postgres: POSTGRES, sqlite: SQLITE, oracle: ORACLE, redis: SQLITE, elasticsearch: SQLITE, opensearch: SQLITE };
+/** 达梦：在 Oracle 的写法上加上 // 注释和自己的关键字、类型、函数。 */
+const DAMENG = SQLDialect.define({
+  ...ORACLE.spec,
+  slashComments: true,
+  keywords: `${ORACLE.spec.keywords ?? ""} class cluster clustered print identity identity_insert limit top nonclustered bitmap branch refresh schema auto_increment`,
+  types: `${ORACLE.spec.types ?? ""} bigint binary bit byte datetime double image int longvarbinary longvarchar text time tinyint varbinary`,
+  builtin: `${ORACLE.spec.builtin ?? ""} curdate curtime date_format datediff dateadd datepart getdate ident_current ident_incr ident_seed ifnull isnull left len now right sf_get_schema_name_by_id sp_tab_index_stat_init sp_table_stat_init`,
+});
+
+const MSSQL = SQLDialect.define({
+  ...TSQL.spec,
+  keywords: `${TSQL.spec.keywords ?? ""} apply clustered columnstore data_compression filegroup filestream go hash heap include masked memory_optimized nonclustered offset openjson output partition period persisted recompile rowguidcol schemabinding sparse system_time system_versioning throw try catch tran`,
+  types: `${TSQL.spec.types ?? ""} bit date datetime datetime2 datetimeoffset geography geometry hierarchyid image json money ntext nvarchar rowversion smalldatetime smallmoney sql_variant sysname time tinyint uniqueidentifier varbinary vector xml`,
+});
+
+/** ClickHouse 的类型和函数名区分大小写，补全时要写对；方言里的词按小写匹配。 */
+const CH_TYPES =
+  "UInt8 UInt16 UInt32 UInt64 UInt128 UInt256 Int8 Int16 Int32 Int64 Int128 Int256 Float32 Float64 BFloat16 Decimal Decimal32 Decimal64 Decimal128 Decimal256 Bool String FixedString Date Date32 DateTime DateTime64 Time Time64 Enum Enum8 Enum16 UUID IPv4 IPv6 Array Tuple Map Nested Nullable LowCardinality AggregateFunction SimpleAggregateFunction Variant Dynamic JSON Point Ring Polygon MultiPolygon LineString MultiLineString";
+const CH_FUNCTIONS =
+  "count countIf sum sumIf avg avgIf min max any anyLast argMin argMax uniq uniqExact uniqCombined uniqHLL12 quantile quantiles quantileExact quantileTDigest median topK groupArray groupArrayArray groupUniqArray groupArrayInsertAt groupBitmap stddevPop stddevSamp varPop varSamp corr rowNumberInAllBlocks row_number rank dense_rank lagInFrame leadInFrame first_value last_value now now64 today yesterday toDate toDate32 toDateTime toDateTime64 toYear toMonth toDayOfMonth toDayOfWeek toHour toMinute toSecond toYYYYMM toYYYYMMDD toStartOfYear toStartOfMonth toStartOfWeek toStartOfDay toStartOfHour toStartOfMinute toStartOfFiveMinutes toStartOfInterval toUnixTimestamp fromUnixTimestamp formatDateTime parseDateTime parseDateTimeBestEffort parseDateTimeBestEffortOrNull dateDiff dateAdd dateSub dateTrunc addDays addHours addMonths subtractDays toIntervalDay toTimeZone toString toInt32 toInt64 toUInt32 toUInt64 toFloat64 toDecimal64 toDecimal128 toTypeName cast accurateCast if multiIf ifNull nullIf coalesce isNull isNotNull assumeNotNull toNullable length empty notEmpty lower upper trim concat substring position positionCaseInsensitive match extract extractAll replaceAll replaceOne replaceRegexpAll replaceRegexpOne splitByChar splitByString arrayStringConcat startsWith endsWith format hex unhex base64Encode base64Decode arrayJoin arrayMap arrayFilter arraySort arrayReverseSort arrayDistinct arrayConcat arraySlice arrayElement arrayExists arrayAll arrayCount arraySum arrayZip arrayEnumerate has hasAny hasAll indexOf range tuple tupleElement map mapKeys mapValues mapContains JSONExtract JSONExtractString JSONExtractInt JSONExtractFloat JSONExtractBool JSONExtractRaw JSONExtractArrayRaw JSONHas JSONLength JSON_VALUE simpleJSONExtractString dictGet dictGetOrDefault dictHas cityHash64 sipHash64 xxHash64 murmurHash3_64 MD5 SHA256 halfMD5 rand rand64 generateUUIDv4 generateUUIDv7 round floor ceil intDiv modulo abs sqrt pow log exp greatest least bitAnd bitOr bitXor formatReadableSize formatReadableQuantity formatReadableTimeDelta numbers zeros remote remoteSecure cluster clusterAllReplicas url file s3 hdfs mysql postgresql merge values generateRandom sumMerge countMerge uniqMerge sumState countState uniqState runningDifference neighbor hostName version currentDatabase currentUser throwIf sleep";
+const CH_CASE = new Map(`${CH_TYPES} ${CH_FUNCTIONS}`.split(" ").map((w) => [w.toLowerCase(), w]));
+
+const CLICKHOUSE = SQLDialect.define({
+  backslashEscapes: true,
+  hashComments: true,
+  doubleDollarQuotedStrings: true,
+  operatorChars: "*+-%<>!=&|~^/?:",
+  identifierQuotes: "`\"",
+  // 只影响补全：带大写字母的名称不用加引号。
+  caseInsensitiveIdentifiers: true,
+  keywords:
+    "add after alias all alter and anti any array as asc asof attach backup between both by case check clear cluster codec column columns comment constraint create cross cube current database databases deduplicate default delete desc describe detach dictionary dictionaries disk distinct distributed drop else end engine ephemeral estimate except exchange exists explain expression fetch fill final first following for format freeze from full function global grant granularity group grouping having hierarchical ilike in index inner insert interpolate intersect interval into is join key kill last layout leading left lifetime like limit live local materialize materialized merges modify move mutation natural not null nulls offset on optimize or order outer outfile over overlay part partition pipeline plan populate preceding prewhere primary procedure processlist projection qualify query range recompress reload remove rename replace replica reset restore revoke right role rollup row rows sample select semi set setting settings show source start step stop substring sync syntax system table tables temporary test then ties to top totals trailing truncate ttl type unbounded undrop union update use user using values view volume watch when where window with",
+  types: CH_TYPES.toLowerCase(),
+  builtin: CH_FUNCTIONS.toLowerCase(),
+});
+
+const DIALECT: Record<DbKind, SQLDialect> = { mysql: MYSQL, postgres: POSTGRES, sqlite: SQLITE, oracle: ORACLE, dameng: DAMENG, mssql: MSSQL, clickhouse: CLICKHOUSE, redis: SQLITE, elasticsearch: SQLITE, opensearch: SQLITE };
 
 /** Redis 命令行：每行第一个词是命令名，引号里是字符串，# 开头的行是注释。 */
 const redisLanguage = StreamLanguage.define<{ first: boolean }>({
@@ -775,7 +811,7 @@ const SqlEditor = forwardRef<SqlEditorHandle, Props>(function SqlEditor(props, r
         searchLanguage.data.of({ autocomplete: searchCompletion(() => latest.current.searchIndices, () => latest.current.searchFields) }),
       ]);
     const dialect = DIALECT[p.kind];
-    const keywords = keywordCompletionSource(dialect, true);
+    const keywords = keywordCompletionSource(dialect, true, p.kind === "clickhouse" ? (label, type) => ({ label: type === "keyword" ? label : (CH_CASE.get(label.toLowerCase()) ?? label), type, boost: -1 }) : undefined);
     return new LanguageSupport(dialect.language, [
       dialect.language.data.of({
         autocomplete: schemaCompletionSource({ dialect, schema: p.tables, defaultSchema: p.defaultSchema, defaultTable: p.defaultTable }),

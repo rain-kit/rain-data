@@ -7,7 +7,7 @@ export interface I18nMsg {
 }
 
 export type ThemeMode = "system" | "light" | "dark";
-export type DbKind = "mysql" | "postgres" | "sqlite" | "oracle" | "redis" | "elasticsearch" | "opensearch";
+export type DbKind = "mysql" | "postgres" | "sqlite" | "oracle" | "dameng" | "mssql" | "clickhouse" | "redis" | "elasticsearch" | "opensearch";
 
 /** 数据模型：关系型数据库、键值数据库（Redis）或搜索引擎（Elasticsearch、OpenSearch）。 */
 export type DataModel = "sql" | "keyValue" | "search";
@@ -117,7 +117,7 @@ export interface Capabilities {
   /** 一条连接只能访问一个数据库。 */
   databasePerSession: boolean;
   databases: boolean;
-  /** 数据库这一层是模式（Oracle）：界面上称为模式，不能新建和删除。 */
+  /** 数据库这一层是模式（Oracle、达梦）：界面上称为模式，不能新建和删除。 */
   databasesAreSchemas: boolean;
   /** 有表设计器。 */
   tableDesign: boolean;
@@ -180,6 +180,12 @@ export interface Capabilities {
   containers: boolean;
   /** 一次请求能不能发送多条语句：sequential 依次执行到出错为止，atomic 整批在一个隐式事务里。 */
   batch: "none" | "sequential" | "atomic";
+  /** 有事务，可以手动提交。 */
+  transactions: boolean;
+  /** 修改数据是在后台进行的变更，主键不保证唯一（ClickHouse）：表数据默认只读，打开编辑后才能改。 */
+  mutations: boolean;
+  /** 导入导出由服务器转换格式，可以用 Parquet（ClickHouse）。 */
+  serverFormats: boolean;
   /** 系统自带的数据库，列表里排在最后并标为系统。 */
   systemDatabases: string[];
 }
@@ -236,7 +242,37 @@ export interface Connection {
   search?: SearchConfig;
   /** Oracle 的选项，都是默认值时不出现。 */
   oracle?: OracleConfig;
+  /** SQL Server 的选项，都是默认值时不出现。 */
+  mssql?: MssqlConfig;
+  /** ClickHouse 的选项，都是默认值时不出现。 */
+  clickhouse?: ClickhouseConfig;
   createdAt?: string;
+}
+
+/** ClickHouse 连接的选项。HTTP 还是 HTTPS 由 SSL 决定。 */
+export interface ClickhouseConfig {
+  /** 经反向代理访问时的路径前缀，如 /ch。 */
+  path?: string;
+}
+
+/** 怎么登录 SQL Server：登录名和密码、当前 Windows 账户、在浏览器里登录 Entra ID、Entra ID 的服务主体。 */
+export type MssqlAuth = "sql" | "windows" | "entraInteractive" | "entraPrincipal";
+
+/** SQL Server 连接的选项。 */
+export interface MssqlConfig {
+  /** 实例名；没有填端口时向 SQL Server Browser 查询它的端口。 */
+  instance?: string;
+  /** TDS 8.0：先建立 TLS 再通信，一定校验证书。 */
+  strict?: boolean;
+  auth: MssqlAuth;
+  /** Entra ID 的租户（ID 或域名）。 */
+  tenant?: string;
+  /** 浏览器登录 Entra ID 用的应用（客户端）ID，为空时用默认的公共应用。 */
+  clientId?: string;
+  /** Windows 身份验证用的服务主体名称，为空时按主机和端口拼出。 */
+  spn?: string;
+  /** 只读意图：连到可用性组时转到只读副本。 */
+  readIntent?: boolean;
 }
 
 /** 以什么身份登录 Oracle。 */
@@ -504,7 +540,8 @@ export type ObjectKind =
   | "trigger"
   | "event"
   | "sequence"
-  | "synonym";
+  | "synonym"
+  | "dictionary";
 
 export interface DbObject {
   name: string;
@@ -623,11 +660,11 @@ export interface Stmt {
   danger?: Danger;
   /** 增删改语句（INSERT、UPDATE、DELETE、REPLACE）。 */
   dml?: boolean;
-  /** 会隐式提交事务的 DDL（Oracle）。 */
+  /** 会隐式提交事务的 DDL（Oracle、达梦）。 */
   commits?: boolean;
 }
 
-export type Danger = "updateNoWhere" | "deleteNoWhere" | "drop" | "truncate";
+export type Danger = "updateNoWhere" | "deleteNoWhere" | "drop" | "truncate" | "mutation";
 
 /** 对象管理操作，见 src-tauri/src/service/object.rs。 */
 export type ObjectOp =
@@ -640,16 +677,19 @@ export type ObjectOp =
   | { type: "dropDatabase"; name: string }
   | { type: "createSchema"; name: string }
   | { type: "dropSchema"; name: string; cascade: boolean }
-  | { type: "setTrigger"; name: string; enable: boolean }
+  /** table 是触发器所在的表。 */
+  | { type: "setTrigger"; name: string; enable: boolean; table?: string }
   | { type: "createSequence"; def: SequenceDef }
   /** def.start 不为空时从这个值重新开始。 */
   | { type: "alterSequence"; name: string; def: SequenceDef }
-  /** link 是数据库链接的名称。 */
+  /** link 是数据库链接的名称；SQL Server 是目标所在的 `数据库` 或 `服务器.数据库`。 */
   | { type: "createSynonym"; name: string; public: boolean; owner: string; target: string; link: string };
 
 /** 序列的选项，数值可能超过 2^53，都是文本；为空时用数据库的默认值。 */
 export interface SequenceDef {
   name: string;
+  /** SQL Server 序列的类型，建好后不能改；其他数据库为空。 */
+  dataType: string;
   /** 新建时是起始值；修改时不为空表示从这个值重新开始。 */
   start: string;
   increment: string;
@@ -696,6 +736,7 @@ export interface TableDef {
   rowFormat?: string;
   keyBlockSize?: number | null;
   primaryKeyPartition?: string;
+  primaryKeyCluster?: boolean;
   temporary?: string;
   partitionBy?: string;
   partitionOf?: string;
@@ -705,6 +746,19 @@ export interface TableDef {
   tablespace?: string;
   storage?: string[];
   exclusions?: CheckDef[];
+  /** ClickHouse 引擎后面的各个子句。 */
+  mergeTree?: MergeTree;
+}
+
+/** ClickHouse 的排序键等，都是写在建表语句里的表达式。 */
+export interface MergeTree {
+  orderBy: string;
+  /** 和排序键一样时为空。 */
+  primaryKey: string;
+  sampleBy: string;
+  ttl: string;
+  settings: string;
+  projections: CheckDef[];
 }
 
 export interface ColumnDef {
@@ -715,6 +769,8 @@ export interface ColumnDef {
   /** 默认值表达式，字符串要带引号；空表示没有默认值。 */
   default: string;
   autoIncrement: boolean;
+  /** 达梦自增列的起始值和增量，如 `100, 10`；空表示都是 1。 */
+  identity: string;
   /** 生成列的表达式，空表示不是生成列。 */
   generated: string;
   stored: boolean;
@@ -728,6 +784,12 @@ export interface ColumnDef {
   always?: boolean;
   /** PostgreSQL 从父表继承来的列。 */
   inherited?: boolean;
+  /** ClickHouse 的压缩方式，不含外层的 CODEC( )。 */
+  codec?: string;
+  /** ClickHouse 列的 TTL 表达式。 */
+  ttl?: string;
+  /** ClickHouse 的 EPHEMERAL 列：只在写入时使用，不存储。 */
+  ephemeral?: boolean;
 }
 
 export interface IndexDef {
@@ -744,6 +806,8 @@ export interface IndexDef {
   attachTo?: string;
   /** Oracle 分区索引的写法，设计器里不修改，保存时原样带回。 */
   partition?: string;
+  /** ClickHouse 跳数索引的 GRANULARITY，类型在 kind 里。 */
+  granularity?: number | null;
 }
 
 export interface IndexPart {
@@ -792,6 +856,10 @@ export interface DesignInfo {
   fkDeleteOnly: boolean;
   /** 生成列只能是虚拟列，不能存储。 */
   virtualOnly: boolean;
+  /** 自增列可以指定起始值和增量。 */
+  identityOptions: boolean;
+  /** 表有排序键、分区键、TTL 和设置，列有压缩方式和 TTL，索引是跳数索引（ClickHouse）。 */
+  mergeTree: boolean;
 }
 
 export interface DesignReq {
@@ -856,8 +924,10 @@ export interface Grant {
   args: string;
   privileges: string[];
   grantOption: boolean;
-  /** Oracle 每项权限各自能不能转授，这里是能转授的，不用 grantOption。 */
+  /** Oracle、SQL Server 每项权限各自能不能转授，这里是能转授的，不用 grantOption。 */
   grantable: string[];
+  /** SQL Server 明确拒绝（DENY）的权限，不在 privileges 里。 */
+  denied: string[];
 }
 
 /** Oracle 用户在一个表空间上的配额。 */
@@ -961,6 +1031,20 @@ export interface UserDef {
   inherited: InheritedGrants;
   /** 界面上不能编辑的授权，是完整的 GRANT 语句。 */
   others: string[];
+  /** SQL Server：下面的用户、角色和 grants 属于哪个数据库。 */
+  database: string;
+  /** SQL Server 登录名的默认数据库。 */
+  defaultDatabase: string;
+  /** 登录名在 database 里对应的用户，为空表示不能进入这个库。 */
+  dbUser: string;
+  /** 数据库用户的默认模式。 */
+  defaultSchema: string;
+  /** SQL Server 服务器一级拒绝的权限，不在 global 里。 */
+  globalDenied: string[];
+  /** SQL Server 登录名：按 Windows 的密码策略检查、密码会过期、下次登录要改密码。 */
+  checkPolicy: boolean;
+  checkExpiration: boolean;
+  mustChange: boolean;
 }
 
 export interface Privilege {
@@ -1013,12 +1097,27 @@ export interface UserInfo {
   fixedName: boolean;
   /** 角色可以设置密码（Oracle）。 */
   rolePassword: boolean;
+  /** 没有写配额的表空间不限制用量，概要文件可以不设（达梦）；Oracle 没有配额就不能使用。 */
+  unlimitedQuotas: boolean;
+  /** 可以让密码立即过期，下次登录时必须修改（Oracle）。 */
+  expireNow: boolean;
+  /** 新建的用户自动带有的权限和角色（达梦），默认选中，没有选的建好后撤销。 */
+  autoPrivileges: string[];
+  autoRoles: string[];
   /** 授予的角色默认就是登录后启用的，角色之间的授予没有这一项（Oracle）。 */
   roleDefaultOn: boolean;
   /** 连到 CDB 的根容器，授权分所有容器和当前容器两种范围（Oracle）。 */
   scopes: boolean;
   /** 用户可以没有密码，这样的用户不能登录（Oracle 18c 起）。 */
   noAuthentication: boolean;
+  /** 权限可以明确拒绝，比其他途径得到的授权优先（SQL Server）。 */
+  deny: boolean;
+  /** 账户分服务器一级的登录名和各个数据库里的用户、角色，host 是所在的数据库（SQL Server）。 */
+  logins: boolean;
+  /** 可以选的数据库：登录名的默认数据库，新建用户和角色所在的库（SQL Server）。 */
+  accountDatabases: string[];
+  /** 登录名有密码策略和默认数据库；Azure SQL Database 没有。 */
+  passwordPolicy: boolean;
 }
 
 export interface UserReq {
@@ -1118,6 +1217,66 @@ export interface JobDef {
   /** OFF、FAILED RUNS、RUNS、FULL。 */
   logging: string;
   credential: string;
+  /** SQL Server 代理作业的步骤和计划，有它时上面的执行内容和时间都不用。 */
+  agent?: AgentDef | null;
+}
+
+export interface AgentDef {
+  category: string;
+  /** 从第几步开始，从 1 开始。 */
+  startStep: number;
+  steps: AgentStep[];
+  schedules: AgentSchedule[];
+}
+
+/** 一步执行完后：1 以成功结束，2 以失败结束，3 下一步，4 转到某一步。 */
+export type AgentAction = 1 | 2 | 3 | 4;
+
+export interface AgentStep {
+  name: string;
+  /** TSQL、CmdExec、PowerShell、SSIS 等。 */
+  subsystem: string;
+  command: string;
+  /** TSQL 在哪个库里执行，以哪个用户执行。 */
+  database: string;
+  databaseUser: string;
+  proxy: string;
+  onSuccess: AgentAction;
+  onSuccessStep: number;
+  onFail: AgentAction;
+  onFailStep: number;
+  retries: number;
+  /** 分钟。 */
+  retryInterval: number;
+  outputFile: string;
+  /** 原样保留。 */
+  flags: number;
+}
+
+export interface AgentSchedule {
+  /** 新加的为 0。 */
+  id: number;
+  name: string;
+  enabled: boolean;
+  /** 1 一次，4 每天，8 每周，16 每月几号，32 每月第几个星期几，64 代理启动时，128 空闲时。 */
+  freqType: number;
+  /** 每天是间隔天数，每周是星期的位（1 周日、2 周一……64 周六），每月是几号，第几个星期几是 1 周日到 7 周六、8 每天、9 工作日、10 周末。 */
+  freqInterval: number;
+  /** 1 指定时间，2 秒，4 分，8 小时。 */
+  subdayType: number;
+  subdayInterval: number;
+  /** 1 第一个，2 第二个，4 第三个，8 第四个，16 最后一个。 */
+  relativeInterval: number;
+  /** 每隔几周或几个月。 */
+  recurrence: number;
+  /** YYYYMMDD，结束日期 99991231 表示一直有效。 */
+  startDate: number;
+  endDate: number;
+  /** HHMMSS。 */
+  startTime: number;
+  endTime: number;
+  /** 还有几个别的作业在用。 */
+  shared: number;
 }
 
 export interface JobStatus {
@@ -1146,6 +1305,8 @@ export interface JobRun {
   cpu: string;
   info: string;
   output: string;
+  /** SQL Server 是哪一步的记录，整个作业的为空。 */
+  step?: string;
 }
 
 /** 编辑作业时可以选的内容，名称都写成 `模式.名称`。 */
@@ -1157,6 +1318,13 @@ export interface JobInfo {
   schedules: string[];
   classes: string[];
   credentials: string[];
+  /** SQL Server 代理：作业由步骤和计划组成，types 是步骤类型，classes 是类别，credentials 是代理账户。 */
+  agent: boolean;
+  /** SQL Server 代理没有启动。 */
+  stopped: boolean;
+  /** 可以选的所有者和数据库（SQL Server）。 */
+  owners: string[];
+  databases: string[];
 }
 
 export interface JobReq {
@@ -1176,6 +1344,8 @@ export interface RoutineParam {
   hasDefault: boolean;
   /** 能不能作为查询的列返回：cursor、collection 各是一个结果集，opaque 只能在 PL/SQL 里使用。 */
   shape: "scalar" | "cursor" | "object" | "collection" | "opaque";
+  /** 对象类型的各个属性（达梦）。 */
+  fields: string[];
 }
 
 /** 包里的一个过程或函数。 */
@@ -1263,6 +1433,8 @@ export type QueryEvent =
   | { type: "rows"; rows: Cell[][] }
   /** 语句执行时数据库输出的文字（Oracle 的 DBMS_OUTPUT、编译错误）。 */
   | { type: "message"; text: string }
+  /** 语句读取了多少（ClickHouse）；exact 为 false 时实际读取的可能更多。 */
+  | ({ type: "read" } & ReadProgress)
   | { type: "done"; affected: number | null; rows: number; truncated: boolean; elapsedMs: number }
   | { type: "error"; error: ApiErrorBody }
   /** 以下三种只在批量执行时出现，见 service/query/bulk.rs。 */
@@ -1270,6 +1442,14 @@ export type QueryEvent =
   | { type: "stmtError"; index: number; start: number; end: number; error: ApiErrorBody }
   | { type: "summary"; statements: number; errors: number; affected: number; committed: boolean; rolledBack: boolean }
   | { type: "finished"; elapsedMs: number; cancelled: boolean; database: string; inTx: boolean };
+
+export interface ReadProgress {
+  readRows: number;
+  readBytes: number;
+  /** 预计要读取的行数，不知道时为 0。 */
+  totalRows: number;
+  exact: boolean;
+}
 
 /** 批量执行大量写入语句的选项。 */
 export interface BulkOpts {
@@ -1308,6 +1488,8 @@ export interface TableMeta {
   columns: ColumnInfo[];
   /** 定位一行的列（主键或不允许 NULL 的唯一键），为空时表不能编辑。 */
   key: string[];
+  /** 已有的行里不能修改的列（ClickHouse 的排序键和分区键）。 */
+  locked?: string[];
   foreignKeys: ForeignKeyDef[];
 }
 
@@ -1362,6 +1544,79 @@ export interface ApplyResult {
   inTx: boolean;
   /** 按顺序每条新增行在 returning 列上的值，不知道时为 null。 */
   inserted: (Cell[] | null)[];
+  /** 有修改在后台进行，还没有生效（ClickHouse）。 */
+  mutation: boolean;
+}
+
+/** 提交前数出的影响行数，index 是在 changes 里的位置，只列出不是正好一行的。 */
+export interface EditImpact {
+  index: number;
+  rows: number;
+}
+
+/** ClickHouse 在后台进行的变更。 */
+export interface Mutation {
+  database: string;
+  table: string;
+  id: string;
+  command: string;
+  created: string;
+  /** 还有多少个数据片段没有改完。 */
+  partsToDo: number;
+  done: boolean;
+  /** 上一次失败的原因，服务器会一直重试。 */
+  error: string;
+}
+
+export interface ServerStorage {
+  disks: Grid;
+  partitions: Grid;
+}
+
+export interface ClusterReplica {
+  cluster: string;
+  shard: number;
+  weight: number;
+  replica: number;
+  host: string;
+  address: string;
+  port: number;
+  local: boolean;
+  errors: number;
+  recovery: number;
+  /** 只有 Replicated 数据库的集群知道副本是否在线。 */
+  active: boolean | null;
+}
+
+export interface ServerCluster {
+  nodes: ClusterReplica[];
+  replicas: Grid;
+}
+
+export type ServerFileFormat = "csv" | "tsv" | "json" | "parquet";
+
+/** 由服务器转换格式的选项（ClickHouse），导入和导出共用。 */
+export interface ServerFormatOptions {
+  format: ServerFileFormat;
+  header: boolean;
+  delimiter: string;
+  /** 导出 JSON 时写成一个数组，否则每行一个对象。 */
+  array: boolean;
+}
+
+export interface ServerImportReq extends ServerFormatOptions {
+  connId: string;
+  database: string;
+  table: string;
+  path: string;
+  encoding: string;
+  skipUnknown: boolean;
+}
+
+export interface ServerImportResult {
+  rows: number;
+  elapsedMs: number;
+  cancelled: boolean;
 }
 
 export interface RowsReq {
@@ -1429,6 +1684,8 @@ export interface ExportReq {
   table?: TableSource;
   /** SQL 格式 INSERT 语句里的表名，导出查询结果时用。 */
   insertTable?: string;
+  /** 由服务器转换格式，这时不用 options。 */
+  server?: ServerFormatOptions;
 }
 
 export interface ExportResult {
@@ -1437,6 +1694,8 @@ export interface ExportResult {
   cancelled: boolean;
   /** 所选编码里没有、写成 ? 的字符数。 */
   replaced: number;
+  /** 由服务器转换格式时不知道行数，改为写入的字节数。 */
+  bytes?: number;
 }
 
 /** 运行 SQL 文件，见 service/sqlfile.rs。 */
@@ -1549,6 +1808,8 @@ export interface TransferReq {
 export interface TransferMapReq {
   source: TransferEndpoint;
   targetKind: DbKind;
+  /** 目标连接，写成文件时为空。 */
+  targetConnId: string;
   targetSchema: string;
   tables: TransferTableOpt[];
   options: TransferOptions;
@@ -1989,6 +2250,8 @@ export interface ImportResult {
   elapsedMs: number;
   cancelled: boolean;
   rolledBack: boolean;
+  /** 没有事务的数据库出错停止或取消，已经写入的行不会撤销。 */
+  kept: boolean;
   log: { row: number; error: ApiErrorBody }[];
 }
 

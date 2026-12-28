@@ -1,6 +1,7 @@
 ﻿import { Activity, CircleAlert, Eraser, Loader2, OctagonX, Pencil, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import AclUserDialog from "../components/AclUserDialog";
+import { ClusterView, MutationsView, StorageView } from "../components/ClickhouseServer";
 import KvDashboard from "../components/KvDashboard";
 import SearchServer from "../components/SearchServer";
 import { Button, ContextMenu, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, SwitchRow, Tag, type MenuItem } from "../components/ui";
@@ -12,7 +13,7 @@ import { useI18n } from "../lib/i18n";
 import { useToast } from "../lib/store";
 import type { ConnView, Grid, SlowEntry, Variable } from "../lib/types";
 
-type View = "dashboard" | "processes" | "variables" | "status" | "slowlog" | "cluster" | "acl";
+type View = "dashboard" | "processes" | "variables" | "status" | "slowlog" | "cluster" | "acl" | "mutations" | "storage" | "topology";
 
 const INTERVALS = ["0", "2", "5", "10", "30"];
 const SLOWLOG_COUNTS = ["128", "512", "1024"];
@@ -23,7 +24,8 @@ type LabelKey = View | "empty" | "killQuery" | "killProcess" | "killQueryMessage
 function useLabel(conn: ConnView) {
   const { t } = useI18n();
   const kv = conn.caps.model === "keyValue";
-  return (key: LabelKey, params?: { id: string }) => t(kv ? `server.kv.${key}` : `server.${key}`, params);
+  return (key: LabelKey, params?: { id: string }) =>
+    t(kv && key !== "mutations" && key !== "storage" && key !== "topology" ? `server.kv.${key}` : `server.${key}`, params);
 }
 
 /** 服务器监控：进程列表（可以结束进程、自动刷新）、服务器变量和状态；Redis 还有慢查询日志和集群节点。 */
@@ -47,6 +49,7 @@ function DbServerTab({ conn, active }: { conn: ConnView; active: boolean }) {
     ...(caps.slowlog ? (["slowlog"] as const) : []),
     ...(cluster ? (["cluster"] as const) : []),
     ...(kv && kv.major >= 6 ? (["acl"] as const) : []),
+    ...(caps.mutations ? (["mutations", "storage", "topology"] as const) : []),
   ];
   const [view, setView] = useState<View>(views[0]);
   const [q, setQ] = useState("");
@@ -78,6 +81,12 @@ function DbServerTab({ conn, active }: { conn: ConnView; active: boolean }) {
         <ClusterNodes conn={conn} q={q} active={active} />
       ) : view === "acl" ? (
         <AclUsersView conn={conn} q={q} />
+      ) : view === "mutations" ? (
+        <MutationsView conn={conn} q={q} active={active} />
+      ) : view === "storage" ? (
+        <StorageView conn={conn} q={q} />
+      ) : view === "topology" ? (
+        <ClusterView conn={conn} q={q} active={active} />
       ) : (
         <Variables key={view} conn={conn} q={q} status={view === "status"} active={active} />
       )}
@@ -86,7 +95,7 @@ function DbServerTab({ conn, active }: { conn: ConnView; active: boolean }) {
 }
 
 /** 读取数据前确保连接已打开（恢复的标签第一次显示时连接可能还没打开）。 */
-function useLoader<T>(conn: ConnView, fetch: () => Promise<T>, deps: unknown[]) {
+export function useLoader<T>(conn: ConnView, fetch: () => Promise<T>, deps: unknown[]) {
   const toast = useToast();
   const db = useDb();
   const [data, setData] = useState<T | null>(null);
@@ -120,14 +129,14 @@ function useLoader<T>(conn: ConnView, fetch: () => Promise<T>, deps: unknown[]) 
 }
 
 /** 读取失败（如没有权限）时代替列表，不显示成空列表。 */
-function LoadError({ error }: { error: unknown }) {
+export function LoadError({ error }: { error: unknown }) {
   const { t } = useI18n();
   if (!error) return null;
   return <Empty icon={<CircleAlert size={22} />} title={t("server.loadFailed")} desc={errorMessage(error)} compact />;
 }
 
 /** 只在标签显示时按间隔静默刷新。 */
-function useAutoRefresh(active: boolean, every: string, load: (quiet?: boolean) => void) {
+export function useAutoRefresh(active: boolean, every: string, load: (quiet?: boolean) => void) {
   useEffect(() => {
     const sec = Number(every);
     if (!active || !sec) return;
@@ -136,12 +145,12 @@ function useAutoRefresh(active: boolean, every: string, load: (quiet?: boolean) 
   }, [active, every, load]);
 }
 
-const matches = (q: string, values: (string | null | undefined)[]) => {
+export const matches = (q: string, values: (string | null | undefined)[]) => {
   const s = q.trim().toLowerCase();
   return !s || values.some((v) => v?.toLowerCase().includes(s));
 };
 
-function Toolbar({ loading, onRefresh, children }: { loading: boolean; onRefresh: () => void; children?: ReactNode }) {
+export function Toolbar({ loading, onRefresh, children }: { loading: boolean; onRefresh: () => void; children?: ReactNode }) {
   const { t } = useI18n();
   return (
     <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-3 text-xs text-muted">
@@ -153,7 +162,7 @@ function Toolbar({ loading, onRefresh, children }: { loading: boolean; onRefresh
   );
 }
 
-function AutoRefresh({ every, onChange }: { every: string; onChange: (v: string) => void }) {
+export function AutoRefresh({ every, onChange }: { every: string; onChange: (v: string) => void }) {
   const { t } = useI18n();
   return (
     <div className="ml-3 flex shrink-0 items-center gap-1.5">
@@ -169,7 +178,7 @@ function AutoRefresh({ every, onChange }: { every: string; onChange: (v: string)
   );
 }
 
-function GridTable({ data, rows, selected, onSelect, onMenu }: {
+export function GridTable({ data, rows, selected, onSelect, onMenu }: {
   data: Grid | null;
   rows: (string | null)[][];
   selected?: string | null;
@@ -249,9 +258,12 @@ function Processes({ conn, q, active }: { conn: ConnView; q: string; active: boo
     }
   };
 
+  /** 进程就是正在执行的查询，没有可以单独断开的连接（ClickHouse 的 HTTP 接口）。 */
+  const queryOnly = conn.caps.mutations;
   const menuItems = (id: string): MenuItem[] => [
-    { label: label("killQuery"), icon: <Square size={13} />, disabled: ro, onClick: () => setKilling({ id, queryOnly: true }) },
-    { label: label("killProcess"), icon: <OctagonX size={14} />, danger: true, disabled: ro, onClick: () => setKilling({ id, queryOnly: false }) },
+    // SQL Server 不能只中断语句。
+    ...(conn.kind === "mssql" ? [] : [{ label: label("killQuery"), icon: <Square size={13} />, disabled: ro, onClick: () => setKilling({ id, queryOnly: true }) }]),
+    ...(queryOnly ? [] : [{ label: label("killProcess"), icon: <OctagonX size={14} />, danger: true, disabled: ro, onClick: () => setKilling({ id, queryOnly: false }) }]),
   ];
 
   return (
@@ -260,11 +272,11 @@ function Processes({ conn, q, active }: { conn: ConnView; q: string; active: boo
         <span>{t("server.count", { count: rows.length })}</span>
         <AutoRefresh every={every} onChange={setEvery} />
         <IconButton
-          label={label("killProcess")}
+          label={label(queryOnly ? "killQuery" : "killProcess")}
           size="sm"
           tone="danger"
           disabled={ro || selected === null}
-          onClick={() => selected !== null && setKilling({ id: selected, queryOnly: false })}
+          onClick={() => selected !== null && setKilling({ id: selected, queryOnly })}
         >
           <OctagonX size={14} />
         </IconButton>

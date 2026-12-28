@@ -21,7 +21,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage, profileApi, runLogApi, syncApi, transferApi } from "../lib/api";
 import { roundProgress, useRunSlot } from "../lib/runs";
 import { useDb } from "../lib/db";
-import { fileName, fileStamp, formatClock, formatDuration, formatNumber } from "../lib/format";
+import { fileName, fileStamp, formatClock, formatDuration, formatNumber, upperNames } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { objId, objLabel, objRef } from "../lib/objects";
 import { useSqlConns, useToast } from "../lib/store";
@@ -375,7 +375,7 @@ export function TransferWizard({
   // 字段映射取决于源、目标类型和影响转换的选项，这些变化后重新读取。
   const mapKey =
     step >= 1 && srcReady && targetKind
-      ? JSON.stringify([source, targetKind, dest.schema, options.nameCase, options.indexes, options.foreignKeys])
+      ? JSON.stringify([source, targetKind, dest.connId, dest.schema, options.nameCase, options.indexes, options.foreignKeys])
       : "";
   const mapKeyRef = useRef(mapKey);
   mapKeyRef.current = mapKey;
@@ -392,7 +392,7 @@ export function TransferWizard({
     if (!key || !targetKind || !todo.length) return;
     todo.forEach((n) => requested.current.add(n));
     syncApi
-      .map({ source, targetKind, targetSchema: dest.schema, tables: todo.map(emptyOpt), options })
+      .map({ source, targetKind, targetConnId: dest.connId, targetSchema: dest.schema, tables: todo.map(emptyOpt), options })
       .then((l) => mapKeyRef.current === key && setMaps((m) => ({ ...m, ...Object.fromEntries(l.map((x) => [x.name, x])) })))
       .catch((e) => mapKeyRef.current === key && setMapError(errorMessage(e)));
   };
@@ -418,12 +418,12 @@ export function TransferWizard({
     if (dest.connId && p.connId !== undefined && conns.find((c) => c.id === p.connId)?.kind !== conns.find((c) => c.id === dest.connId)?.kind)
       setTableOpts((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, { ...v, types: {} }])));
     setDest((d) => ({ ...d, ...p }));
-    // Oracle 里没加引号的名称按大写查找，从其他数据库传过去时默认转成大写。
+    // Oracle 和达梦里没加引号的名称按大写查找，从其他数据库传过去时默认转成大写。
     const next = p.connId === undefined ? null : conns.find((c) => c.id === p.connId)?.kind;
-    if (next && (next === "oracle") !== (targetKind === "oracle"))
+    if (next && upperNames(next) !== upperNames(targetKind))
       setOptions((o) => {
-        const from = targetKind === "oracle" ? "upper" : DEFAULT_OPTIONS.nameCase;
-        return o.nameCase === from ? { ...o, nameCase: next === "oracle" && srcConn?.kind !== "oracle" ? "upper" : DEFAULT_OPTIONS.nameCase } : o;
+        const from = upperNames(targetKind) ? "upper" : DEFAULT_OPTIONS.nameCase;
+        return o.nameCase === from ? { ...o, nameCase: upperNames(next) && !upperNames(srcConn?.kind) ? "upper" : DEFAULT_OPTIONS.nameCase } : o;
       });
   };
   const setType = (table: string, column: string, type: string) => {

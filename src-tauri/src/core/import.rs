@@ -483,8 +483,22 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
         (DbKind::Oracle, "float") => "NUMBER".into(),
         (DbKind::Oracle, _) if max <= 255 => "VARCHAR2(255 CHAR)".into(),
         (DbKind::Oracle, _) => "CLOB".into(),
+        (DbKind::Dameng, "int") => "BIGINT".into(),
+        (DbKind::Dameng, "bigint") if max <= 38 => "DECIMAL(38,0)".into(),
+        (DbKind::Dameng, "float") => "DOUBLE".into(),
+        (DbKind::Dameng, _) if max <= 255 => "VARCHAR(255 CHAR)".into(),
+        (DbKind::Dameng, _) => "CLOB".into(),
+        (DbKind::Mssql, "int") => "bigint".into(),
+        (DbKind::Mssql, "bigint") if max <= 38 => "decimal(38,0)".into(),
+        (DbKind::Mssql, "float") => "float".into(),
+        (DbKind::Mssql, _) if max <= 255 => "nvarchar(255)".into(),
+        (DbKind::Mssql, _) => "nvarchar(max)".into(),
+        (DbKind::Clickhouse, "int") => "Int64".into(),
+        (DbKind::Clickhouse, "bigint") if max <= 76 => "Decimal(76, 0)".into(),
+        (DbKind::Clickhouse, "float") => "Float64".into(),
         (DbKind::Sqlite, "int") => "INTEGER".into(),
         (DbKind::Sqlite, "float") => "REAL".into(),
+        (DbKind::Clickhouse, _) => "String".into(),
         (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) => {
             "TEXT".into()
         }
@@ -556,24 +570,35 @@ impl Target<'_> {
     /// 多行 INSERT；Upsert 模式加上冲突时更新的子句。
     pub fn insert(&self, rows: &[&Row]) -> String {
         let cols: Vec<String> = self.columns.iter().map(|c| self.q(c)).collect();
-        let merge = self.kind == DbKind::Oracle && self.mode == Mode::Upsert;
+        let mssql = self.kind == DbKind::Mssql;
+        let merge = (self.kind.plsql() || mssql) && self.mode == Mode::Upsert;
+        // 达梦的 MERGE 不接受 VALUES，每行写成一个 SELECT。
+        let select = merge && self.kind == DbKind::Dameng;
         let mut s = if merge {
-            format!("MERGE INTO {} t USING (VALUES ", self.table)
+            let values = if select { "" } else { "VALUES " };
+            // 不加锁时，两个连接同时合并可能都判断为没有这一行。
+            let hint = if mssql { "WITH (HOLDLOCK) AS " } else { "" };
+            format!("MERGE INTO {} {hint}t USING ({values}", self.table)
         } else {
             format!("INSERT INTO {} ({}) VALUES ", self.table, cols.join(", "))
         };
         for (i, r) in rows.iter().enumerate() {
             if i > 0 {
-                s.push_str(", ");
+                s.push_str(if select { " UNION ALL " } else { ", " });
             }
-            s.push('(');
+            s.push_str(if select { "SELECT " } else { "(" });
             for (j, v) in r.iter().enumerate() {
                 if j > 0 {
                     s.push_str(", ");
                 }
                 s.push_str(&self.value(j, v));
+                if select && i == 0 {
+                    s.push_str(&format!(" AS {}", cols[j]));
+                }
             }
-            s.push(')');
+            if !select {
+                s.push(')');
+            }
         }
         if self.mode == Mode::Upsert {
             let rest: Vec<&String> = self
@@ -583,15 +608,19 @@ impl Target<'_> {
                 .collect();
             match self.kind {
                 // 这种写法在 23ai 以前由驱动改成数组绑定。
-                DbKind::Oracle => {
+                DbKind::Oracle | DbKind::Dameng | DbKind::Mssql => {
                     let on: Vec<String> = self
                         .key
                         .iter()
                         .map(|c| format!("t.{0} = s.{0}", self.q(c)))
                         .collect();
                     s.push_str(&format!(
-                        ") s ({}) ON ({})",
-                        cols.join(", "),
+                        ") s{} ON ({})",
+                        if select {
+                            String::new()
+                        } else {
+                            format!(" ({})", cols.join(", "))
+                        },
                         on.join(" AND ")
                     ));
                     if !rest.is_empty() {
@@ -607,6 +636,10 @@ impl Target<'_> {
                         cols.join(", "),
                         values.join(", ")
                     ));
+                    // SQL Server 的 MERGE 必须以分号结尾。
+                    if mssql {
+                        s.push(';');
+                    }
                 }
                 DbKind::Mysql => {
                     let set: Vec<String> = if rest.is_empty() {
@@ -622,7 +655,8 @@ impl Target<'_> {
                 | DbKind::Sqlite
                 | DbKind::Redis
                 | DbKind::Elasticsearch
-                | DbKind::Opensearch => {
+                | DbKind::Opensearch
+                | DbKind::Clickhouse => {
                     let keys: Vec<String> = self.key.iter().map(|c| self.q(c)).collect();
                     if rest.is_empty() {
                         s.push_str(&format!(" ON CONFLICT ({}) DO NOTHING", keys.join(", ")));

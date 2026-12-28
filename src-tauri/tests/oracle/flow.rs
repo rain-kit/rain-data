@@ -367,6 +367,7 @@ async fn types(f: &Fixture, id: &str) {
     assert_eq!(r[11], "国家");
     assert_eq!(r[12], long);
     let cell = edit::read_cell(
+        &f.pool,
         &f.queries,
         &tab,
         &serde_json::from_value::<CellReq>(json!({

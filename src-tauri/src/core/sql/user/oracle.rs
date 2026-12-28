@@ -10,7 +10,7 @@ use crate::core::db::DbKind;
 use crate::core::schema::{Grant, GrantLevel, Quota, RoleGrant, UserDef, UserInfo};
 
 /// SQL 预览里代替密码显示的文字，Oracle 的密码用双引号。
-const MASKED: &str = "\"******\"";
+pub(super) const MASKED: &str = "\"******\"";
 
 /// 管理权限，存在密码文件里，不能和别的权限写在一条语句里，也不能转授。
 pub const ADMIN_PRIVILEGES: [&str; 5] = ["SYSDBA", "SYSOPER", "SYSBACKUP", "SYSDG", "SYSKM"];
@@ -18,11 +18,11 @@ pub const ADMIN_PRIVILEGES: [&str; 5] = ["SYSDBA", "SYSOPER", "SYSBACKUP", "SYSD
 /// 权限名 → 能不能转授。
 type Privs = BTreeMap<String, bool>;
 
-fn q(s: &str) -> String {
+pub(super) fn q(s: &str) -> String {
     DbKind::Oracle.quote_ident(s.trim())
 }
 
-fn password_required() -> crate::i18n::Msg {
+pub(super) fn password_required() -> crate::i18n::Msg {
     msg!("err.user.passwordRequired", "要设置密码")
 }
 
@@ -35,7 +35,7 @@ pub(super) fn statements(
     identified: Option<&str>,
 ) -> R<Vec<String>> {
     if old.is_some_and(|o| o.name.trim() != new.name.trim()) {
-        return Err(msg!("err.user.rename", "Oracle 的用户和角色不能改名"));
+        return Err(msg!("err.user.rename", "用户和角色不能改名"));
     }
     let g = Gen {
         info,
@@ -48,6 +48,7 @@ pub(super) fn statements(
             v => return Err(option_invalid(v)),
         },
         mask,
+        cascade: false,
     };
     let mut out = if new.role {
         g.role(old, new, identified)?
@@ -82,11 +83,13 @@ pub fn script(info: &UserInfo, def: &UserDef, identified: &str, create: bool) ->
     Ok(out)
 }
 
-struct Gen<'a> {
-    info: &'a UserInfo,
-    name: String,
-    scope: &'static str,
-    mask: bool,
+pub(super) struct Gen<'a> {
+    pub info: &'a UserInfo,
+    pub name: String,
+    pub scope: &'static str,
+    pub mask: bool,
+    /// 撤销能转授的对象权限时要带 CASCADE（达梦）。
+    pub cascade: bool,
 }
 
 impl Gen<'_> {
@@ -165,7 +168,7 @@ impl Gen<'_> {
                 local += &format!(" {key} {}", q(b));
             }
         }
-        local += &quotas(&prev.quotas, &new.quotas)?;
+        local += &quotas(&prev.quotas, &new.quotas, "0")?;
         if prev.profile.trim() != new.profile.trim() && !new.profile.trim().is_empty() {
             local += &format!(" PROFILE {}", q(&new.profile));
         }
@@ -222,7 +225,7 @@ impl Gen<'_> {
         Ok(out)
     }
 
-    fn system(&self, out: &mut Vec<String>, old: &UserDef, new: &UserDef) -> R<()> {
+    pub(super) fn system(&self, out: &mut Vec<String>, old: &UserDef, new: &UserDef) -> R<()> {
         let map = |u: &UserDef| -> R<Privs> { privs(&u.global, &u.global_admin) };
         let (o, n) = (map(old)?, map(new)?);
         let d = Diff::new(&o, &n);
@@ -248,7 +251,12 @@ impl Gen<'_> {
         Ok(())
     }
 
-    fn roles(&self, out: &mut Vec<String>, old: Option<&UserDef>, new: &UserDef) -> R<()> {
+    pub(super) fn roles(
+        &self,
+        out: &mut Vec<String>,
+        old: Option<&UserDef>,
+        new: &UserDef,
+    ) -> R<()> {
         let map = |l: &[RoleGrant]| -> R<BTreeMap<String, (bool, bool)>> {
             l.iter()
                 .map(|r| {
@@ -305,7 +313,7 @@ impl Gen<'_> {
         Ok(())
     }
 
-    fn objects(&self, out: &mut Vec<String>, old: &[Grant], new: &[Grant]) -> R<()> {
+    pub(super) fn objects(&self, out: &mut Vec<String>, old: &[Grant], new: &[Grant]) -> R<()> {
         let (o, n) = (targets(old)?, targets(new)?);
         let (name, c) = (&self.name, self.scope);
         let empty = Target::default();
@@ -337,7 +345,19 @@ impl Gen<'_> {
             }
             if !revoke.is_empty() {
                 let list: Vec<&str> = revoke.iter().copied().collect();
-                out.push(format!("REVOKE {} ON {on} FROM {name}{c}", list.join(", ")));
+                let granted = |p: &&str| {
+                    a.whole.get(*p) == Some(&true)
+                        || a.columns.get(*p).is_some_and(|l| l.values().any(|g| *g))
+                };
+                let cascade = if self.cascade && list.iter().any(granted) {
+                    " CASCADE"
+                } else {
+                    ""
+                };
+                out.push(format!(
+                    "REVOKE {} ON {on} FROM {name}{c}{cascade}",
+                    list.join(", ")
+                ));
             }
             let left: Privs = a
                 .whole
@@ -456,7 +476,8 @@ fn targets(list: &[Grant]) -> R<BTreeMap<(GrantLevel, String, String), Target>> 
     Ok(out)
 }
 
-fn quotas(old: &[Quota], new: &[Quota]) -> R<String> {
+/// removed 是去掉的配额改成多少。
+pub(super) fn quotas(old: &[Quota], new: &[Quota], removed: &str) -> R<String> {
     let map = |l: &[Quota]| -> R<BTreeMap<String, String>> {
         l.iter()
             .map(|x| {
@@ -480,7 +501,7 @@ fn quotas(old: &[Quota], new: &[Quota]) -> R<String> {
     let gone = o.keys().filter(|t| !n.contains_key(*t));
     Ok(changed
         .map(|(t, l)| format!(" QUOTA {l} ON {t}"))
-        .chain(gone.map(|t| format!(" QUOTA 0 ON {t}")))
+        .chain(gone.map(|t| format!(" QUOTA {removed} ON {t}")))
         .collect())
 }
 

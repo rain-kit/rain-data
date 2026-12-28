@@ -29,6 +29,7 @@ pub fn source_statements(kind: DbKind, src: &str) -> Vec<Stmt> {
         end,
         start16,
         end16: start16 + utf16_len(&src[start..end]),
+        repeat: 1,
     }]
 }
 
@@ -125,12 +126,26 @@ pub fn template(scope: Scope, kind: ObjectKind) -> Option<String> {
                 )
             }
         }
-        // Oracle 的见 super::plsql。
+        DbKind::Mssql => {
+            let name = scope.name(name);
+            if function {
+                format!(
+                    "CREATE FUNCTION {name} (@p1 int)\nRETURNS int\nAS\nBEGIN\n  RETURN @p1;\nEND"
+                )
+            } else {
+                format!(
+                    "CREATE PROCEDURE {name}\n  @p1 int\nAS\nBEGIN\n  SET NOCOUNT ON;\n  SELECT @p1 AS p1;\nEND"
+                )
+            }
+        }
+        // Oracle 和达梦的见 super::plsql。
         DbKind::Sqlite
         | DbKind::Redis
         | DbKind::Elasticsearch
         | DbKind::Opensearch
-        | DbKind::Oracle => return None,
+        | DbKind::Clickhouse
+        | DbKind::Oracle
+        | DbKind::Dameng => return None,
     })
 }
 
@@ -160,6 +175,47 @@ pub fn call(
     };
     let mut args = Vec::new();
     Some(match (scope.kind, kind) {
+        // 读取参数时，表值函数返回的列记为 TABLE。
+        (DbKind::Mssql, ObjectKind::Function) => {
+            let table = params.iter().any(|p| mode(p) == "TABLE");
+            let given = params.iter().enumerate();
+            args.extend(
+                given
+                    .filter(|(_, p)| mode(p) != "TABLE")
+                    .map(|(i, _)| value(i)),
+            );
+            let from = if table { "* FROM " } else { "" };
+            format!("SELECT {from}{qname}({});", args.join(", "))
+        }
+        // EXEC 的参数只能是常量或变量，先把表达式存进变量；最后查出返回值和 OUTPUT 参数。
+        (DbKind::Mssql, ObjectKind::Procedure) => {
+            let mut lines = vec!["DECLARE @return_value int;".to_string()];
+            let mut outs = vec!["@return_value AS [return_value]".to_string()];
+            for (i, p) in params.iter().enumerate() {
+                let var = format!("@{}", p.name.trim().trim_start_matches('@'));
+                let v = value(i);
+                // 表类型的变量不能赋值。
+                lines.push(if v == "NULL" {
+                    format!("DECLARE {var} {};", p.data_type.trim())
+                } else {
+                    format!("DECLARE {var} {} = {v};", p.data_type.trim())
+                });
+                if mode(p) == "IN" {
+                    args.push(format!("{var} = {var}"));
+                } else {
+                    args.push(format!("{var} = {var} OUTPUT"));
+                    let label = scope.kind.quote_ident(var.trim_start_matches('@'));
+                    outs.push(format!("{var} AS {label}"));
+                }
+            }
+            let sep = if args.is_empty() { "" } else { " " };
+            lines.push(format!(
+                "EXEC @return_value = {qname}{sep}{};",
+                args.join(", ")
+            ));
+            lines.push(format!("SELECT {};", outs.join(", ")));
+            lines.join("\n")
+        }
         (DbKind::Mysql, ObjectKind::Function) => {
             args.extend((0..params.len()).map(value));
             format!("SELECT {qname}({});", args.join(", "))

@@ -76,6 +76,11 @@ impl Forwarder {
         self.port
     }
 
+    /// 转发到的端口。
+    pub fn target_port(&self) -> u16 {
+        self.shared.port
+    }
+
     /// SSH 连接已断开，需要重建。
     pub fn is_closed(&self) -> bool {
         self.shared.stop.is_cancelled()

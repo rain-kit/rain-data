@@ -1,4 +1,5 @@
 pub mod ardm;
+pub mod clickhouse;
 pub mod conn;
 pub mod connfile;
 pub mod data_sync;
@@ -7,6 +8,7 @@ pub mod dbeaver;
 pub mod design;
 pub mod dump;
 pub mod edit;
+pub mod entra;
 pub mod export;
 pub mod fonts;
 pub mod history;
