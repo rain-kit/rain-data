@@ -14,6 +14,7 @@ use super::proxy::ProxyService;
 use super::ssh::{SshBundle, SshService};
 use super::tunnel::{ConnDialer, TunnelService, TunnelSpec};
 use crate::core::db::DataModel;
+use crate::core::db::oracle::{self, net};
 use crate::core::db::{self, ConnectOptions, DbKind, Dialer, SentinelOptions, Session};
 use crate::core::proxy::ProxyConfig;
 use crate::core::redis::KvSession;
@@ -335,6 +336,11 @@ async fn find_master(opts: &ConnectOptions, s: &SentinelOptions) -> ApiResult<Co
 /// 经隧道或代理连接时先准备转发端口，改为连接 127.0.0.1 上的转发端口。
 async fn dial(opts: &ConnectOptions) -> ApiResult<Cow<'_, ConnectOptions>> {
     let mut opts = Cow::Borrowed(opts);
+    if opts.kind == DbKind::Oracle {
+        let p = prepare_oracle(&opts).await?;
+        opts.to_mut().prepared = Some(Arc::new(p));
+        return Ok(opts);
+    }
     if let Some(d) = &opts.dialer {
         let fwd = d.dial().await?;
         fwd.take_error();
@@ -346,8 +352,41 @@ async fn dial(opts: &ConnectOptions) -> ApiResult<Cow<'_, ConnectOptions>> {
     Ok(opts)
 }
 
+/// 连接描述里可以有几个地址，每个地址准备一个转发端口；钱包也在连接前准备好，出错时能说明原因。
+async fn prepare_oracle(opts: &ConnectOptions) -> ApiResult<db::oracle::Prepared> {
+    use db::oracle::{Prepared, net::Route, requirements, wallet};
+    let (addrs, dir) = requirements(opts);
+    let mut p = Prepared::default();
+    if let Some(d) = &opts.dialer {
+        for a in &addrs {
+            let d = if a.tls {
+                d.retarget_http(&a.host, a.port)
+            } else {
+                d.retarget(&a.host, a.port)
+            };
+            let fwd = d.dial().await?;
+            fwd.take_error();
+            p.routes.push(Route {
+                host: a.host.clone(),
+                port: a.port,
+                local: fwd.port(),
+            });
+            p.forwards.push(fwd);
+        }
+    }
+    if !dir.is_empty() {
+        let password = opts.ssl.password.clone();
+        let w = tokio::task::spawn_blocking(move || wallet::open(&dir, &password))
+            .await
+            .map_err(|e| error::SERVICE_ERROR.cause(e))?;
+        p.wallet = Some(w.map_err(|m| error::DB_CONNECT_FAILED.msg(m))?);
+    }
+    Ok(p)
+}
+
 fn connect_error(opts: &ConnectOptions, e: db::DbError) -> ApiError {
-    match opts.forward.as_ref().and_then(|f| f.take_error()) {
+    let many = opts.prepared.iter().flat_map(|p| &p.forwards);
+    match opts.forward.iter().chain(many).find_map(|f| f.take_error()) {
         Some(m) => error::TUNNEL_FAILED.msg(m),
         None if opts.kind == DbKind::Oracle && db::oracle::client_missing(&e.message) => {
             error::ORACLE_CLIENT_MISSING.cause(e)
@@ -500,6 +539,7 @@ impl ConnService {
             tls_host: String::new(),
             dialer,
             forward: None,
+            prepared: None,
             sentinel: c.kv.sentinel.enabled().then(|| {
                 let s = &c.kv.sentinel;
                 let first = (c.host.clone(), c.port());
@@ -663,10 +703,54 @@ impl ConnService {
     /// 复制一个连接（含密码），名称加“副本”，放在原连接后面。
     pub fn duplicate(&self, id: &str) -> ApiResult<ConnView> {
         let mut c = self.store.get(id)?;
+        c.name.push_str(pick([" 副本", " 副本", " Copy"]));
+        self.insert_copy(id, c)
+    }
+
+    /// 用另一个服务名连接同一台 Oracle 服务器的连接，用来打开 PDB：已有相同的直接返回，
+    /// 没有时复制原来的连接，名称加上 PDB 的名称。
+    pub fn for_service(&self, id: &str, service: &str, name: &str) -> ApiResult<ConnView> {
+        let service = service.trim();
+        if service.is_empty() || !oracle::valid_name(service) {
+            return Err(error::CONN_INVALID.err());
+        }
+        let mut c = self.store.get(id)?;
+        if let Some(mut d) = net::Descriptor::parse(&c.oracle.descriptor) {
+            d.set_service(service);
+            c.oracle.descriptor = d.to_string();
+        }
+        c.oracle.service = service.into();
+        c.oracle.sid = false;
+        // 服务名和用户名不区分大小写。只读和生产环境的标记不一样时算另一个连接，不能从只读的打开成可写的。
+        let options = |x: &Connection| {
+            let mut o = x.oracle.clone();
+            o.service = o.service.to_lowercase();
+            o.descriptor = o.descriptor.to_lowercase();
+            o
+        };
+        let wanted = options(&c);
+        let same = |x: &Connection| {
+            (x.kind, &x.host, x.port, &x.ssh_id) == (c.kind, &c.host, c.port, &c.ssh_id)
+                && (x.read_only, x.production) == (c.read_only, c.production)
+                && x.user.eq_ignore_ascii_case(&c.user)
+                && options(x) == wanted
+        };
+        if let Some(x) = self.store.list()?.into_iter().find(same) {
+            return Ok(self.view(x));
+        }
+        // 模式是每个 PDB 各自的。
+        c.database.clear();
+        c.show_databases.clear();
+        c.db_groups.clear();
+        c.name = format!("{} · {name}", c.name);
+        self.insert_copy(id, c)
+    }
+
+    /// 把 id 这个连接的副本 c（还没有密码）存为新连接，放在原连接后面。
+    fn insert_copy(&self, id: &str, mut c: Connection) -> ApiResult<ConnView> {
         self.fill_secrets(&mut c)?;
         c.id = new_id();
         c.created_at = Some(Local::now());
-        c.name.push_str(pick([" 副本", " 副本", " Copy"]));
         self.store_secrets(&mut c, false)?;
         let copy = c.clone();
         self.store.modify(|list| {
@@ -1062,6 +1146,38 @@ mod tests {
             })
             .unwrap();
         assert!(!v.has_password);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_connection_is_reused() {
+        let (s, dir) = service();
+        let conn = |name: &str, service: &str, read_only| Connection {
+            name: name.into(),
+            kind: DbKind::Oracle,
+            host: "h".into(),
+            user: "system".into(),
+            read_only,
+            oracle: crate::core::db::OracleOptions {
+                service: service.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let save = |c| s.save(req(c)).unwrap().conn.id;
+        let root = save(conn("root", "FREE", false));
+        let pdb = save(conn("pdb", "FREEPDB1", false));
+        let ro = save(conn("ro", "FREE", true));
+        // 服务名不区分大小写；只读的不能打开成可写的。
+        let found = s.for_service(&root, "freepdb1", "FREEPDB1").unwrap();
+        assert_eq!(found.conn.id, pdb);
+        let copy = s.for_service(&ro, "freepdb1", "FREEPDB1").unwrap().conn;
+        assert!(copy.id != pdb && copy.read_only);
+        assert_eq!(copy.name, "ro · FREEPDB1");
+        assert_eq!(
+            s.for_service(&ro, "freepdb1", "FREEPDB1").unwrap().conn.id,
+            copy.id
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

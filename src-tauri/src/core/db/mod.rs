@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::core::forward::Forwarder;
 use crate::core::schema::{
-    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem,
-    ViewDef,
+    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, SequenceDef, TableDef, UnitError,
+    UserDef, UserInfo, UserItem, ViewDef,
 };
+use crate::core::sql::job::{JobDetail, JobInfo, JobItem, JobRun};
 pub use crate::core::sql::lint::LintInfo;
 
 /// 结果按批推送，每批的行数。
@@ -125,6 +126,16 @@ pub struct Capabilities {
     pub routines: bool,
     /// 函数和存储过程可以新建、修改和执行，否则只能查看定义。
     pub routine_edit: bool,
+    /// 有程序包，可以查看、编辑，执行包里的过程和函数（Oracle）。
+    pub packages: bool,
+    /// 自定义类型列在对象里，可以查看和编辑（Oracle）。
+    pub types: bool,
+    /// 有同义词（Oracle）。
+    pub synonyms: bool,
+    /// 触发器可以新建、修改、启用和停用。
+    pub trigger_edit: bool,
+    /// 序列可以新建和修改。
+    pub sequence_edit: bool,
     /// 有服务器监控页（变量、进程等）。
     pub monitor: bool,
     /// 有定时执行的事件（MySQL 的 `CREATE EVENT`）。
@@ -147,6 +158,10 @@ pub struct Capabilities {
     pub time_zone: bool,
     /// 能管理用户、角色和权限。
     pub users: bool,
+    /// 有定时作业（Oracle 的 `DBMS_SCHEDULER`）。
+    pub jobs: bool,
+    /// 一个实例里可以有多个可插拔数据库，各用自己的服务名连接（Oracle 的 PDB）。
+    pub containers: bool,
     /// 一次请求能不能发送多条语句，以及出错时这一批的结果。
     pub batch: Batch,
     /// 事务里有语句出错后，整个事务只能回滚（PostgreSQL）；出错后还要继续时用保存点隔开。
@@ -194,6 +209,11 @@ impl DbKind {
                 on_update: true,
                 routines: true,
                 routine_edit: true,
+                packages: false,
+                types: false,
+                synonyms: false,
+                trigger_edit: false,
+                sequence_edit: false,
                 monitor: true,
                 events: true,
                 view_options: true,
@@ -205,6 +225,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: true,
                 users: true,
+                jobs: false,
+                containers: false,
                 batch: Batch::Sequential,
                 error_aborts_tx: false,
                 system_databases: &["information_schema", "mysql", "performance_schema", "sys"],
@@ -229,6 +251,11 @@ impl DbKind {
                 on_update: false,
                 routines: true,
                 routine_edit: true,
+                packages: false,
+                types: false,
+                synonyms: false,
+                trigger_edit: false,
+                sequence_edit: false,
                 monitor: true,
                 events: false,
                 view_options: false,
@@ -240,6 +267,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: true,
                 users: true,
+                jobs: false,
+                containers: false,
                 batch: Batch::Atomic,
                 error_aborts_tx: true,
                 system_databases: &["postgres"],
@@ -264,6 +293,11 @@ impl DbKind {
                 on_update: false,
                 routines: false,
                 routine_edit: false,
+                packages: false,
+                types: false,
+                synonyms: false,
+                trigger_edit: false,
+                sequence_edit: false,
                 monitor: true,
                 events: false,
                 view_options: false,
@@ -275,6 +309,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: false,
                 users: false,
+                jobs: false,
+                containers: false,
                 batch: Batch::None,
                 error_aborts_tx: false,
                 system_databases: &[],
@@ -299,6 +335,11 @@ impl DbKind {
                 on_update: false,
                 routines: false,
                 routine_edit: false,
+                packages: false,
+                types: false,
+                synonyms: false,
+                trigger_edit: false,
+                sequence_edit: false,
                 monitor: true,
                 events: false,
                 view_options: false,
@@ -310,6 +351,8 @@ impl DbKind {
                 slowlog: true,
                 time_zone: false,
                 users: false,
+                jobs: false,
+                containers: false,
                 batch: Batch::None,
                 error_aborts_tx: false,
                 system_databases: &[],
@@ -334,6 +377,11 @@ impl DbKind {
                 on_update: false,
                 routines: false,
                 routine_edit: false,
+                packages: false,
+                types: false,
+                synonyms: false,
+                trigger_edit: false,
+                sequence_edit: false,
                 monitor: true,
                 events: false,
                 view_options: false,
@@ -345,6 +393,8 @@ impl DbKind {
                 slowlog: false,
                 time_zone: false,
                 users: false,
+                jobs: false,
+                containers: false,
                 batch: Batch::None,
                 error_aborts_tx: false,
                 system_databases: &[],
@@ -368,18 +418,25 @@ impl DbKind {
                 column_order: false,
                 on_update: false,
                 routines: true,
-                routine_edit: false,
-                monitor: false,
+                routine_edit: true,
+                packages: true,
+                types: true,
+                synonyms: true,
+                trigger_edit: true,
+                sequence_edit: true,
+                monitor: true,
                 events: false,
                 view_options: false,
                 check_option: true,
-                processes: false,
-                server_status: false,
+                processes: true,
+                server_status: true,
                 variable_scope: false,
                 variable_edit: false,
                 slowlog: false,
                 time_zone: true,
-                users: false,
+                users: true,
+                jobs: true,
+                containers: true,
                 batch: Batch::None,
                 error_aborts_tx: false,
                 system_databases: oracle::SYSTEM_SCHEMAS,
@@ -482,6 +539,8 @@ pub trait Dialer: Send + Sync {
     async fn dial(&self) -> Result<Arc<Forwarder>, crate::error::ApiError>;
     /// 经同样的隧道或代理转发到另一个地址（Sentinel 返回的主节点、Cluster 的其他节点）。
     fn retarget(&self, host: &str, port: u16) -> Arc<dyn Dialer>;
+    /// 同上，转发端口按 HTTP 代理应答 CONNECT，客户端可以继续用真实的主机名核对证书。
+    fn retarget_http(&self, host: &str, port: u16) -> Arc<dyn Dialer>;
 }
 
 /// 经 Sentinel 找到 Redis 主节点：依次询问各个 Sentinel，用第一个回答的。
@@ -503,6 +562,16 @@ pub struct OracleOptions {
     pub role: OracleRole,
     /// Oracle Instant Client 所在目录，为空时由系统查找。
     pub client_dir: String,
+    /// 连接描述（`(DESCRIPTION=…)`，从 tnsnames.ora 选择或直接填写）。不为空时按它连接，
+    /// 主机、端口和服务名只用来显示。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub descriptor: String,
+    /// 钱包所在的目录，加密连接时使用；为空时信任系统的根证书。密码在 [`SslConfig::password`]。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub wallet_dir: String,
+    /// 服务器证书的 DN，核对服务器名称时使用；为空时核对主机名。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cert_dn: String,
 }
 
 impl OracleOptions {
@@ -555,6 +624,8 @@ pub struct ConnectOptions {
     pub cluster: Option<Arc<Vec<(String, u16)>>>,
     /// Oracle 的服务名、角色和客户端库目录。
     pub oracle: OracleOptions,
+    /// Oracle 连接前准备好的转发端口和钱包。
+    pub prepared: Option<Arc<oracle::Prepared>>,
 }
 
 impl ConnectOptions {
@@ -602,6 +673,8 @@ pub struct DbError {
     pub position: Option<usize>,
     /// 连接已经不可用，需要重新连接。
     pub connection_lost: bool,
+    /// 能说清楚原因时（如缺少哪个权限），界面显示它，不显示数据库的原文。
+    pub reason: Option<Box<crate::i18n::Msg>>,
 }
 
 impl DbError {
@@ -610,6 +683,14 @@ impl DbError {
             message: message.into(),
             position: None,
             connection_lost: false,
+            reason: None,
+        }
+    }
+
+    pub fn because(self, reason: crate::i18n::Msg) -> Self {
+        DbError {
+            reason: Some(Box::new(reason)),
+            ..self
         }
     }
 
@@ -786,6 +867,11 @@ pub enum ObjectKind {
     Trigger,
     Event,
     Sequence,
+    /// Oracle 的程序包，包头和包体算一个对象。
+    Package,
+    /// Oracle 的自定义类型，类型头和类型体算一个对象。
+    Type,
+    Synonym,
 }
 
 impl ObjectKind {
@@ -805,13 +891,22 @@ pub struct DbObject {
     pub name: String,
     pub kind: ObjectKind,
     pub comment: String,
-    /// 触发器所属的表。
+    /// 触发器所属的表；同义词指向的对象。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub table: String,
-    /// PostgreSQL 函数、存储过程的参数类型，用来区分同名的重载。
+    /// PostgreSQL 函数、存储过程的参数类型，用来区分同名的重载；公有同义词是 [`PUBLIC_SYNONYM`]。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub args: String,
+    /// 触发器已停用。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    /// 有编译错误，或依赖的对象改过、还没有重新编译（Oracle）。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub invalid: bool,
 }
+
+/// 公有同义词的 `args`。
+pub const PUBLIC_SYNONYM: &str = "PUBLIC";
 
 impl DbObject {
     pub fn new(name: String, kind: ObjectKind, comment: String) -> Self {
@@ -821,6 +916,8 @@ impl DbObject {
             comment,
             table: String::new(),
             args: String::new(),
+            disabled: false,
+            invalid: false,
         }
     }
 }
@@ -1054,12 +1151,26 @@ pub trait Session: Send {
         schema: &str,
         obj: &ObjRef,
     ) -> DbResult<Option<RoutineDef>>;
+    /// 例程、包、类型和触发器最近一次编译的错误，按出现的顺序。
+    async fn unit_errors(&mut self, _database: &str, _obj: &ObjRef) -> DbResult<Vec<UnitError>> {
+        Ok(Vec::new())
+    }
+    /// 序列的选项，不存在时返回 None。
+    async fn sequence_def(
+        &mut self,
+        _database: &str,
+        _schema: &str,
+        _name: &str,
+    ) -> DbResult<Option<SequenceDef>> {
+        Err(DbError::new("unsupported"))
+    }
     /// 服务器上的连接和正在执行的语句，第一列是进程 ID。没有进程列表的数据库返回空表。
     async fn processes(&mut self) -> DbResult<Grid> {
         Ok(Grid::default())
     }
     /// 结束进程；query_only 时只中断正在执行的语句，连接保留。
-    async fn kill(&mut self, _id: u64, _query_only: bool) -> DbResult<()> {
+    /// id 是 [`Session::processes`] 第一列的值。
+    async fn kill(&mut self, _id: &str, _query_only: bool) -> DbResult<()> {
         Err(DbError::new("unsupported"))
     }
     /// 服务器变量（status 为 true 时是状态值），global 选择全局还是当前会话的值。
@@ -1098,7 +1209,52 @@ pub trait Session: Send {
     ) -> DbResult<Option<Vec<String>>> {
         Err(DbError::new("unsupported"))
     }
+    /// 用户拥有的对象，删除时要一起删掉才列出（Oracle）。
+    async fn owned_objects(&mut self, _name: &str) -> DbResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// 编辑定时作业时可以选的内容。
+    async fn job_info(&mut self) -> DbResult<JobInfo> {
+        Err(DbError::new("unsupported"))
+    }
+    /// 能看到的全部定时作业。
+    async fn jobs(&mut self) -> DbResult<Vec<JobItem>> {
+        Err(DbError::new("unsupported"))
+    }
+    /// 一个作业的定义和状态，不存在时返回 None。
+    async fn job(&mut self, _owner: &str, _name: &str) -> DbResult<Option<JobDetail>> {
+        Err(DbError::new("unsupported"))
+    }
+    /// 作业的运行记录，新的在前。
+    async fn job_runs(&mut self, _owner: &str, _name: &str) -> DbResult<Vec<JobRun>> {
+        Err(DbError::new("unsupported"))
+    }
+    /// 实例里的可插拔数据库，不是 CDB 时为空。
+    async fn containers(&mut self) -> DbResult<Vec<Pdb>> {
+        Ok(Vec::new())
+    }
     async fn close(self: Box<Self>);
+}
+
+/// 一个可插拔数据库（PDB）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pdb {
+    pub name: String,
+    /// 打开状态，如 READ WRITE、READ ONLY、MOUNTED。
+    pub open_mode: String,
+    /// 只允许有 RESTRICTED SESSION 权限的用户连接。
+    pub restricted: bool,
+    /// 连接用的服务名，默认的服务排在最前；没有打开时为空。
+    pub services: Vec<String>,
+    /// 当前连接所在的。
+    pub current: bool,
+}
+
+/// 数字形式的进程 ID。
+pub fn process_id(id: &str) -> DbResult<u64> {
+    id.parse()
+        .map_err(|_| DbError::new(format!("invalid process id: {id}")))
 }
 
 /// 列名和文本值组成的表格，列由数据库决定。
@@ -1339,6 +1495,7 @@ mod tests {
             tls_host: String::new(),
             dialer: None,
             forward: None,
+            prepared: None,
             sentinel: None,
             cluster: None,
             oracle: Default::default(),

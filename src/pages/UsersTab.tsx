@@ -1,18 +1,19 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { Check, Copy, FileCode, Loader2, Lock, Plus, RefreshCw, Save, Search, ShieldCheck, Trash2, User, UserPlus, Users, X } from "lucide-react";
+import { Check, Copy, FileCode, KeyRound, Loader2, Lock, Plus, RefreshCw, Save, Search, ShieldCheck, Trash2, User, UserPlus, Users, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import ConnFlags from "../components/ConnFlags";
 import { DbIcon, sortDbs, useDbOptions } from "../components/ConnOptions";
 import { SqlViewer } from "../components/SqlEditor";
+import { useObjectActions } from "../components/ObjectActions";
 import { Button, ComboInput, Confirm, cx, Dialog, Empty, Field, IconButton, Input, PasswordInput, Segmented, Select, SwitchRow, Tag } from "../components/ui";
 import { dbApi, errorMessage, fileApi, userApi } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
-import { formatDuration } from "../lib/format";
+import { formatBytes, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isHotkey, useKeymap } from "../lib/keys";
 import { isRelation } from "../lib/objects";
 import { useToast } from "../lib/store";
-import type { ConnView, DbObject, DefaultGrant, DefaultObject, DropUserPlan, Grant, GrantLevel, RoleGrant, UserDef, UserInfo, UserItem } from "../lib/types";
+import type { ConnView, DbObject, DefaultGrant, DefaultObject, DropUserPlan, Grant, GrantLevel, Quota, RoleGrant, UserDef, UserInfo, UserItem } from "../lib/types";
 
 interface Props {
   conn: ConnView;
@@ -22,12 +23,22 @@ interface Props {
 type Page = "general" | "server" | "objects" | "defaults" | "roles" | "sql";
 /** 选中的账户；new、newRole 表示正在新建用户或角色。 */
 type Pick = { name: string; host: string } | "new" | "newRole";
+/** 连到 Oracle 的根容器时授权的范围。 */
+type Scope = "all" | "current";
 
-const newUser = (info: UserInfo, role: boolean): UserDef => ({
+/** 存在密码文件里的权限，不能转授。 */
+const NO_ADMIN_OPTION = ["SYSDBA", "SYSOPER", "SYSBACKUP", "SYSDG", "SYSKM"];
+/** Oracle 里代表所有用户，没有密码，不能删除。 */
+const PUBLIC = "PUBLIC";
+/** 一次最多显示的授权，Oracle 的 PUBLIC 和自带的角色有几千项。 */
+const MAX_GRANTS = 200;
+const MAX_LINES = 500;
+
+const newUser = (info: UserInfo, role: boolean, scope: Scope): UserDef => ({
   name: "",
   host: info.host && !(role && !info.roleHost) ? "%" : "",
-  // 有主机部分的数据库用 CREATE ROLE 建角色，其他的是不能登录的角色。
-  role: role && info.host,
+  // 有登录属性的数据库里角色和用户是一回事，其他的用 CREATE ROLE 建角色。
+  role: role && !info.roleAttrs,
   plugin: "",
   password: "",
   expire: "",
@@ -54,6 +65,15 @@ const newUser = (info: UserInfo, role: boolean): UserDef => ({
   maxUpdates: 0,
   maxConnections: 0,
   maxUserConnections: 0,
+  passwordSet: false,
+  defaultTablespace: "",
+  tempTablespace: "",
+  profile: "",
+  quotas: [],
+  globalAdmin: [],
+  scope: info.scopes ? scope : "",
+  inherited: { global: [], grants: [], roles: [] },
+  others: [],
 });
 
 const sameAccount = (a: Pick | null, b: { name: string; host: string }) => !!a && typeof a === "object" && a.name === b.name && a.host === b.host;
@@ -69,6 +89,7 @@ export default function UsersTab({ conn, onDirty }: Props) {
   const toast = useToast();
   const km = useKeymap();
   const db = useDb();
+  const actions = useObjectActions();
   const ro = !!conn.readOnly;
   const openInfo = db.states[conn.id]?.info;
   const [info, setInfo] = useState<UserInfo | null>(null);
@@ -84,6 +105,7 @@ export default function UsersTab({ conn, onDirty }: Props) {
   const [userLoading, setUserLoading] = useState(false);
   /** PostgreSQL 读取和保存对象授权所在的数据库。 */
   const [database, setDatabase] = useState("");
+  const [scope, setScope] = useState<Scope>("all");
   const [page, setPage] = useState<Page>("general");
   const [sql, setSql] = useState<{ sql: string[] } | { error: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -118,14 +140,14 @@ export default function UsersTab({ conn, onDirty }: Props) {
     if (!database && openInfo?.database) setDatabase(openInfo.database);
   }, [openInfo?.database]);
 
-  const loadUser = async (p: Pick, dbName = database) => {
+  const loadUser = async (p: Pick, dbName = database, grantScope = scope) => {
     if (!info) return;
     const n = ++loadSeq.current;
     setPick(p);
     setConfirmPw("");
     setSql(null);
     if (typeof p !== "object") {
-      const u = newUser(info, p === "newRole");
+      const u = newUser(info, p === "newRole", grantScope);
       setOriginal(null);
       setInitial(u);
       setDef(u);
@@ -134,7 +156,7 @@ export default function UsersTab({ conn, onDirty }: Props) {
     }
     setUserLoading(true);
     try {
-      const u = await userApi.load(conn.id, info.perDatabase ? dbName : "", p.name, p.host);
+      const u = await userApi.load(conn.id, info.perDatabase ? dbName : info.scopes ? grantScope : "", p.name, p.host);
       if (n !== loadSeq.current) return;
       setOriginal(u);
       setInitial(u);
@@ -150,11 +172,26 @@ export default function UsersTab({ conn, onDirty }: Props) {
     }
   };
 
-  const defKey = JSON.stringify(def);
-  const dirty = !!def && (defKey !== JSON.stringify(initial) || confirmPw !== "");
+  const defKey = useMemo(() => JSON.stringify(def), [def]);
+  const initialKey = useMemo(() => JSON.stringify(initial), [initial]);
+  const dirty = !!def && (defKey !== initialKey || confirmPw !== "");
   useEffect(() => onDirty(dirty), [dirty]);
 
   const guard = (fn: () => void) => (dirty ? setPending(() => fn) : fn());
+
+  const changeScope = (s: Scope) => {
+    if (s === scope) return;
+    // 新建的账户还没有授权，直接换范围，填好的内容保留。
+    if (pick && typeof pick !== "object") {
+      setScope(s);
+      setDef((d) => d && { ...d, scope: s });
+      setInitial((d) => d && { ...d, scope: s });
+    } else
+      guard(() => {
+        setScope(s);
+        if (pick) loadUser(pick, database, s);
+      });
+  };
 
   const req = () => ({ database: info?.perDatabase ? database : "", original, user: def! });
 
@@ -188,6 +225,8 @@ export default function UsersTab({ conn, onDirty }: Props) {
       const r = await userApi.save(conn.id, req());
       toast.success(t("users.saved", { time: formatDuration(r.elapsedMs) }));
       const host = !info?.host || (def.role && !info.roleHost) ? "" : def.host.trim() || "%";
+      // 用户就是模式时，对象树里要多出新建的这个。
+      if (!original && !def.role && conn.caps.databasesAreSchemas) void db.refresh(conn.id);
       await loadList();
       await loadUser({ name: def.name.trim(), host });
     } catch (e) {
@@ -205,6 +244,7 @@ export default function UsersTab({ conn, onDirty }: Props) {
     setDef(null);
     setOriginal(null);
     setInitial(null);
+    if (!original.role && conn.caps.databasesAreSchemas) actions.notify({ conn, database: original.name, schema: "" }, { type: "dropDatabase", name: original.name });
     await loadList();
   };
 
@@ -242,6 +282,8 @@ export default function UsersTab({ conn, onDirty }: Props) {
     "sql",
   ];
   const isRole = !!def && (def.role || (info.roleAttrs && !def.login));
+  const isPublic = info.fixedName && def?.name === PUBLIC;
+  const pageLabel = (p: Page) => t(p === "server" && info.privilegeOptions ? "users.page.system" : `users.page.${p}`);
 
   return (
     <div className="flex min-h-0 flex-1" onKeyDown={onKey}>
@@ -288,6 +330,7 @@ export default function UsersTab({ conn, onDirty }: Props) {
               {u.host && <span className="min-w-0 shrink truncate text-xs text-muted">@{u.host}</span>}
               <span className="flex-1" />
               {u.current && <Tag>{t("users.current")}</Tag>}
+              {u.system && <Tag>{t("common.system")}</Tag>}
               {u.role && <Tag>{t("users.role")}</Tag>}
             </button>
           ))}
@@ -305,12 +348,12 @@ export default function UsersTab({ conn, onDirty }: Props) {
           </div>
         ) : (
           <>
-            <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
-              <Segmented className="h-7.5" value={page} onChange={setPage} options={pages.map((p) => ({ value: p, label: t(`users.page.${p}`) }))} />
+            <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1.5">
+              <Segmented className="h-7.5" value={page} onChange={setPage} options={pages.map((p) => ({ value: p, label: pageLabel(p) }))} />
               <Button size="sm" variant="primary" icon={saving ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />} disabled={!dirty || ro || saving} onClick={requestSave}>
                 {t("design.save")}
               </Button>
-              {original && (
+              {original && !isPublic && (
                 <Button size="sm" icon={<Trash2 size={13} />} disabled={ro} onClick={() => setDropping(true)}>
                   {t(isRole ? "users.dropRole" : "users.drop")}
                 </Button>
@@ -329,6 +372,21 @@ export default function UsersTab({ conn, onDirty }: Props) {
               <span className="flex-1" />
               <ConnFlags conn={conn} />
             </div>
+            {info.scopes && (page === "server" || page === "objects" || page === "roles") && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted">
+                {t("users.scope")}
+                <Segmented
+                  className="h-7"
+                  value={scope}
+                  onChange={changeScope}
+                  options={[
+                    { value: "all", label: t("users.scope.all") },
+                    { value: "current", label: t("users.scope.current") },
+                  ]}
+                />
+                <span className="min-w-0 truncate">{t(scope === "all" ? "users.scopeAllHint" : "users.scopeCurrentHint")}</span>
+              </div>
+            )}
             <div className="min-h-0 flex-1 overflow-y-auto">
               {page === "general" ? (
                 <General info={info} def={def} isNew={!original} confirmPw={confirmPw} onConfirmPw={setConfirmPw} set={set} />
@@ -461,6 +519,20 @@ function General({
   const { t } = useI18n();
   const plugins = def.plugin && !info.plugins.includes(def.plugin) ? [def.plugin, ...info.plugins] : info.plugins;
   const mismatch = confirmPw !== "" && confirmPw !== def.password;
+  const isPublic = info.fixedName && def.name === PUBLIC;
+  // 角色有没有密码由开关决定，其他数据库的角色没有密码。
+  const showPassword = def.role ? info.rolePassword && !isPublic : true;
+  const showExpired = !def.role && (info.passwordExpire || info.profiles.length > 0);
+  const showLock = !def.role && info.lock;
+  const passwordHint = def.role
+    ? def.passwordSet && !isNew
+      ? t("users.rolePasswordKeep")
+      : undefined
+    : isNew
+      ? info.noAuthentication
+        ? t("users.noPasswordHint")
+        : undefined
+      : t("users.passwordKeep");
   const count = (v: string) => Math.max(0, Math.trunc(Number(v) || 0));
   const limits: { key: "maxQueries" | "maxUpdates" | "maxConnections" | "maxUserConnections"; label: string }[] = [
     { key: "maxQueries", label: t("users.maxQueries") },
@@ -472,8 +544,13 @@ function General({
     <>
       <Section title={t("users.account")}>
         <div className="grid max-w-3xl grid-cols-2 gap-3">
-          <Field label={info.roleAttrs || def.role ? t("users.roleName") : t("users.name")}>
-            <Input value={def.name} autoFocus={isNew} onChange={(e) => set({ name: e.target.value })} />
+          <Field label={info.roleAttrs || def.role ? t("users.roleName") : t("users.name")} hint={isNew && info.scopes ? t("users.commonHint") : undefined}>
+            <Input
+              value={def.name}
+              autoFocus={isNew}
+              disabled={info.fixedName && !isNew}
+              onChange={(e) => set({ name: info.fixedName ? e.target.value.toUpperCase() : e.target.value })}
+            />
           </Field>
           {info.host && (!def.role || info.roleHost) && (
             <Field label={t("users.host")} hint={t("users.hostHint")}>
@@ -495,17 +572,34 @@ function General({
             </Field>
           )}
         </div>
-        {def.role && <div className="mt-2 text-xs text-muted">{t("users.roleHint")}</div>}
+        {def.role && <div className="mt-2 text-xs text-muted">{t(isPublic ? "users.publicHint" : info.rolePassword ? "users.roleHintPassword" : "users.roleHint")}</div>}
       </Section>
-      {!def.role && (
+      {showPassword && (
         <Section title={t("users.password")}>
+          {def.role && (
+            <div className="mb-3 max-w-3xl">
+              <SwitchRow
+                title={t("users.rolePassword")}
+                desc={t("users.rolePasswordDesc")}
+                checked={def.passwordSet}
+                onChange={(passwordSet) => {
+                  set(passwordSet ? { passwordSet } : { passwordSet, password: "" });
+                  if (!passwordSet) onConfirmPw("");
+                }}
+              />
+            </div>
+          )}
           <div className="grid max-w-3xl grid-cols-2 gap-3">
-            <Field label={t("users.newPassword")} hint={isNew ? undefined : t("users.passwordKeep")}>
-              <PasswordInput value={def.password} autoComplete="new-password" onChange={(e) => set({ password: e.target.value })} />
-            </Field>
-            <Field label={t("users.passwordConfirm")} error={mismatch ? t("users.passwordMismatch") : undefined}>
-              <PasswordInput value={confirmPw} invalid={mismatch} autoComplete="new-password" onChange={(e) => onConfirmPw(e.target.value)} />
-            </Field>
+            {(!def.role || def.passwordSet) && (
+              <>
+                <Field label={t("users.newPassword")} hint={passwordHint}>
+                  <PasswordInput value={def.password} autoComplete="new-password" onChange={(e) => set({ password: e.target.value })} />
+                </Field>
+                <Field label={t("users.passwordConfirm")} error={mismatch ? t("users.passwordMismatch") : undefined}>
+                  <PasswordInput value={confirmPw} invalid={mismatch} autoComplete="new-password" onChange={(e) => onConfirmPw(e.target.value)} />
+                </Field>
+              </>
+            )}
             {info.passwordExpire && (
               <Field label={t("users.expire")}>
                 <Select
@@ -530,14 +624,15 @@ function General({
               </Field>
             )}
           </div>
-          {(info.passwordExpire || info.lock) && (
+          {(showExpired || showLock) && (
             <div className="mt-3 grid max-w-3xl gap-1">
-              {info.passwordExpire && <SwitchRow title={t("users.expired")} desc={t("users.expiredDesc")} checked={def.expired} onChange={(expired) => set({ expired })} />}
-              {info.lock && <SwitchRow title={t("users.locked")} desc={t("users.lockedDesc")} checked={def.locked} onChange={(locked) => set({ locked })} />}
+              {showExpired && <SwitchRow title={t("users.expired")} desc={t("users.expiredDesc")} checked={def.expired} onChange={(expired) => set({ expired })} />}
+              {showLock && <SwitchRow title={t("users.locked")} desc={t("users.lockedDesc")} checked={def.locked} onChange={(locked) => set({ locked })} />}
             </div>
           )}
         </Section>
       )}
+      {info.profiles.length > 0 && !def.role && <Storage info={info} def={def} set={set} />}
       {info.resourceLimits && !def.role && (
         <Section title={t("users.limits")}>
           <div className="grid max-w-3xl grid-cols-2 gap-3">
@@ -572,6 +667,128 @@ function General({
   );
 }
 
+/** Oracle 用户的表空间、配额和概要文件。 */
+function Storage({ info, def, set }: { info: UserInfo; def: UserDef; set: (patch: Partial<UserDef>) => void }) {
+  const { t } = useI18n();
+  const [space, setSpace] = useState("");
+  const options = (list: string[], current: string) => [
+    // 已有的用户总有一个值，只有新建时可以不选。
+    ...(current ? [] : [{ value: "", label: t("users.databaseDefault") }]),
+    ...(current && !list.includes(current) ? [current, ...list] : list).map((v) => ({ value: v, label: v })),
+  ];
+  const left = info.tablespaces.filter((s) => !def.quotas.some((q) => q.tablespace === s));
+  const picked = left.includes(space) ? space : (left[0] ?? "");
+  const update = (tablespace: string, patch: Partial<Quota>) => set({ quotas: def.quotas.map((q) => (q.tablespace === tablespace ? { ...q, ...patch } : q)) });
+  return (
+    <Section title={t("users.storage")}>
+      <div className="grid max-w-3xl grid-cols-2 gap-3">
+        <Field label={t("users.defaultTablespace")}>
+          <Select value={def.defaultTablespace} options={options(info.tablespaces, def.defaultTablespace)} onChange={(defaultTablespace) => set({ defaultTablespace })} />
+        </Field>
+        <Field label={t("users.tempTablespace")}>
+          <Select value={def.tempTablespace} options={options(info.tempTablespaces, def.tempTablespace)} onChange={(tempTablespace) => set({ tempTablespace })} />
+        </Field>
+        <Field label={t("users.profile")} hint={t("users.profileHint")}>
+          <Select value={def.profile} options={options(info.profiles, def.profile)} onChange={(profile) => set({ profile })} />
+        </Field>
+      </div>
+      <div className="mt-4 mb-1 text-xs font-medium text-muted">{t("users.quotas")}</div>
+      <div className="mb-2 text-xs text-muted">{t("users.quotaHint")}</div>
+      {left.length > 0 && (
+        <div className="mb-2 flex max-w-3xl items-center gap-2">
+          <Select className="w-64" size="sm" value={picked} options={left.map((v) => ({ value: v, label: v }))} onChange={setSpace} />
+          <Button
+            size="sm"
+            icon={<Plus size={13} />}
+            onClick={() => set({ quotas: [...def.quotas, { tablespace: picked, limit: "UNLIMITED", used: 0 }].sort((a, b) => a.tablespace.localeCompare(b.tablespace)) })}
+          >
+            {t("users.add")}
+          </Button>
+        </div>
+      )}
+      {def.quotas.length > 0 && (
+        <div className="max-w-3xl rounded-lg border border-line">
+          {def.quotas.map((q) => (
+            <div key={q.tablespace} className="flex h-10 items-center gap-2 border-b border-line px-3 last:border-b-0">
+              <span className="min-w-0 flex-1 truncate font-mono text-[13px]">{q.tablespace}</span>
+              <span className="text-xs text-muted">{t("users.quotaUsed", { size: formatBytes(q.used) })}</span>
+              <div className="w-40">
+                <Input mono className="h-7.5" value={q.limit} placeholder="UNLIMITED" onChange={(e) => update(q.tablespace, { limit: e.target.value.toUpperCase() })} />
+              </div>
+              <IconButton label={t("users.removeQuota")} size="sm" tone="danger" onClick={() => set({ quotas: def.quotas.filter((x) => x.tablespace !== q.tablespace) })}>
+                <X size={14} />
+              </IconButton>
+            </div>
+          ))}
+        </div>
+      )}
+    </Section>
+  );
+}
+
+/** 一项权限；canGrant 时勾选后在旁边单独设置能不能转授。 */
+function PrivilegeItem({
+  name,
+  comment,
+  checked,
+  canGrant,
+  grantable,
+  onChange,
+  onGrantable,
+}: {
+  name: string;
+  comment?: string;
+  checked: boolean;
+  canGrant: boolean;
+  grantable: boolean;
+  onChange: (v: boolean) => void;
+  onGrantable: (v: boolean) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="flex min-w-0 items-center gap-1">
+      <div className="min-w-0">
+        <CheckItem checked={checked} label={name} title={comment || name} onChange={onChange} />
+      </div>
+      {checked && canGrant && (
+        <button
+          type="button"
+          aria-pressed={grantable}
+          title={t(grantable ? "users.grantableOn" : "users.grantableOff")}
+          className={cx(
+            "flex shrink-0 items-center gap-1 rounded px-1.5 text-[11px] leading-5",
+            grantable ? "bg-accent/10 text-accent" : "text-muted/70 hover:bg-subtle hover:text-ink",
+          )}
+          onClick={() => onGrantable(!grantable)}
+        >
+          <KeyRound size={11} />
+          {t("users.grantOption")}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** 只能查看的授权，每行一项。 */
+function ReadonlyLines({ title, hint, lines }: { title: string; hint: string; lines: string[] }) {
+  const { t } = useI18n();
+  if (!lines.length) return null;
+  return (
+    <div className="mt-4">
+      <div className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted">
+        <Lock size={12} />
+        {title}
+        <Tag>{lines.length}</Tag>
+      </div>
+      <div className="mb-2 text-xs text-muted">{hint}</div>
+      <pre className="max-h-60 overflow-auto rounded-lg border border-line bg-subtle/40 px-3 py-2 font-mono text-xs leading-5 selectable">
+        {lines.slice(0, MAX_LINES).join("\n")}
+        {lines.length > MAX_LINES && `\n${t("users.moreItems", { count: lines.length - MAX_LINES })}`}
+      </pre>
+    </div>
+  );
+}
+
 function CheckItem({ checked, label, title, onChange }: { checked: boolean; label: ReactNode; title?: string; onChange: (v: boolean) => void }) {
   return (
     <label className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-[13px] hover:bg-subtle" title={title}>
@@ -590,6 +807,8 @@ function ServerPrivileges({ info, def, set }: { info: UserInfo; def: UserDef; se
   }, [info.global, def.global]);
   const s = q.trim().toLowerCase();
   const shown = all.filter((p) => !s || p.name.toLowerCase().includes(s) || p.comment.toLowerCase().includes(s));
+  // 去掉一项权限时，它的转授也一起去掉。
+  const setGlobal = (global: string[]) => set(info.privilegeOptions ? { global, globalAdmin: def.globalAdmin.filter((p) => global.includes(p)) } : { global });
   return (
     <div className="px-4 py-3">
       <div className="mb-3 flex items-center gap-2">
@@ -600,20 +819,38 @@ function ServerPrivileges({ info, def, set }: { info: UserInfo; def: UserDef; se
           onChange={(e) => setQ(e.target.value)}
           suffix={<Search size={13} className="mr-1.5 text-muted" />}
         />
-        <Button size="sm" onClick={() => set({ global: [...new Set([...def.global, ...shown.map((p) => p.name)])].sort() })}>
+        <Button size="sm" onClick={() => setGlobal([...new Set([...def.global, ...shown.map((p) => p.name)])].sort())}>
           {t("users.selectAll")}
         </Button>
-        <Button size="sm" onClick={() => set({ global: def.global.filter((p) => !shown.some((x) => x.name === p)) })}>
+        <Button size="sm" onClick={() => setGlobal(def.global.filter((p) => !shown.some((x) => x.name === p)))}>
           {t("users.selectNone")}
         </Button>
         <span className="flex-1" />
-        <CheckItem checked={def.globalGrant} label={t("users.grantOption")} onChange={(globalGrant) => set({ globalGrant })} />
+        {!info.privilegeOptions && <CheckItem checked={def.globalGrant} label={t("users.grantOption")} onChange={(globalGrant) => set({ globalGrant })} />}
       </div>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-x-3">
-        {shown.map((p) => (
-          <CheckItem key={p.name} checked={def.global.includes(p.name)} label={p.name} title={p.comment || undefined} onChange={(on) => set({ global: toggle(def.global, p.name, on) })} />
-        ))}
-      </div>
+      {info.privilegeOptions ? (
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(20rem,1fr))] gap-x-3">
+          {shown.map((p) => (
+            <PrivilegeItem
+              key={p.name}
+              name={p.name}
+              comment={p.comment}
+              checked={def.global.includes(p.name)}
+              canGrant={!NO_ADMIN_OPTION.includes(p.name)}
+              grantable={def.globalAdmin.includes(p.name)}
+              onChange={(on) => setGlobal(toggle(def.global, p.name, on))}
+              onGrantable={(on) => set({ globalAdmin: toggle(def.globalAdmin, p.name, on) })}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(15rem,1fr))] gap-x-3">
+          {shown.map((p) => (
+            <CheckItem key={p.name} checked={def.global.includes(p.name)} label={p.name} title={p.comment || undefined} onChange={(on) => setGlobal(toggle(def.global, p.name, on))} />
+          ))}
+        </div>
+      )}
+      <ReadonlyLines title={t("users.inherited")} hint={t("users.inheritedHint")} lines={def.inherited.global.filter((p) => p.toLowerCase().includes(s))} />
     </div>
   );
 }
@@ -626,6 +863,8 @@ function grantTarget(g: Grant, quote: (s: string) => string, schemas: boolean) {
   switch (g.level) {
     case "database":
       return quote(g.database);
+    case "directory":
+      return quote(g.name);
     case "schema":
     case "allTables":
       return quote(g.schema);
@@ -663,19 +902,33 @@ function ObjectPrivileges({
 }) {
   const { t } = useI18n();
   const dbOptions = useDbOptions(conn, databases);
+  const [q, setQ] = useState("");
   const update = (key: string, patch: Partial<Grant>) => set({ grants: def.grants.map((g) => (grantKey(g) === key ? { ...g, ...patch } : g)) });
   const quote = (s: string) => (conn.kind === "mysql" ? `\`${s}\`` : `"${s}"`);
   const order = (l: GrantLevel) => info.levels.findIndex((x) => x.level === l);
   // 对象授权属于某个数据库时，只显示所选数据库里的，库一级的授权都显示。
-  const shown = def.grants
-    .filter((g) => !info.perDatabase || g.level === "database" || g.database === database)
+  const s = q.trim().toLowerCase();
+  const target = (g: Grant) => grantTarget(g, quote, conn.caps.schemas);
+  const found = def.grants
+    .filter((g) => (!info.perDatabase || g.level === "database" || g.database === database) && (!s || target(g).replaceAll('"', "").toLowerCase().includes(s)))
     .sort((a, b) => order(a.level) - order(b.level));
+  const shown = found.slice(0, MAX_GRANTS);
+  const match = (line: string) => line.replaceAll('"', "").toLowerCase().includes(s);
   return (
     <div className="px-4 py-3">
       <div className="mb-3 flex items-center gap-2">
         <Button size="sm" icon={<Plus size={13} />} onClick={onAdd}>
           {t("users.addGrant")}
         </Button>
+        {(def.grants.length > 5 || q) && (
+          <Input
+            className="h-7.5 w-60 text-[13px]"
+            placeholder={t("users.searchGrant")}
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            suffix={<Search size={13} className="mr-1.5 text-muted" />}
+          />
+        )}
         {info.perDatabase && (
           <>
             <span className="ml-3 text-xs text-muted">{t("users.tablesIn")}</span>
@@ -694,19 +947,21 @@ function ObjectPrivileges({
             const level = info.levels.find((l) => l.level === g.level);
             const base = level?.privileges ?? [];
             const names = [...base, ...g.privileges.filter((p) => !base.includes(p))];
-            const wildcard = g.level === "database" && !info.perDatabase && hasWildcard(g.database);
+            const wildcard = g.level === "database" && !info.perDatabase && !conn.caps.databasesAreSchemas && hasWildcard(g.database);
+            // Oracle 的对象权限不能让角色转授，模式级的可以。
+            const canGrant = !!level?.grantOption && (!def.role || def.name === PUBLIC || g.level === "database");
             return (
-              <div key={key} className="rounded-lg border border-line">
+              <div key={key} className="min-w-0 rounded-lg border border-line">
                 <div className="flex h-9 items-center gap-2 border-b border-line bg-subtle/40 px-3">
-                  <Tag>{t(`users.level.${g.level}`)}</Tag>
-                  <span className="min-w-0 truncate font-mono text-[13px]">{grantTarget(g, quote, conn.caps.schemas)}</span>
+                  <Tag>{levelLabel(conn, g.level, t)}</Tag>
+                  <span className="min-w-0 truncate font-mono text-[13px]">{target(g)}</span>
                   {wildcard && (
                     <span title={t("users.wildcardHint")}>
                       <Tag>{t("users.wildcard")}</Tag>
                     </span>
                   )}
                   <span className="flex-1" />
-                  {level?.grantOption && <CheckItem checked={g.grantOption} label={t("users.grantOption")} onChange={(grantOption) => update(key, { grantOption })} />}
+                  {level?.grantOption && !info.privilegeOptions && <CheckItem checked={g.grantOption} label={t("users.grantOption")} onChange={(grantOption) => update(key, { grantOption })} />}
                   <IconButton label={t("users.selectAll")} size="sm" onClick={() => update(key, { privileges: [...names].sort() })}>
                     <Check size={14} />
                   </IconButton>
@@ -714,19 +969,38 @@ function ObjectPrivileges({
                     <X size={14} />
                   </IconButton>
                 </div>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] gap-x-3 px-2 py-1.5">
-                  {names.map((p) => (
-                    <CheckItem key={p} checked={g.privileges.includes(p)} label={p} onChange={(on) => update(key, { privileges: toggle(g.privileges, p, on) })} />
-                  ))}
+                <div className={cx("grid gap-x-3 px-2 py-1.5", info.privilegeOptions ? "grid-cols-[repeat(auto-fill,minmax(16rem,1fr))]" : "grid-cols-[repeat(auto-fill,minmax(12rem,1fr))]")}>
+                  {names.map((p) =>
+                    info.privilegeOptions ? (
+                      <PrivilegeItem
+                        key={p}
+                        name={p}
+                        checked={g.privileges.includes(p)}
+                        canGrant={canGrant}
+                        grantable={g.grantable.includes(p)}
+                        onChange={(on) => update(key, { privileges: toggle(g.privileges, p, on), grantable: on ? g.grantable : g.grantable.filter((x) => x !== p) })}
+                        onGrantable={(on) => update(key, { grantable: toggle(g.grantable, p, on) })}
+                      />
+                    ) : (
+                      <CheckItem key={p} checked={g.privileges.includes(p)} label={p} onChange={(on) => update(key, { privileges: toggle(g.privileges, p, on) })} />
+                    ),
+                  )}
                 </div>
               </div>
             );
           })}
+          {found.length > shown.length && <div className="py-2 text-center text-xs text-muted">{t("users.moreGrants", { count: found.length - shown.length })}</div>}
         </div>
       )}
+      <ReadonlyLines title={t("users.others")} hint={t("users.othersHint")} lines={def.others.filter(match)} />
+      <ReadonlyLines title={t("users.inherited")} hint={t("users.inheritedHint")} lines={def.inherited.grants.filter(match)} />
     </div>
   );
 }
+
+/** 授权范围的名称，模式当作数据库一层时显示成模式。 */
+const levelLabel = (conn: ConnView, level: GrantLevel, t: ReturnType<typeof useI18n>["t"]) =>
+  t(level === "database" && conn.caps.databasesAreSchemas ? "users.level.schema" : `users.level.${level}`);
 
 /** 添加授权时这一级要选的对象。 */
 const objectFilter: Partial<Record<GrantLevel, (o: DbObject) => boolean>> = {
@@ -735,13 +1009,20 @@ const objectFilter: Partial<Record<GrantLevel, (o: DbObject) => boolean>> = {
   sequence: (o) => o.kind === "sequence",
   function: (o) => o.kind === "function",
   procedure: (o) => o.kind === "procedure",
+  package: (o) => o.kind === "package",
+  type: (o) => o.kind === "type",
+  // 目录不属于模式，不在对象列表里，只能输入名称。
+  directory: () => false,
 };
 
-const objectLabel: Partial<Record<GrantLevel, "users.object.sequence" | "users.object.function" | "users.object.procedure">> = {
+const objectLabel = {
   sequence: "users.object.sequence",
   function: "users.object.function",
   procedure: "users.object.procedure",
-};
+  package: "users.object.package",
+  type: "users.object.type",
+  directory: "users.object.directory",
+} as const;
 
 function AddGrant({
   conn,
@@ -776,7 +1057,10 @@ function AddGrant({
   const dbList = sortDbs(conn, databases.filter((d) => !(pickUngranted && ungranted && granted.has(d))));
   const dbGrouped = dbList.some((d) => d.group);
   const dbGroupOf = new Map(dbList.map((d) => [d.name, d.group || t("conn.ungrouped")]));
-  const objDb = (fixedDb ? database : dbName).trim();
+  const asSchema = conn.caps.databasesAreSchemas;
+  const directory = level === "directory";
+  const dbLabel = t(asSchema ? "users.schema" : "users.database");
+  const objDb = directory ? "" : (fixedDb ? database : dbName).trim();
   const needSchema = conn.caps.schemas && level !== "database";
   const filter = objectFilter[level];
   const s = schema.trim();
@@ -784,7 +1068,7 @@ function AddGrant({
   const schemas = db.schemas[cacheKey(conn.id, objDb)] ?? [];
   const objects = db.objects[cacheKey(conn.id, objDb, s)] ?? [];
   const routine = level === "function" || level === "procedure";
-  const options = filter ? objects.filter(filter).map((o) => (routine && o.args !== undefined ? `${o.name}(${o.args})` : o.name)) : [];
+  const options = filter ? objects.filter(filter).map((o) => (routine && !asSchema && o.args !== undefined ? `${o.name}(${o.args})` : o.name)) : [];
 
   useEffect(() => {
     if (needSchema && objDb) db.loadSchemas(conn.id, objDb);
@@ -820,8 +1104,9 @@ function AddGrant({
     args: m ? m[2].trim() : "",
     privileges: [],
     grantOption: false,
+    grantable: [],
   };
-  const ready = !!g.database && (!needSchema || !!g.schema) && (!filter || !!g.name) && (level !== "column" || !!g.column);
+  const ready = (directory || !!g.database) && (!needSchema || !!g.schema) && (!filter || !!g.name) && (level !== "column" || !!g.column);
   const exists = grants.some((x) => grantKey(x) === grantKey(g));
 
   return (
@@ -840,24 +1125,24 @@ function AddGrant({
     >
       <div className="grid gap-3 pb-2">
         <Field label={t("users.level")}>
-          <Select value={level} options={info.levels.map((l) => ({ value: l.level, label: t(`users.level.${l.level}`) }))} onChange={setLevel} />
+          <Select value={level} options={info.levels.map((l) => ({ value: l.level, label: levelLabel(conn, l.level, t) }))} onChange={setLevel} />
         </Field>
-        {fixedDb ? (
+        {directory ? null : fixedDb ? (
           <Field label={t("users.database")}>
             <Input value={database} disabled />
           </Field>
         ) : (
           <Field
-            label={t("users.database")}
+            label={dbLabel}
             extra={
               pickUngranted && (
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted" title={t("users.ungrantedOnlyHint")}>
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted" title={t(asSchema ? "users.ungrantedSchemaHint" : "users.ungrantedOnlyHint")}>
                   <input type="checkbox" className="accent-[var(--color-accent)]" checked={ungranted} onChange={(e) => setUngranted(e.target.checked)} />
                   {t("users.ungrantedOnly")}
                 </label>
               )
             }
-            hint={!info.perDatabase && level === "database" ? t("users.databaseHint") : undefined}
+            hint={!info.perDatabase && !asSchema && level === "database" ? t("users.databaseHint") : undefined}
           >
             <ComboInput
               value={dbName}
@@ -880,7 +1165,7 @@ function AddGrant({
           </Field>
         )}
         {filter && (
-          <Field label={t(objectLabel[level] ?? "users.object.table")} hint={routine && conn.caps.schemas ? t("users.routineHint") : undefined}>
+          <Field label={t(level in objectLabel ? objectLabel[level as keyof typeof objectLabel] : "users.object.table")} hint={routine && conn.caps.schemas ? t("users.routineHint") : undefined}>
             <ComboInput value={name} options={options} onChange={setName} />
           </Field>
         )}
@@ -900,7 +1185,7 @@ function RolesPage({ info, def, list, set }: { info: UserInfo; def: UserDef; lis
   const { t } = useI18n();
   const self = (u: UserItem) => u.name === def.name && u.host === def.host;
   // 有成员关系的数据库里任何角色都可以授予，否则只能授予角色账户。
-  const roleCandidates = list.filter((u) => (info.members || u.role) && !self(u) && !def.roles.some((r) => roleKey(r) === roleKey(u)));
+  const roleCandidates = list.filter((u) => (info.members || u.role) && !(info.fixedName && u.name === PUBLIC) && !self(u) && !def.roles.some((r) => roleKey(r) === roleKey(u)));
   const memberCandidates = list.filter((u) => !self(u) && !def.members.some((r) => roleKey(r) === roleKey(u)));
   return (
     <>
@@ -909,12 +1194,15 @@ function RolesPage({ info, def, list, set }: { info: UserInfo; def: UserDef; lis
           <RoleList
             items={def.roles}
             candidates={roleCandidates}
-            showDefault={info.defaultRoles}
+            // 角色之间的授予总是一起生效，没有默认启用这一项。
+            showDefault={info.defaultRoles && !(info.roleDefaultOn && def.role)}
+            defaultOn={info.roleDefaultOn}
             single={info.singleDefaultRole}
             options={info.roleOptions}
             empty={t("users.noRoles")}
             onChange={(roles) => set({ roles })}
           />
+          <ReadonlyLines title={t("users.inherited")} hint={t("users.inheritedHint")} lines={def.inherited.roles.map((r) => (r.admin ? `${r.name} (${t("users.roleAdmin")})` : r.name))} />
         </Section>
       )}
       {info.members && (
@@ -930,6 +1218,7 @@ function RoleList({
   items,
   candidates,
   showDefault,
+  defaultOn,
   single,
   options,
   empty,
@@ -938,6 +1227,8 @@ function RoleList({
   items: RoleGrant[];
   candidates: UserItem[];
   showDefault?: boolean;
+  /** 新添加的角色默认启用。 */
+  defaultOn?: boolean;
   single?: boolean;
   /** 显示 INHERIT、SET 选项。 */
   options?: boolean;
@@ -952,7 +1243,7 @@ function RoleList({
   const add = () => {
     if (!found) return;
     onChange(
-      [...items, { name: found.name, host: found.host, admin: false, default: false, inherit: true, set: true }].sort((a, b) => roleLabel(a).localeCompare(roleLabel(b))),
+      [...items, { name: found.name, host: found.host, admin: false, default: !!defaultOn, inherit: true, set: true }].sort((a, b) => roleLabel(a).localeCompare(roleLabel(b))),
     );
     setPick("");
   };
@@ -1017,9 +1308,10 @@ function DropDialog({
   const toast = useToast();
   const [release, setRelease] = useState(info.members);
   const [reassign, setReassign] = useState("");
+  const [cascade, setCascade] = useState(false);
   const [plan, setPlan] = useState<DropUserPlan | { error: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const req = { user, release, reassign: reassign.trim() };
+  const req = { user, release, reassign: reassign.trim(), cascade };
 
   useEffect(() => {
     let stale = false;
@@ -1033,8 +1325,9 @@ function DropDialog({
       stale = true;
       clearTimeout(timer);
     };
-  }, [release, reassign]);
+  }, [release, reassign, cascade]);
 
+  const owned = plan && !("error" in plan) ? plan.owned : [];
   const text =
     plan && !("error" in plan)
       ? [
@@ -1063,7 +1356,7 @@ function DropDialog({
       footer={
         <>
           <Button onClick={onClose}>{t("common.cancel")}</Button>
-          <Button variant="danger" disabled={busy || !plan || "error" in plan} icon={busy ? <Loader2 size={14} className="animate-spin" /> : undefined} onClick={run}>
+          <Button variant="danger" disabled={busy || !plan || "error" in plan || (owned.length > 0 && !cascade)} icon={busy ? <Loader2 size={14} className="animate-spin" /> : undefined} onClick={run}>
             {t("common.delete")}
           </Button>
         </>
@@ -1082,6 +1375,16 @@ function DropDialog({
               </Field>
             )}
           </>
+        )}
+        {plan && !("error" in plan) && owned.length > 0 && (
+          <div className="grid gap-2">
+            <div>{t("users.owned", { count: plan.ownedTotal })}</div>
+            <pre className="max-h-40 overflow-auto rounded-lg border border-line bg-subtle/40 px-3 py-2 font-mono text-xs leading-5 selectable">
+              {owned.join("\n")}
+              {plan.ownedTotal > owned.length && `\n${t("users.moreItems", { count: plan.ownedTotal - owned.length })}`}
+            </pre>
+            <CheckItem checked={cascade} label={t("users.dropOwned")} onChange={setCascade} />
+          </div>
         )}
         {!plan ? (
           <div className="flex h-24 items-center justify-center text-xs text-muted">
@@ -1263,7 +1566,7 @@ function ScriptDialog({ conn, database, user, label, onClose }: { conn: ConnView
       }
     >
       <div className="grid gap-2 pb-2">
-        <div className="text-xs text-muted">{t("users.exportHint")}</div>
+        <div className="text-xs text-muted">{t(sql.includes('"<password>"') ? "users.exportPlaceholder" : "users.exportHint")}</div>
         {!script ? (
           <div className="flex h-64 items-center justify-center text-xs text-muted">
             <Loader2 size={14} className="mr-1.5 animate-spin" />

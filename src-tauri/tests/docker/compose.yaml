@@ -103,14 +103,19 @@ services:
       retries: 80
 
   # Oracle Database 23ai Free，只在 oracle profile 里（tests/oracle/flow.rs 用单独的项目名启动）。system / Rain_123，服务名 FREEPDB1。
+  # 2484 是加密的监听，证书和客户端用的钱包在 oracle-tls 里（测试专用，钱包密码 Rain_wallet1）。
   oracle:
     image: gvenzl/oracle-free:23-slim-faststart
     profiles: [oracle]
     environment:
       ORACLE_PASSWORD: Rain_123
-    ports: ["127.0.0.1::1521"]
+    ports: ["127.0.0.1::1521", "127.0.0.1::2484"]
+    volumes:
+      - ./oracle-tls:/tcps:ro
+      - ./oracle-tls/tcps.sh:/container-entrypoint-startdb.d/tcps.sh:ro
     healthcheck:
-      test: ["CMD", "healthcheck.sh"]
+      # 加监听时会重启监听，等服务在新的监听上注册好。
+      test: ["CMD-SHELL", "healthcheck.sh && lsnrctl status > /tmp/l && grep -q 'PORT=2484' /tmp/l && grep -qi freepdb1 /tmp/l"]
       interval: 3s
       retries: 100
 

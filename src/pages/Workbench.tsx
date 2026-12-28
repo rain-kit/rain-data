@@ -1,4 +1,4 @@
-import { Activity, ChartColumnBig, FileCode2, Layers, LayoutList, PencilRuler, Radio, Rows3, ScrollText, SquareTerminal, Table2, UserCog } from "lucide-react";
+import { Activity, CalendarClock, ChartColumnBig, FileCode2, Layers, LayoutList, PencilRuler, Radio, Rows3, ScrollText, SquareTerminal, Table2, UserCog } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import KeyTypeIcon from "../components/KeyTypeIcon";
 import InfoPanel, { INFO_WIDTH, type InfoTarget } from "../components/InfoPanel";
@@ -28,6 +28,7 @@ import type { ConnView, ObjectOp, ObjRef, SavedQueryInfo } from "../lib/types";
 import DataManage, { type DataPage } from "./DataManage";
 import KeyAnalysisTab from "./KeyAnalysisTab";
 import KeyTab from "./KeyTab";
+import JobsTab from "./JobsTab";
 import KvConsole from "./KvConsole";
 import LuaTab, { type LuaDraft } from "./LuaTab";
 import ObjectsTab from "./ObjectsTab";
@@ -67,11 +68,13 @@ type Tab =
   /** 视图编辑器，view 为空时是新建视图。 */
   | { key: string; type: "view"; connId: string; database: string; schema: string; view: string }
   /** 函数、存储过程编辑器，obj 为 null 时是新建。 */
-  | { key: string; type: "routine"; connId: string; database: string; schema: string; kind: RoutineKind; obj: ObjRef | null }
+  | { key: string; type: "routine"; connId: string; database: string; schema: string; kind: RoutineKind; obj: ObjRef | null; table?: string }
   /** 服务器监控，database 总是空的。 */
   | { key: string; type: "server"; connId: string; database: string }
   /** 用户和权限，database 总是空的。 */
   | { key: string; type: "users"; connId: string; database: string }
+  /** 定时作业，database 总是空的。 */
+  | { key: string; type: "jobs"; connId: string; database: string }
   /** 键值数据库的发布订阅和 MONITOR，database 总是空的。 */
   | { key: string; type: "kvpubsub"; connId: string; database: string }
   /** 键值数据库的 Lua 脚本，draft 是恢复的脚本和参数。 */
@@ -542,6 +545,14 @@ export default function Workbench({
     setActive(tab.key);
   };
 
+  const openJobs = (conn: ConnView) => {
+    const hit = tabsRef.current.find((x) => x.type === "jobs" && x.connId === conn.id);
+    if (hit) return setActive(hit.key);
+    const tab: Tab = { key: newKey(), type: "jobs", connId: conn.id, database: "" };
+    setTabs((l) => [...l, tab]);
+    setActive(tab.key);
+  };
+
   const openPubSub = (conn: ConnView) => {
     const hit = tabsRef.current.find((x) => x.type === "kvpubsub" && x.connId === conn.id);
     if (hit) return setActive(hit.key);
@@ -584,14 +595,16 @@ export default function Workbench({
   };
   const setViewName = (key: string, view: string) => setTabs((l) => l.map((x) => (x.key === key && x.type === "view" ? { ...x, view } : x)));
 
-  const openRoutine = (conn: ConnView, database: string, schema: string, kind: RoutineKind, obj: ObjRef | null) => {
+  /** 能编辑的触发器在模式里不重名，保存后返回的对象不带所属的表，比较时忽略。 */
+  const sameRoutine = (a: ObjRef, b: ObjRef) => objId({ ...a, table: "" }) === objId({ ...b, table: "" });
+  const openRoutine = (conn: ConnView, database: string, schema: string, kind: RoutineKind, obj: ObjRef | null, table?: string) => {
     const hit =
       obj &&
       tabsRef.current.find(
-        (x) => x.type === "routine" && x.connId === conn.id && x.database === database && x.schema === schema && x.obj && objId(x.obj) === objId(obj),
+        (x) => x.type === "routine" && x.connId === conn.id && x.database === database && x.schema === schema && x.obj && sameRoutine(x.obj, obj),
       );
     if (hit) return setActive(hit.key);
-    const tab: Tab = { key: newKey(), type: "routine", connId: conn.id, database, schema, kind, obj };
+    const tab: Tab = { key: newKey(), type: "routine", connId: conn.id, database, schema, kind, obj, table };
     setTabs((l) => [...l, tab]);
     setActive(tab.key);
   };
@@ -606,6 +619,7 @@ export default function Workbench({
         x.type === "query" ||
         x.type === "server" ||
         x.type === "users" ||
+        x.type === "jobs" ||
         x.type === "kvcli" ||
         x.type === "kvkey" ||
         x.type === "kvpubsub" ||
@@ -624,7 +638,7 @@ export default function Workbench({
         case "drop":
           if (x.database !== database || x.schema !== schema) return false;
           if (x.type === "view") return op.obj.kind === "view" && x.view === op.obj.name;
-          if (x.type === "routine") return isRoutine(op.obj.kind) && !!x.obj && objId(x.obj) === objId(op.obj);
+          if (x.type === "routine") return isRoutine(op.obj.kind) && !!x.obj && sameRoutine(x.obj, op.obj);
           return (x.type === "table" || x.type === "design") && isRelation(op.obj.kind) && x.table === op.obj.name;
         case "rename":
           // 有未提交的修改时留着，关掉就找不回来了。
@@ -703,6 +717,7 @@ export default function Workbench({
     }
     if (x.type === "server") return t("server.title", { name: byId.get(x.connId)?.name ?? "" });
     if (x.type === "users") return t("users.title", { name: byId.get(x.connId)?.name ?? "" });
+    if (x.type === "jobs") return t("jobs.title", { name: byId.get(x.connId)?.name ?? "" });
     if (x.type === "kvcli") return t("kv.console.title", { n: x.n });
     if (x.type === "kvlua") return t("kv.lua.title", { n: x.n });
     if (x.type === "kvpubsub") return t("kv.pubsub.title", { name: byId.get(x.connId)?.name ?? "" });
@@ -743,6 +758,8 @@ export default function Workbench({
           <Activity size={13} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
         ) : x.type === "users" ? (
           <UserCog size={13} className="shrink-0 text-violet-600 dark:text-violet-400" />
+        ) : x.type === "jobs" ? (
+          <CalendarClock size={13} className="shrink-0 text-amber-600 dark:text-amber-400" />
         ) : x.type === "design" ? (
           <PencilRuler size={13} className="shrink-0 text-sky-600 dark:text-sky-400" />
         ) : x.type === "view" ? (
@@ -805,6 +822,7 @@ export default function Workbench({
         onOpenObjects={openObjects}
         onOpenServer={openServer}
         onOpenUsers={openUsers}
+        onOpenJobs={openJobs}
         onOpenPubSub={openPubSub}
         onOpenAnalysis={openAnalysis}
         onOpenLua={newLua}
@@ -891,6 +909,7 @@ export default function Workbench({
                       schema={x.schema}
                       kind={x.kind}
                       obj={x.obj}
+                      table={x.table}
                       onDirty={setTabDirty(x.key)}
                       onSaved={(obj) => setRoutineObj(x.key, obj)}
                     />
@@ -966,6 +985,8 @@ export default function Workbench({
                     <ServerTab conn={c} active={visible && x.key === active} />
                   ) : x.type === "users" ? (
                     <UsersTab conn={c} onDirty={setTabDirty(x.key)} />
+                  ) : x.type === "jobs" ? (
+                    <JobsTab conn={c} active={visible && x.key === active} onDirty={setTabDirty(x.key)} />
                   ) : x.type === "objects" ? (
                     <ObjectsTab
                       conn={c}

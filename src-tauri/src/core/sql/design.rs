@@ -4,6 +4,7 @@
 use super::ddl::Scope;
 use super::lexer::{Lexer, Tok};
 use super::lint::token::{T, scan};
+use super::partition;
 use crate::core::db::DbKind;
 use crate::core::schema::{CheckDef, ColumnDef, ForeignKeyDef, IndexDef, IndexPart, TableDef};
 use crate::i18n::Msg;
@@ -285,7 +286,20 @@ impl Gen<'_> {
         } else {
             self.named(&t.primary_key_name)
         };
-        format!("{name}PRIMARY KEY ({})", self.list(&t.primary_key))
+        format!(
+            "{name}PRIMARY KEY ({}){}",
+            self.list(&t.primary_key),
+            self.using_index(&t.primary_key_partition)
+        )
+    }
+
+    /// Oracle：主键和唯一约束的索引怎么分区。
+    fn using_index(&self, partition: &str) -> String {
+        if self.kind() == DbKind::Oracle && !partition.trim().is_empty() {
+            format!(" USING INDEX {}", partition.trim())
+        } else {
+            String::new()
+        }
     }
 
     fn foreign_key(&self, fk: &ForeignKeyDef) -> String {
@@ -357,8 +371,13 @@ impl Gen<'_> {
         } else {
             String::new()
         };
+        let partition = if self.kind() == DbKind::Oracle && !idx.partition.trim().is_empty() {
+            format!(" {}", idx.partition.trim())
+        } else {
+            String::new()
+        };
         format!(
-            "CREATE {unique}INDEX {name} ON {on}{using} ({})",
+            "CREATE {unique}INDEX {name} ON {on}{using} ({}){partition}",
             self.parts(idx)
         )
     }
@@ -416,6 +435,7 @@ impl Gen<'_> {
             && a.unique == b.unique
             && a.kind == b.kind
             && a.method == b.method
+            && same_text(&a.partition, &b.partition)
             && (!self.index_sql
                 || (index_tail(self.kind(), &a.sql) == index_tail(self.kind(), &b.sql)
                     && index_only(&a.sql) == index_only(&b.sql)
@@ -446,9 +466,10 @@ impl Gen<'_> {
                 _ if idx.constraint && idx.columns.iter().all(|p| p.expr.is_empty() && !p.desc) => {
                     let cols: Vec<String> = idx.columns.iter().map(|p| p.column.clone()).collect();
                     lines.push(format!(
-                        "{}UNIQUE ({})",
+                        "{}UNIQUE ({}){}",
                         self.named(&idx.name),
-                        self.list(&cols)
+                        self.list(&cols),
+                        self.using_index(&idx.partition)
                     ));
                 }
                 _ => {}
@@ -528,6 +549,8 @@ impl Gen<'_> {
         let lines = self.body(t);
         let head = if pg && t.unlogged {
             "CREATE UNLOGGED TABLE"
+        } else if self.kind() == DbKind::Oracle && !t.temporary.is_empty() {
+            "CREATE GLOBAL TEMPORARY TABLE"
         } else {
             "CREATE TABLE"
         };
@@ -555,11 +578,15 @@ impl Gen<'_> {
                 sql.push(' ');
                 sql.push_str(t.options.trim());
             }
-            DbKind::Sqlite
-            | DbKind::Redis
-            | DbKind::Elasticsearch
-            | DbKind::Opensearch
-            | DbKind::Oracle => {}
+            DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch => {}
+            DbKind::Oracle => {
+                if !t.temporary.is_empty() {
+                    sql.push_str(&format!("\nON COMMIT {}", t.temporary));
+                }
+                if !t.partition_by.trim().is_empty() {
+                    sql.push_str(&format!("\nPARTITION BY {}", t.partition_by.trim()));
+                }
+            }
         }
         let mut out = vec![sql];
         for idx in self.standalone_indexes(t) {
@@ -704,7 +731,16 @@ pub fn pk_spec(_kind: DbKind, t: &TableDef) -> String {
     if t.primary_key.is_empty() {
         return String::new();
     }
-    format!("({})", t.primary_key.join(", "))
+    let sep = if t.primary_key_partition.is_empty() {
+        ""
+    } else {
+        " "
+    };
+    format!(
+        "({}){sep}{}",
+        t.primary_key.join(", "),
+        t.primary_key_partition
+    )
 }
 
 /// 用于结构同步明细显示的索引定义片段（不含表名与索引名）。
@@ -736,6 +772,9 @@ pub fn index_spec(kind: DbKind, _table: &str, idx: &IndexDef) -> String {
     }
     if kind == DbKind::Postgres && !idx.attach_to.is_empty() {
         s.push_str(&format!(" ATTACH TO {}", idx.attach_to));
+    }
+    if !idx.partition.is_empty() {
+        s.push_str(&format!(" {}", idx.partition));
     }
     s
 }
@@ -812,7 +851,14 @@ pub fn copy_table(scope: Scope, t: &TableDef, to: &str, data: bool) -> R<Vec<Str
     let mut n = t.clone();
     n.name = to.trim().to_string();
     n.primary_key_name.clear();
+    // 引用分区要写出外键的名称，约束名在模式里不能重复。
+    let reference = reference_key(t).map(|i| t.foreign_keys[i].name.clone());
     n.foreign_keys.iter_mut().for_each(|k| k.name.clear());
+    if let (Some(i), Some(old)) = (reference_key(t), reference) {
+        let name = format!("{}_{old}", n.name);
+        n.partition_by = rename_reference(&n.partition_by, &old, &name);
+        n.foreign_keys[i].name = name;
+    }
     n.checks.iter_mut().for_each(|k| k.name.clear());
     // 全文、空间索引的定义里写着原来的表名。
     n.indexes.retain(|i| i.sql.trim().is_empty());
@@ -842,6 +888,8 @@ pub fn copy_table(scope: Scope, t: &TableDef, to: &str, data: bool) -> R<Vec<Str
         .map(|c| scope.kind.quote_ident(&c.name))
         .collect();
     let table = scope.name(&n.name);
+    // 临时表的数据只在写入它的会话里。
+    let data = data && t.temporary.is_empty();
     if data && !cols.is_empty() {
         let cols = cols.join(", ");
         out.push(format!(
@@ -888,7 +936,37 @@ fn check_alter(kind: DbKind, old: &TableDef, new: &TableDef) -> R<()> {
             name = &new.name
         ));
     }
+    if kind == DbKind::Oracle {
+        if old.temporary != new.temporary {
+            return Err(msg!(
+                "err.design.oracleTemporary",
+                "普通表和临时表之间、临时表提交时的行为都不能直接修改，要重建表 {name}",
+                name = &new.name
+            ));
+        }
+        if partition::alter(&old.partition_by, &new.partition_by).is_none() {
+            return Err(msg!(
+                "err.design.oraclePartition",
+                "表 {name} 的分区不能直接改成这样，要重建表；取消勾选分区这一项可以先修改其他内容",
+                name = &new.name
+            ));
+        }
+    }
     Ok(())
+}
+
+/// 引用分区（Oracle）用的是第几个外键。它要写在 CREATE TABLE 里，不能以后再加。
+fn reference_key(t: &TableDef) -> Option<usize> {
+    let name = partition::reference(&t.partition_by)?;
+    t.foreign_keys.iter().position(|k| k.name == name)
+}
+
+pub(crate) fn rename_reference(partition_by: &str, from: &str, to: &str) -> String {
+    partition_by.replacen(
+        &format!("REFERENCE (\"{from}\")"),
+        &format!("REFERENCE (\"{to}\")"),
+        1,
+    )
 }
 
 /// 索引定义里列清单后面的部分（INCLUDE、WITH、WHERE 等）的原文，没有时为空。
@@ -1017,8 +1095,12 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
         .filter(|(n, i)| inline(*n, i))
         .map(|(_, i)| i.clone())
         .collect();
+    let reference = reference_key(&t);
     if kind != DbKind::Sqlite {
-        bare.foreign_keys.clear();
+        bare.foreign_keys = reference
+            .map(|i| t.foreign_keys[i].clone())
+            .into_iter()
+            .collect();
     }
     let create = g.create(&bare, &t.name);
     let indexes = t
@@ -1042,7 +1124,9 @@ pub fn create_table_parts(scope: Scope, t: &TableDef) -> R<TableDdl> {
     } else {
         t.foreign_keys
             .iter()
-            .map(|f| format!("ALTER TABLE {table} ADD {}", g.foreign_key(f)))
+            .enumerate()
+            .filter(|(i, _)| reference != Some(*i))
+            .map(|(_, f)| format!("ALTER TABLE {table} ADD {}", g.foreign_key(f)))
             .collect()
     };
     Ok(TableDdl {
@@ -1070,12 +1154,24 @@ fn mysql_auto_key(t: &TableDef) -> Option<usize> {
         .or_else(|| t.indexes.iter().position(leads))
 }
 
-/// 去掉名称两端的空白，方便比较。
+/// 去掉名称两端的空白，方便比较；去掉缺了前提的分区写法（引用分区没有外键、普通表上的本地索引）。
 fn normalized(t: &TableDef) -> TableDef {
     let mut t = t.clone();
     t.name = t.name.trim().to_string();
     for c in &mut t.columns {
         c.name = c.name.trim().to_string();
+    }
+    if partition::reference(&t.partition_by).is_some() && reference_key(&t).is_none() {
+        t.partition_by.clear();
+    }
+    if t.partition_by.trim().is_empty() {
+        let local = |p: &mut String| {
+            if p.trim().eq_ignore_ascii_case("LOCAL") {
+                p.clear();
+            }
+        };
+        local(&mut t.primary_key_partition);
+        t.indexes.iter_mut().for_each(|i| local(&mut i.partition));
     }
     t
 }
@@ -1356,8 +1452,9 @@ fn alter_postgres(g: &Gen, old: &TableDef, new: &TableDef) -> Vec<String> {
             format!("DROP INDEX {}", g.scope.name(&idx.name))
         });
     }
-    let pk_changed =
-        old.primary_key != new.primary_key || old.primary_key_name != new.primary_key_name;
+    let pk_changed = old.primary_key != new.primary_key
+        || old.primary_key_name != new.primary_key_name
+        || !same_text(&old.primary_key_partition, &new.primary_key_partition);
     if pk_changed && !old.primary_key.is_empty() {
         out.push(drop_constraint(&old.primary_key_name));
     }
@@ -1563,11 +1660,19 @@ fn alter_oracle(g: &Gen, old: &TableDef, new: &TableDef) -> R<Vec<String>> {
             format!("DROP INDEX {}", g.scope.name(&i.name))
         });
     }
-    let pk_changed =
-        old.primary_key != new.primary_key || old.primary_key_name != new.primary_key_name;
+    let pk_changed = old.primary_key != new.primary_key
+        || old.primary_key_name != new.primary_key_name
+        || !same_text(&old.primary_key_partition, &new.primary_key_partition);
     if pk_changed && !old.primary_key.is_empty() {
         out.push(alter("DROP PRIMARY KEY".into()));
     }
+
+    out.extend(
+        partition::alter(&old.partition_by, &new.partition_by)
+            .unwrap_or_default()
+            .into_iter()
+            .map(alter),
+    );
 
     // 虚拟列用到的列不能改也不能删，不要的虚拟列先删。
     let dropped = dropped_columns(old, new);
@@ -1686,9 +1791,10 @@ fn alter_oracle(g: &Gen, old: &TableDef, new: &TableDef) -> R<Vec<String>> {
         if simple(i) {
             let cols: Vec<String> = i.columns.iter().map(|p| p.column.clone()).collect();
             out.push(alter(format!(
-                "ADD {}UNIQUE ({})",
+                "ADD {}UNIQUE ({}){}",
                 g.named(&i.name),
-                g.list(&cols)
+                g.list(&cols),
+                g.using_index(&i.partition)
             )));
         } else {
             out.push(g.new_index(&new.name, i));

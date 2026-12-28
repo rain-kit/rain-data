@@ -21,6 +21,8 @@ interface Props {
   kind: RoutineKind;
   /** 为 null 时新建，编辑器里是模板。 */
   obj: ObjRef | null;
+  /** 新建触发器时所属的表。 */
+  table?: string;
   onDirty: (dirty: boolean) => void;
   /** 保存后的对象，改名或改参数后与原来不同。 */
   onSaved: (obj: ObjRef) => void;
@@ -33,8 +35,8 @@ function wordEnd(doc: string, from: number) {
   return Math.max(to, from + 1);
 }
 
-/** 函数、存储过程、事件编辑器：编辑完整的 CREATE 语句，保存时替换原来的定义。 */
-export default function RoutineEditor({ conn, database, schema, kind, obj, onDirty, onSaved }: Props) {
+/** 函数、存储过程、包、类型、触发器、事件编辑器：编辑完整的 CREATE 语句，保存时替换原来的定义。 */
+export default function RoutineEditor({ conn, database, schema, kind, obj, table, onDirty, onSaved }: Props) {
   const { t, tm } = useI18n();
   const toast = useToast();
   const km = useKeymap();
@@ -55,7 +57,7 @@ export default function RoutineEditor({ conn, database, schema, kind, obj, onDir
 
   useEffect(() => {
     // 恢复的标签打开时连接可能还没打开。
-    const read = () => (obj ? routineApi.load(conn.id, database, schema, obj).then((d) => d.source) : routineApi.template(conn.id, database, schema, kind));
+    const read = () => (obj ? routineApi.load(conn.id, database, schema, obj).then((d) => d.source) : routineApi.template(conn.id, database, schema, kind, table));
     db.open(conn.id)
       .then(read)
       .then(

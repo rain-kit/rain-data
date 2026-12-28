@@ -1,6 +1,7 @@
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   ArrowRightLeft,
+  Braces,
   CalendarClock,
   Copy,
   CopyPlus,
@@ -14,10 +15,15 @@ import {
   FileUp,
   GitCompareArrows,
   Grid2x2Plus,
+  Link2,
+  ListOrdered,
   Loader2,
+  Package,
   Pencil,
   PencilRuler,
   Play,
+  Power,
+  PowerOff,
   Scissors,
   ShieldAlert,
   SquareFunction,
@@ -25,13 +31,14 @@ import {
   Trash2,
   Workflow,
   Wrench,
+  Zap,
 } from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { dbApi, errorMessage, objectApi } from "../lib/api";
 import { useDb } from "../lib/db";
 import { cellText, formatDuration } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { isRelation, objLabel } from "../lib/objects";
+import { isPublicSynonym, isRelation, objLabel } from "../lib/objects";
 import { useToast } from "../lib/store";
 import type {
   ConnView,
@@ -44,6 +51,7 @@ import type {
   ObjRef,
   Profile,
   SchemaSyncConfig,
+  SequenceDef,
   TransferReq,
 } from "../lib/types";
 import CallDialog from "./CallDialog";
@@ -55,18 +63,46 @@ import { TransferWizard } from "./TransferWizard";
 import { Button, Dialog, Field, Input, Segmented, Select, SwitchRow, type MenuItem } from "./ui";
 
 /** 在编辑器里编辑完整 CREATE 语句的对象。 */
-export type RoutineKind = "function" | "procedure" | "event";
-
-export const isRoutine = (kind: ObjectKind): kind is RoutineKind => kind === "function" || kind === "procedure" || kind === "event";
+export type RoutineKind = "function" | "procedure" | "package" | "type" | "trigger" | "event";
 
 /** 新建时编辑器和标签的标题。 */
-export const NEW_ROUTINE_TITLE = { function: "routine.newFunction", procedure: "routine.newProcedure", event: "routine.newEvent" } as const;
+export const NEW_ROUTINE_TITLE = {
+  function: "routine.newFunction",
+  procedure: "routine.newProcedure",
+  package: "routine.newPackage",
+  type: "routine.newType",
+  trigger: "routine.newTrigger",
+  event: "routine.newEvent",
+} as const;
 
-/** 能填写参数后执行的函数和存储过程。 */
-export const isCallable = (kind: ObjectKind) => kind === "function" || kind === "procedure";
+export const isRoutine = (kind: ObjectKind): kind is RoutineKind => kind in NEW_ROUTINE_TITLE;
 
-/** 连接能否编辑这种对象：事件和函数、存储过程分开声明。 */
-export const canEditRoutine = (conn: ConnView, kind: RoutineKind) => (kind === "event" ? conn.caps.events : conn.caps.routineEdit);
+/** 能填写参数后执行的函数、存储过程，和包里的过程、函数。 */
+export const isCallable = (kind: ObjectKind) => kind === "function" || kind === "procedure" || kind === "package";
+
+/** 连接能否编辑这种对象，各种对象分开声明。 */
+export const canEditRoutine = ({ caps }: ConnView, kind: RoutineKind) =>
+  ({
+    function: caps.routineEdit,
+    procedure: caps.routineEdit,
+    package: caps.packages,
+    type: caps.types,
+    trigger: caps.triggerEdit,
+    event: caps.events,
+  })[kind];
+
+const NEW_SEQUENCE: SequenceDef = {
+  name: "",
+  start: "1",
+  increment: "1",
+  min: "",
+  max: "",
+  cache: "20",
+  cycle: false,
+  order: false,
+  last: "",
+  restartable: false,
+};
 
 /** 对象所在的连接、数据库和模式。 */
 export interface ObjTarget {
@@ -109,18 +145,18 @@ interface Ctx {
   openDesign: (target: ObjTarget, table: string) => void;
   /** 打开视图编辑器，name 为空时新建视图。 */
   openView: (target: ObjTarget, name: string) => void;
-  /** 打开函数、存储过程或事件编辑器，obj 为 null 时新建。 */
-  openRoutine: (target: ObjTarget, kind: RoutineKind, obj: ObjRef | null) => void;
-  /** 填写参数后在新的查询标签里执行函数或存储过程。 */
+  /** 打开函数、存储过程、包、类型、触发器或事件编辑器，obj 为 null 时新建，table 是新触发器所属的表。 */
+  openRoutine: (target: ObjTarget, kind: RoutineKind, obj: ObjRef | null, table?: string) => void;
+  /** 填写参数后在新的查询标签里执行函数或存储过程；包先选择里面的过程或函数。 */
   callRoutine: (target: ObjTarget, obj: ObjRef) => void;
-  /** 新建表、视图、函数、存储过程、事件的菜单项，指定 kind 时只返回这一种。 */
+  /** 新建各种对象的菜单项，指定 kind 时只返回这一种。 */
   newMenu: (target: ObjTarget, kind?: ObjectKind) => MenuItem[];
   /** 结构修改后刷新对象树并通知监听者。 */
   notify: (target: ObjTarget, op: ObjectOp | null) => void;
   /** 对象操作执行成功后通知，用来刷新对象列表。 */
   onChanged: (fn: ChangeListener) => () => void;
-  /** 对象的右键菜单，onOpenTable 为空时不显示打开表。 */
-  objectMenu: (target: ObjTarget, obj: ObjRef, onOpenTable?: () => void) => MenuItem[];
+  /** 对象的右键菜单，onOpenTable 为空时不显示打开表。disabled 表示触发器已停用。 */
+  objectMenu: (target: ObjTarget, obj: ObjRef, onOpenTable?: () => void, disabled?: boolean) => MenuItem[];
   /** 运行 SQL 文件、转储、导入向导。full 为假时只有运行 SQL 文件，用于连接和下面还有模式的数据库。sync 为假时不含数据传输、结构同步和数据同步。 */
   transferMenu: (target: ObjTarget, full: boolean, sync?: boolean) => MenuItem[];
 }
@@ -144,7 +180,7 @@ export function ObjectActionsProvider({
   onOpenQuery: (conn: ConnView, database: string, sql: string, run?: boolean) => void;
   onOpenDesign: (conn: ConnView, database: string, schema: string, table: string) => void;
   onOpenView: (conn: ConnView, database: string, schema: string, name: string) => void;
-  onOpenRoutine: (conn: ConnView, database: string, schema: string, kind: RoutineKind, obj: ObjRef | null) => void;
+  onOpenRoutine: (conn: ConnView, database: string, schema: string, kind: RoutineKind, obj: ObjRef | null, table?: string) => void;
   /** 执行成功后调用，用来关掉已经删除的表或数据库的标签。 */
   onChanged: ChangeListener;
 }) {
@@ -172,7 +208,7 @@ export function ObjectActionsProvider({
   const routineRef = useRef(onOpenRoutine);
   routineRef.current = onOpenRoutine;
   const openRoutine = useCallback(
-    (target: ObjTarget, kind: RoutineKind, obj: ObjRef | null) => routineRef.current(target.conn, target.database, target.schema, kind, obj),
+    (target: ObjTarget, kind: RoutineKind, obj: ObjRef | null, table?: string) => routineRef.current(target.conn, target.database, target.schema, kind, obj, table),
     [],
   );
   const callRoutine = useCallback((target: ObjTarget, obj: ObjRef) => setAction({ type: "call", target, obj }), []);
@@ -191,8 +227,24 @@ export function ObjectActionsProvider({
           ["function", { label: t("obj.newFunction"), icon: <SquareFunction size={14} />, disabled, onClick: () => openRoutine(target, "function", null) }],
           ["procedure", { label: t("obj.newProcedure"), icon: <Workflow size={14} />, disabled, onClick: () => openRoutine(target, "procedure", null) }],
         );
-      if (target.conn.caps.events)
-        items.push(["event", { label: t("obj.newEvent"), icon: <CalendarClock size={14} />, disabled, onClick: () => openRoutine(target, "event", null) }]);
+      const { caps } = target.conn;
+      if (caps.packages) items.push(["package", { label: t("obj.newPackage"), icon: <Package size={14} />, disabled, onClick: () => openRoutine(target, "package", null) }]);
+      if (caps.types) items.push(["type", { label: t("obj.newType"), icon: <Braces size={14} />, disabled, onClick: () => openRoutine(target, "type", null) }]);
+      if (caps.triggerEdit) items.push(["trigger", { label: t("obj.newTrigger"), icon: <Zap size={14} />, disabled, onClick: () => openRoutine(target, "trigger", null) }]);
+      if (caps.events) items.push(["event", { label: t("obj.newEvent"), icon: <CalendarClock size={14} />, disabled, onClick: () => openRoutine(target, "event", null) }]);
+      const op = (o: ObjectOp) => () => setAction({ type: "op", target, op: o });
+      if (caps.sequenceEdit)
+        items.push(["sequence", { label: t("obj.newSequence"), icon: <ListOrdered size={14} />, disabled, onClick: op({ type: "createSequence", def: NEW_SEQUENCE }) }]);
+      if (caps.synonyms)
+        items.push([
+          "synonym",
+          {
+            label: t("obj.newSynonym"),
+            icon: <Link2 size={14} />,
+            disabled,
+            onClick: op({ type: "createSynonym", name: "", public: false, owner: target.database, target: "", link: "" }),
+          },
+        ]);
       return items.filter(([k]) => !kind || k === kind).map(([, item]) => item);
     },
     [openDesign, openView, openRoutine],
@@ -220,7 +272,7 @@ export function ObjectActionsProvider({
   const notify = useCallback((target: ObjTarget, op: ObjectOp | null) => doneRef.current(target, op), []);
 
   const objectMenu = useCallback(
-    (target: ObjTarget, obj: ObjRef, onOpenTable?: () => void): MenuItem[] => {
+    (target: ObjTarget, obj: ObjRef, onOpenTable?: () => void, disabled?: boolean): MenuItem[] => {
       const { conn } = target;
       const ro = !!conn.readOnly;
       const op = (o: ObjectOp) => () => setAction({ type: "op", target, op: o });
@@ -232,7 +284,22 @@ export function ObjectActionsProvider({
         const kind = obj.kind;
         items.push({ label: t("obj.editRoutine"), icon: <PencilRuler size={14} />, onClick: () => openRoutine(target, kind, obj) });
         if (isCallable(kind)) items.push({ label: t("obj.callRoutine"), icon: <Play size={14} />, onClick: () => callRoutine(target, obj) });
+        if (kind === "trigger")
+          items.push({
+            label: t(disabled ? "obj.enableTrigger" : "obj.disableTrigger"),
+            icon: disabled ? <Power size={14} /> : <PowerOff size={14} />,
+            disabled: ro,
+            onClick: op({ type: "setTrigger", name: obj.name, enable: !!disabled }),
+          });
       }
+      if (obj.kind === "sequence" && conn.caps.sequenceEdit)
+        items.push({
+          label: t("obj.editSequence"),
+          icon: <PencilRuler size={14} />,
+          disabled: ro,
+          onClick: () =>
+            objectApi.sequence(conn.id, target.database, target.schema, obj.name).then((def) => setAction({ type: "op", target, op: { type: "alterSequence", name: obj.name, def } }), toast.error),
+        });
       items.push(
         { label: t("obj.viewDdl"), icon: <FileText size={14} />, onClick: () => setAction({ type: "ddl", target, obj }) },
         { label: t("obj.copyDdl"), icon: <FileCode2 size={14} />, onClick: () => copyDdl(target, obj) },
@@ -246,6 +313,7 @@ export function ObjectActionsProvider({
         if (conn.caps.truncate) items.push({ label: t("obj.truncate"), icon: <Scissors size={14} />, disabled: ro, onClick: op({ type: "truncate", name: obj.name }) });
         if (conn.caps.maintenance)
           items.push({ label: t("obj.maintain"), icon: <Wrench size={14} />, onClick: () => setAction({ type: "maintain", target, tables: [obj.name] }) });
+        if (conn.caps.triggerEdit) items.push({ label: t("obj.newTrigger"), icon: <Zap size={14} />, disabled: ro, onClick: () => openRoutine(target, "trigger", null, obj.name) });
         items.push({ label: t("transfer.import"), icon: <FileDown size={14} />, divider: true, disabled: ro, onClick: () => setAction({ type: "import", target, table: obj.name }) });
       }
       items.push({ label: t("transfer.dump"), icon: <FileUp size={14} />, divider: obj.kind !== "table", onClick: () => setAction({ type: "dump", target, objects: [obj] }) });
@@ -446,6 +514,8 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
   const [preview, setPreview] = useState<{ sql: string[] } | { error: string } | null>(null);
   const [running, setRunning] = useState(false);
   const { conn, database, schema } = target;
+  /** 有没有要执行的语句：修改序列时可能什么都没改。 */
+  const nothing = !!preview && "sql" in preview && preview.sql.length === 0;
   /** 新建数据库时可选的字符集和排序规则；读取失败或没有可选项时改成手动输入。 */
   const [dbOpts, setDbOpts] = useState<DatabaseOptions | "input" | null>(null);
 
@@ -473,7 +543,7 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
     };
   }, [reqKey]);
 
-  const ready = !!preview && "sql" in preview && !running;
+  const ready = !!preview && "sql" in preview && !nothing && !running;
   const execute = async () => {
     if (!ready) return;
     setRunning(true);
@@ -496,15 +566,87 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
     </Field>
   );
 
+  const textField = (label: string, value: string, set: (v: string) => void, placeholder = t("obj.default")) => (
+    <Field label={label}>
+      <Input mono placeholder={placeholder} value={value} onChange={(e) => set(e.target.value)} onKeyDown={(e) => e.key === "Enter" && execute()} />
+    </Field>
+  );
+  const sequenceFields = (def: SequenceDef, set: (d: SequenceDef) => void, start: ReactNode) => (
+    <>
+      <div className="grid grid-cols-2 gap-3">
+        {start}
+        {textField(t("sequence.increment"), def.increment, (increment) => set({ ...def, increment }))}
+        {textField(t("sequence.min"), def.min, (min) => set({ ...def, min }))}
+        {textField(t("sequence.max"), def.max, (max) => set({ ...def, max }))}
+        <Field label={t("sequence.cache")} hint={t("sequence.cacheHint")}>
+          <Input mono placeholder={t("obj.default")} value={def.cache} onChange={(e) => set({ ...def, cache: e.target.value })} />
+        </Field>
+      </div>
+      <SwitchRow title={t("sequence.cycle")} desc={t("sequence.cycleDesc")} checked={def.cycle} onChange={(cycle) => set({ ...def, cycle })} />
+      <SwitchRow title={t("sequence.order")} desc={t("sequence.orderDesc")} checked={def.order} onChange={(order) => set({ ...def, order })} />
+    </>
+  );
+
   let title: string;
   let body: ReactNode = null;
   switch (op.type) {
     case "drop": {
       const kind = t(`obj.kind.${op.obj.kind}`);
       title = t("obj.drop", { kind });
-      body = <p>{tx("obj.dropMessage", { kind, name: name(objLabel(op.obj)) })}</p>;
+      body = (
+        <>
+          <p>{tx("obj.dropMessage", { kind, name: name(objLabel(op.obj)) })}</p>
+          {isPublicSynonym(op.obj) && <p className="text-xs">{t("synonym.publicDrop")}</p>}
+        </>
+      );
       break;
     }
+    case "setTrigger":
+      title = t(op.enable ? "obj.enableTrigger" : "obj.disableTrigger");
+      body = <p>{tx(op.enable ? "obj.enableTriggerMessage" : "obj.disableTriggerMessage", { name: name(op.name) })}</p>;
+      break;
+    case "createSequence": {
+      const { def } = op;
+      const set = (d: SequenceDef) => setOp({ ...op, def: d });
+      title = t("obj.newSequence");
+      body = (
+        <div className="flex flex-col gap-4">
+          {nameInput(def.name, (n) => set({ ...def, name: n }), t("obj.name"))}
+          {sequenceFields(def, set, textField(t("sequence.start"), def.start, (start) => set({ ...def, start })))}
+        </div>
+      );
+      break;
+    }
+    case "alterSequence": {
+      const { def } = op;
+      const set = (d: SequenceDef) => setOp({ ...op, def: d });
+      title = t("sequence.editTitle", { name: op.name });
+      body = (
+        <div className="flex flex-col gap-4">
+          <p className="text-xs">{t(Number(def.cache) > 0 ? "sequence.lastCached" : "sequence.last", { value: def.last })}</p>
+          {sequenceFields(
+            def,
+            set,
+            def.restartable && textField(t("sequence.restart"), def.start, (start) => set({ ...def, start }), t("sequence.restartKeep")),
+          )}
+        </div>
+      );
+      break;
+    }
+    case "createSynonym":
+      title = t("obj.newSynonym");
+      body = (
+        <div className="flex flex-col gap-4">
+          {nameInput(op.name, (n) => setOp({ ...op, name: n }), t("obj.name"))}
+          <div className="grid grid-cols-2 gap-3">
+            {textField(t("synonym.owner"), op.owner, (owner) => setOp({ ...op, owner }), "")}
+            {textField(t("synonym.target"), op.target, (v) => setOp({ ...op, target: v }), "")}
+          </div>
+          {textField(t("synonym.link"), op.link, (link) => setOp({ ...op, link }), t("synonym.linkPlaceholder"))}
+          <SwitchRow title={t("synonym.public")} desc={t("synonym.publicDesc")} checked={op.public} onChange={(v) => setOp({ ...op, public: v })} />
+        </div>
+      );
+      break;
     case "truncate":
       title = t("obj.truncate");
       body = <p>{tx("obj.truncateMessage", { name: name(op.name) })}</p>;
@@ -635,6 +777,8 @@ function OpDialog({ target, initial, onClose, onDone }: { target: ObjTarget; ini
         <Field label={t("obj.sqlPreview")}>
           {preview && "error" in preview ? (
             <div className="text-xs text-red-600 dark:text-red-400">{preview.error}</div>
+          ) : nothing ? (
+            <div className="text-xs text-muted">{t("design.noChanges")}</div>
           ) : (
             <pre className="max-h-48 min-h-10 overflow-auto rounded-lg border border-line bg-subtle/40 px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-ink select-text">
               {preview?.sql.map((s) => (s.trimEnd().endsWith(";") ? s : `${s};`)).join("\n")}

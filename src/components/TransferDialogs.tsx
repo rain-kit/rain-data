@@ -259,7 +259,7 @@ export function RunFileDialog({ target, onClose, onDone }: { target: ObjTarget; 
   );
 }
 
-const DUMP_KINDS = ["table", "view", "materializedView", "sequence", "function", "procedure", "trigger", "event"] as const;
+const DUMP_KINDS = ["table", "view", "materializedView", "sequence", "type", "function", "procedure", "package", "synonym", "trigger", "event"] as const;
 
 /** 转储为 SQL 文件：选择对象和内容。selected 为空时默认全选。 */
 export function DumpDialog({ target, selected, onClose }: { target: ObjTarget; selected?: ObjRef[]; onClose: () => void }) {

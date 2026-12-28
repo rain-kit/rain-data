@@ -92,10 +92,18 @@ import type {
   Stmt,
   TabInfo,
   TestResult,
+  TnsNames,
   UpdateInfo,
   ViewDef,
   ViewReq,
   DropUserPlan,
+  JobDetail,
+  JobInfo,
+  JobItem,
+  JobOp,
+  JobReq,
+  JobRun,
+  Pdb,
   DropUserReq,
   UserDef,
   UserInfo,
@@ -109,6 +117,7 @@ import type {
   SchemaRunEvent,
   SchemaRunReq,
   SchemaRunResult,
+  SequenceDef,
   SnapshotInfo,
   SshKey,
   SshProfile,
@@ -185,6 +194,10 @@ export const connApi = {
   /** 修改已有连接时，后端会关闭它已打开的会话。 */
   save: (req: SaveConnReq) => invoke<ConnView>("conn_save", { req }),
   duplicate: (id: string) => invoke<ConnView>("conn_duplicate", { id }),
+  /** 连接所在的实例里的可插拔数据库，不是 CDB 时为空。 */
+  containers: (id: string) => invoke<Pdb[]>("conn_containers", { id }),
+  /** 用服务名打开一个 PDB 的连接：已有相同的直接返回，没有时复制原来的连接新建。 */
+  forService: (id: string, service: string, name: string) => invoke<ConnView>("conn_for_service", { id, service, name }),
   remove: (id: string) => invoke<void>("conn_delete", { id }),
   reorder: (ids: string[]) => invoke<void>("conn_reorder", { ids }),
   /** 移到另一个分组（空字符串表示未分组），同时按 ids 调整顺序。 */
@@ -199,6 +212,10 @@ export const connApi = {
   pickSqliteFile: () => invoke<string | null>("pick_sqlite_file"),
   /** 选择 Oracle Instant Client 所在的目录，取消时返回 null。 */
   pickOracleClient: () => invoke<string | null>("pick_oracle_client"),
+  /** 选择 Oracle 钱包所在的目录，取消时返回 null。 */
+  pickOracleWallet: () => invoke<string | null>("pick_oracle_wallet"),
+  /** 选择 tnsnames.ora 并读出里面的别名，取消时返回 null。 */
+  pickTnsnames: () => invoke<TnsNames | null>("pick_tnsnames"),
   /** 加载 Oracle Instant Client 并返回版本；dir 为空时由系统查找。restart 为真时这个目录要重新启动后才生效。 */
   oracleClient: (dir: string) => invoke<{ version: string; restart: boolean }>("oracle_client", { dir }),
   /** 选择 SSL 证书或证书私钥文件，取消时返回 null。 */
@@ -257,6 +274,8 @@ export const objectApi = {
   databaseOptions: (id: string) => invoke<DatabaseOptions>("db_database_options", { id }),
   /** 要执行的语句，确认前预览。 */
   sql: (id: string, req: ObjectReq) => invoke<string[]>("object_sql", { id, req }),
+  /** 序列现在的选项，修改前读取。 */
+  sequence: (id: string, database: string, schema: string, name: string) => invoke<SequenceDef>("sequence_load", { id, database, schema, name }),
   /** 在临时会话上执行，多条语句时放在一个事务里（MySQL 除外）。 */
   run: (id: string, req: ObjectReq) => invoke<RunResult>("object_run", { id, req }),
   maintain: (id: string, database: string, tables: string[], op: Maintain) =>
@@ -296,11 +315,25 @@ export const userApi = {
   drop: (id: string, req: DropUserReq) => invoke<void>("user_drop", { id, req }),
 };
 
+/** 定时作业，见 src-tauri/src/service/job.rs。 */
+export const jobApi = {
+  info: (id: string) => invoke<JobInfo>("job_info", { id }),
+  list: (id: string) => invoke<JobItem[]>("job_list", { id }),
+  load: (id: string, owner: string, name: string) => invoke<JobDetail>("job_load", { id, owner, name }),
+  /** 正在运行的和最近的运行记录，新的在前。 */
+  runs: (id: string, owner: string, name: string) => invoke<JobRun[]>("job_runs", { id, owner, name }),
+  /** 要执行的语句；没有修改时 edited 为 false，sql 是新建这个作业的语句。 */
+  sql: (req: JobReq) => invoke<{ sql: string; edited: boolean }>("job_sql", { req }),
+  save: (id: string, req: JobReq) => invoke<RunResult>("job_save", { id, req }),
+  op: (id: string, owner: string, name: string, op: JobOp) => invoke<void>("job_op", { id, owner, name, op }),
+};
+
 /** 函数、存储过程和事件，见 src-tauri/src/service/routine.rs。 */
 export const routineApi = {
   load: (id: string, database: string, schema: string, obj: ObjRef) => invoke<RoutineDef>("routine_load", { id, database, schema, obj }),
-  template: (id: string, database: string, schema: string, kind: ObjectKind) =>
-    invoke<string>("routine_template", { id, database, schema, kind }),
+  /** table 是新建触发器所属的表。 */
+  template: (id: string, database: string, schema: string, kind: ObjectKind, table?: string) =>
+    invoke<string>("routine_template", { id, database, schema, kind, table }),
   /** 出错时 position 是源码里的 UTF-16 偏移。 */
   save: (id: string, req: RoutineReq) => invoke<RoutineSaveResult>("routine_save", { id, req }),
   /** 填好参数的调用语句。 */
@@ -504,7 +537,8 @@ export const profileApi = {
 export const serverApi = {
   processes: (id: string) => invoke<Grid>("server_processes", { id }),
   /** queryOnly 时只中断正在执行的语句，连接保留。 */
-  kill: (id: string, pid: number, queryOnly: boolean) => invoke<void>("server_kill", { id, pid, queryOnly }),
+  /** pid 是进程列表第一列的值。 */
+  kill: (id: string, pid: string, queryOnly: boolean) => invoke<void>("server_kill", { id, pid, queryOnly }),
   variables: (id: string, status: boolean, global: boolean) => invoke<Variable[]>("server_variables", { id, status, global }),
   /** 修改服务器变量（caps.variableEdit）。 */
   setVariable: (id: string, name: string, value: string) => invoke<void>("server_set_variable", { id, name, value }),

@@ -793,6 +793,7 @@ fn show_create(kind: ObjectKind) -> Option<(&'static str, usize)> {
         ObjectKind::Procedure => ("PROCEDURE", 2),
         ObjectKind::Trigger => ("TRIGGER", 2),
         ObjectKind::Event => ("EVENT", 3),
+        ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => return None,
         ObjectKind::MaterializedView => return None,
     })
 }
@@ -1720,6 +1721,7 @@ impl Session for MysqlSession {
                     name,
                     mode,
                     data_type,
+                    ..Default::default()
                 });
             }
         }
@@ -1735,7 +1737,8 @@ impl Session for MysqlSession {
         .await
     }
 
-    async fn kill(&mut self, id: u64, query_only: bool) -> DbResult<()> {
+    async fn kill(&mut self, id: &str, query_only: bool) -> DbResult<()> {
+        let id = super::process_id(id)?;
         let sql = if query_only {
             format!("KILL QUERY {id}")
         } else {
@@ -1941,6 +1944,7 @@ impl Session for MysqlSession {
                 UserItem {
                     role: roles.contains(&key),
                     current: current.as_ref() == Some(&key),
+                    system: false,
                     name: key.0,
                     host: key.1,
                 }

@@ -8,9 +8,9 @@ use serde_json::json;
 use super::*;
 
 const PROJECT: &[&str] = &["-p", "rain-data-it-oracle", "--profile", "oracle"];
-const USER_PASSWORD: &str = "Rain_123";
-const A: &str = "RD_A";
-const B: &str = "RD_B";
+pub const USER_PASSWORD: &str = "Rain_123";
+pub const A: &str = "RD_A";
+pub const B: &str = "RD_B";
 
 #[test]
 fn oracle_server() {
@@ -39,7 +39,7 @@ fn oracle_server() {
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
 }
 
-struct Server {
+pub struct Server {
     host: String,
     port: u16,
     service: String,
@@ -47,7 +47,7 @@ struct Server {
 }
 
 impl Server {
-    fn conn(&self, user: &str, password: &str) -> Connection {
+    pub fn conn(&self, user: &str, password: &str) -> Connection {
         Connection {
             kind: DbKind::Oracle,
             host: self.host.clone(),
@@ -71,7 +71,7 @@ async fn body(client_dir: String) {
     let containers = docker.then(|| {
         let mut services = vec!["mysql", "postgres"];
         if given.is_none() {
-            services.push("oracle");
+            services.extend(["oracle", "ssh"]);
         }
         Containers::start(PROJECT, &services)
     });
@@ -97,6 +97,10 @@ async fn body(client_dir: String) {
         std::env::var("RAIN_DATA_ORACLE_PASSWORD").unwrap_or_else(|_| USER_PASSWORD.into());
     let f = Fixture::new();
     let admin = f.save(server.conn("system", &password));
+    // 加密的监听只在 compose 的容器里有。
+    if let (None, Some(c)) = (&given, &containers) {
+        oracle_tls::run(&f, &server, &password, c).await;
+    }
     setup_users(&f, &admin).await;
 
     let id = f.save(server.conn(A, USER_PASSWORD));
@@ -105,6 +109,9 @@ async fn body(client_dir: String) {
     types(&f, &id).await;
     special(&f, &id).await;
     plsql(&f, &id).await;
+    let mut ro = server.conn(A, USER_PASSWORD);
+    ro.read_only = true;
+    oracle_units::run(&f, &id, &f.save(ro)).await;
     edit_rows(&f, &id).await;
     transactions(&f, &id).await;
     objects(&f, &id).await;
@@ -116,8 +123,12 @@ async fn body(client_dir: String) {
     sync_structure(&f, &id).await;
     sync_data(&f, &id).await;
     transfers(&f, &id, containers.as_ref()).await;
+    oracle_partitions::run(&f, &id).await;
+    oracle_monitor::run(&f, &id).await;
+    oracle_users::run(&f, &admin, &server, &password).await;
+    oracle_jobs::run(&f, &id, &server).await;
     limited_user(&f, &server).await;
-    readonly(&f, &server).await;
+    readonly(&f, &server, &id).await;
     cancel_long_query(
         &f,
         &id,
@@ -133,7 +144,7 @@ async fn body(client_dir: String) {
     f.pool.close(&admin);
 }
 
-async fn ok(f: &Fixture, tab: &Tab, sql: &str) -> Vec<Value> {
+pub async fn ok(f: &Fixture, tab: &Tab, sql: &str) -> Vec<Value> {
     let ev = f.run(&tab.id, sql, 1000).await;
     assert!(
         of_type(&ev, "error").is_empty(),
@@ -143,7 +154,7 @@ async fn ok(f: &Fixture, tab: &Tab, sql: &str) -> Vec<Value> {
     ev
 }
 
-async fn first(f: &Fixture, tab: &Tab, sql: &str) -> Value {
+pub async fn first(f: &Fixture, tab: &Tab, sql: &str) -> Value {
     all_rows(f, tab, sql)
         .await
         .first()
@@ -151,7 +162,7 @@ async fn first(f: &Fixture, tab: &Tab, sql: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-async fn tab_on(f: &Fixture, id: &str, database: &str) -> Arc<Tab> {
+pub async fn tab_on(f: &Fixture, id: &str, database: &str) -> Arc<Tab> {
     f.pool.open(id, None).await.unwrap();
     f.pool.tab_open(id, database).await.unwrap()
 }
@@ -187,22 +198,24 @@ async fn setup_users(f: &Fixture, admin: &str) {
 }
 
 /// 删除模式里的全部对象。
-async fn clear(f: &Fixture, id: &str, schema: &str) {
+pub async fn clear(f: &Fixture, id: &str, schema: &str) {
     let tab = tab_on(f, id, schema).await;
     let sql = format!(
-        "BEGIN
+        // 引用分区的父表要等子表删掉才能删，多删几遍。
+        "BEGIN FOR i IN 1 .. 3 LOOP
   FOR o IN (SELECT object_type t, object_name n FROM all_objects WHERE owner = '{schema}'
-            AND object_type IN ('MATERIALIZED VIEW', 'VIEW', 'TABLE', 'SEQUENCE', 'FUNCTION', 'PROCEDURE', 'PACKAGE')
+            AND object_type IN ('MATERIALIZED VIEW', 'VIEW', 'TABLE', 'SEQUENCE', 'FUNCTION', 'PROCEDURE', 'PACKAGE',
+                                'SYNONYM', 'TYPE')
             AND object_name NOT LIKE 'BIN$%' AND object_name NOT LIKE 'ISEQ$$%'
-            ORDER BY DECODE(object_type, 'MATERIALIZED VIEW', 0, 'VIEW', 1, 2)) LOOP
+            ORDER BY DECODE(object_type, 'MATERIALIZED VIEW', 0, 'VIEW', 1, 'TYPE', 3, 2)) LOOP
     BEGIN
       EXECUTE IMMEDIATE 'DROP ' || o.t || ' \"{schema}\".\"' || o.n || '\"' ||
-        CASE o.t WHEN 'TABLE' THEN ' CASCADE CONSTRAINTS PURGE' END;
+        CASE o.t WHEN 'TABLE' THEN ' CASCADE CONSTRAINTS PURGE' WHEN 'TYPE' THEN ' FORCE' END;
     EXCEPTION WHEN OTHERS THEN
-      IF SQLCODE NOT IN (-942, -4043, -12003) THEN RAISE; END IF;
+      IF SQLCODE NOT IN (-942, -4043, -12003, -14656) THEN RAISE; END IF;
     END;
   END LOOP;
-END;"
+END LOOP; END;"
     );
     ok(f, &tab, &sql).await;
     f.pool.tab_close(&tab.id);
@@ -660,7 +673,7 @@ async fn transactions(f: &Fixture, id: &str) {
     f.pool.tab_close(&other.id);
 }
 
-fn obj(kind: ObjectKind, name: &str) -> ObjRef {
+pub fn obj(kind: ObjectKind, name: &str) -> ObjRef {
     ObjRef {
         kind,
         name: name.into(),
@@ -669,7 +682,7 @@ fn obj(kind: ObjectKind, name: &str) -> ObjRef {
     }
 }
 
-async fn object_op(f: &Fixture, id: &str, op: Value) -> rain_data::error::ApiResult<()> {
+pub async fn object_op(f: &Fixture, id: &str, op: Value) -> rain_data::error::ApiResult<()> {
     let req: ObjectReq = serde_json::from_value(json!({ "database": A, "op": op })).unwrap();
     object::run(&f.pool, id, &req).await.map(|_| ())
 }
@@ -1185,7 +1198,30 @@ BEGIN
   :NEW.qty := NVL(:NEW.qty, 0);
 END;
 /
+CREATE OR REPLACE TYPE m_zt AS OBJECT (a NUMBER, MEMBER FUNCTION twice RETURN NUMBER);
+/
+CREATE OR REPLACE TYPE BODY m_zt AS MEMBER FUNCTION twice RETURN NUMBER IS BEGIN RETURN a * 2; END; END;
+/
+CREATE OR REPLACE TYPE m_list AS TABLE OF m_zt;
+/
+CREATE TABLE m_typed (id NUMBER, o m_zt);
+CREATE SYNONYM m_syn FOR m_child;
+CREATE OR REPLACE PACKAGE m_pk AS
+  FUNCTION cnt RETURN NUMBER;
+END;
+/
+CREATE OR REPLACE PACKAGE BODY m_pk AS
+  FUNCTION cnt RETURN NUMBER IS
+    n NUMBER;
+  BEGIN
+    SELECT COUNT(*) INTO n FROM m_syn;
+    RETURN n;
+  END;
+END;
+/
 ";
+
+const SAMPLE_UNITS: &str = "SELECT m_pk.cnt, m_zt(4).twice() FROM dual";
 
 const SAMPLE_ROWS: &str = "SELECT p.id, p.name, p.note, RAWTOHEX(DBMS_LOB.SUBSTR(p.data, 100, 1)), p.at, p.tz, p.total, c.id, c.qty \
      FROM m_parent p LEFT JOIN m_child c ON c.parent_id = p.id ORDER BY p.id";
@@ -1216,6 +1252,7 @@ async fn dump_restore(f: &Fixture, id: &str) {
     }
     let other = tab_on(f, id, B).await;
     assert_eq!(all_rows(f, &other, SAMPLE_ROWS).await, want);
+    assert_eq!(first(f, &other, SAMPLE_UNITS).await, json!(["2", "8"]));
     assert_eq!(
         first(f, &other, "SELECT m_fn(1) FROM dual").await,
         json!(["2"])
@@ -1237,7 +1274,7 @@ async fn dump_restore(f: &Fixture, id: &str) {
     f.pool.tab_close(&other.id);
 }
 
-fn end<'a>(id: &'a str, database: &'a str) -> End<'a> {
+pub fn end<'a>(id: &'a str, database: &'a str) -> End<'a> {
     End {
         id,
         kind: DbKind::Oracle,
@@ -1258,7 +1295,12 @@ async fn sync_structure(f: &Fixture, id: &str) {
            legacy NUMBER, note CLOB);\n\
          INSERT INTO m_parent (name) VALUES ('keep');\n\
          CREATE TABLE only_dst (id NUMBER);\n\
-         CREATE VIEW m_va AS SELECT id FROM m_parent;",
+         CREATE VIEW m_va AS SELECT id FROM m_parent;\n\
+         CREATE TYPE m_zt AS OBJECT (a NUMBER);\n/\n\
+         CREATE TYPE only_type AS OBJECT (z m_zt);\n/\n\
+         CREATE PACKAGE m_pk AS\n  x NUMBER;\nEND;\n/\n\
+         CREATE PACKAGE only_pk AS\n  x NUMBER;\nEND;\n/\n\
+         CREATE SYNONYM m_syn FOR m_parent;",
     )
     .await;
     let (s, t) = (end(id, A), end(id, B));
@@ -1280,6 +1322,9 @@ async fn sync_structure(f: &Fixture, id: &str) {
         "procedure",
         "trigger",
         "sequence",
+        "package",
+        "type",
+        "synonym",
     ];
     let req: CompareReq = serde_json::from_value(json!({
         "source": { "connId": id, "database": A, "schema": "", "snapshot": "" },
@@ -1533,6 +1578,7 @@ async fn transfers(f: &Fixture, id: &str, c: Option<&Containers>) {
         }
         let other = tab_on(f, id, B).await;
         assert_eq!(all_rows(f, &other, SAMPLE_ROWS).await, want, "{label}");
+        assert_eq!(first(f, &other, SAMPLE_UNITS).await, json!(["2", "8"]));
         assert_eq!(
             first(f, &other, "SELECT COUNT(*) FROM m_va").await,
             json!(["2"])
@@ -1609,30 +1655,91 @@ async fn limited_user(f: &Fixture, server: &Server) {
     f.pool.objects(&id, A, "").await.unwrap();
     f.pool.table_stats(&id, "RD_LIMITED", "").await.unwrap();
     f.pool.lint_info(&id, "RD_LIMITED").await.unwrap();
+    // 看不到监控用的视图时，说明缺哪个权限。
+    let missing = [
+        f.pool.processes(&id).await.err(),
+        f.pool.variables(&id, false, false).await.err(),
+        f.pool.variables(&id, true, false).await.err(),
+        f.pool.kill(&id, "1,1", false).await.err(),
+    ];
+    for e in missing {
+        assert_eq!(e.unwrap().msg.i18n, "err.privilegeRequired");
+    }
     f.pool.close(&id);
 }
 
 /// 只读连接：查询和执行计划可以用，写入被拒绝。
-async fn readonly(f: &Fixture, server: &Server) {
+async fn readonly(f: &Fixture, server: &Server, writable: &str) {
     let mut c = server.conn(A, USER_PASSWORD);
     c.read_only = true;
     let id = f.save(c);
+    let rw = tab_on(f, writable, A).await;
+    ok(
+        f,
+        &rw,
+        "CREATE TABLE ro_t (id NUMBER); INSERT INTO ro_t VALUES (1);\nCREATE PROCEDURE ro_p IS BEGIN DELETE FROM ro_t; END;\n/\n\
+         CREATE FUNCTION ro_f RETURN NUMBER IS PRAGMA AUTONOMOUS_TRANSACTION;\nBEGIN DELETE FROM ro_t; COMMIT; RETURN 1; END;\n/",
+    )
+    .await;
     let tab = tab_on(f, &id, A).await;
-    assert_eq!(
-        first(f, &tab, "SELECT COUNT(*) FROM m_parent").await,
-        json!(["2"])
-    );
     for sql in [
-        "INSERT INTO m_parent (name) VALUES ('x')",
+        "INSERT INTO ro_t VALUES (2)",
+        "UPDATE ro_t SET id = 2",
+        "/* x */ DELETE FROM ro_t",
+        "MERGE INTO ro_t t USING dual ON (t.id = 1) WHEN MATCHED THEN UPDATE SET t.id = 2 WHERE t.id < 0",
+        "TRUNCATE TABLE ro_t",
+        "LOCK TABLE ro_t IN EXCLUSIVE MODE",
         "CREATE TABLE ro_x (id NUMBER)",
-        "BEGIN DELETE FROM m_child; END;",
+        "ALTER TABLE ro_t ADD b NUMBER",
+        "DROP TABLE ro_t",
+        "COMMENT ON TABLE ro_t IS 'x'",
+        "BEGIN DELETE FROM ro_t; END;",
+        "DECLARE n NUMBER; BEGIN n := ro_f; END;",
+        "CALL ro_p()",
+        "GRANT SELECT ON ro_t TO RD_B",
+        "REVOKE CREATE SESSION FROM RD_B",
+        "CREATE USER RD_RO IDENTIFIED BY \"x\"",
+        "ALTER USER RD_B ACCOUNT LOCK",
+        "DROP USER RD_B",
+        "CREATE ROLE RD_RO",
+        "ALTER SYSTEM SET open_cursors = 301",
+        "ALTER SYSTEM KILL SESSION '1,1'",
+        "ALTER SESSION SET READ_ONLY = FALSE",
+        "ALTER PROCEDURE ro_p COMPILE",
+        "ALTER PACKAGE SYS.DBMS_OUTPUT COMPILE BODY",
+        "CREATE OR REPLACE PROCEDURE ro_p IS BEGIN NULL; END;",
+        "CREATE SEQUENCE ro_s",
+        "CREATE SYNONYM ro_y FOR ro_t",
+        "BEGIN DBMS_SCHEDULER.RUN_JOB('x'); END;",
+        "PURGE RECYCLEBIN",
+        "RENAME ro_t TO ro_z",
+        "ANALYZE TABLE ro_t COMPUTE STATISTICS",
     ] {
         let ev = f.run(&tab.id, sql, 10).await;
-        assert_eq!(of_type(&ev, "error").len(), 1, "{sql}: {ev:?}");
+        let e = of_type(&ev, "error");
+        assert_eq!(e.len(), 1, "{sql}: {ev:?}");
+        assert_eq!(e[0]["error"]["i18n"], "err.readOnly", "{sql}: {ev:?}");
     }
+    // 查询里调用会写入的函数，看不出来，由服务器拒绝。
+    let ev = f.run(&tab.id, "SELECT ro_f FROM dual", 10).await;
+    assert_eq!(of_type(&ev, "error").len(), 1, "{ev:?}");
+    assert_eq!(
+        first(f, &tab, "SELECT COUNT(*), MAX(id) FROM ro_t").await,
+        json!(["1", "1"])
+    );
+    assert!(!f.pool.processes(&id).await.unwrap().rows.is_empty());
+    let e = f.pool.kill(&id, "1,1", true).await.unwrap_err();
+    assert_eq!(e.msg.i18n, "err.readOnly", "{e}");
     f.queries
-        .explain(&tab, "SELECT * FROM m_parent", 0)
+        .explain(&tab, "SELECT * FROM ro_t", 0)
         .await
         .unwrap();
     f.pool.close(&id);
+    ok(
+        f,
+        &rw,
+        "DROP FUNCTION ro_f; DROP PROCEDURE ro_p; DROP TABLE ro_t PURGE",
+    )
+    .await;
+    f.pool.tab_close(&rw.id);
 }

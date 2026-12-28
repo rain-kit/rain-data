@@ -1,6 +1,10 @@
 //! 用户和权限：按用户和权限页的修改生成建用户、改属性、授权、授予角色和撤销的语句。
 
+mod oracle;
+
 use std::collections::{BTreeMap, BTreeSet};
+
+pub use oracle::{ADMIN_PRIVILEGES, script as oracle_script};
 
 use super::dml::text_literal;
 use crate::core::db::DbKind;
@@ -318,7 +322,7 @@ impl Gen<'_> {
             (false, GrantLevel::AllTables) => format!("ALL TABLES IN SCHEMA {}", q(schema)),
             (_, GrantLevel::Function) => routine("FUNCTION")?,
             (_, GrantLevel::Procedure) => routine("PROCEDURE")?,
-            (true, l) => return Err(option_invalid(&format!("{l:?}"))),
+            (_, l) => return Err(option_invalid(&format!("{l:?}"))),
         })
     }
 
@@ -619,6 +623,9 @@ pub fn user_statements(
     if new.name.trim().is_empty() {
         return Err(msg!("err.user.nameEmpty", "用户名不能为空"));
     }
+    if kind == DbKind::Oracle {
+        return oracle::statements(info, old, new, mask, None);
+    }
     let g = Gen { kind, info, mask };
     let mut out = match kind {
         DbKind::Mysql => g.mysql_account(old, new)?,
@@ -768,8 +775,8 @@ impl Gen<'_> {
     }
 }
 
-/// 删除账户的语句。
-pub fn drop_user(kind: DbKind, info: &UserInfo, user: &UserDef) -> String {
+/// 删除账户的语句。cascade 时连同它拥有的对象一起删除，只用于 Oracle 的用户。
+pub fn drop_user(kind: DbKind, info: &UserInfo, user: &UserDef, cascade: bool) -> String {
     let g = Gen {
         kind,
         info,
@@ -779,6 +786,9 @@ pub fn drop_user(kind: DbKind, info: &UserInfo, user: &UserDef) -> String {
     match kind {
         DbKind::Mysql if user.role => format!("DROP ROLE {acct}"),
         DbKind::Mysql => format!("DROP USER {acct}"),
+        DbKind::Oracle if !user.role => {
+            format!("DROP USER {acct}{}", if cascade { " CASCADE" } else { "" })
+        }
         _ => format!("DROP ROLE {acct}"),
     }
 }
@@ -1031,7 +1041,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            drop_user(DbKind::Mysql, &info, &r),
+            drop_user(DbKind::Mysql, &info, &r, false),
             "DROP ROLE 'reader'@'%'"
         );
     }
@@ -1088,7 +1098,10 @@ mod tests {
             ..r.clone()
         };
         assert!(user_statements(DbKind::Mysql, &info, Some(&r), &renamed, false).is_err());
-        assert_eq!(drop_user(DbKind::Mysql, &info, &r), "DROP ROLE `reader`");
+        assert_eq!(
+            drop_user(DbKind::Mysql, &info, &r, false),
+            "DROP ROLE `reader`"
+        );
     }
 
     #[test]
@@ -1209,7 +1222,7 @@ mod tests {
             ["REVOKE GRANT OPTION FOR SELECT ON TABLE \"public\".\"item\" FROM \"web\""]
         );
         assert_eq!(
-            drop_user(DbKind::Postgres, &info, &off),
+            drop_user(DbKind::Postgres, &info, &off, false),
             "DROP ROLE \"web\""
         );
         assert_eq!(

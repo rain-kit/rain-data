@@ -25,6 +25,8 @@ pub struct TunnelSpec {
     /// 数据库的地址。
     pub host: String,
     pub port: u16,
+    /// 转发端口可以按 HTTP 代理应答 CONNECT。
+    pub http: bool,
     pub timeout: Duration,
 }
 
@@ -45,6 +47,7 @@ impl TunnelSpec {
             proxy,
             host: c.host.clone(),
             port: c.port(),
+            http: false,
             timeout: Duration::from_secs(c.connect_timeout.into()),
         })
     }
@@ -131,7 +134,7 @@ impl TunnelService {
             (None, Some(p)) => Upstream::Proxy(p.clone()),
             (None, None) => return Err(error::SERVICE_ERROR.err()),
         };
-        Forwarder::start(upstream, &spec.host, spec.port, spec.timeout)
+        Forwarder::start(upstream, &spec.host, spec.port, spec.http, spec.timeout)
             .await
             .map_err(|e| error::TUNNEL_FAILED.cause(e))
     }
@@ -145,6 +148,21 @@ pub struct ConnDialer {
     pub spec: TunnelSpec,
 }
 
+impl ConnDialer {
+    fn to(&self, host: &str, port: u16, http: bool) -> Arc<dyn Dialer> {
+        let mut spec = self.spec.clone();
+        spec.host = host.to_string();
+        spec.port = port;
+        spec.http = http;
+        Arc::new(ConnDialer {
+            svc: self.svc.clone(),
+            conn_id: self.conn_id.clone(),
+            conn_name: self.conn_name.clone(),
+            spec,
+        })
+    }
+}
+
 #[async_trait]
 impl Dialer for ConnDialer {
     async fn dial(&self) -> ApiResult<Arc<Forwarder>> {
@@ -154,14 +172,10 @@ impl Dialer for ConnDialer {
     }
 
     fn retarget(&self, host: &str, port: u16) -> Arc<dyn Dialer> {
-        let mut spec = self.spec.clone();
-        spec.host = host.to_string();
-        spec.port = port;
-        Arc::new(ConnDialer {
-            svc: self.svc.clone(),
-            conn_id: self.conn_id.clone(),
-            conn_name: self.conn_name.clone(),
-            spec,
-        })
+        self.to(host, port, false)
+    }
+
+    fn retarget_http(&self, host: &str, port: u16) -> Arc<dyn Dialer> {
+        self.to(host, port, true)
     }
 }

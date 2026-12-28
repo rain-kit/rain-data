@@ -93,6 +93,11 @@ export default function TabBar({
     };
   }, []);
 
+  // 标签多到放不下时，新打开或切换到的标签滚动到可见处。
+  useEffect(() => {
+    if (active) bar.current?.querySelector(`[data-tab="${CSS.escape(active)}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [active, tabs.length]);
+
   const byKey = new Map(tabs.map((x) => [x.key, x]));
   const shown = drag ? drag.order.map((k) => byKey.get(k)).filter((x) => x !== undefined) : tabs;
 

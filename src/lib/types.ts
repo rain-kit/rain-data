@@ -142,6 +142,16 @@ export interface Capabilities {
   routines: boolean;
   /** 可以编辑和执行函数、存储过程。 */
   routineEdit: boolean;
+  /** 有程序包，可以编辑、执行包里的过程和函数。 */
+  packages: boolean;
+  /** 自定义类型列在对象里，可以编辑。 */
+  types: boolean;
+  /** 有同义词。 */
+  synonyms: boolean;
+  /** 触发器可以新建、修改、启用和停用。 */
+  triggerEdit: boolean;
+  /** 序列可以新建和修改。 */
+  sequenceEdit: boolean;
   /** 有服务器监控页。 */
   monitor: boolean;
   /** 可以编辑定时执行的事件。 */
@@ -164,6 +174,10 @@ export interface Capabilities {
   timeZone: boolean;
   /** 能管理用户、角色和权限。 */
   users: boolean;
+  /** 有定时作业（Oracle 的 DBMS_SCHEDULER）。 */
+  jobs: boolean;
+  /** 一个实例里可以有多个可插拔数据库，各用自己的服务名连接（Oracle 的 PDB）。 */
+  containers: boolean;
   /** 一次请求能不能发送多条语句：sequential 依次执行到出错为止，atomic 整批在一个隐式事务里。 */
   batch: "none" | "sequential" | "atomic";
   /** 系统自带的数据库，列表里排在最后并标为系统。 */
@@ -236,6 +250,28 @@ export interface OracleConfig {
   role: OracleRole;
   /** Oracle Instant Client 所在目录，为空时由系统查找。 */
   clientDir: string;
+  /** 连接描述（TNS）；不为空时按它连接，主机、端口和服务名由后端从里面取出。 */
+  descriptor?: string;
+  /** 钱包所在的目录，密码在 ssl.password。 */
+  walletDir?: string;
+  /** 服务器证书的 DN，为空时核对主机名。 */
+  certDn?: string;
+}
+
+/** tnsnames.ora 里的一个别名。 */
+export interface TnsEntry {
+  alias: string;
+  descriptor: string;
+  address: string;
+  service: string;
+  tls: boolean;
+}
+
+export interface TnsNames {
+  path: string;
+  /** 同一个目录里有钱包时是这个目录，否则为空。 */
+  walletDir: string;
+  entries: TnsEntry[];
 }
 
 /** 搜索引擎的认证方式；API Key、Bearer 令牌和 IAM 的 Secret Access Key 填在 password 里。 */
@@ -457,16 +493,31 @@ export interface SearchFeatures {
   security: boolean;
 }
 
-export type ObjectKind = "table" | "view" | "materializedView" | "function" | "procedure" | "trigger" | "event" | "sequence";
+export type ObjectKind =
+  | "table"
+  | "view"
+  | "materializedView"
+  | "function"
+  | "procedure"
+  | "package"
+  | "type"
+  | "trigger"
+  | "event"
+  | "sequence"
+  | "synonym";
 
 export interface DbObject {
   name: string;
   kind: ObjectKind;
   comment: string;
-  /** 触发器所在的表。 */
+  /** 触发器所在的表；同义词指向的对象。 */
   table?: string;
-  /** PostgreSQL 函数和存储过程的参数类型，用来区分重载。 */
+  /** PostgreSQL 函数和存储过程的参数类型，用来区分重载；公有同义词是 PUBLIC。 */
   args?: string;
+  /** 触发器已停用。 */
+  disabled?: boolean;
+  /** 有编译错误，或依赖的对象改过、还没有重新编译。 */
+  invalid?: boolean;
 }
 
 /** 快速打开里的一个表或视图。 */
@@ -478,7 +529,7 @@ export interface Relation {
 }
 
 /** 指定一个对象，字段同 DbObject。 */
-export type ObjRef = Omit<DbObject, "comment">;
+export type ObjRef = Pick<DbObject, "name" | "kind" | "table" | "args">;
 
 /** 对象列表页的一行，数据库提供不了的项为 null 或空字符串。 */
 export interface TableStat {
@@ -588,7 +639,31 @@ export type ObjectOp =
   | { type: "createDatabase"; name: string; charset?: string; collation?: string }
   | { type: "dropDatabase"; name: string }
   | { type: "createSchema"; name: string }
-  | { type: "dropSchema"; name: string; cascade: boolean };
+  | { type: "dropSchema"; name: string; cascade: boolean }
+  | { type: "setTrigger"; name: string; enable: boolean }
+  | { type: "createSequence"; def: SequenceDef }
+  /** def.start 不为空时从这个值重新开始。 */
+  | { type: "alterSequence"; name: string; def: SequenceDef }
+  /** link 是数据库链接的名称。 */
+  | { type: "createSynonym"; name: string; public: boolean; owner: string; target: string; link: string };
+
+/** 序列的选项，数值可能超过 2^53，都是文本；为空时用数据库的默认值。 */
+export interface SequenceDef {
+  name: string;
+  /** 新建时是起始值；修改时不为空表示从这个值重新开始。 */
+  start: string;
+  increment: string;
+  min: string;
+  max: string;
+  /** 0 表示不缓存。 */
+  cache: string;
+  cycle: boolean;
+  order: boolean;
+  /** 数据字典里记的下一个值，只用来显示。 */
+  last: string;
+  /** 服务器支持从指定的值重新开始。 */
+  restartable: boolean;
+}
 
 export interface ObjectReq {
   database: string;
@@ -620,6 +695,8 @@ export interface TableDef {
   /** 以下表选项界面上不修改，保存时原样带回。 */
   rowFormat?: string;
   keyBlockSize?: number | null;
+  primaryKeyPartition?: string;
+  temporary?: string;
   partitionBy?: string;
   partitionOf?: string;
   partitionBound?: string;
@@ -665,6 +742,8 @@ export interface IndexDef {
   sql: string;
   /** PostgreSQL 分区上的索引要挂到的父表索引。 */
   attachTo?: string;
+  /** Oracle 分区索引的写法，设计器里不修改，保存时原样带回。 */
+  partition?: string;
 }
 
 export interface IndexPart {
@@ -754,10 +833,15 @@ export interface UserItem {
   host: string;
   role: boolean;
   current: boolean;
+  /** 数据库自带的账户（Oracle）。 */
+  system: boolean;
 }
 
-/** 授权的范围。allTables 是 PostgreSQL 模式内现有的全部表，只用于授予，读回来是各张表。 */
-export type GrantLevel = "database" | "schema" | "table" | "column" | "sequence" | "function" | "procedure" | "allTables";
+/**
+ * 授权的范围。database 在 Oracle 是整个模式；package、type、directory 只有 Oracle 有。
+ * allTables 是 PostgreSQL 模式内现有的全部表，只用于授予，读回来是各张表。
+ */
+export type GrantLevel = "database" | "schema" | "table" | "column" | "sequence" | "function" | "procedure" | "package" | "type" | "directory" | "allTables";
 
 /** 一级授权：数据库、模式、表、列、序列或例程上的一组权限。 */
 export interface Grant {
@@ -772,6 +856,25 @@ export interface Grant {
   args: string;
   privileges: string[];
   grantOption: boolean;
+  /** Oracle 每项权限各自能不能转授，这里是能转授的，不用 grantOption。 */
+  grantable: string[];
+}
+
+/** Oracle 用户在一个表空间上的配额。 */
+export interface Quota {
+  tablespace: string;
+  /** UNLIMITED，或字节数，可以带单位，如 100M。 */
+  limit: string;
+  /** 已经用掉的字节数，只用于显示。 */
+  used: number;
+}
+
+/** 在别的范围授予、这里只能查看的权限（Oracle 的 CDB）。 */
+export interface InheritedGrants {
+  global: string[];
+  /** 写成 `SELECT ON "模式"."对象"`。 */
+  grants: string[];
+  roles: RoleGrant[];
 }
 
 /** 授予账户的一个角色，或 PostgreSQL 角色的一个成员。 */
@@ -844,6 +947,20 @@ export interface UserDef {
   maxUpdates: number;
   maxConnections: number;
   maxUserConnections: number;
+  /** Oracle 的角色启用时要密码。 */
+  passwordSet: boolean;
+  /** Oracle 的默认表空间、临时表空间和概要文件，新建时为空表示用数据库的默认值。 */
+  defaultTablespace: string;
+  tempTablespace: string;
+  profile: string;
+  quotas: Quota[];
+  /** global 里可以转授的（Oracle 的 WITH ADMIN OPTION），不用 globalGrant。 */
+  globalAdmin: string[];
+  /** 连到 Oracle 的根容器时授权的范围：all 所有容器，current 只在根容器。其他时候为空。 */
+  scope: string;
+  inherited: InheritedGrants;
+  /** 界面上不能编辑的授权，是完整的 GRANT 语句。 */
+  others: string[];
 }
 
 export interface Privilege {
@@ -886,6 +1003,22 @@ export interface UserInfo {
   /** 可以设置的默认权限，为空时不支持。 */
   defaultPrivileges: DefaultInfo[];
   resourceLimits: boolean;
+  /** 可以选的表空间、临时表空间和概要文件（Oracle），为空时没有这些选项。 */
+  tablespaces: string[];
+  tempTablespaces: string[];
+  profiles: string[];
+  /** 每项权限单独设置能不能转授（Oracle）。 */
+  privilegeOptions: boolean;
+  /** 账户不能改名，新建时名称转成大写（Oracle）。 */
+  fixedName: boolean;
+  /** 角色可以设置密码（Oracle）。 */
+  rolePassword: boolean;
+  /** 授予的角色默认就是登录后启用的，角色之间的授予没有这一项（Oracle）。 */
+  roleDefaultOn: boolean;
+  /** 连到 CDB 的根容器，授权分所有容器和当前容器两种范围（Oracle）。 */
+  scopes: boolean;
+  /** 用户可以没有密码，这样的用户不能登录（Oracle 18c 起）。 */
+  noAuthentication: boolean;
 }
 
 export interface UserReq {
@@ -901,6 +1034,8 @@ export interface DropUserReq {
   release: boolean;
   /** release 时把拥有的对象转给这个角色，为空时删掉这些对象。 */
   reassign: string;
+  /** 连同用户拥有的对象一起删除（Oracle）。 */
+  cascade: boolean;
 }
 
 /** 删除时要执行的语句：databases 里每个库各执行一遍 each，最后执行 last。 */
@@ -908,13 +1043,148 @@ export interface DropUserPlan {
   databases: string[];
   each: string[];
   last: string;
+  /** 会跟着用户一起删掉的对象，太多时只有前面一部分；不为空时要带上 cascade 才能删除。 */
+  owned: string[];
+  ownedTotal: number;
 }
+
+/** 一个可插拔数据库（Oracle 的 PDB），见 src-tauri/src/core/db/mod.rs。 */
+export interface Pdb {
+  name: string;
+  /** 打开状态，如 READ WRITE、READ ONLY、MOUNTED。 */
+  openMode: string;
+  restricted: boolean;
+  /** 连接用的服务名，默认的排在最前；没有打开时为空。 */
+  services: string[];
+  /** 当前连接所在的。 */
+  current: boolean;
+}
+
+/** 列表里的一个定时作业，见 src-tauri/src/core/sql/job.rs。时间都带时区，按数据库给的文本显示。 */
+export interface JobItem {
+  owner: string;
+  name: string;
+  enabled: boolean;
+  /** 数据库给的状态，如 SCHEDULED、RUNNING、DISABLED。 */
+  state: string;
+  lastStart: string;
+  nextRun: string;
+  runs: number;
+  failures: number;
+  /** 数据库自带的模式里的作业。 */
+  system: boolean;
+}
+
+export interface JobArg {
+  /** 从 1 开始。 */
+  position: number;
+  /** 程序里声明的参数名，只用于显示。 */
+  name: string;
+  value: string;
+  /** 值不是文本，不修改时保持原样。 */
+  opaque: boolean;
+}
+
+/** 作业页编辑的作业，文本为空表示没有设置。 */
+export interface JobDef {
+  owner: string;
+  name: string;
+  enabled: boolean;
+  comments: string;
+  /** PLSQL_BLOCK、STORED_PROCEDURE 等；使用程序时为空。 */
+  jobType: string;
+  action: string;
+  /** 要运行的程序，写成 `模式.名称`；不为空时没有 jobType 和 action。 */
+  program: string;
+  args: JobArg[];
+  /** 命名的计划；不为空时没有下面的时间和事件。 */
+  schedule: string;
+  /** 格式是 `YYYY-MM-DD HH24:MI:SS 时区`。 */
+  start: string;
+  repeat: string;
+  end: string;
+  eventCondition: string;
+  eventQueue: string;
+  jobClass: string;
+  autoDrop: boolean;
+  restartable: boolean;
+  /** 1 到 5，1 最高。 */
+  priority: number;
+  /** 0 表示不限制。 */
+  maxRuns: number;
+  maxFailures: number;
+  /** 秒数，0 表示没有设置。 */
+  maxDuration: number;
+  /** OFF、FAILED RUNS、RUNS、FULL。 */
+  logging: string;
+  credential: string;
+}
+
+export interface JobStatus {
+  state: string;
+  scheduleType: string;
+  creator: string;
+  lastStart: string;
+  lastDuration: string;
+  nextRun: string;
+  runs: number;
+  failures: number;
+}
+
+export interface JobDetail {
+  def: JobDef;
+  status: JobStatus;
+}
+
+export interface JobRun {
+  id: string;
+  /** SUCCEEDED、FAILED、STOPPED；还在运行时是 RUNNING。 */
+  status: string;
+  error: number;
+  start: string;
+  duration: string;
+  cpu: string;
+  info: string;
+  output: string;
+}
+
+/** 编辑作业时可以选的内容，名称都写成 `模式.名称`。 */
+export interface JobInfo {
+  /** 当前登录的用户，新建作业时默认的所有者。 */
+  user: string;
+  types: string[];
+  programs: string[];
+  schedules: string[];
+  classes: string[];
+  credentials: string[];
+}
+
+export interface JobReq {
+  /** 修改前的作业，新建时为 null。 */
+  original: JobDef | null;
+  job: JobDef;
+}
+
+export type JobOp = "enable" | "disable" | "run" | "stop" | "forceStop" | "drop";
 
 export interface RoutineParam {
   name: string;
-  /** IN、OUT、INOUT、VARIADIC、TABLE。 */
+  /** IN、OUT、INOUT、VARIADIC、TABLE；Oracle 函数的返回值是 RETURN。 */
   mode: string;
   dataType: string;
+  /** 有默认值，调用时可以不传。 */
+  hasDefault: boolean;
+  /** 能不能作为查询的列返回：cursor、collection 各是一个结果集，opaque 只能在 PL/SQL 里使用。 */
+  shape: "scalar" | "cursor" | "object" | "collection" | "opaque";
+}
+
+/** 包里的一个过程或函数。 */
+export interface RoutineMember {
+  name: string;
+  params: RoutineParam[];
+  /** 函数的返回类型，过程为空。 */
+  returns: string;
+  pipelined: boolean;
 }
 
 export interface RoutineDef {
@@ -923,6 +1193,10 @@ export interface RoutineDef {
   params: RoutineParam[];
   /** 函数的返回类型，存储过程为空。 */
   returns: string;
+  /** 函数逐行返回结果，要放在 TABLE() 里查询。 */
+  pipelined?: boolean;
+  /** 包里公开的过程和函数，同名的重载各算一个。 */
+  members?: RoutineMember[];
 }
 
 export interface RoutineReq {
@@ -943,7 +1217,10 @@ export interface CallReq {
   database: string;
   schema: string;
   kind: ObjectKind;
+  /** 所在的包，独立的例程为空。 */
+  package: string;
   name: string;
+  pipelined: boolean;
   params: RoutineParam[];
   /** 与 params 一一对应的 SQL 表达式，空表示 NULL。 */
   values: string[];

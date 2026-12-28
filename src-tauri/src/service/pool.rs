@@ -11,16 +11,16 @@ use tracing::{info, warn};
 use super::conn::{ConnService, open_session};
 use super::kv::KvPool;
 use super::search::SearchPool;
-use crate::core::db::DataModel;
 use crate::core::db::{
     Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbKind, DbObject,
     DbResult, Grid, LintInfo, ObjRef, Relation, Session, TableStat, Variable,
 };
+use crate::core::db::{DataModel, Pdb};
 use crate::core::redis::ServerInfo;
 use crate::core::redis::server::SlowEntry;
 use crate::core::schema::{
-    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, TableDef, UserDef, UserInfo, UserItem,
-    ViewDef,
+    DatabaseOptions, DesignInfo, ForeignKeyDef, RoutineDef, SequenceDef, TableDef, UserDef,
+    UserInfo, UserItem, ViewDef,
 };
 use crate::core::search::SearchInfo;
 use crate::error::{self, ApiError, ApiResult};
@@ -370,6 +370,8 @@ impl DbPool {
         tauri::async_runtime::spawn(async move {
             t.cancel().await;
             let s = t.state.lock().await.session.take();
+            // Oracle 的取消句柄也引用着连接，不清掉时别处还拿着标签就断不开。
+            t.canceller.lock().unwrap().take();
             if let Some(s) = s {
                 s.close().await;
             }
@@ -564,7 +566,7 @@ impl DbPool {
     }
 
     /// 在元数据会话上执行 f；连接断开时重连再试一次。
-    async fn with_meta<T, F>(&self, conn_id: &str, database: &str, f: F) -> ApiResult<T>
+    pub(super) async fn with_meta<T, F>(&self, conn_id: &str, database: &str, f: F) -> ApiResult<T>
     where
         F: for<'a> Fn(
             &'a mut dyn Session,
@@ -871,6 +873,22 @@ impl DbPool {
         .await
     }
 
+    /// 序列的选项，不存在时返回 None。
+    pub async fn sequence_def(
+        &self,
+        conn_id: &str,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> ApiResult<Option<SequenceDef>> {
+        let (db, sc, n) = (database.to_string(), schema.to_string(), name.to_string());
+        self.with_meta(conn_id, database, move |s| {
+            let (db, sc, n) = (db.clone(), sc.clone(), n.clone());
+            Box::pin(async move { s.sequence_def(&db, &sc, &n).await })
+        })
+        .await
+    }
+
     /// 函数或存储过程的源码和参数，不存在或没有权限查看时返回 None。
     pub async fn routine_def(
         &self,
@@ -907,6 +925,39 @@ impl DbPool {
         self.with_meta(conn_id, &db, |s| Box::pin(s.users())).await
     }
 
+    /// 实例里的可插拔数据库，不是 CDB 时为空。
+    pub async fn containers(&self, conn_id: &str) -> ApiResult<Vec<Pdb>> {
+        self.with_meta(conn_id, "", |s| Box::pin(s.containers()))
+            .await
+    }
+
+    /// 用户拥有的、删除时要一起删掉的对象。
+    pub async fn owned_objects(&self, conn_id: &str, name: &str) -> ApiResult<Vec<String>> {
+        let (db, name) = (self.server_database(conn_id)?, name.to_string());
+        self.with_meta(conn_id, &db, move |s| {
+            let n = name.clone();
+            Box::pin(async move { s.owned_objects(&n).await })
+        })
+        .await
+    }
+
+    /// 读账户用的数据库，以及传给驱动的 database：每个会话只能连一个库时是授权所在的库，
+    /// 其他时候不切换数据库，原样交给驱动（Oracle 的根容器里是授权的范围）。
+    fn user_scope(&self, conn_id: &str, database: &str) -> ApiResult<(String, String)> {
+        let own = self.conn(conn_id)?.kind.caps().database_per_session;
+        Ok(if own && !database.is_empty() {
+            (database.to_string(), database.to_string())
+        } else {
+            let db = self.server_database(conn_id)?;
+            let scope = if own {
+                db.clone()
+            } else {
+                database.to_string()
+            };
+            (db, scope)
+        })
+    }
+
     /// 一个账户的属性和授权；database 为空时读连接默认库里的表授权。不存在时返回 None。
     pub async fn user_def(
         &self,
@@ -915,12 +966,8 @@ impl DbPool {
         name: &str,
         host: &str,
     ) -> ApiResult<Option<UserDef>> {
-        let db = if database.is_empty() {
-            self.server_database(conn_id)?
-        } else {
-            database.to_string()
-        };
-        let (n, h, d) = (name.to_string(), host.to_string(), db.clone());
+        let (db, d) = self.user_scope(conn_id, database)?;
+        let (n, h) = (name.to_string(), host.to_string());
         self.with_meta(conn_id, &db, move |s| {
             let (n, h, d) = (n.clone(), h.clone(), d.clone());
             Box::pin(async move { s.user_def(&n, &h, &d).await })
@@ -936,12 +983,8 @@ impl DbPool {
         name: &str,
         host: &str,
     ) -> ApiResult<Option<Vec<String>>> {
-        let db = if database.is_empty() {
-            self.server_database(conn_id)?
-        } else {
-            database.to_string()
-        };
-        let (n, h, d) = (name.to_string(), host.to_string(), db.clone());
+        let (db, d) = self.user_scope(conn_id, database)?;
+        let (n, h) = (name.to_string(), host.to_string());
         self.with_meta(conn_id, &db, move |s| {
             let (n, h, d) = (n.clone(), h.clone(), d.clone());
             Box::pin(async move { s.user_script(&n, &h, &d).await })
@@ -1005,16 +1048,22 @@ impl DbPool {
     }
 
     /// 结束进程；Redis 为 `CLIENT KILL`，query_only 时 `CLIENT UNBLOCK`。
-    pub async fn kill(&self, conn_id: &str, id: u64, query_only: bool) -> ApiResult<()> {
+    pub async fn kill(&self, conn_id: &str, id: &str, query_only: bool) -> ApiResult<()> {
         if self.is_kv(conn_id) {
+            let id = crate::core::db::process_id(id)?;
             return self.kv.kill_client(conn_id, id, query_only).await;
         }
         if self.conn(conn_id)?.read_only {
             return Err(error::READ_ONLY.err());
         }
         let db = self.server_database(conn_id)?;
-        self.with_meta(conn_id, &db, move |s| Box::pin(s.kill(id, query_only)))
-            .await
+        let id = id.to_string();
+        self.with_meta(conn_id, &db, move |s| {
+            let id = id.clone();
+            let id = id.clone();
+            Box::pin(async move { s.kill(&id, query_only).await })
+        })
+        .await
     }
 
     /// 服务器变量或状态；Redis 为 `CONFIG GET *` 或 `INFO`。

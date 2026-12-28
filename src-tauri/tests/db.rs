@@ -63,6 +63,18 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[path = "oracle/flow.rs"]
 mod oracle;
+#[path = "oracle/jobs.rs"]
+mod oracle_jobs;
+#[path = "oracle/monitor.rs"]
+mod oracle_monitor;
+#[path = "oracle/partitions.rs"]
+mod oracle_partitions;
+#[path = "oracle/tls.rs"]
+mod oracle_tls;
+#[path = "oracle/units.rs"]
+mod oracle_units;
+#[path = "oracle/users.rs"]
+mod oracle_users;
 
 const COMPOSE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/docker/compose.yaml");
 /// 只用来发现卡住：CI 上 SQLite 逐条提交时每条都要等写盘，同时还在启动容器，一千多条要跑一分钟左右。
@@ -1333,6 +1345,7 @@ async fn users(f: &Fixture, id: &str, kind: DbKind, port: u16, database: &str, s
         user: user.clone(),
         release,
         reassign: reassign.into(),
+        cascade: false,
     };
     if mysql {
         user::drop(&f.pool, id, &drop_req(&again, false, ""))
@@ -2755,7 +2768,9 @@ async fn routines(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
                 database: database.into(),
                 schema: schema.into(),
                 kind: obj.kind,
+                package: String::new(),
                 name: obj.name.clone(),
+                pipelined: false,
                 params,
                 values: values.iter().map(|v| v.to_string()).collect(),
             },
@@ -2779,7 +2794,7 @@ async fn routines(f: &Fixture, id: &str, kind: DbKind, database: &str, schema: &
     f.run(&tab.id, &cleanup, 10).await;
 
     // 用模板新建函数，读回参数，调用。
-    let source = routine::template(kind, database, schema, ObjectKind::Function).unwrap();
+    let source = routine::template(kind, database, schema, ObjectKind::Function, "").unwrap();
     let saved = routine::save(&f.pool, id, &rreq(None, source))
         .await
         .unwrap();
@@ -3636,7 +3651,7 @@ async fn migration(
                 .any(|r| r[0].as_deref() == Some(&pid.to_string())),
             "{p:?}"
         );
-        f.pool.kill(id, pid, false).await.unwrap();
+        f.pool.kill(id, &pid.to_string(), false).await.unwrap();
     }
     f.pool.close(id);
     f.pool.close(rid);

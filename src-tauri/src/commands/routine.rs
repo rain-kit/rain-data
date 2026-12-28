@@ -19,7 +19,7 @@ pub async fn routine_load(
     routine::load(&s.pool, &id, &database, &schema, &obj).await
 }
 
-/// 新建函数、存储过程或事件的模板。
+/// 新建函数、存储过程或事件等的模板，table 是触发器所属的表。
 #[tauri::command]
 pub async fn routine_template(
     s: S<'_>,
@@ -27,8 +27,15 @@ pub async fn routine_template(
     database: String,
     schema: String,
     kind: ObjectKind,
+    table: Option<String>,
 ) -> ApiResult<String> {
-    routine::template(s.pool.conn(&id)?.kind, &database, &schema, kind)
+    routine::template(
+        s.pool.conn(&id)?.kind,
+        &database,
+        &schema,
+        kind,
+        table.as_deref().unwrap_or_default(),
+    )
 }
 
 #[tauri::command]

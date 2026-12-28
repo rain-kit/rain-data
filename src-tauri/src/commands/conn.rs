@@ -7,7 +7,7 @@ use tracing::info;
 
 use super::file::{open_filters, pick_save};
 use crate::app::AppState;
-use crate::core::db::{Capabilities, DbKind, oracle};
+use crate::core::db::{Capabilities, DbKind, Pdb, oracle};
 use crate::error::{self, ApiResult};
 use crate::i18n::pick;
 use crate::model::{ConnView, Connection, DbGroup, HostKeyPrompt, SaveConnReq, TestResult};
@@ -43,6 +43,23 @@ pub async fn conn_save(s: S<'_>, req: SaveConnReq) -> ApiResult<ConnView> {
 #[tauri::command]
 pub async fn conn_duplicate(s: S<'_>, id: String) -> ApiResult<ConnView> {
     s.conns.duplicate(&id)
+}
+
+/// 连接所在的实例里的可插拔数据库。
+#[tauri::command]
+pub async fn conn_containers(s: S<'_>, id: String) -> ApiResult<Vec<Pdb>> {
+    s.pool.containers(&id).await
+}
+
+/// 用服务名打开一个 PDB 的连接，没有时新建。
+#[tauri::command]
+pub async fn conn_for_service(
+    s: S<'_>,
+    id: String,
+    service: String,
+    name: String,
+) -> ApiResult<ConnView> {
+    s.conns.for_service(&id, &service, &name)
 }
 
 #[tauri::command]
@@ -139,12 +156,83 @@ pub async fn pick_oracle_client(app: AppHandle) -> ApiResult<Option<String>> {
         "選擇 Oracle Instant Client 所在的目錄",
         "Choose the Oracle Instant Client folder",
     ]));
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    dlg.pick_folder(move |p| {
-        let _ = tx.send(p);
-    });
-    let dir = rx.await.ok().flatten().and_then(|p| p.into_path().ok());
-    Ok(dir.map(|p| p.display().to_string()))
+    Ok(choose_dir(dlg).await)
+}
+
+/// 选择 Oracle 钱包所在的目录，取消时返回 None。
+#[tauri::command]
+pub async fn pick_oracle_wallet(app: AppHandle) -> ApiResult<Option<String>> {
+    let dlg = app.dialog().file().set_title(pick([
+        "选择钱包所在的目录（含 cwallet.sso 或 ewallet.p12）",
+        "選擇錢包所在的目錄（含 cwallet.sso 或 ewallet.p12）",
+        "Choose the wallet folder (with cwallet.sso or ewallet.p12)",
+    ]));
+    Ok(choose_dir(dlg).await)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TnsNames {
+    path: String,
+    /// 同一个目录里有钱包时是这个目录。
+    wallet_dir: String,
+    entries: Vec<TnsEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TnsEntry {
+    alias: String,
+    descriptor: String,
+    /// 第一个地址。
+    address: String,
+    service: String,
+    tls: bool,
+}
+
+/// 选择 tnsnames.ora，返回里面的别名和连接描述。取消时返回 None。
+#[tauri::command]
+pub async fn pick_tnsnames(app: AppHandle) -> ApiResult<Option<TnsNames>> {
+    let dlg = open_filters(
+        app.dialog().file().set_title(pick([
+            "选择 tnsnames.ora",
+            "選擇 tnsnames.ora",
+            "Choose tnsnames.ora",
+        ])),
+        "tnsnames.ora",
+        &["ora"],
+    );
+    let Some(path) = choose(dlg).await else {
+        return Ok(None);
+    };
+    let list = oracle::net::tnsnames(&path).map_err(|e| error::FILE_IO.cause(e))?;
+    let entries = list
+        .into_iter()
+        .filter_map(|(alias, descriptor)| {
+            let d = oracle::net::Descriptor::parse(&descriptor)?;
+            let first = d.addresses().into_iter().next()?;
+            Some(TnsEntry {
+                alias,
+                address: format!("{}:{}", first.host, first.port),
+                service: d.service().map(|s| s.0).unwrap_or_default(),
+                tls: d.tls(),
+                descriptor,
+            })
+        })
+        .collect();
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let wallet = ["cwallet.sso", "ewallet.p12"]
+        .iter()
+        .any(|f| dir.join(f).is_file());
+    Ok(Some(TnsNames {
+        path: path.display().to_string(),
+        wallet_dir: if wallet {
+            dir.display().to_string()
+        } else {
+            String::new()
+        },
+        entries,
+    }))
 }
 
 #[derive(Serialize)]
@@ -371,6 +459,15 @@ fn import_conns(s: &S<'_>, conns: Vec<Connection>) -> ApiResult<Option<ImportCon
         );
     }
     s.conns.import(conns).map(Some)
+}
+
+async fn choose_dir(dlg: FileDialogBuilder<Wry>) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dlg.pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    let dir = rx.await.ok().flatten().and_then(|p| p.into_path().ok());
+    dir.map(|p| p.display().to_string())
 }
 
 pub(crate) async fn choose(dlg: FileDialogBuilder<Wry>) -> Option<PathBuf> {

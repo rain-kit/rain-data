@@ -3,38 +3,40 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::client::{Conn, Result};
+use super::partition;
 use crate::core::db::explain::PlanNode;
 use crate::core::db::{
-    ColumnInfo, DatabaseInfo, DbKind, DbObject, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS,
-    ObjRef, ObjectKind, Relation, TableStat, ValueKind, terminate,
+    ColumnInfo, DatabaseInfo, DbKind, DbObject, Grid, LintInfo, MAX_LINT_RELATIONS, MAX_RELATIONS,
+    ObjRef, ObjectKind, PUBLIC_SYNONYM, Pdb, Relation, TableStat, ValueKind, Variable, terminate,
 };
 use crate::core::schema::{
-    CheckDef, ColumnDef, DesignInfo, ForeignKeyDef, IndexDef, IndexPart, TableDef, TypeSize,
-    ViewDef,
+    CheckDef, ColumnDef, DesignInfo, ForeignKeyDef, IndexDef, IndexPart, ParamShape, RoutineDef,
+    RoutineMember, RoutineParam, SequenceDef, TableDef, TypeSize, UnitError, ViewDef,
 };
 use crate::core::sql::ddl::Scope;
 use crate::core::sql::design;
 use crate::core::sql::dml::text_literal;
 use crate::core::sql::lexer::Lexer;
+use crate::core::sql::partition::with_movement;
 
-type Row = Vec<Option<String>>;
+pub(super) type Row = Vec<Option<String>>;
 
-fn text(r: &Row, i: usize) -> String {
+pub(super) fn text(r: &Row, i: usize) -> String {
     r.get(i).cloned().flatten().unwrap_or_default()
 }
 
-fn num(r: &Row, i: usize) -> Option<u64> {
+pub(super) fn num(r: &Row, i: usize) -> Option<u64> {
     r.get(i)?.as_ref()?.trim().parse().ok()
 }
 
-fn yes(r: &Row, i: usize) -> bool {
+pub(super) fn yes(r: &Row, i: usize) -> bool {
     r.get(i)
         .and_then(|v| v.as_deref())
         .is_some_and(|v| v.starts_with('Y'))
 }
 
 /// 查询一个模式的内容，table 不为空时只查这张表；column 是表名所在的列。
-fn scoped(
+pub(super) fn scoped(
     c: &Conn,
     sql: &str,
     owner: &str,
@@ -66,6 +68,9 @@ fn object_kind(t: &str) -> Option<ObjectKind> {
         "PROCEDURE" => ObjectKind::Procedure,
         "TRIGGER" => ObjectKind::Trigger,
         "SEQUENCE" => ObjectKind::Sequence,
+        "PACKAGE" => ObjectKind::Package,
+        "TYPE" => ObjectKind::Type,
+        "SYNONYM" => ObjectKind::Synonym,
         _ => return None,
     })
 }
@@ -79,12 +84,24 @@ const HIDDEN: &str = "o.object_name NOT LIKE 'BIN$%' AND o.object_name NOT LIKE 
 pub fn objects(c: &Conn, owner: &str) -> Result<Vec<DbObject>> {
     let rows = c.query(
         &format!(
-            "SELECT o.object_name, o.object_type FROM all_objects o WHERE o.owner = :1 \
-             AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'FUNCTION', 'PROCEDURE', 'SEQUENCE') \
-             AND {HIDDEN} ORDER BY o.object_name"
+            "SELECT o.object_name, o.object_type, o.status FROM all_objects o WHERE o.owner = :1 \
+             AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'FUNCTION', 'PROCEDURE', 'SEQUENCE', \
+             'PACKAGE', 'PACKAGE BODY', 'TYPE', 'TYPE BODY', 'SYNONYM', 'TRIGGER') \
+             AND o.subobject_name IS NULL AND o.object_name NOT LIKE 'SYS\\_PLSQL\\_%' ESCAPE '\\' \
+             AND o.object_name NOT LIKE 'SYSTP%==' AND {HIDDEN} ORDER BY o.object_name"
         ),
         &[owner],
     )?;
+    // 包和类型的头或体有一个无效就算无效。
+    let invalid: HashSet<(ObjectKind, String)> = rows
+        .iter()
+        .filter(|r| text(r, 2) == "INVALID")
+        .filter_map(|r| {
+            let ty = text(r, 1);
+            let kind = object_kind(ty.trim_end_matches(" BODY"))?;
+            Some((kind, text(r, 0)))
+        })
+        .collect();
     // 物化视图还有一张同名的表。
     let mviews: HashSet<String> = rows
         .iter()
@@ -95,24 +112,80 @@ pub fn objects(c: &Conn, owner: &str) -> Result<Vec<DbObject>> {
         .iter()
         .filter_map(|r| {
             let (name, kind) = (text(r, 0), object_kind(&text(r, 1))?);
-            (kind != ObjectKind::Table || !mviews.contains(&name))
-                .then(|| DbObject::new(name, kind, String::new()))
+            // 触发器在下面和所属的表一起读。
+            if kind == ObjectKind::Trigger || kind == ObjectKind::Table && mviews.contains(&name) {
+                return None;
+            }
+            Some(DbObject::new(name, kind, String::new()))
         })
         .collect();
+    let targets = synonyms(c, owner)?;
+    for o in out.iter_mut().filter(|o| o.kind == ObjectKind::Synonym) {
+        o.table = targets.get(&o.name).cloned().unwrap_or_default();
+    }
+    // 指向这个模式的公有同义词也列出来；数据库自带的模式有上万个，不列。
+    if !super::SYSTEM_SCHEMAS.contains(&owner) {
+        for r in c.query(
+            "SELECT synonym_name, table_owner, table_name, db_link FROM all_synonyms \
+             WHERE owner = 'PUBLIC' AND table_owner = :1 ORDER BY synonym_name",
+            &[owner],
+        )? {
+            let mut o = DbObject::new(text(&r, 0), ObjectKind::Synonym, String::new());
+            o.table = synonym_target(&r);
+            o.args = PUBLIC_SYNONYM.into();
+            out.push(o);
+        }
+    }
     let comments = table_comments(c, owner, None)?;
     for o in out.iter_mut().filter(|o| o.kind.is_relation()) {
         o.comment = comments.get(&o.name).cloned().unwrap_or_default();
     }
     for r in c.query(
-        "SELECT trigger_name, table_name FROM all_triggers WHERE owner = :1 \
+        "SELECT trigger_name, table_name, status FROM all_triggers WHERE owner = :1 \
          AND trigger_name NOT LIKE 'BIN$%' ORDER BY trigger_name",
         &[owner],
     )? {
         let mut o = DbObject::new(text(&r, 0), ObjectKind::Trigger, String::new());
         o.table = text(&r, 1);
+        o.disabled = text(&r, 2) == "DISABLED";
         out.push(o);
     }
+    for o in out.iter_mut().filter(|o| o.args.is_empty()) {
+        o.invalid = invalid.contains(&(o.kind, o.name.clone()));
+    }
     Ok(out)
+}
+
+/// 同义词指向的对象，从第 2 列起依次是模式、名称、数据库链接。
+fn synonym_target(r: &Row) -> String {
+    let mut out = text(r, 1);
+    if !out.is_empty() {
+        out.push('.');
+    }
+    out.push_str(&text(r, 2));
+    let link = text(r, 3);
+    if !link.is_empty() {
+        out.push('@');
+        out.push_str(&link);
+    }
+    out
+}
+
+/// 模式里的同义词指向哪里。ALL_SYNONYMS 不含经数据库链接指向别处的，有权限时用 DBA_SYNONYMS。
+fn synonyms(c: &Conn, owner: &str) -> Result<HashMap<String, String>> {
+    let read = |view: &str| {
+        c.query(
+            &format!(
+                "SELECT synonym_name, table_owner, table_name, db_link FROM {view} WHERE owner = :1"
+            ),
+            &[owner],
+        )
+    };
+    Ok(read("dba_synonyms")
+        .or_else(|_| read("all_synonyms"))?
+        .iter()
+        .map(|r| (text(r, 0), synonym_target(r)))
+        .collect())
 }
 
 fn table_comments(c: &Conn, owner: &str, table: Option<&str>) -> Result<HashMap<String, String>> {
@@ -363,6 +436,11 @@ fn load_columns(c: &Conn, major: u32, owner: &str, table: Option<&str>) -> Resul
             let mut data_type = type_text(r, 2);
             if data_type == "VECTOR" && !text(r, 14).is_empty() {
                 data_type = text(r, 14);
+            }
+            // 同一个模式里的自定义类型不带模式名，转储和传输到别的模式时才能用。
+            let own = format!("{}.", DbKind::Oracle.quote_ident(owner));
+            if let Some(t) = data_type.strip_prefix(&own) {
+                data_type = t.to_string();
             }
             let def = ColumnDef {
                 orig: name.clone(),
@@ -676,28 +754,45 @@ pub fn table_defs(
     owner: &str,
     table: Option<&str>,
 ) -> Result<BTreeMap<String, TableDef>> {
-    let mut out: BTreeMap<String, TableDef> = scoped(
+    let rows = scoped(
         c,
-        "SELECT table_name FROM all_tables WHERE nested = 'NO' AND secondary = 'N' \
+        "SELECT table_name, temporary, duration, partitioned, row_movement FROM all_tables WHERE nested = 'NO' AND secondary = 'N' \
          AND (iot_type IS NULL OR iot_type = 'IOT') AND table_name NOT LIKE 'BIN$%' AND owner = :1",
         owner,
         "table_name",
         table,
         "",
-    )?
-    .iter()
-    .map(|r| {
-        let name = text(r, 0);
-        let def = TableDef {
-            name: name.clone(),
-            ..Default::default()
-        };
-        (name, def)
-    })
-    .collect();
+    )?;
+    let mut parts = if rows.iter().any(|r| yes(r, 3)) {
+        partition::tables(c, owner, table)?
+    } else {
+        HashMap::new()
+    };
+    let mut out: BTreeMap<String, TableDef> = rows
+        .iter()
+        .map(|r| {
+            let name = text(r, 0);
+            let mut partition_by = parts.remove(&name).unwrap_or_default();
+            if !partition_by.is_empty() && text(r, 4) == "ENABLED" {
+                partition_by = with_movement(partition_by);
+            }
+            let def = TableDef {
+                name: name.clone(),
+                partition_by,
+                temporary: match (yes(r, 1), text(r, 2).as_str()) {
+                    (false, _) => String::new(),
+                    (true, "SYS$SESSION") => "PRESERVE ROWS".into(),
+                    (true, _) => "DELETE ROWS".into(),
+                },
+                ..Default::default()
+            };
+            (name, def)
+        })
+        .collect();
     if out.is_empty() {
         return Ok(out);
     }
+    let mut index_parts = partition::indexes(c, owner, table)?;
     for (name, comment) in table_comments(c, owner, table)? {
         if let Some(t) = out.get_mut(&name) {
             t.comment = comment;
@@ -721,13 +816,16 @@ pub fn table_defs(
         };
         match k.kind.as_str() {
             "P" => {
+                t.primary_key_partition = index_parts.remove(&k.index).unwrap_or_default();
                 backing.insert(k.index);
                 t.primary_key = k.columns;
                 t.primary_key_name = k.name;
             }
             "U" => {
+                let partition = index_parts.remove(&k.index).unwrap_or_default();
                 backing.insert(k.index);
                 t.indexes.push(IndexDef {
+                    partition,
                     name: k.name,
                     columns: k
                         .columns
@@ -758,6 +856,7 @@ pub fn table_defs(
             if !index.kind.is_empty() && index.kind != "BITMAP" {
                 index.sql = get_ddl(c, "INDEX", owner, &index.name)?.unwrap_or_default();
             }
+            index.partition = index_parts.remove(&index.name).unwrap_or_default();
             t.indexes.push(index);
         }
     }
@@ -934,17 +1033,349 @@ fn get_ddl(c: &Conn, ty: &str, owner: &str, name: &str) -> Result<Option<String>
     }
 }
 
-/// ALL_SOURCE 里的源码，拼成可以执行的 CREATE 语句。
+/// 对象在数据字典里的类型。
+fn dict_type(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Table => "TABLE",
+        ObjectKind::View => "VIEW",
+        ObjectKind::MaterializedView => "MATERIALIZED VIEW",
+        ObjectKind::Function => "FUNCTION",
+        ObjectKind::Procedure => "PROCEDURE",
+        ObjectKind::Trigger => "TRIGGER",
+        ObjectKind::Sequence => "SEQUENCE",
+        ObjectKind::Package => "PACKAGE",
+        ObjectKind::Type => "TYPE",
+        ObjectKind::Synonym => "SYNONYM",
+        ObjectKind::Event => "",
+    }
+}
+
+/// ALL_SOURCE 里的源码，拼成可以执行的 CREATE 语句；包和类型的头和体各一条。
 fn source(c: &Conn, ty: &str, owner: &str, name: &str) -> Result<Option<String>> {
-    let lines = c.query(
-        "SELECT text FROM all_source WHERE owner = :1 AND name = :2 AND type = :3 ORDER BY line",
-        &[owner, name, ty],
+    let body = format!("{ty} BODY");
+    let rows = c.query(
+        "SELECT s.type, s.text, o.editionable FROM all_source s LEFT JOIN all_objects o \
+         ON o.owner = s.owner AND o.object_name = s.name AND o.object_type = s.type \
+         AND o.subobject_name IS NULL \
+         WHERE s.owner = :1 AND s.name = :2 AND s.type IN (:3, :4) ORDER BY s.type, s.line",
+        &[owner, name, ty, &body],
     )?;
-    if lines.is_empty() {
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for r in &rows {
+        if parts.last().is_none_or(|(t, _)| *t != text(r, 0)) {
+            // 替换时不能改变这个属性，要照原样写上。
+            let head = if text(r, 2) == "N" {
+                "CREATE OR REPLACE NONEDITIONABLE "
+            } else {
+                "CREATE OR REPLACE "
+            };
+            parts.push((text(r, 0), head.to_string()));
+        }
+        if let Some((_, s)) = parts.last_mut() {
+            s.push_str(&text(r, 1));
+        }
+    }
+    let list: Vec<String> = parts
+        .iter()
+        .map(|(_, s)| format!("{}\n/", s.trim_end()))
+        .collect();
+    Ok((!list.is_empty()).then(|| list.join("\n\n")))
+}
+
+/// 参数或返回值的类型：可以用来声明变量的写法，和能不能放进查询结果。
+/// 从 at 起依次是 data_type、type_owner、type_name、type_subname。
+fn param_type(r: &Row, at: usize) -> (String, ParamShape) {
+    let q = |s: String| DbKind::Oracle.quote_ident(&s);
+    let (ty, owner, name, sub) = (
+        text(r, at),
+        text(r, at + 1),
+        text(r, at + 2),
+        text(r, at + 3),
+    );
+    let shape = match ty.as_str() {
+        "REF CURSOR" => return ("SYS_REFCURSOR".into(), ParamShape::Cursor),
+        "PL/SQL BOOLEAN" => return ("BOOLEAN".into(), ParamShape::Scalar),
+        _ if ty.starts_with("OPAQUE") && name == "XMLTYPE" => {
+            return ("XMLTYPE".into(), ParamShape::Scalar);
+        }
+        _ if name.is_empty() => return (ty, ParamShape::Scalar),
+        _ if !sub.is_empty() => ParamShape::Opaque,
+        "OBJECT" => ParamShape::Object,
+        "TABLE" | "VARRAY" => ParamShape::Collection,
+        _ => ParamShape::Opaque,
+    };
+    let mut full = if owner.is_empty() || owner == "PUBLIC" {
+        q(name)
+    } else {
+        format!("{}.{}", q(owner), q(name))
+    };
+    match sub.as_str() {
+        "" => {}
+        "ROWTYPE" => full.push_str("%ROWTYPE"),
+        _ => {
+            full.push('.');
+            full.push_str(&q(sub));
+        }
+    }
+    if ty == "REF" {
+        full = format!("REF {full}");
+    }
+    (full, shape)
+}
+
+/// 函数、存储过程的参数，或包里各个过程和函数的参数。
+fn members(c: &Conn, owner: &str, obj: &ObjRef) -> Result<Vec<RoutineMember>> {
+    let package = obj.kind == ObjectKind::Package;
+    let (procs, args) = if package {
+        (
+            "object_name = :2 AND subprogram_id > 0",
+            "package_name = :2",
+        )
+    } else {
+        (
+            "object_name = :2 AND procedure_name IS NULL AND object_type IN ('FUNCTION', 'PROCEDURE')",
+            "package_name IS NULL AND object_name = :2",
+        )
+    };
+    let mut out: Vec<(String, RoutineMember)> = c
+        .query(
+            &format!(
+                "SELECT subprogram_id, NVL(procedure_name, object_name), pipelined FROM all_procedures \
+                 WHERE owner = :1 AND {procs} ORDER BY subprogram_id"
+            ),
+            &[owner, &obj.name],
+        )?
+        .iter()
+        .map(|r| {
+            let m = RoutineMember {
+                name: text(r, 1),
+                pipelined: yes(r, 2),
+                ..Default::default()
+            };
+            (text(r, 0), m)
+        })
+        .collect();
+    for r in c.query(
+        &format!(
+            "SELECT subprogram_id, argument_name, position, in_out, defaulted, data_type, type_owner, type_name, \
+             type_subname FROM all_arguments WHERE owner = :1 AND {args} AND data_level = 0 \
+             AND data_type IS NOT NULL ORDER BY subprogram_id, sequence"
+        ),
+        &[owner, &obj.name],
+    )? {
+        let id = text(&r, 0);
+        let Some((_, m)) = out.iter_mut().find(|(i, _)| *i == id) else {
+            continue;
+        };
+        let (data_type, shape) = param_type(&r, 5);
+        let ret = text(&r, 2) == "0";
+        if ret {
+            m.returns = data_type.clone();
+        }
+        m.params.push(RoutineParam {
+            name: text(&r, 1),
+            mode: if ret {
+                "RETURN".into()
+            } else {
+                text(&r, 3).replace('/', "")
+            },
+            data_type,
+            has_default: yes(&r, 4),
+            shape,
+        });
+    }
+    Ok(out.into_iter().map(|(_, m)| m).collect())
+}
+
+/// 编辑用的源码和执行用的参数。
+pub fn routine_def(c: &Conn, owner: &str, obj: &ObjRef) -> Result<Option<RoutineDef>> {
+    if !matches!(
+        obj.kind,
+        ObjectKind::Function
+            | ObjectKind::Procedure
+            | ObjectKind::Package
+            | ObjectKind::Type
+            | ObjectKind::Trigger
+    ) {
         return Ok(None);
     }
-    let body: String = lines.iter().map(|r| text(r, 0)).collect();
-    Ok(Some(format!("CREATE OR REPLACE {}\n/", body.trim_end())))
+    let Some(source) = source(c, dict_type(obj.kind), owner, &obj.name)? else {
+        return Ok(None);
+    };
+    let mut def = RoutineDef {
+        source,
+        ..Default::default()
+    };
+    match obj.kind {
+        ObjectKind::Package => def.members = members(c, owner, obj)?,
+        ObjectKind::Function | ObjectKind::Procedure => {
+            if let Some(m) = members(c, owner, obj)?.into_iter().next() {
+                def.params = m.params;
+                def.returns = m.returns;
+                def.pipelined = m.pipelined;
+            }
+        }
+        _ => {}
+    }
+    Ok(Some(def))
+}
+
+pub fn unit_errors(c: &Conn, owner: &str, obj: &ObjRef) -> Result<Vec<UnitError>> {
+    let ty = dict_type(obj.kind);
+    let body = format!("{ty} BODY");
+    Ok(c.query(
+        "SELECT type, line, position, text FROM all_errors WHERE owner = :1 AND name = :2 \
+         AND type IN (:3, :4) AND attribute = 'ERROR' ORDER BY type, sequence",
+        &[owner, &obj.name, ty, &body],
+    )?
+    .iter()
+    .map(|r| UnitError {
+        body: text(r, 0) == body,
+        line: num(r, 1).unwrap_or(1) as usize,
+        column: num(r, 2).unwrap_or(1) as usize,
+        text: text(r, 3).trim().to_string(),
+    })
+    .collect())
+}
+
+/// 会话列表。第一列是结束会话要用的 ID；阻塞者在别的实例上时写成 SID@实例。
+pub fn sessions(c: &Conn) -> Result<Grid> {
+    let rows = c.query(
+        "SELECT s.sid || ',' || s.serial#, s.username, s.status, s.osuser, s.machine, s.program, \
+                s.event, s.last_call_et, \
+                CASE WHEN s.blocking_session IS NULL THEN NULL \
+                     WHEN s.blocking_instance = SYS_CONTEXT('USERENV', 'INSTANCE') \
+                     THEN s.blocking_session || ',' || \
+                          (SELECT b.serial# FROM v$session b WHERE b.sid = s.blocking_session) \
+                     ELSE s.blocking_session || '@' || s.blocking_instance END, \
+                (SELECT q.sql_text FROM v$sql q WHERE q.sql_id = s.sql_id AND ROWNUM = 1) \
+         FROM v$session s WHERE s.type <> 'BACKGROUND' ORDER BY s.sid",
+        &[],
+    )?;
+    Ok(Grid {
+        columns: [
+            "SID,SERIAL#",
+            "USERNAME",
+            "STATUS",
+            "OSUSER",
+            "MACHINE",
+            "PROGRAM",
+            "EVENT",
+            "SECONDS",
+            "BLOCKED_BY",
+            "SQL",
+        ]
+        .map(String::from)
+        .to_vec(),
+        rows,
+    })
+}
+
+/// CDB 里的可插拔数据库和它们的服务名。种子库不能使用，不列出；连到 PDB 时只看得到自己。
+pub fn pdbs(c: &Conn) -> Result<Vec<Pdb>> {
+    let services = c.query(
+        "SELECT con_id, network_name FROM v$active_services WHERE network_name IS NOT NULL ORDER BY network_name",
+        &[],
+    )?;
+    Ok(c.query(
+        "SELECT con_id, name, open_mode, restricted, \
+         CASE WHEN con_id = SYS_CONTEXT('USERENV', 'CON_ID') THEN 'Y' ELSE 'N' END \
+         FROM v$pdbs WHERE con_id > 2 ORDER BY name",
+        &[],
+    )?
+    .iter()
+    .map(|r| {
+        let (id, name) = (text(r, 0), text(r, 1));
+        let mut list: Vec<String> = services
+            .iter()
+            .filter(|s| text(s, 0) == id)
+            .map(|s| text(s, 1))
+            .collect();
+        // 默认的服务和 PDB 同名，后面可能带域名。
+        list.sort_by_key(|s| {
+            let base = s.split('.').next().unwrap_or(s);
+            !base.eq_ignore_ascii_case(&name)
+        });
+        Pdb {
+            name,
+            open_mode: text(r, 2),
+            restricted: yes(r, 3),
+            services: list,
+            current: yes(r, 4),
+        }
+    })
+    .collect())
+}
+
+/// 实例参数，status 为真时是累计的统计值。
+pub fn variables(c: &Conn, status: bool) -> Result<Vec<Variable>> {
+    let sql = if status {
+        "SELECT name, value, NULL FROM v$sysstat ORDER BY name"
+    } else {
+        "SELECT name, display_value, description FROM v$parameter ORDER BY name"
+    };
+    Ok(c.query(sql, &[])?
+        .into_iter()
+        .map(|r| {
+            let mut r = r.into_iter().map(Option::unwrap_or_default);
+            let mut next = || r.next().unwrap_or_default();
+            Variable {
+                name: next(),
+                value: next(),
+                description: next(),
+                group: String::new(),
+            }
+        })
+        .collect())
+}
+
+pub fn sequence_def(c: &Conn, major: u32, owner: &str, name: &str) -> Result<Option<SequenceDef>> {
+    Ok(c.query(
+        "SELECT min_value, max_value, increment_by, cycle_flag, order_flag, cache_size, last_number \
+         FROM all_sequences WHERE sequence_owner = :1 AND sequence_name = :2",
+        &[owner, name],
+    )?
+    .first()
+    .map(|r| SequenceDef {
+        name: name.to_string(),
+        start: String::new(),
+        min: text(r, 0),
+        max: text(r, 1),
+        increment: text(r, 2),
+        cycle: yes(r, 3),
+        order: yes(r, 4),
+        cache: text(r, 5),
+        last: text(r, 6),
+        restartable: major >= 18,
+    }))
+}
+
+fn synonym_ddl(c: &Conn, owner: &str, name: &str) -> Result<Option<String>> {
+    let q = |s: String| DbKind::Oracle.quote_ident(&s);
+    Ok(c.query(
+        "SELECT synonym_name, table_owner, table_name, db_link FROM all_synonyms \
+         WHERE owner = :1 AND synonym_name = :2",
+        &[owner, name],
+    )?
+    .first()
+    .map(|r| {
+        let public = if owner == PUBLIC_SYNONYM {
+            "PUBLIC "
+        } else {
+            ""
+        };
+        let mut target = q(text(r, 2));
+        if !text(r, 1).is_empty() {
+            target = format!("{}.{target}", q(text(r, 1)));
+        }
+        if !text(r, 3).is_empty() {
+            target = format!("{target}@{}", text(r, 3));
+        }
+        format!(
+            "CREATE OR REPLACE {public}SYNONYM {} FOR {target};",
+            q(name.to_string())
+        )
+    }))
 }
 
 fn sequence(c: &Conn, owner: &str, name: &str) -> Result<Option<String>> {
@@ -980,12 +1411,20 @@ pub fn ddl(c: &Conn, major: u32, owner: &str, obj: &ObjRef) -> Result<Option<Str
         ObjectKind::Procedure => "PROCEDURE",
         ObjectKind::Trigger => "TRIGGER",
         ObjectKind::Sequence => "SEQUENCE",
+        ObjectKind::Package => "PACKAGE",
+        ObjectKind::Type => "TYPE",
+        ObjectKind::Synonym => "SYNONYM",
         ObjectKind::Event => return Ok(None),
     };
     let name = obj.name.as_str();
     if obj.kind == ObjectKind::Table {
         return table_ddl(c, major, owner, name);
     }
+    let owner = if obj.kind == ObjectKind::Synonym && obj.args == PUBLIC_SYNONYM {
+        PUBLIC_SYNONYM
+    } else {
+        owner
+    };
     if let Some(s) = get_ddl(c, ty, owner, name)? {
         return Ok(Some(s));
     }
@@ -998,9 +1437,12 @@ pub fn ddl(c: &Conn, major: u32, owner: &str, obj: &ObjRef) -> Result<Option<Str
             ))
         })),
         ObjectKind::Sequence => sequence(c, owner, name),
-        ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Trigger => {
-            source(c, ty, owner, name)
-        }
+        ObjectKind::Function
+        | ObjectKind::Procedure
+        | ObjectKind::Trigger
+        | ObjectKind::Package
+        | ObjectKind::Type => source(c, ty, owner, name),
+        ObjectKind::Synonym => synonym_ddl(c, owner, name),
         _ => Ok(None),
     }
 }

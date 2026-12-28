@@ -1,6 +1,8 @@
 import {
   Activity,
   ArrowRightLeft,
+  Boxes,
+  CalendarClock,
   ChartColumnBig,
   Layers,
   Link2,
@@ -38,6 +40,7 @@ import {
   SquareTerminal,
   Timer,
   Trash2,
+  TriangleAlert,
   Unplug,
   Upload,
   UserCog,
@@ -52,7 +55,7 @@ import { loadGroupOrder, loadGroups, saveGroupOrder, saveGroups, sortGroups } fr
 import { useI18n } from "../lib/i18n";
 import { bytesId, bytesLabel, keyCommand, kvApi, type Bytes, type KeyEntry } from "../lib/kv";
 import { buildKeyTree, globEscape, kvConfig, scanKey, searchPattern, searchText, useKv, type KeyNode, type KvScan } from "../lib/kvStore";
-import { isRelation, OBJECT_KINDS, objId, objLabel, objRef } from "../lib/objects";
+import { isPublicSynonym, isRelation, kindSupported, OBJECT_KINDS, objId, objLabel, objRef } from "../lib/objects";
 import { savedQueries, useSavedQueries } from "../lib/savedQueries";
 import {
   healthClass,
@@ -75,6 +78,7 @@ import KindIcon from "./KindIcon";
 import KvDialog, { type KvTask } from "./KvDialogs";
 import { useObjectActions } from "./ObjectActions";
 import ObjectIcon from "./ObjectIcon";
+import PdbDialog from "./PdbDialog";
 import { ResizeHandle, type SizeSpec, type StoredSize } from "./Resizer";
 import SavedQueryDialog, { type SavedQueryTask } from "./SavedQueryDialog";
 import SearchDialog, { indexMenu, type SearchTask } from "./SearchDialogs";
@@ -102,6 +106,8 @@ interface Props {
   onOpenServer: (conn: ConnView) => void;
   /** 打开用户和权限页。 */
   onOpenUsers: (conn: ConnView) => void;
+  /** 打开定时作业页。 */
+  onOpenJobs: (conn: ConnView) => void;
   /** 打开键值数据库的发布订阅页。 */
   onOpenPubSub: (conn: ConnView) => void;
   /** 打开键值数据库的大键分析。 */
@@ -218,11 +224,14 @@ function sortByGroup(ids: string[], groupOf: (id: string) => string, groups: str
   return ids.map((id, i) => ({ id, i, r: rank(id) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.id);
 }
 
-/** 没有对象时也显示的分类：能在右键菜单里新建的表、视图、函数、存储过程和事件。 */
+/** 没有对象时也显示的分类：能在右键菜单里新建的对象。 */
 function defaultKind(c: ConnView, kind: ObjectKind) {
   if (kind === "table" || kind === "view") return true;
   if (kind === "function" || kind === "procedure") return c.caps.routines;
-  return kind === "event" && c.caps.events;
+  if (kind === "trigger") return c.caps.triggerEdit;
+  if (kind === "sequence") return c.caps.sequenceEdit;
+  if (kind === "event") return c.caps.events;
+  return kind !== "materializedView" && kindSupported(c.caps, kind);
 }
 
 /** 菜单里的一组：第一项上方加分隔线。 */
@@ -251,6 +260,7 @@ export default function ObjectTree({
   onOpenObjects,
   onOpenServer,
   onOpenUsers,
+  onOpenJobs,
   onOpenPubSub,
   onOpenAnalysis,
   onOpenLua,
@@ -335,6 +345,8 @@ export default function ObjectTree({
   const [editor, setEditor] = useState<{ open: boolean; conn: ConnView | null; group?: string }>({ open: false, conn: null });
   const [menu, setMenu] = useState<{ at: { x: number; y: number }; row: Row | null } | null>(null);
   const [deleting, setDeleting] = useState<ConnView | null>(null);
+  /** 正在选择可插拔数据库的连接。 */
+  const [pdbConn, setPdbConn] = useState<ConnView | null>(null);
   const [backup, setBackup] = useState<BackupTask | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importResult, setImportResult] = useState<ImportOutcome | null>(null);
@@ -484,6 +496,16 @@ export default function ObjectTree({
     if (c.caps.databases && c.database && info.databases.includes(c.database)) {
       void openDb(c, c.database);
     }
+  };
+
+  /** 打开选择的可插拔数据库：它的连接可能离得远或在折叠的分组里，选中并滚动到能看见。 */
+  const openPdb = async (c: ConnView) => {
+    const id = `c${c.id}`;
+    if (c.group) setOpen(`g${c.group}`, true);
+    setSelected(id);
+    onFocus({ type: "conn", connId: c.id });
+    await openConn(c);
+    requestAnimationFrame(() => listRef.current?.querySelector(`[data-row="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "center" }));
   };
 
   /** 数据库是不是打开着；不能单独打开、关闭的（Redis）总是打开。 */
@@ -1113,6 +1135,8 @@ export default function ObjectTree({
         ...(open && !isKv(c)
           ? grouped([
               ...(c.caps.users ? [{ label: t("users.open"), icon: <UserCog size={14} />, onClick: () => onOpenUsers(c) }] : []),
+              ...(c.caps.jobs ? [{ label: t("jobs.open"), icon: <CalendarClock size={14} />, onClick: () => onOpenJobs(c) }] : []),
+              ...(c.caps.containers ? [{ label: t("pdb.menu"), icon: <Boxes size={14} />, onClick: () => setPdbConn(c) }] : []),
               ...actions.transferMenu({ conn: c, database: c.caps.databases ? "" : "main", schema: "" }, !c.caps.databases),
               ...(c.caps.monitor ? [{ label: t("server.open"), icon: <Activity size={14} />, onClick: () => onOpenServer(c) }] : []),
             ])
@@ -1228,7 +1252,7 @@ export default function ObjectTree({
     }
     if (row.type === "obj") {
       const target = { conn: c, database: row.database, schema: row.schema };
-      const items = actions.objectMenu(target, objRef(row.obj), () => onOpenTable(c, row.database, row.schema, row.obj.name));
+      const items = actions.objectMenu(target, objRef(row.obj), () => onOpenTable(c, row.database, row.schema, row.obj.name), row.obj.disabled);
       const at = isRelation(row.obj.kind) ? 1 : 0;
       return [...items.slice(0, at), query, ...items.slice(at), { ...reload, divider: true }];
     }
@@ -1621,10 +1645,16 @@ export default function ObjectTree({
           row.obj.comment || (row.obj.kind === "table" ? db.comments[cacheKey(row.conn.id, row.database, row.schema)]?.[row.obj.name] : "");
         return (
           <>
-            <span className="truncate" title={comment || undefined}>
+            <span className={cx("truncate", row.obj.disabled && "text-muted line-through")} title={comment || (row.obj.disabled ? t("obj.disabled") : undefined)}>
               {hl(objLabel(row.obj))}
             </span>
-            {row.obj.table && <span className="truncate text-[11px] text-muted">{row.obj.table}</span>}
+            {row.obj.invalid && (
+              <span className="shrink-0 text-amber-600 dark:text-amber-400" title={t("obj.invalid")}>
+                <TriangleAlert size={12} />
+              </span>
+            )}
+            {isPublicSynonym(row.obj) && <Tag outline>{t("synonym.publicTag")}</Tag>}
+            {row.obj.table && <span className="truncate text-[11px] text-muted">{row.obj.kind === "synonym" ? `→ ${row.obj.table}` : row.obj.table}</span>}
           </>
         );
       }
@@ -1802,6 +1832,7 @@ export default function ObjectTree({
 
       <ContextMenu at={menu?.at ?? null} items={menu ? rowMenu(menu.row) : []} onClose={() => setMenu(null)} />
 
+      {pdbConn && <PdbDialog conn={pdbConn} onOpen={openPdb} onClose={() => setPdbConn(null)} />}
       <ConnEditor
         open={editor.open}
         conn={editor.conn}

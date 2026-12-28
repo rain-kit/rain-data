@@ -254,6 +254,9 @@ fn kind_msg(kind: ObjectKind) -> Msg {
         ObjectKind::Trigger => msg!("obj.kind.trigger", "触发器"),
         ObjectKind::Event => msg!("obj.kind.event", "事件"),
         ObjectKind::Sequence => msg!("obj.kind.sequence", "序列"),
+        ObjectKind::Package => msg!("obj.kind.package", "包"),
+        ObjectKind::Type => msg!("obj.kind.type", "类型"),
+        ObjectKind::Synonym => msg!("obj.kind.synonym", "同义词"),
     }
 }
 
@@ -950,6 +953,34 @@ impl Engine<'_> {
         dropped
     }
 
+    /// 删除目标里已有的自定义类型：从用到别的类型的开始删，用到它们的表已经删除。
+    async fn drop_types(&mut self, types: &[&ObjectDef]) {
+        for o in types.iter().rev() {
+            if self.halted || self.ctl.stopped() {
+                return;
+            }
+            let name = if self.file() {
+                Some(o.name.clone())
+            } else {
+                self.find_existing(&[ObjectKind::Type], &o.name)
+            };
+            let Some(name) = name else { continue };
+            let r = ObjRef {
+                name: name.clone(),
+                ..o.obj_ref()
+            };
+            let sql = drop_if_exists(self.to, &r, &|n| self.tname(n), false);
+            self.info(msg!("transfer.log.drop", "删除 {name}", name = &name));
+            if let Err(e) = self.out.exec(&sql).await {
+                self.fail(
+                    msg!("transfer.log.dropFailed", "删除 {name} 失败", name = &name),
+                    &sql,
+                    e,
+                );
+            }
+        }
+    }
+
     /// 创建表以外的对象（只在同类型数据库之间），返回是否创建了。
     async fn create_object(&mut self, o: &ObjectDef) -> bool {
         if self.stopped() {
@@ -979,10 +1010,13 @@ impl Engine<'_> {
             }
             k => vec![k],
         };
-        let is_view = matches!(o.kind, ObjectKind::View | ObjectKind::MaterializedView);
+        // 视图和自定义类型已经在前面删除。
+        let predropped = matches!(
+            o.kind,
+            ObjectKind::View | ObjectKind::MaterializedView | ObjectKind::Type
+        );
         if self.file() {
-            // 视图已在开头删除。
-            if self.opts.drop && !is_view {
+            if self.opts.drop && !predropped {
                 let sql = drop_if_exists(self.to, &o.obj_ref(), &|n| self.tname(n), false);
                 let _ = self.out.exec(&sql).await;
             }
@@ -1000,7 +1034,7 @@ impl Engine<'_> {
                 );
                 return false;
             }
-            if !is_view {
+            if !predropped {
                 let r = ObjRef {
                     name: existing.clone(),
                     ..o.obj_ref()
@@ -1068,7 +1102,9 @@ impl Engine<'_> {
         let open =
             (self.to == DbKind::Oracle && self.opts.content != Content::Structure).then(|| {
                 let mut t = p.target.clone();
-                t.columns.iter_mut().for_each(|c| c.always = false);
+                if t.temporary.is_empty() {
+                    t.columns.iter_mut().for_each(|c| c.always = false);
+                }
                 t
             });
         match design::create_table_parts(self.scope(), open.as_ref().unwrap_or(&p.target)) {
@@ -1743,18 +1779,26 @@ impl Engine<'_> {
                 .collect()
         };
         let sequences = by_kind(&[ObjectKind::Sequence]);
-        let routines = by_kind(&[ObjectKind::Function, ObjectKind::Procedure]);
+        let synonyms = by_kind(&[ObjectKind::Synonym]);
+        let routines = by_kind(&[
+            ObjectKind::Function,
+            ObjectKind::Procedure,
+            ObjectKind::Package,
+        ]);
         let triggers = by_kind(&[ObjectKind::Trigger]);
         let events = by_kind(&[ObjectKind::Event]);
-        let view_defs: Vec<(ObjRef, String)> =
-            by_kind(&[ObjectKind::View, ObjectKind::MaterializedView])
-                .into_iter()
-                .map(|o| (o.obj_ref(), o.ddl.clone()))
-                .collect();
-        let views: Vec<&ObjectDef> = sort_views(view_defs)
+        let sorted = |list: Vec<&ObjectDef>| -> Vec<&ObjectDef> {
+            sort_views(
+                list.into_iter()
+                    .map(|o| (o.obj_ref(), o.ddl.clone()))
+                    .collect(),
+            )
             .into_iter()
             .filter_map(|(r, _)| schema.objects.iter().find(|o| o.obj_ref() == r))
-            .collect();
+            .collect()
+        };
+        let types = sorted(by_kind(&[ObjectKind::Type]));
+        let views = sorted(by_kind(&[ObjectKind::View, ObjectKind::MaterializedView]));
 
         let _ = self.channel.send(TransferEvent::Plan {
             tables: plans
@@ -1804,7 +1848,10 @@ impl Engine<'_> {
                     new_sequences.push(*o);
                 }
             }
-            for o in &routines {
+            if same && self.opts.drop {
+                self.drop_types(&types).await;
+            }
+            for o in types.iter().chain(&synonyms).chain(&routines) {
                 self.create_object(o).await;
             }
         }
@@ -1931,6 +1978,14 @@ impl Engine<'_> {
             } else if self.stopped() {
                 self.state(i, TableState::Skipped);
                 TableState::Skipped
+            } else if same && !p.source.temporary.is_empty() {
+                self.info(msg!(
+                    "transfer.log.temporary",
+                    "表 {name} 是临时表，数据只在写入它的会话里，只传输结构",
+                    name = &name
+                ));
+                self.state(i, TableState::Done);
+                TableState::Done
             } else {
                 self.copy_data(src, i, p, existed[i]).await
             };

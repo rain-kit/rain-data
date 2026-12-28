@@ -121,7 +121,10 @@ pub fn parse(kind: DbKind, obj: ObjectKind, ddl: &str) -> Option<ObjModel> {
         ObjectKind::Trigger => "TRIGGER",
         ObjectKind::Event => "EVENT",
         ObjectKind::Sequence => "SEQUENCE",
-        ObjectKind::Table => return None,
+        // 只比较定义原文。
+        ObjectKind::Table | ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => {
+            return None;
+        }
     };
     if what != expected {
         return None;
@@ -132,7 +135,9 @@ pub fn parse(kind: DbKind, obj: ObjectKind, ddl: &str) -> Option<ObjModel> {
         ObjectKind::Trigger => trigger(&mut t, &mut m, kind)?,
         ObjectKind::Event => event(&mut t, &mut m)?,
         ObjectKind::Sequence => m.sequence = Some(sequence(&mut t)?),
-        ObjectKind::Table => return None,
+        ObjectKind::Table | ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => {
+            return None;
+        }
     }
     m.options.sort();
     m.options.dedup();

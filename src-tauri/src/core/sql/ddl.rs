@@ -62,6 +62,9 @@ impl Scope<'_> {
             (Trigger, _) => format!("DROP TRIGGER {name}"),
             (Event, Mysql) => format!("DROP EVENT {name}"),
             (Sequence, Postgres | Mysql | Oracle) => format!("DROP SEQUENCE {name}"),
+            (Package, Oracle) => format!("DROP PACKAGE {name}"),
+            (Type, Oracle) => format!("DROP TYPE {name}"),
+            (Synonym, Oracle) => super::plsql::drop_synonym(*self, &obj.name, &obj.args),
             _ => return None,
         })
     }

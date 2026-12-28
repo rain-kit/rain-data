@@ -5,7 +5,7 @@ import { dbApi, errorMessage } from "../lib/api";
 import { cacheKey, useDb } from "../lib/db";
 import { DEFAULT_PORT, formatBytes, formatNumber, hostPort, KIND_LABEL, sshAddress } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { objId, objLabel, isRelation, OBJECT_KINDS } from "../lib/objects";
+import { objId, objLabel, isPublicSynonym, isRelation, OBJECT_KINDS } from "../lib/objects";
 import { awsRegionOf } from "../lib/search";
 import { useConns, useSettings, useSshProfiles, useToast } from "../lib/store";
 import type { ConnView, DatabaseInfo, ObjectKind, ObjRef, TableStat } from "../lib/types";
@@ -213,6 +213,7 @@ export default function InfoPanel({
       [t("editor.host"), c.kind === "sqlite" ? "" : c.host],
       [t("editor.port"), c.kind === "sqlite" ? "" : String(c.port || DEFAULT_PORT[c.kind])],
       [t(c.oracle?.sid ? "editor.oracle.sid" : "editor.oracle.service"), c.oracle?.service],
+      [t("ssl.oracle.wallet"), c.oracle?.walletDir],
       [t("editor.oracle.role"), c.oracle && c.oracle.role !== "default" ? c.oracle.role.toUpperCase() : ""],
       [t("search.editor.path"), c.search?.path],
       [t("search.editor.auth"), c.search && t(`search.auth.${c.search.auth}`)],
@@ -374,8 +375,15 @@ export default function InfoPanel({
       ];
     } else if (target.type === "object") {
       const id = objId(target.obj);
-      const comment = db.objects[cacheKey(conn.id, database, schema)]?.find((o) => objId(o) === id)?.comment;
-      items = [...where, [t("info.table"), target.obj.table], [t("info.args"), target.obj.args], [t("objects.col.comment"), comment]];
+      const o = db.objects[cacheKey(conn.id, database, schema)]?.find((x) => objId(x) === id);
+      const synonym = target.obj.kind === "synonym";
+      items = [
+        ...where,
+        [t(synonym ? "info.pointsTo" : "info.table"), target.obj.table],
+        [t("info.args"), synonym ? "" : target.obj.args],
+        [t("info.status"), [o?.disabled && t("obj.disabled"), o?.invalid && t("obj.invalid"), isPublicSynonym(target.obj) && t("synonym.public")].filter(Boolean).join("\n")],
+        [t("objects.col.comment"), o?.comment],
+      ];
     } else items = [];
 
     return (

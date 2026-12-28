@@ -9,7 +9,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 
 use super::navicat::aes128_cbc_decrypt;
-use crate::core::db::{DbKind, SslMode};
+use crate::core::db::{DbKind, OracleRole, SslMode, oracle::net};
 use crate::core::proxy::{ProxyConfig, ProxyKind};
 use crate::core::ssh::SshAuth;
 use crate::model::{Connection, MAX_KEEPALIVE, ProxyMode, SshProfile, parse_addr};
@@ -127,6 +127,54 @@ fn parse_url(url: &str) -> Option<(String, u16, String)> {
     Some((host, port, db.to_string()))
 }
 
+/// Oracle 连接的服务名、身份和连接描述。名称里的 `@dbeaver-…@` 是文件里的写法。
+fn oracle(c: &mut Connection, cfg: &Value) {
+    let find = |group: &str, k: &str| text(cfg.get(group).and_then(|g| g.get(k)));
+    let prop = |k: &str| find("provider-properties", k);
+    let internal = |k: &str| prop(&format!("@dbeaver-{k}@"));
+    let role = first([
+        prop("oracle.logon-as"),
+        find("auth-properties", "oracle.logon-as"),
+        internal("internal-logon"),
+    ]);
+    c.oracle.role = match role.to_ascii_uppercase().as_str() {
+        "SYSDBA" => OracleRole::Sysdba,
+        "SYSOPER" => OracleRole::Sysoper,
+        _ => OracleRole::Default,
+    };
+    let database = std::mem::take(&mut c.database);
+    let url = text(cfg.get("url"));
+    let target = url.split_once('@').map_or("", |(_, t)| t).trim();
+    let by_url = match internal("connection-type").to_ascii_uppercase().as_str() {
+        "TNS" => {
+            let found = match target.starts_with('(') {
+                true => Some(target.to_string()),
+                false => net::resolve_alias(&database, &internal("tns-path")),
+            };
+            c.oracle.descriptor = found.unwrap_or(database);
+            return;
+        }
+        "CUSTOM" => true,
+        _ => c.host.is_empty(),
+    };
+    if !by_url {
+        c.oracle.service = database;
+        c.oracle.sid = internal("sid-service").eq_ignore_ascii_case("SID");
+        return;
+    }
+    if target.starts_with('(') {
+        c.oracle.descriptor = target.to_string();
+    } else if let Some((host, port, service, sid, tls)) = net::parse_easy(target) {
+        c.host = host;
+        c.port = port;
+        c.oracle.service = service;
+        c.oracle.sid = sid;
+        if tls {
+            c.ssl.mode = SslMode::VerifyFull;
+        }
+    }
+}
+
 /// 解析 data-sources.json。只取 Rain Data 支持的数据库类型，其他类型的连接跳过。
 pub fn parse(
     json: &str,
@@ -146,6 +194,7 @@ pub fn parse(
             "sqlite" => DbKind::Sqlite,
             "generic" if driver.contains("sqlite") => DbKind::Sqlite,
             "redis" => DbKind::Redis,
+            "oracle" => DbKind::Oracle,
             _ => continue,
         };
         let cfg = obj.get("configuration").unwrap_or(&Value::Null);
@@ -174,7 +223,9 @@ pub fn parse(
         c.host = cf("host");
         c.port = cf("port").parse().unwrap_or(0);
         c.database = cf("database");
-        if c.host.is_empty()
+        if kind == DbKind::Oracle {
+            oracle(&mut c, cfg);
+        } else if c.host.is_empty()
             && let Some((host, port, db)) = parse_url(&cf("url"))
         {
             c.host = host;
@@ -356,7 +407,7 @@ mod tests {
     },
     "sqlite_jdbc-1": {"provider": "generic", "driver": "sqlite_jdbc", "name": "lite",
       "configuration": {"database": "C:\\data\\a.db"}},
-    "oracle-1": {"provider": "oracle", "name": "ora", "configuration": {"host": "x"}}
+    "db2-1": {"provider": "db2", "name": "db2", "configuration": {"host": "x"}}
   }
 }"#;
         let creds = serde_json::json!({
@@ -406,5 +457,57 @@ mod tests {
         assert!(parse(json, None).unwrap()[0].password.is_empty());
         assert!(parse(r#"{"a": 1}"#, None).is_err());
         assert!(parse("[]", None).is_err());
+    }
+
+    #[test]
+    fn parse_oracle() {
+        let json = r#"{"connections": {
+    "o1": {"provider": "oracle", "driver": "oracle_thin", "name": "sid", "configuration": {
+      "host": "db", "port": "1522", "database": "ORCL", "url": "jdbc:oracle:thin:@db:1522:ORCL",
+      "provider-properties": {"@dbeaver-sid-service@": "SID", "@dbeaver-connection-type@": "BASIC", "oracle.logon-as": "SYSDBA"}}},
+    "o2": {"provider": "oracle", "name": "service", "configuration": {
+      "host": "db", "port": "1521", "database": "app", "url": "jdbc:oracle:thin:@//db:1521/app",
+      "provider-properties": {"@dbeaver-sid-service@": "SERVICE", "@dbeaver-internal-logon@": "SYSOPER"}}},
+    "o3": {"provider": "oracle", "name": "url", "configuration": {
+      "url": "jdbc:oracle:thin:@tcps://db.example.com:2484/app", "provider-properties": {"@dbeaver-connection-type@": "CUSTOM"}}},
+    "o4": {"provider": "oracle", "name": "tns", "configuration": {"database": "PROD",
+      "url": "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=s)))",
+      "provider-properties": {"@dbeaver-connection-type@": "TNS"}}},
+    "o5": {"provider": "oracle", "name": "alias", "configuration": {"database": "rain-missing-alias",
+      "url": "jdbc:oracle:thin:@rain-missing-alias", "provider-properties": {"@dbeaver-connection-type@": "TNS"}}}
+  }}"#;
+        let creds = serde_json::json!({"o1": {"#connection": {"user": "sys", "password": "pw"}}});
+        let mut list = parse(json, Some(&creds)).unwrap();
+        for c in &mut list {
+            if c.user.is_empty() {
+                c.user = "app".into();
+            }
+            c.normalize();
+        }
+        let get = |i: usize| {
+            let c = &list[i];
+            (
+                c.host.as_str(),
+                c.port(),
+                c.oracle.service.as_str(),
+                c.oracle.sid,
+            )
+        };
+        assert_eq!(get(0), ("db", 1522, "ORCL", true));
+        assert_eq!(
+            (
+                list[0].user.as_str(),
+                list[0].password.as_str(),
+                list[0].oracle.role
+            ),
+            ("sys", "pw", OracleRole::Sysdba)
+        );
+        assert_eq!(get(1), ("db", 1521, "app", false));
+        assert_eq!(list[1].oracle.role, OracleRole::Sysoper);
+        assert_eq!(get(2), ("db.example.com", 2484, "app", false));
+        assert_eq!(list[2].ssl.mode, SslMode::VerifyFull);
+        assert_eq!(get(3), ("h", 1521, "s", false));
+        assert!(list[..4].iter().all(|c| c.validate().is_ok()));
+        assert_eq!(list[4].validate().unwrap_err().i18n, "err.conn.oracleAlias");
     }
 }

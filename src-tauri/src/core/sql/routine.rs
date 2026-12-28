@@ -125,7 +125,7 @@ pub fn template(scope: Scope, kind: ObjectKind) -> Option<String> {
                 )
             }
         }
-        // Oracle 的例程只能查看。
+        // Oracle 的见 super::plsql。
         DbKind::Sqlite
         | DbKind::Redis
         | DbKind::Elasticsearch
@@ -244,6 +244,7 @@ mod tests {
             name: name.into(),
             mode: mode.into(),
             data_type: ty.into(),
+            ..Default::default()
         }
     }
 

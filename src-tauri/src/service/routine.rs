@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::pool::DbPool;
-use crate::core::db::{Collect, DbKind, ObjRef, ObjectKind, Session};
-use crate::core::schema::{RoutineDef, RoutineParam};
+use crate::core::db::{Cell, Collect, DbKind, ObjRef, ObjectKind, Session};
+use crate::core::schema::{RoutineDef, RoutineParam, UnitError};
 use crate::core::sql::ddl::Scope;
 use crate::core::sql::split::Stmt;
-use crate::core::sql::{char_to_utf16, dml, routine};
+use crate::core::sql::{char_to_utf16, dml, plsql, routine, utf16_len};
 use crate::error::{self, ApiError, ApiResult};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -44,7 +44,12 @@ pub struct CallReq {
     #[serde(default)]
     pub schema: String,
     pub kind: ObjectKind,
+    /// 所在的包（Oracle），独立的例程为空。
+    #[serde(default)]
+    pub package: String,
     pub name: String,
+    #[serde(default)]
+    pub pipelined: bool,
     #[serde(default)]
     pub params: Vec<RoutineParam>,
     #[serde(default)]
@@ -67,21 +72,24 @@ pub async fn load(
         .ok_or_else(|| error::DDL_NOT_FOUND.err())
 }
 
-/// 新建函数、存储过程或事件时编辑器里的模板。
+/// 新建函数、存储过程或事件等时编辑器里的模板。table 是触发器所属的表。
 pub fn template(
     kind: DbKind,
     database: &str,
     schema: &str,
     obj_kind: ObjectKind,
+    table: &str,
 ) -> ApiResult<String> {
-    routine::template(
-        Scope {
-            kind,
-            database,
-            schema,
-        },
-        obj_kind,
-    )
+    let scope = Scope {
+        kind,
+        database,
+        schema,
+    };
+    if kind == DbKind::Oracle {
+        plsql::template(scope, obj_kind, table)
+    } else {
+        routine::template(scope, obj_kind)
+    }
     .ok_or_else(unsupported)
 }
 
@@ -91,6 +99,14 @@ pub fn call_sql(kind: DbKind, req: &CallReq) -> ApiResult<String> {
         database: &req.database,
         schema: &req.schema,
     };
+    if kind == DbKind::Oracle {
+        let callee = plsql::Callee {
+            package: &req.package,
+            name: &req.name,
+            pipelined: req.pipelined,
+        };
+        return Ok(plsql::call(scope, callee, &req.params, &req.values));
+    }
     routine::call(scope, req.kind, &req.name, &req.params, &req.values).ok_or_else(unsupported)
 }
 
@@ -106,6 +122,16 @@ pub async fn save(pool: &DbPool, conn_id: &str, req: &RoutineReq) -> ApiResult<S
     let caps = kind.caps();
     if !caps.routine_edit && !caps.events {
         return Err(unsupported());
+    }
+    if kind == DbKind::Oracle {
+        let started = Instant::now();
+        let mut s = pool.temp_session(conn_id, &req.database).await?;
+        let r = save_oracle(&mut *s, req).await;
+        s.close().await;
+        let obj = r?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        info!(conn = %conn.name, unit = %obj.name, elapsed_ms, "定义已保存");
+        return Ok(SaveResult { obj, elapsed_ms });
     }
     let stmts = routine::source_statements(kind, &req.source);
     let Some(first) = stmts.first() else {
@@ -220,18 +246,232 @@ async fn save_mysql(
             warn!(routine = %orig.name, "保存失败，原来的定义没能恢复");
             return Err(e);
         }
-        let cause = e
-            .msg
-            .params
-            .get("cause")
-            .map(|p| p.to_string())
-            .unwrap_or_default();
         let mut err = error::OBJECT_FAILED
-            .msg(msg!("err.routine.restored", "保存失败，已恢复原来的定义").with_cause(cause));
+            .msg(msg!("err.routine.restored", "保存失败，已恢复原来的定义").with_cause(cause(&e)));
         err.position = e.position;
         return Err(err);
     }
     Ok(())
+}
+
+/// 编译出错时的说明：每条错误一行，行号是编辑器里的。position 是第一条错误在编辑器里的 UTF-16 偏移。
+fn compile_failure(
+    src: &str,
+    units: &[(Stmt, plsql::Unit)],
+    errors: &[&UnitError],
+) -> (String, Option<usize>) {
+    let mut first = None;
+    let lines: Vec<String> = errors
+        .iter()
+        .take(20)
+        .map(|e| {
+            let at = units
+                .iter()
+                .find(|(_, u)| u.body == e.body)
+                .and_then(|(st, u)| plsql::error_offset(st.text(src), u, e).map(|p| st.start + p));
+            let Some(at) = at else {
+                return e.text.clone();
+            };
+            first.get_or_insert_with(|| utf16_len(&src[..at]));
+            let line = src[..at].matches('\n').count() + 1;
+            let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("{line}:{col} {}", e.text)
+        })
+        .collect();
+    (lines.join("\n"), first)
+}
+
+/// Oracle 的 `CREATE OR REPLACE` 有编译错误时也会替换掉原来的定义，留下不能用的对象：
+/// 执行后读编译错误，有错误时恢复原来的定义，新建的则删掉。包和类型只执行改过的头或体。
+/// 改了名称时先建新的，再删除原来的。
+async fn save_oracle(s: &mut dyn Session, req: &RoutineReq) -> ApiResult<ObjRef> {
+    let src = req.source.as_str();
+    if src.trim().is_empty() {
+        return Err(error::DEF_INVALID.msg(msg!("err.routine.empty", "定义不能为空")));
+    }
+    let mut units = plsql::units(src).ok_or_else(|| {
+        error::DEF_INVALID.msg(msg!(
+            "err.unit.parse",
+            "只能包含同一个对象的 CREATE 语句，包和类型可以有头和体两条，用单独一行的 / 隔开"
+        ))
+    })?;
+    units.sort_by_key(|(_, u)| u.body);
+    let scope = Scope {
+        kind: DbKind::Oracle,
+        database: &req.database,
+        schema: &req.schema,
+    };
+    if let Some((_, u)) = units
+        .iter()
+        .find(|(_, u)| !u.owner.is_empty() && u.owner != req.database)
+    {
+        return Err(error::DEF_INVALID.msg(msg!(
+            "err.unit.schema",
+            "名称里的模式 {owner} 和当前模式 {schema} 不同",
+            owner = &u.owner,
+            schema = &req.database
+        )));
+    }
+    let target = ObjRef {
+        kind: units[0].1.kind,
+        name: units[0].1.name.clone(),
+        table: String::new(),
+        args: String::new(),
+    };
+    let same = |o: &ObjRef| o.kind == target.kind && o.name == target.name;
+    let replacing = req.original.as_ref().is_some_and(same);
+    let current = s
+        .routine_def(&req.database, &req.schema, &target)
+        .await?
+        .map(|d| d.source);
+    if !replacing && current.is_some() {
+        return Err(error::OBJECT_FAILED.msg(msg!(
+            "err.unit.exists",
+            "已经有名为 {name} 的对象，没有覆盖它",
+            name = &target.name
+        )));
+    }
+    if replacing && current.is_none() {
+        return Err(error::DDL_NOT_FOUND.err());
+    }
+    let old_src = current.unwrap_or_default();
+    let old = if replacing {
+        plsql::units(&old_src).ok_or_else(unsupported)?
+    } else {
+        Vec::new()
+    };
+    let old_part = |body: bool| {
+        old.iter()
+            .find(|(_, u)| u.body == body)
+            .map(|(st, _)| st.text(&old_src))
+    };
+    let what = if target.kind == ObjectKind::Type {
+        "TYPE"
+    } else {
+        "PACKAGE"
+    };
+    let name = scope.name(&target.name);
+    if old_part(true).is_some() && !units.iter().any(|(_, u)| u.body) {
+        return Err(error::DEF_INVALID.msg(msg!(
+            "err.unit.bodyMissing",
+            "编辑器里没有 {what} BODY，数据库里的不会删除；要去掉它，请在查询里执行 DROP {what} BODY {name}",
+            what,
+            name = &name
+        )));
+    }
+    let changed: Vec<&(Stmt, plsql::Unit)> = units
+        .iter()
+        .filter(|(st, u)| old_part(u.body).is_none_or(|o| !plsql::same_source(o, st.text(src))))
+        .collect();
+    if changed.is_empty() {
+        return Ok(target);
+    }
+    // 重新创建触发器会把它启用，原来停用的要再停用。
+    let disabled = match &req.original {
+        Some(o) if o.kind == ObjectKind::Trigger => trigger_disabled(s, &req.database, o).await?,
+        _ => false,
+    };
+    let before = if replacing {
+        s.unit_errors(&req.database, &target).await?
+    } else {
+        Vec::new()
+    };
+
+    let mut done: Vec<&plsql::Unit> = Vec::new();
+    let mut failure: Option<(String, Option<usize>)> = None;
+    for (st, u) in &changed {
+        if let Err(e) = exec_stmt(s, src, st).await {
+            failure = Some((cause(&e), e.position));
+            break;
+        }
+        done.push(u);
+    }
+    if failure.is_none() {
+        let touched = |body: bool| changed.iter().any(|(_, u)| u.body == body);
+        if !touched(true) && old_part(true).is_some() {
+            // 只改了头：体要重新编译才知道还能不能用。
+            let _ = exec(s, &format!("ALTER {what} {name} COMPILE BODY")).await;
+        }
+        let errors = s.unit_errors(&req.database, &target).await?;
+        let new: Vec<&UnitError> = errors
+            .iter()
+            .filter(|e| touched(e.body) || !before.iter().any(|b| b.body == e.body))
+            .collect();
+        if !new.is_empty() {
+            failure = Some(compile_failure(src, &units, &new));
+        }
+    }
+    let disable = plsql::set_trigger(scope, &target.name, false);
+    let Some((text, position)) = failure else {
+        if disabled {
+            exec(s, &disable).await?;
+        }
+        if let Some(orig) = req.original.as_ref().filter(|o| !same(o)) {
+            exec(s, &scope.drop_object(orig).ok_or_else(unsupported)?).await?;
+        }
+        return Ok(target);
+    };
+
+    let mut restored = true;
+    for u in &done {
+        let sql = match old_part(u.body) {
+            Some(o) => o.to_string(),
+            None if u.body && (replacing || units.len() == 1) => format!("DROP {what} BODY {name}"),
+            None if u.body => continue,
+            None => scope.drop_object(&target).ok_or_else(unsupported)?,
+        };
+        restored &= exec(s, &sql).await.is_ok();
+    }
+    if replacing && !done.is_empty() {
+        if disabled {
+            restored &= exec(s, &disable).await.is_ok();
+        }
+        if old_part(true).is_some() {
+            let _ = exec(s, &format!("ALTER {what} {name} COMPILE BODY")).await;
+        }
+    }
+    let msg = if !restored {
+        warn!(unit = %target.name, "保存失败，原来的定义没能恢复");
+        msg!(
+            "err.unit.notRestored",
+            "保存失败，{name} 原来的定义也没能恢复，请检查它现在的状态",
+            name = &target.name
+        )
+    } else if replacing {
+        msg!("err.routine.restored", "保存失败，已恢复原来的定义")
+    } else {
+        msg!("err.unit.notCreated", "编译出错，没有创建")
+    };
+    let mut err = error::OBJECT_FAILED.msg(msg.with_cause(text));
+    err.position = position;
+    Err(err)
+}
+
+/// 错误里数据库返回的原文。
+fn cause(e: &ApiError) -> String {
+    e.msg
+        .params
+        .get("cause")
+        .map(|p| p.to_string())
+        .unwrap_or_default()
+}
+
+async fn trigger_disabled(s: &mut dyn Session, owner: &str, o: &ObjRef) -> ApiResult<bool> {
+    let lit = |v: &str| dml::text_literal(DbKind::Oracle, v, false);
+    let mut c = Collect::with_limit(1);
+    s.execute(
+        &format!(
+            "SELECT status FROM all_triggers WHERE owner = {} AND trigger_name = {}",
+            lit(owner),
+            lit(&o.name)
+        ),
+        &mut c,
+    )
+    .await?;
+    Ok(c.rows
+        .first()
+        .and_then(|r| r.first())
+        .is_some_and(|v| matches!(v, Cell::Text(t) if t == "DISABLED")))
 }
 
 /// 模式下的全部函数和存储过程。

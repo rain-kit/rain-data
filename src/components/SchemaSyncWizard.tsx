@@ -38,7 +38,7 @@ import { errorMessage, fileApi, profileApi, runLogApi, schemaSyncApi, transferAp
 import { useDb } from "../lib/db";
 import { fileName, fileStamp, formatDateTime, formatDuration, formatNumber, KIND_LABEL } from "../lib/format";
 import { useI18n } from "../lib/i18n";
-import { OBJECT_KINDS, objId, objLabel } from "../lib/objects";
+import { kindSupported, OBJECT_KINDS, objId, objLabel } from "../lib/objects";
 import { roundProgress, useRunSlot } from "../lib/runs";
 import { useSettings, useSqlConns, useToast } from "../lib/store";
 import type {
@@ -1377,8 +1377,9 @@ export function SchemaSyncWizard({
 
   let body: ReactNode;
   if (step === 0) {
-    const showPartitions = !["sqlite", "oracle"].includes(srcKind ?? dstConn?.kind ?? "");
-    const allKindsOn = kinds.length === OBJECT_KINDS.length;
+    const showPartitions = (srcKind ?? dstConn?.kind) !== "sqlite";
+    const shownKinds = OBJECT_KINDS.filter((k) => kindSupported(caps ?? srcConn?.caps, k));
+    const allKindsOn = shownKinds.every((k) => kinds.includes(k));
     body = (
       <div className="flex flex-col gap-4">
         <div className="grid grid-cols-[1fr_auto_1fr] items-stretch gap-3">
@@ -1458,7 +1459,7 @@ export function SchemaSyncWizard({
             </button>
           </div>
           <div className="flex flex-wrap gap-2">
-            {OBJECT_KINDS.map((k) => {
+            {shownKinds.map((k) => {
               const active = kinds.includes(k);
               return (
                 <button

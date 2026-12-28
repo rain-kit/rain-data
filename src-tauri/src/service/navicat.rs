@@ -7,7 +7,7 @@ use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use blowfish::Blowfish;
 use sha1::{Digest, Sha1};
 
-use crate::core::db::{DbKind, SslMode, parse_hex};
+use crate::core::db::{DbKind, OracleRole, SslMode, oracle::net, parse_hex};
 use crate::core::ssh::SshAuth;
 use crate::model::{Connection, MAX_KEEPALIVE, SshProfile};
 
@@ -129,6 +129,7 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
             // 还不支持 Sentinel。
             "REDIS" if a("Type").eq_ignore_ascii_case("Sentinel") => continue,
             "REDIS" => DbKind::Redis,
+            "ORACLE" => DbKind::Oracle,
             _ => continue,
         };
         let mut c = Connection {
@@ -172,6 +173,22 @@ pub fn parse(xml: &str) -> Result<Vec<Connection>, roxmltree::Error> {
             if a("Type").eq_ignore_ascii_case("Cluster") {
                 c.kv.cluster.enabled = true;
                 c.database.clear();
+            }
+        }
+        if kind == DbKind::Oracle {
+            c.oracle.service = std::mem::take(&mut c.database);
+            c.oracle.sid = a("OraServiceNameType").eq_ignore_ascii_case("SID");
+            c.oracle.role = match a("OraRole").to_ascii_uppercase().as_str() {
+                "SYSDBA" => OracleRole::Sysdba,
+                "SYSOPER" => OracleRole::Sysoper,
+                _ => OracleRole::Default,
+            };
+            let tns = a("TNS");
+            if a("OraConnType").eq_ignore_ascii_case("TNS") && !tns.is_empty() {
+                c.oracle.descriptor = match tns.contains('(') {
+                    true => tns,
+                    false => net::resolve_alias(&tns, "").unwrap_or(tns),
+                };
             }
         }
         if yes("KeepAlive") {
@@ -275,10 +292,28 @@ mod tests {
     Password="" SavePassword="false" InitialDatabase="app" SSL="true" SSL_PGSSLMode="VERIFY-FULL"
     KeepAlive="true" KeepAliveInterval="120"/>
   <Connection ConnectionName="lite" ConnType="SQLITE" DatabaseFileName="/data/a.db"/>
-  <Connection ConnectionName="ora" ConnType="ORACLE" Host="x"/>
+  <Connection ConnectionName="ora" ConnType="ORACLE" OraConnType="BASIC" Host="x" Port="1522" Database="ORCL"
+    OraServiceNameType="SID" TNS="" UserName="sys" Password="B75D320B6211468D63EB3B67C9E85933" SavePassword="true" OraRole="SYSDBA"/>
+  <Connection ConnectionName="tns" ConnType="ORACLE" OraConnType="TNS" Host="" Database=""
+    OraServiceNameType="SERVICENAME" TNS="(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1))(CONNECT_DATA=(SERVICE_NAME=s)))"
+    UserName="app" OraRole="DEFAULT"/>
+  <Connection ConnectionName="mongo" ConnType="MONGODB" Host="x"/>
 </Connections>"#;
-        let list = parse(xml).unwrap();
-        assert_eq!(list.len(), 3);
+        let mut list = parse(xml).unwrap();
+        assert_eq!(list.len(), 5);
+        let mut tns = list.pop().unwrap();
+        tns.normalize();
+        tns.validate().unwrap();
+        assert_eq!((tns.host.as_str(), tns.oracle.service.as_str()), ("h", "s"));
+        let ora = list.pop().unwrap();
+        assert_eq!((ora.kind, ora.port), (DbKind::Oracle, 1522));
+        assert_eq!(
+            (ora.oracle.service.as_str(), ora.oracle.sid),
+            ("ORCL", true)
+        );
+        assert_eq!(ora.oracle.role, OracleRole::Sysdba);
+        assert_eq!(ora.password, "This is a test");
+        assert!(ora.database.is_empty());
         assert_eq!(list[0].password, "This is a test");
         assert_eq!(list[0].port, 3307);
         let ssh = list[0].ssh.as_ref().unwrap();

@@ -8,9 +8,10 @@ use tracing::info;
 
 use super::pool::DbPool;
 use crate::core::db::{Cell, Collect, Column, DbKind, ObjRef, ObjectKind, Session};
+use crate::core::schema::SequenceDef;
 use crate::core::sql::ddl::{self, Maintain, Scope};
 use crate::core::sql::design::{self, SQLITE_REBUILD};
-use crate::core::sql::dml;
+use crate::core::sql::{dml, plsql};
 use crate::error::{self, ApiError, ApiResult};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,6 +59,30 @@ pub enum ObjectOp {
         name: String,
         #[serde(default)]
         cascade: bool,
+    },
+    /// 启用或停用触发器。
+    SetTrigger {
+        name: String,
+        enable: bool,
+    },
+    CreateSequence {
+        def: SequenceDef,
+    },
+    /// def.start 不为空时从这个值重新开始。
+    AlterSequence {
+        name: String,
+        def: SequenceDef,
+    },
+    CreateSynonym {
+        name: String,
+        #[serde(default)]
+        public: bool,
+        #[serde(default)]
+        owner: String,
+        target: String,
+        /// 数据库链接的名称。
+        #[serde(default)]
+        link: String,
     },
 }
 
@@ -177,10 +202,67 @@ pub async fn statements(pool: &DbPool, conn_id: &str, req: &ObjectReq) -> ApiRes
         ObjectOp::DropSchema { name, cascade } if caps.schemas => {
             vec![ddl::drop_schema(kind, name, *cascade)]
         }
+        ObjectOp::SetTrigger { name, enable } if caps.trigger_edit => {
+            vec![plsql::set_trigger(scope, name, *enable)]
+        }
+        ObjectOp::CreateSequence { def } if caps.sequence_edit => {
+            required(&def.name)?;
+            vec![plsql::create_sequence(scope, def).ok_or_else(sequence_number)?]
+        }
+        ObjectOp::AlterSequence { name, def } if caps.sequence_edit => {
+            let old = sequence(pool, conn_id, &req.database, &req.schema, name).await?;
+            plsql::alter_sequence(scope, &old, def).ok_or_else(sequence_number)?
+        }
+        ObjectOp::CreateSynonym {
+            name,
+            public,
+            owner,
+            target,
+            link,
+        } if caps.synonyms => vec![
+            plsql::create_synonym(
+                scope,
+                required(name)?,
+                *public,
+                owner,
+                required(target)?,
+                link,
+            )
+            .ok_or_else(|| {
+                error::OBJECT_OPTION_INVALID.msg(msg!(
+                    "err.synonym.link",
+                    "数据库链接的名称只能包含字母、数字和 _ $ # . @"
+                ))
+            })?,
+        ],
         ObjectOp::DropDatabase { .. }
         | ObjectOp::CreateSchema { .. }
-        | ObjectOp::DropSchema { .. } => return Err(unsupported()),
+        | ObjectOp::DropSchema { .. }
+        | ObjectOp::SetTrigger { .. }
+        | ObjectOp::CreateSequence { .. }
+        | ObjectOp::AlterSequence { .. }
+        | ObjectOp::CreateSynonym { .. } => return Err(unsupported()),
     })
+}
+
+fn sequence_number() -> ApiError {
+    error::OBJECT_OPTION_INVALID.msg(msg!("err.sequence.number", "序列的数值要填整数"))
+}
+
+/// 序列的选项，修改序列时用。
+pub async fn sequence(
+    pool: &DbPool,
+    conn_id: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+) -> ApiResult<SequenceDef> {
+    if !pool.conn(conn_id)?.kind.caps().sequence_edit {
+        return Err(unsupported());
+    }
+    pool.sequence_def(conn_id, database, schema, name)
+        .await?
+        .ok_or_else(|| error::DDL_NOT_FOUND.err())
 }
 
 /// 执行对象操作。只读连接上不能执行。

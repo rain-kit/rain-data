@@ -656,6 +656,7 @@ fn redis_options(host: String, port: u16, password: String) -> ConnectOptions {
         tls_host: String::new(),
         dialer: None,
         forward: None,
+        prepared: None,
         sentinel: None,
         cluster: None,
         oracle: Default::default(),

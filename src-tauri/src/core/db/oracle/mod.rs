@@ -8,7 +8,12 @@
 
 mod bind;
 mod client;
+mod jobs;
 mod meta;
+pub mod net;
+mod partition;
+mod users;
+pub mod wallet;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,11 +25,15 @@ use self::client::{Conn, Params, Role, Value};
 use super::explain::{Plan, PlanNode};
 use super::{
     Canceller, Cell, Column, ColumnInfo, ConnectOptions, DatabaseInfo, DbError, DbObject, DbResult,
-    LintInfo, ObjRef, OracleOptions, OracleRole, Relation, ResultSink, Session, TableStat,
-    Variable,
+    Grid, LintInfo, ObjRef, OracleRole, Pdb, Relation, ResultSink, Session, TableStat, Variable,
 };
-use crate::core::schema::{DesignInfo, ForeignKeyDef, RoutineDef, TableDef, ViewDef};
+use crate::core::forward::Forwarder;
+use crate::core::schema::{
+    DesignInfo, ForeignKeyDef, RoutineDef, SequenceDef, TableDef, UnitError, UserDef, UserInfo,
+    UserItem, ViewDef,
+};
 use crate::core::sql::classify::{Tx, first_keyword, tx_effect};
+use crate::core::sql::job::{JobDetail, JobInfo, JobItem, JobRun};
 use crate::core::sql::source::{SingleTable, single_table};
 use crate::core::sql::split::is_plsql;
 
@@ -99,13 +108,27 @@ pub fn client_missing(message: &str) -> bool {
         .any(|c| message.starts_with(c))
 }
 
-/// 连接描述符。经隧道连接时 host 和 port 是本机的转发端口。
-fn descriptor(host: &str, port: u16, o: &OracleOptions, timeout: u64) -> String {
-    let name = if o.sid { "SID" } else { "SERVICE_NAME" };
-    format!(
-        "(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT={timeout})(ADDRESS=(PROTOCOL=TCP)(HOST={host})(PORT={port}))(CONNECT_DATA=({name}={})))",
-        o.service
-    )
+/// 连接前由上层准备好的转发端口和钱包。
+#[derive(Default)]
+pub struct Prepared {
+    pub routes: Vec<net::Route>,
+    pub forwards: Vec<Arc<Forwarder>>,
+    pub wallet: Option<wallet::Wallet>,
+}
+
+/// 连接要用到的地址和钱包目录（没有加密或没有钱包时为空）。
+pub fn requirements(o: &ConnectOptions) -> (Vec<net::Address>, String) {
+    let Some(d) = net::target(&o.host, o.port, &o.oracle, &o.ssl) else {
+        return Default::default();
+    };
+    let wallet = if !d.tls() {
+        String::new()
+    } else if o.oracle.wallet_dir.is_empty() {
+        d.wallet_dir().unwrap_or_default()
+    } else {
+        o.oracle.wallet_dir.clone()
+    };
+    (d.addresses(), wallet)
 }
 
 /// 主机和服务名会写进连接描述符，不能带描述符的语法字符。
@@ -118,8 +141,26 @@ fn convert(e: client::Error, sql: &str) -> DbError {
     DbError {
         position: position(&e, sql),
         connection_lost: e.lost(),
-        message: e.message,
+        ..DbError::new(e.message)
     }
+}
+
+/// 没有权限时说明缺哪个。看不到的视图报“表或视图不存在”，不能直接显示。
+fn need<T>(r: DbResult<T>, privilege: &str) -> DbResult<T> {
+    r.map_err(|e| {
+        let denied = ["ORA-00942", "ORA-01031", "ORA-41900"]
+            .iter()
+            .any(|c| e.message.contains(c));
+        if denied {
+            e.because(msg!(
+                "err.privilegeRequired",
+                "没有权限，需要授予：{privilege}",
+                privilege
+            ))
+        } else {
+            e
+        }
+    })
 }
 
 /// 出错位置换算成字符偏移。
@@ -196,6 +237,7 @@ pub struct OracleSession {
     /// 已经打开 DBMS_OUTPUT。
     output: bool,
     closed: bool,
+    _forwards: Vec<Arc<Forwarder>>,
 }
 
 enum Event {
@@ -407,15 +449,27 @@ impl OracleSession {
     }
 
     fn open(o: &ConnectOptions) -> client::Result<Self> {
+        let lib_dir = o.oracle.client_dir.trim();
+        let client = major(&client::client_version(lib_dir)?);
+        let target = net::target(&o.host, o.port, &o.oracle, &o.ssl).ok_or(client::Error {
+            code: 0,
+            message: "Invalid connect descriptor".into(),
+            offset: 0,
+        })?;
+        let none = Prepared::default();
+        let p = o.prepared.as_deref().unwrap_or(&none);
         let conn = Conn::connect(&Params {
-            lib_dir: o.oracle.client_dir.trim(),
+            lib_dir,
             user: &o.user,
             password: &o.password,
-            dsn: &descriptor(
-                &o.host,
-                o.port,
+            dsn: &net::dsn(
+                target,
                 &o.oracle,
+                &o.ssl,
+                p.wallet.as_ref().map(|w| w.dir()).as_deref(),
+                &p.routes,
                 o.connect_timeout.as_secs().max(1),
+                client,
             ),
             role: match o.oracle.role {
                 OracleRole::Default => Role::Default,
@@ -424,11 +478,7 @@ impl OracleSession {
             },
         })?;
         let (version, _) = conn.server_version()?;
-        let major = version
-            .split('.')
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let major = major(&version);
         conn.prepare(NLS)?.execute()?;
         let native_read_only = o.read_only
             && major >= READ_ONLY_SESSION
@@ -453,6 +503,7 @@ impl OracleSession {
             schema,
             output: false,
             closed: false,
+            _forwards: p.forwards.clone(),
         })
     }
 
@@ -479,6 +530,15 @@ impl OracleSession {
             self.manual = false;
         }
     }
+}
+
+/// 版本号的第一段。
+fn major(version: &str) -> u32 {
+    version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 fn set_schema(c: &Conn, schema: &str) -> client::Result<()> {
@@ -798,15 +858,77 @@ impl Session for OracleSession {
     /// 例程只能查看，不能编辑和执行。
     async fn routine_def(
         &mut self,
-        _database: &str,
+        database: &str,
         _schema: &str,
-        _obj: &ObjRef,
+        obj: &ObjRef,
     ) -> DbResult<Option<RoutineDef>> {
-        Ok(None)
+        let (owner, obj) = (database.to_string(), obj.clone());
+        self.with(move |c| meta::routine_def(c, &owner, &obj)).await
     }
 
-    async fn variables(&mut self, _status: bool, _global: bool) -> DbResult<Vec<Variable>> {
-        Ok(Vec::new())
+    async fn unit_errors(&mut self, database: &str, obj: &ObjRef) -> DbResult<Vec<UnitError>> {
+        let (owner, obj) = (database.to_string(), obj.clone());
+        self.with(move |c| meta::unit_errors(c, &owner, &obj)).await
+    }
+
+    async fn sequence_def(
+        &mut self,
+        database: &str,
+        _schema: &str,
+        name: &str,
+    ) -> DbResult<Option<SequenceDef>> {
+        let (owner, name, major) = (database.to_string(), name.to_string(), self.major);
+        self.with(move |c| meta::sequence_def(c, major, &owner, &name))
+            .await
+    }
+
+    async fn processes(&mut self) -> DbResult<Grid> {
+        let r = self.with(meta::sessions).await;
+        need(
+            r,
+            "SELECT ON SYS.V_$SESSION, SELECT ON SYS.V_$SQL (SELECT_CATALOG_ROLE)",
+        )
+    }
+
+    async fn kill(&mut self, id: &str, query_only: bool) -> DbResult<()> {
+        let parts: Vec<&str> = id.split(',').map(str::trim).collect();
+        let [sid, serial] = parts[..] else {
+            return Err(DbError::new(format!("invalid session id: {id}")));
+        };
+        let (sid, serial) = (super::process_id(sid)?, super::process_id(serial)?);
+        if query_only && self.major < 18 {
+            let version = self.version.clone();
+            return Err(DbError::new("unsupported").because(msg!(
+                "err.oracle.cancelVersion",
+                "Oracle 18c 及以上才能只中断语句，当前版本是 {version}，可以改为结束会话",
+                version
+            )));
+        }
+        let sql = if query_only {
+            format!("ALTER SYSTEM CANCEL SQL '{sid}, {serial}'")
+        } else {
+            format!("ALTER SYSTEM KILL SESSION '{sid},{serial}' IMMEDIATE")
+        };
+        let r = self
+            .with(move |c| match c.prepare(&sql)?.execute() {
+                // 会话已标记为要结束，等它自己退出。
+                Err(e) if e.code == 31 => Ok(()),
+                r => r.map(|_| ()),
+            })
+            .await;
+        need(r, "ALTER SYSTEM")
+    }
+
+    async fn variables(&mut self, status: bool, _global: bool) -> DbResult<Vec<Variable>> {
+        let r = self.with(move |c| meta::variables(c, status)).await;
+        need(
+            r,
+            if status {
+                "SELECT ON SYS.V_$SYSSTAT (SELECT_CATALOG_ROLE)"
+            } else {
+                "SELECT ON SYS.V_$PARAMETER (SELECT_CATALOG_ROLE)"
+            },
+        )
     }
 
     async fn lint_info(&mut self, database: &str) -> DbResult<LintInfo> {
@@ -869,6 +991,73 @@ impl Session for OracleSession {
         }))
     }
 
+    async fn user_info(&mut self) -> DbResult<UserInfo> {
+        let major = self.major;
+        let r = self.with(move |c| users::info(c, major)).await;
+        need(r, users::PRIVILEGE)
+    }
+
+    async fn users(&mut self) -> DbResult<Vec<UserItem>> {
+        let r = self.with(users::list).await;
+        need(r, users::PRIVILEGE)
+    }
+
+    async fn user_def(
+        &mut self,
+        name: &str,
+        _host: &str,
+        scope: &str,
+    ) -> DbResult<Option<UserDef>> {
+        let (name, scope, major) = (name.to_string(), scope.to_string(), self.major);
+        let r = self
+            .with(move |c| users::load(c, major, &name, &scope))
+            .await;
+        need(r, users::PRIVILEGE)
+    }
+
+    async fn user_script(
+        &mut self,
+        name: &str,
+        _host: &str,
+        _scope: &str,
+    ) -> DbResult<Option<Vec<String>>> {
+        let (name, major) = (name.to_string(), self.major);
+        let r = self.with(move |c| users::script(c, major, &name)).await;
+        need(r, users::PRIVILEGE)
+    }
+
+    async fn owned_objects(&mut self, name: &str) -> DbResult<Vec<String>> {
+        let name = name.to_string();
+        let r = self.with(move |c| users::owned(c, &name)).await;
+        need(r, users::PRIVILEGE)
+    }
+
+    async fn job_info(&mut self) -> DbResult<JobInfo> {
+        self.with(jobs::info).await
+    }
+
+    async fn jobs(&mut self) -> DbResult<Vec<JobItem>> {
+        self.with(jobs::list).await
+    }
+
+    async fn job(&mut self, owner: &str, name: &str) -> DbResult<Option<JobDetail>> {
+        let (owner, name) = (owner.to_string(), name.to_string());
+        self.with(move |c| jobs::load(c, &owner, &name)).await
+    }
+
+    async fn job_runs(&mut self, owner: &str, name: &str) -> DbResult<Vec<JobRun>> {
+        let (owner, name) = (owner.to_string(), name.to_string());
+        self.with(move |c| jobs::runs(c, &owner, &name)).await
+    }
+
+    async fn containers(&mut self) -> DbResult<Vec<Pdb>> {
+        let r = self.with(meta::pdbs).await;
+        need(
+            r,
+            "SELECT ON SYS.V_$PDBS, SELECT ON SYS.V_$ACTIVE_SERVICES (SELECT_CATALOG_ROLE)",
+        )
+    }
+
     async fn close(self: Box<Self>) {
         // 断开要和服务器交互，不占用异步线程。
         let _ = tokio::task::spawn_blocking(move || drop(self)).await;
@@ -880,17 +1069,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptors() {
-        let mut o = OracleOptions {
-            service: "FREEPDB1".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            descriptor("db", 1521, &o, 10),
-            "(DESCRIPTION=(TRANSPORT_CONNECT_TIMEOUT=10)(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=FREEPDB1)))"
-        );
-        o.sid = true;
-        assert!(descriptor("db", 1521, &o, 10).ends_with("(CONNECT_DATA=(SID=FREEPDB1)))"));
+    fn names() {
+        assert_eq!((major("23.26.4.0.0"), major("")), (23, 0));
         assert!(valid_name("orcl.example.com"));
         assert!(!valid_name("a)(HOST=b"));
         assert!(!valid_name("a b"));

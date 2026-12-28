@@ -1,10 +1,10 @@
-﻿import { Activity, Eraser, Loader2, OctagonX, Pencil, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react";
+﻿import { Activity, CircleAlert, Eraser, Loader2, OctagonX, Pencil, Plus, RefreshCw, Search, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import AclUserDialog from "../components/AclUserDialog";
 import KvDashboard from "../components/KvDashboard";
 import SearchServer from "../components/SearchServer";
 import { Button, ContextMenu, Confirm, cx, Dialog, Empty, Field, IconButton, Input, Segmented, Select, SwitchRow, Tag, type MenuItem } from "../components/ui";
-import { serverApi } from "../lib/api";
+import { errorMessage, serverApi } from "../lib/api";
 import { kvApi, type AclUser, type AclUsers } from "../lib/kv";
 import { useDb } from "../lib/db";
 import { formatDateTime, formatMicros } from "../lib/format";
@@ -23,7 +23,7 @@ type LabelKey = View | "empty" | "killQuery" | "killProcess" | "killQueryMessage
 function useLabel(conn: ConnView) {
   const { t } = useI18n();
   const kv = conn.caps.model === "keyValue";
-  return (key: LabelKey, params?: { id: number }) => t(kv ? `server.kv.${key}` : `server.${key}`, params);
+  return (key: LabelKey, params?: { id: string }) => t(kv ? `server.kv.${key}` : `server.${key}`, params);
 }
 
 /** 服务器监控：进程列表（可以结束进程、自动刷新）、服务器变量和状态；Redis 还有慢查询日志和集群节点。 */
@@ -90,8 +90,10 @@ function useLoader<T>(conn: ConnView, fetch: () => Promise<T>, deps: unknown[]) 
   const toast = useToast();
   const db = useDb();
   const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const seq = useRef(0);
+  const shown = useRef(false);
   const load = useCallback(
     async (quiet = false) => {
       const n = ++seq.current;
@@ -99,16 +101,29 @@ function useLoader<T>(conn: ConnView, fetch: () => Promise<T>, deps: unknown[]) 
       try {
         if (!(await db.open(conn.id))) return;
         const r = await fetch();
-        if (n === seq.current) setData(r);
+        if (n !== seq.current) return;
+        shown.current = true;
+        setData(r);
+        setError(null);
       } catch (e) {
-        if (n === seq.current && !quiet) toast.error(e);
+        if (n !== seq.current) return;
+        // 还没有数据时错误显示在列表的位置，已有的数据留着。
+        if (!shown.current) setError(e);
+        else if (!quiet) toast.error(e);
       } finally {
         if (n === seq.current) setLoading(false);
       }
     },
     [conn.id, ...deps],
   );
-  return { data, loading, load };
+  return { data, error, loading, load };
+}
+
+/** 读取失败（如没有权限）时代替列表，不显示成空列表。 */
+function LoadError({ error }: { error: unknown }) {
+  const { t } = useI18n();
+  if (!error) return null;
+  return <Empty icon={<CircleAlert size={22} />} title={t("server.loadFailed")} desc={errorMessage(error)} compact />;
 }
 
 /** 只在标签显示时按间隔静默刷新。 */
@@ -210,10 +225,10 @@ function Processes({ conn, q, active }: { conn: ConnView; q: string; active: boo
   const { t } = useI18n();
   const label = useLabel(conn);
   const toast = useToast();
-  const { data, loading, load } = useLoader<Grid>(conn, () => serverApi.processes(conn.id), []);
+  const { data, error, loading, load } = useLoader<Grid>(conn, () => serverApi.processes(conn.id), []);
   const [every, setEvery] = useState("5");
-  const [menu, setMenu] = useState<{ at: { x: number; y: number }; id: number } | null>(null);
-  const [killing, setKilling] = useState<{ id: number; queryOnly: boolean } | null>(null);
+  const [menu, setMenu] = useState<{ at: { x: number; y: number }; id: string } | null>(null);
+  const [killing, setKilling] = useState<{ id: string; queryOnly: boolean } | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
 
   useEffect(() => {
@@ -224,7 +239,7 @@ function Processes({ conn, q, active }: { conn: ConnView; q: string; active: boo
   const rows = useMemo(() => (data?.rows ?? []).filter((r) => matches(q, r)), [data, q]);
   const ro = !!conn.readOnly;
 
-  const kill = async (id: number, queryOnly: boolean) => {
+  const kill = async (id: string, queryOnly: boolean) => {
     try {
       await serverApi.kill(conn.id, id, queryOnly);
       toast.success(label(queryOnly ? "queryKilled" : "killed", { id }));
@@ -234,7 +249,7 @@ function Processes({ conn, q, active }: { conn: ConnView; q: string; active: boo
     }
   };
 
-  const menuItems = (id: number): MenuItem[] => [
+  const menuItems = (id: string): MenuItem[] => [
     { label: label("killQuery"), icon: <Square size={13} />, disabled: ro, onClick: () => setKilling({ id, queryOnly: true }) },
     { label: label("killProcess"), icon: <OctagonX size={14} />, danger: true, disabled: ro, onClick: () => setKilling({ id, queryOnly: false }) },
   ];
@@ -249,23 +264,24 @@ function Processes({ conn, q, active }: { conn: ConnView; q: string; active: boo
           size="sm"
           tone="danger"
           disabled={ro || selected === null}
-          onClick={() => selected !== null && setKilling({ id: Number(selected), queryOnly: false })}
+          onClick={() => selected !== null && setKilling({ id: selected, queryOnly: false })}
         >
           <OctagonX size={14} />
         </IconButton>
       </Toolbar>
       <div className="min-h-0 flex-1 overflow-auto">
+        <LoadError error={error} />
         {data && !data.columns.length ? (
           <Empty icon={<Activity size={22} />} title={label("empty")} compact />
         ) : (
-          <GridTable data={data} rows={rows} selected={selected} onSelect={setSelected} onMenu={(key, at) => setMenu({ at, id: Number(key) })} />
+          <GridTable data={data} rows={rows} selected={selected} onSelect={setSelected} onMenu={(key, at) => setMenu({ at, id: key })} />
         )}
       </div>
       <ContextMenu at={menu?.at ?? null} items={menu ? menuItems(menu.id) : []} onClose={() => setMenu(null)} />
       <Confirm
         open={!!killing}
         title={label(killing?.queryOnly ? "killQuery" : "killProcess")}
-        message={label(killing?.queryOnly ? "killQueryMessage" : "killMessage", { id: killing?.id ?? 0 })}
+        message={label(killing?.queryOnly ? "killQueryMessage" : "killMessage", { id: killing?.id ?? "" })}
         confirmText={label(killing?.queryOnly ? "killQuery" : "killProcess")}
         danger
         onConfirm={() => killing && kill(killing.id, killing.queryOnly)}
@@ -283,7 +299,7 @@ function Variables({ conn, q, status, active }: { conn: ConnView; q: string; sta
   const ro = !!conn.readOnly;
   const [scope, setScope] = useState<"session" | "global">("global");
   const global = scope === "global";
-  const { data, loading, load } = useLoader<Variable[]>(conn, () => serverApi.variables(conn.id, status, global), [status, global]);
+  const { data, error, loading, load } = useLoader<Variable[]>(conn, () => serverApi.variables(conn.id, status, global), [status, global]);
   const [every, setEvery] = useState("0");
   const [editing, setEditing] = useState<{ name: string; value: string; original: string } | null>(null);
   const [confirming, setConfirming] = useState(false);
@@ -336,7 +352,8 @@ function Variables({ conn, q, status, active }: { conn: ConnView; q: string; sta
         {status && <AutoRefresh every={every} onChange={setEvery} />}
       </Toolbar>
       <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full table-fixed text-xs">
+        <LoadError error={error} />
+        <table className={cx("w-full table-fixed text-xs", !data && "hidden")}>
           <thead className="sticky top-0 z-10 bg-subtle">
             <tr>
               <th className="w-80 px-2.5 py-1.5 text-left font-medium text-muted">{t("server.name")}</th>
@@ -444,7 +461,7 @@ function SlowLog({ conn, q }: { conn: ConnView; q: string }) {
   const { t } = useI18n();
   const toast = useToast();
   const [count, setCount] = useState("128");
-  const { data, loading, load } = useLoader<SlowEntry[]>(conn, () => serverApi.slowlog(conn.id, Number(count)), [count]);
+  const { data, error, loading, load } = useLoader<SlowEntry[]>(conn, () => serverApi.slowlog(conn.id, Number(count)), [count]);
   const [clearing, setClearing] = useState(false);
 
   useEffect(() => {
@@ -474,6 +491,7 @@ function SlowLog({ conn, q }: { conn: ConnView; q: string }) {
         </IconButton>
       </Toolbar>
       <div className="min-h-0 flex-1 overflow-auto">
+        <LoadError error={error} />
         {data && !data.length ? (
           <Empty icon={<Activity size={22} />} title={t("server.slowlogEmpty")} desc={t("server.slowlogEmptyHint")} compact />
         ) : (
@@ -520,7 +538,7 @@ function SlowLog({ conn, q }: { conn: ConnView; q: string }) {
 
 function ClusterNodes({ conn, q, active }: { conn: ConnView; q: string; active: boolean }) {
   const { t } = useI18n();
-  const { data, loading, load } = useLoader<Grid | null>(conn, () => serverApi.clusterNodes(conn.id), []);
+  const { data, error, loading, load } = useLoader<Grid | null>(conn, () => serverApi.clusterNodes(conn.id), []);
   const [every, setEvery] = useState("0");
 
   useEffect(() => {
@@ -537,6 +555,7 @@ function ClusterNodes({ conn, q, active }: { conn: ConnView; q: string; active: 
         <AutoRefresh every={every} onChange={setEvery} />
       </Toolbar>
       <div className="min-h-0 flex-1 overflow-auto">
+        <LoadError error={error} />
         <GridTable data={data} rows={rows} />
       </div>
     </>
@@ -552,7 +571,7 @@ function AclUsersView({ conn, q }: { conn: ConnView; q: string }) {
   const db = useDb();
   const kv = db.states[conn.id]?.info?.kv;
   const ro = !!conn.readOnly;
-  const { data, loading, load } = useLoader<AclUsers>(conn, () => kvApi.aclUsers(conn.id), []);
+  const { data, error, loading, load } = useLoader<AclUsers>(conn, () => kvApi.aclUsers(conn.id), []);
   const [detail, setDetail] = useState<AclUser | null>(null);
   const [editing, setEditing] = useState<{ user: AclUser | null } | null>(null);
   const [dropping, setDropping] = useState<AclUser | null>(null);
@@ -632,6 +651,7 @@ function AclUsersView({ conn, q }: { conn: ConnView; q: string }) {
             ))}
           </tbody>
         </table>
+        <LoadError error={error} />
         {data && !users.length && <Empty icon={<Activity size={22} />} title={t("server.acl.empty")} compact />}
       </div>
       <ContextMenu at={menu?.at ?? null} items={menu ? menuItems(menu.user) : []} onClose={() => setMenu(null)} />

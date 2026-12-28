@@ -10,6 +10,7 @@ use crate::core::db::DbKind;
 use crate::core::export::is_number;
 use crate::core::schema::{TableDef, strip_parens};
 use crate::core::sql::dml::text_literal;
+use crate::core::sql::{design, partition};
 use crate::i18n::Msg;
 
 /// 目标对象名的大小写。
@@ -388,15 +389,40 @@ pub fn convert_table(
                 rule.clear();
             }
         }
+        let original = fk.name.clone();
         fk.name = case.apply(&fk.name);
         if !fk.name.is_empty()
             && (matches!(to, DbKind::Mysql | DbKind::Oracle) || (same && target_name != t.name))
         {
             fk.name = unique_name(&fk.name, used);
         }
+        if partition::reference(&out.partition_by) == Some(original.as_str()) {
+            out.partition_by = design::rename_reference(&out.partition_by, &original, &fk.name);
+        }
         fks.push(fk);
     }
     out.foreign_keys = fks;
+    if same && to == DbKind::Oracle {
+        if out.foreign_keys.is_empty() && partition::reference(&out.partition_by).is_some() {
+            out.partition_by.clear();
+            warnings.push(msg!(
+                "transfer.warn.referencePartition",
+                "没有传输外键，按外键引用父表的分区无法保留，已建成普通表"
+            ));
+        }
+        // 分区键写在分区子句里，列名改了大小写时一起改。
+        for (src, c) in t.columns.iter().zip(&out.columns) {
+            if src.name == c.name {
+                continue;
+            }
+            let (from, name) = (to.quote_ident(&src.name), to.quote_ident(&c.name));
+            out.partition_by = out.partition_by.replace(&from, &name);
+            for i in &mut out.indexes {
+                i.partition = i.partition.replace(&from, &name);
+            }
+            out.primary_key_partition = out.primary_key_partition.replace(&from, &name);
+        }
+    }
 
     // 检查约束的表达式是数据库的方言，不同类型之间不转换。
     if !same {
@@ -412,6 +438,12 @@ pub fn convert_table(
                 "transfer.warn.check",
                 "检查约束 {name} 已去掉",
                 name = &x.name
+            ));
+        }
+        if !t.temporary.is_empty() {
+            warnings.push(msg!(
+                "transfer.warn.temporary",
+                "临时表无法转换，已建成普通表，不含各会话里的数据"
             ));
         }
         if !t.partition_by.is_empty() || t.has_parent() {
@@ -434,6 +466,9 @@ pub fn convert_table(
         out.unlogged = false;
         out.tablespace.clear();
         out.storage.clear();
+        out.temporary.clear();
+        out.primary_key_partition.clear();
+        out.indexes.iter_mut().for_each(|i| i.partition.clear());
         for c in &mut out.columns {
             c.inherited = false;
             c.always = false;

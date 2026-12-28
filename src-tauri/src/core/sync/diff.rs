@@ -16,6 +16,7 @@ use crate::core::sql::ddl::Scope;
 use crate::core::sql::design;
 use crate::core::sql::lexer::Lexer;
 use crate::core::sql::split::{finish, split};
+use crate::core::sql::{partition, plsql};
 use crate::i18n::Msg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,15 +117,18 @@ const DROP_VIEW: u8 = 2;
 const DROP_ROUTINE: u8 = 3;
 const DROP_FK: u8 = 4;
 const DROP_TABLE: u8 = 5;
-const DROP_SEQUENCE: u8 = 6;
-const SEQUENCE: u8 = 7;
-const ROUTINE: u8 = 8;
-const TABLE: u8 = 9;
-const ADD_FK: u8 = 10;
+const DROP_TYPE: u8 = 6;
+const DROP_SEQUENCE: u8 = 7;
+const SEQUENCE: u8 = 8;
+/// 表的列和例程的参数可能用到自定义类型。
+const TYPE: u8 = 9;
+const ROUTINE: u8 = 10;
+const TABLE: u8 = 11;
+const ADD_FK: u8 = 12;
 /// SQLite 重建表时按旧定义重建表上的触发器，要删除或修改的触发器在重建之后再删。
-const LATE_DROP_TRIGGER: u8 = 11;
-const VIEW: u8 = 12;
-const TRIGGER: u8 = 13;
+const LATE_DROP_TRIGGER: u8 = 13;
+const VIEW: u8 = 14;
+const TRIGGER: u8 = 15;
 
 /// 部署脚本里的一段：一条或几条带结束符的语句，按 (phase, order) 排序。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,6 +535,9 @@ fn kind_rank(k: ObjectKind) -> u8 {
         ObjectKind::Trigger => 5,
         ObjectKind::Event => 6,
         ObjectKind::Sequence => 7,
+        ObjectKind::Package => 8,
+        ObjectKind::Type => 9,
+        ObjectKind::Synonym => 10,
     }
 }
 
@@ -887,6 +894,9 @@ impl Ctx<'_> {
         if !on("opt:inherits") {
             def.inherits.clear();
         }
+        if !on("opt:temporary") {
+            def.temporary.clear();
+        }
 
         let ts = self.tscope();
         match design::create_table_parts(ts, &def) {
@@ -1099,13 +1109,34 @@ impl Ctx<'_> {
             ));
         }
         if def.partition_of.is_empty() && !def.partition_by.trim().is_empty() {
+            let mut requires = expr_req(&def.partition_by);
+            // 引用分区离不开它的外键。
+            if let Some(name) = partition::reference(&def.partition_by) {
+                requires.extend(
+                    def.foreign_keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, fk)| fk.name == name)
+                        .map(|(i, fk)| format!("fk:+:{i}:{}", fk.name)),
+                );
+            }
             items.push(opt_item(
                 "opt:partition",
                 "PARTITION",
                 DiffStatus::Create,
                 format!("PARTITION BY {}", def.partition_by.trim()),
                 String::new(),
-                expr_req(&def.partition_by),
+                requires,
+            ));
+        }
+        if !def.temporary.is_empty() {
+            items.push(opt_item(
+                "opt:temporary",
+                "TEMPORARY",
+                DiffStatus::Create,
+                temporary_text(&def.temporary),
+                String::new(),
+                Vec::new(),
             ));
         }
         if !def.inherits.is_empty() {
@@ -1453,6 +1484,7 @@ impl Ctx<'_> {
         // 主键
         let old_pk_mapped: Vec<String> = old.primary_key.iter().map(full_mapc).collect();
         let pk_changed = old_pk_mapped != merged.primary_key
+            || !design::same_text(&old.primary_key_partition, &merged.primary_key_partition)
             || (pg && old.primary_key_name != merged.primary_key_name);
         if pk_changed {
             let status = match (old.primary_key.is_empty(), merged.primary_key.is_empty()) {
@@ -1863,6 +1895,18 @@ impl Ctx<'_> {
                 expr_req(&merged.partition_by),
             ));
         }
+        if old.temporary != merged.temporary {
+            let s_t = temporary_text(&merged.temporary);
+            let t_t = temporary_text(&old.temporary);
+            items.push(opt_item(
+                "opt:temporary",
+                "TEMPORARY",
+                prop_status(&t_t, &s_t),
+                s_t,
+                t_t,
+                Vec::new(),
+            ));
+        }
         if old.inherits != merged.inherits {
             let s_in = merged.inherits.join(", ");
             let t_in = old.inherits.join(", ");
@@ -2018,6 +2062,7 @@ impl Ctx<'_> {
             if let Some(pk) = mapped {
                 new.primary_key = pk;
                 new.primary_key_name = merged.primary_key_name.clone();
+                new.primary_key_partition = merged.primary_key_partition.clone();
             } else {
                 new.primary_key.clear();
                 new.primary_key_name.clear();
@@ -2031,6 +2076,7 @@ impl Ctx<'_> {
             if let Some(pk) = mapped {
                 new.primary_key = pk;
                 new.primary_key_name = old.primary_key_name.clone();
+                new.primary_key_partition = old.primary_key_partition.clone();
             } else {
                 new.primary_key.clear();
                 new.primary_key_name.clear();
@@ -2201,6 +2247,9 @@ impl Ctx<'_> {
         }
         if !on("opt:inherits") {
             new.inherits = old.inherits.clone();
+        }
+        if !on("opt:temporary") {
+            new.temporary = old.temporary.clone();
         }
 
         (new, notes)
@@ -2516,6 +2565,9 @@ impl Ctx<'_> {
         } else {
             new.primary_key = s.primary_key.iter().map(|c| fix_col(c)).collect();
         }
+        if !o.primary_key || !o.partitions {
+            new.primary_key_partition = t.primary_key_partition.clone();
+        }
 
         if !o.indexes {
             new.indexes = t
@@ -2746,6 +2798,7 @@ impl Ctx<'_> {
                 == self.canonical(&design::index_tail(self.kind, &ti.sql))
             && design::index_only(&si.sql) == design::index_only(&ti.sql)
             && self.same_name(&si.attach_to, &ti.attach_to)
+            && (!self.o.partitions || design::same_text(&si.partition, &ti.partition))
     }
 
     // ---------------- 其他对象 ---------------- //
@@ -2881,7 +2934,12 @@ impl Ctx<'_> {
             ObjectKind::View | ObjectKind::MaterializedView => DROP_VIEW,
             ObjectKind::Sequence => DROP_SEQUENCE,
             ObjectKind::Table => DROP_TABLE,
-            ObjectKind::Function | ObjectKind::Procedure | ObjectKind::Event => DROP_ROUTINE,
+            ObjectKind::Type => DROP_TYPE,
+            ObjectKind::Function
+            | ObjectKind::Procedure
+            | ObjectKind::Event
+            | ObjectKind::Package
+            | ObjectKind::Synonym => DROP_ROUTINE,
         }
     }
 
@@ -2891,8 +2949,47 @@ impl Ctx<'_> {
             ObjectKind::View | ObjectKind::MaterializedView => VIEW,
             ObjectKind::Sequence => SEQUENCE,
             ObjectKind::Table => TABLE,
-            ObjectKind::Function | ObjectKind::Procedure => ROUTINE,
+            ObjectKind::Type => TYPE,
+            ObjectKind::Function
+            | ObjectKind::Procedure
+            | ObjectKind::Package
+            | ObjectKind::Synonym => ROUTINE,
         }
+    }
+
+    /// Oracle 可以直接替换的对象：保留授权，用到它的表和其他对象也不会挡住修改。
+    fn replace_unit(&self, s: &ObjectDef, t: &ObjectDef, create: &str) -> Option<Vec<String>> {
+        if self.kind != DbKind::Oracle
+            || !matches!(
+                s.kind,
+                ObjectKind::Function
+                    | ObjectKind::Procedure
+                    | ObjectKind::Package
+                    | ObjectKind::Type
+                    | ObjectKind::Trigger
+                    | ObjectKind::Synonym
+            )
+            || !create.trim_start().starts_with("CREATE OR REPLACE")
+        {
+            return None;
+        }
+        // 源里没有包体或类型体时，目标里的不会随包头一起去掉。
+        let has_body = |ddl: &str| {
+            split(ddl, self.kind)
+                .iter()
+                .any(|st| plsql::parse_unit(st.text(ddl)).is_some_and(|u| u.body))
+        };
+        let mut out = Vec::new();
+        if has_body(&t.ddl) && !has_body(&s.ddl) {
+            let what = if s.kind == ObjectKind::Type {
+                "TYPE"
+            } else {
+                "PACKAGE"
+            };
+            out.push(format!("DROP {what} BODY {}", self.tscope().name(&t.name)));
+        }
+        out.push(create.to_string());
+        Some(out)
     }
 
     fn objects(
@@ -2925,19 +3022,34 @@ impl Ctx<'_> {
             .iter()
             .filter(|o| self.compared(o.kind))
             .collect();
-        let create_order = |o: &ObjectDef| {
-            if is_view(o.kind) {
-                views.create.get(&self.key(&o.name)).copied().unwrap_or(0)
-            } else {
-                0
-            }
+        // 自定义类型之间也有引用，被引用的先创建、后删除。
+        let type_order = |list: &[&ObjectDef]| -> HashMap<String, u32> {
+            let types = list
+                .iter()
+                .filter(|o| o.kind == ObjectKind::Type)
+                .map(|o| (o.obj_ref(), o.ddl.clone()))
+                .collect();
+            sort_views(types)
+                .iter()
+                .zip(0..)
+                .map(|((o, _), i)| (self.key(&o.name), i))
+                .collect()
         };
-        let drop_order = |o: &ObjectDef| {
-            if is_view(o.kind) {
-                views.drop.get(&self.key(&o.name)).copied().unwrap_or(0)
-            } else {
-                0
-            }
+        let (stypes, ttypes) = (type_order(&src), type_order(&tgt));
+        let create_order = |o: &ObjectDef| {
+            let map = match o.kind {
+                k if is_view(k) => &views.create,
+                ObjectKind::Type => &stypes,
+                _ => return 0,
+            };
+            map.get(&self.key(&o.name)).copied().unwrap_or(0)
+        };
+        let drop_order = |o: &ObjectDef| match o.kind {
+            k if is_view(k) => views.drop.get(&self.key(&o.name)).copied().unwrap_or(0),
+            ObjectKind::Type => ttypes
+                .get(&self.key(&o.name))
+                .map_or(0, |i| ttypes.len() as u32 - i),
+            _ => 0,
         };
         for s in &src {
             let Some(t) = tgt.iter().find(|t| self.same_obj(s, t)) else {
@@ -2975,6 +3087,13 @@ impl Ctx<'_> {
             }
             d.status = DiffStatus::Alter;
             let create = self.create_sql(s);
+            if let Some(stmts) = self.replace_unit(s, t, &create) {
+                for sql in stmts {
+                    d.step(Self::create_phase(s.kind), create_order(s), &sql);
+                }
+                out.push(d);
+                continue;
+            }
             let pg = self.kind == DbKind::Postgres;
             // 序列按模型只改变了的选项，保留当前值。
             let seq_alter = models.as_ref().and_then(|(a, b)| {
@@ -3323,6 +3442,13 @@ fn pk_changes(kind: DbKind, old: &TableDef, merged: &TableDef) -> Vec<ItemChange
             &old.primary_key.join(", "),
         ));
     }
+    if !design::same_text(&merged.primary_key_partition, &old.primary_key_partition) {
+        out.push(chg(
+            "partition",
+            &merged.primary_key_partition,
+            &old.primary_key_partition,
+        ));
+    }
     out
 }
 
@@ -3385,6 +3511,9 @@ fn index_changes(
     let tt = design::index_tail(kind, &ti.sql);
     if !design::same_text(&st, &tt) {
         out.push(chg("expr", &st, &tt));
+    }
+    if !design::same_text(&si.partition, &ti.partition) {
+        out.push(chg("partition", &si.partition, &ti.partition));
     }
     if out.is_empty() && s_def != t_def {
         out.push(chg("expr", s_def, t_def));
@@ -3515,6 +3644,14 @@ fn row_format_text(row_format: &str, key_block_size: Option<u32>) -> String {
         parts.push(format!("KEY_BLOCK_SIZE={n}"));
     }
     parts.join(" ")
+}
+
+fn temporary_text(on_commit: &str) -> String {
+    if on_commit.is_empty() {
+        String::new()
+    } else {
+        format!("GLOBAL TEMPORARY ON COMMIT {on_commit}")
+    }
 }
 
 fn partition_text(t: &TableDef) -> String {

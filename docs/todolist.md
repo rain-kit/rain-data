@@ -1,8 +1,8 @@
 # 待办：接入更多数据库
 
-已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Oracle、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入：达梦（[v0.2.1](./v0.2.1.md)）、SQL Server（[v0.2.3](./v0.2.3.md)）、ClickHouse（[v0.2.4](./v0.2.4.md)），链接是各版本的开发计划；MongoDB 还没有排版本。Elasticsearch / OpenSearch 还有下面没勾上的 P2，Oracle（[v0.2.0](./v0.2.0.md)）还有没勾上的 P1 和 P2。
+已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Oracle、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。接下来按下面的顺序接入：达梦（[v0.2.1](./v0.2.1.md)）、SQL Server（[v0.2.3](./v0.2.3.md)）、ClickHouse（[v0.2.4](./v0.2.4.md)），链接是各版本的开发计划；MongoDB 还没有排版本。Elasticsearch / OpenSearch 还有下面没勾上的 P2；Oracle 在 [v0.2.0](./v0.2.0.md) 里全部做完，发布之后开始达梦。
 
-优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。
+优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。Oracle、达梦、SQL Server 和 ClickHouse 例外：每种数据库的 P0、P1、P2 在同一个版本里全部做完，才发布并开始下一种，优先级只表示先做哪个。
 
 ## 约定
 
@@ -13,7 +13,7 @@
 
 ## Oracle
 
-`oracle` crate（ODPI-C）；官方的 `oracledb` 不需要 Instant Client，等它能取消语句、保留时区后再换。12c 及以上。v0.2.0 做完全部 P0，以及表设计器、DDL、执行计划、数据传输和同步的 P1。不随安装包附带 Instant Client（许可），连接页检测本机是否已安装并给出下载指引。
+`odpic-sys`（ODPI-C）；官方的 `oracledb` 不需要 Instant Client，等它能取消语句、保留时区后再换。12c 及以上。v0.2.0 已经做完下面全部功能；12c、19c 和 macOS 还没有在真实环境里验证。不随安装包附带 Instant Client（许可），连接页检测本机是否已安装并给出下载指引。
 
 - [x] P0 主机、端口（默认 1521）、服务名或 SID；用户名密码，角色（默认 / SYSDBA / SYSOPER）
 - [x] P0 SSH 隧道、HTTP / SOCKS5 代理
@@ -22,29 +22,32 @@
 - [x] P0 执行、取消（OCI break）；`DBMS_OUTPUT` 与影响行数按顺序显示在消息页；出错位置换算成 UTF-16 偏移
 - [x] P0 分页（`OFFSET ... FETCH`）、排序、筛选、编辑；`IDENTITY` 列新增行时不写
 - [x] P0 类型：`NUMBER`、`FLOAT`、`BINARY_FLOAT`、`BINARY_DOUBLE`、`VARCHAR2`、`NVARCHAR2`、`CHAR`、`NCHAR`、`DATE`、`TIMESTAMP`、`TIMESTAMP WITH TIME ZONE`、`TIMESTAMP WITH LOCAL TIME ZONE`、`INTERVAL`、`CLOB`、`NCLOB`、`BLOB`、`RAW`、`ROWID`、`XMLType`；`LONG` 只读
-- [ ] P1 TCPS、钱包；`tnsnames.ora` 别名
-- [ ] P1 从 Navicat 导入 Oracle 连接
-- [x] P1 函数、存储过程、触发器、序列、物化视图（只能查看）
-- [ ] P1 包、同义词、类型
+- [x] P1 TCPS、钱包；`tnsnames.ora` 别名
+- [x] P1 从 Navicat、DBeaver 导入 Oracle 连接
+- [x] P1 列出函数、存储过程、触发器、序列、物化视图，查看 DDL
+- [x] P1 包：列出、查看 DDL、编辑包头和包体
+- [x] P1 触发器的编辑、启用和停用；序列的新建和修改
+- [x] P1 同义词；类型的查看和编辑
 - [x] P1 对象列表页；用 `DBMS_METADATA.GET_DDL` 查看 DDL
 - [x] P1 执行计划，显示为树，标出全表扫描和估计行数
 - [x] P1 手动提交；表名、列名补全
 - [x] P1 表设计器：字段、主键、唯一和检查约束、外键、索引、注释
 - [x] P1 视图的编辑
-- [ ] P1 函数、存储过程、包的编辑和执行（参数、OUT 参数）
+- [x] P1 函数、存储过程的编辑和执行（参数、`OUT` 参数、返回的游标）
+- [x] P1 直接执行包里的过程和函数
 - [x] P1 导出、导入、转储为 SQL、运行 SQL 文件（按 `/` 拆分 PL/SQL）
 - [x] P1 与 MySQL、PostgreSQL、SQLite 互传；类型映射含 `NUMBER`、`VARCHAR2`、`DATE`、`TIMESTAMP WITH TIME ZONE`、`CLOB`、`BLOB`；写入用数组绑定批量插入
 - [x] P1 同类型之间的结构同步、数据同步
-- [ ] P1 分区表、临时表的结构同步和传输，现在按普通表处理
-- [ ] P1 会话列表（`V$SESSION`），`ALTER SYSTEM KILL SESSION` 结束会话
-- [ ] P1 参数（`V$PARAMETER`）和状态
-- [ ] P2 用户、角色和权限
-- [ ] P2 `DBMS_SCHEDULER` 作业
-- [ ] P2 CDB 下列出 PDB
+- [x] P1 分区表、全局临时表的结构同步和传输。私有临时表只存在于创建它的会话里，数据库不提供列定义，只能在创建它的查询标签里使用
+- [x] P1 会话列表（`V$SESSION`），`ALTER SYSTEM KILL SESSION` 结束会话
+- [x] P1 参数（`V$PARAMETER`）和状态
+- [x] P2 用户、角色和权限
+- [x] P2 `DBMS_SCHEDULER` 作业
+- [x] P2 CDB 下列出 PDB
 
 ## 达梦
 
-在 `dm-rust`（纯 Rust，不用安装客户端）的基础上修改。只支持 DM8。v0.2.1 做完全部 P0，以及导入导出和执行计划的 P1。
+在 `dm-rust`（纯 Rust，不用安装客户端）的基础上修改。只支持 DM8。v0.2.1 做完下面全部功能。
 
 - [ ] P0 主机、端口（默认 5236）、用户名密码、默认模式；SSL，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
 - [ ] P0 对象树：模式 → 表、视图、物化视图、函数、存储过程、触发器、序列，按需加载；查看 DDL
@@ -59,13 +62,14 @@
 - [ ] P1 表设计器：字段、自增列、主键、唯一和检查约束、外键、索引、注释
 - [ ] P1 与 MySQL、PostgreSQL、SQLite 互传；同类型之间的结构同步、数据同步
 - [ ] P1 视图、函数、存储过程、包的编辑和执行（参数、OUT 参数）
+- [ ] P1 触发器的编辑、启用和停用；序列的新建和修改
 - [ ] P1 会话列表（`V$SESSIONS`），结束会话；参数和状态
 - [ ] P2 用户、角色和权限
 - [ ] P2 国密加密（SM4、国密 SSL）
 
 ## SQL Server
 
-`mssql-tds`（微软维护的 TDS 驱动）。2012 及以上、Azure SQL Database。v0.2.3 做完全部 P0，以及表设计器、DDL、执行计划、数据传输和同步的 P1。
+`mssql-tds`（微软维护的 TDS 驱动）。2012 及以上、Azure SQL Database。v0.2.3 做完下面全部功能。
 
 - [ ] P0 主机、端口（默认 1433）、实例名（SQL Server Browser 的 UDP 1434）；SQL Server 身份验证
 - [ ] P0 加密：关闭 / 优先 / 必须，信任服务器证书，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
@@ -76,8 +80,9 @@
 - [ ] P0 分页（`OFFSET ... FETCH`）、排序、筛选、编辑；有 `IDENTITY` 的表新增行不写自增列
 - [ ] P0 类型：`datetime2`、`datetimeoffset`、`money`、`decimal(38)`、`uniqueidentifier`、`xml`、`nvarchar(max)`、`varbinary(max)`、`sql_variant`、`hierarchyid`；`geography` / `geometry` 显示为 WKT；`rowversion` 只读
 - [ ] P1 Windows 身份验证：Windows 用当前用户（SSPI），macOS、Linux 用 Kerberos
-- [ ] P1 从 Navicat 导入 SQL Server 连接
-- [ ] P1 函数、存储过程、触发器、序列、同义词、用户定义类型
+- [ ] P1 从 Navicat、DBeaver 导入 SQL Server 连接
+- [ ] P1 列出函数、存储过程、触发器、序列、同义词、用户定义类型，查看 DDL
+- [ ] P1 触发器的编辑、启用和停用；序列的新建和修改
 - [ ] P1 对象列表页；由系统视图拼出表的 DDL
 - [ ] P1 执行计划：`SET SHOWPLAN_XML ON`，显示为树，标出扫描和估计行数
 - [ ] P1 手动提交；表名、列名补全
@@ -92,11 +97,11 @@
 - [ ] P2 SQL Server 代理作业
 - [ ] P2 登录名、用户、角色和权限
 
-`mssql-tds` 不能指定 CA 文件，v0.2.3 先支持系统信任的根证书和固定服务器证书。官方测试镜像只有 x64，CI 在 x64 上跑。
+`mssql-tds` 0.5 不能指定 CA 文件，到时还不支持就在仓库里给它打补丁。官方测试镜像只有 x64，CI 在 x64 上跑。
 
 ## ClickHouse
 
-HTTP 接口。v0.2.4 做完全部 P0，加上表设计和导入导出的 P1。`UPDATE` / `DELETE` 是异步变更，界面要提示，默认只读。
+HTTP 接口。v0.2.4 做完下面全部功能。`UPDATE` / `DELETE` 是异步变更，界面要提示，默认只读，打开编辑后才能改。
 
 - [ ] P0 HTTP / HTTPS，用户名密码，SSH 隧道
 - [ ] P0 对象树：数据库 → 表、视图、物化视图、字典
@@ -107,6 +112,7 @@ HTTP 接口。v0.2.4 做完全部 P0，加上表设计和导入导出的 P1。`U
 - [ ] P1 编辑走 `ALTER TABLE ... UPDATE / DELETE` 或轻量删除，提交前提示异步变更
 - [ ] P1 导入导出 CSV、TSV、JSON、Parquet；大文件走 HTTP 插入并显示进度
 - [ ] P1 正在执行的查询、变更进度、分区和磁盘占用
+- [ ] P1 从 DBeaver 导入 ClickHouse 连接
 - [ ] P2 集群拓扑（`system.clusters`）
 
 ## Elasticsearch / OpenSearch

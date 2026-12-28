@@ -12,6 +12,8 @@ pub struct TableDef {
     pub primary_key: Vec<String>,
     /// 主键约束名，没有时由数据库命名。
     pub primary_key_name: String,
+    /// Oracle 主键的索引怎么分区，写法同 `IndexDef.partition`。
+    pub primary_key_partition: String,
     pub indexes: Vec<IndexDef>,
     pub foreign_keys: Vec<ForeignKeyDef>,
     pub checks: Vec<CheckDef>,
@@ -28,7 +30,8 @@ pub struct TableDef {
     pub row_format: String,
     /// MySQL 的 `KEY_BLOCK_SIZE`。没写或为 0 时为空。
     pub key_block_size: Option<u32>,
-    /// PARTITION BY 后面的部分：MySQL 是分区方式和各分区的定义原文，PostgreSQL 是分区键，如 `RANGE (created_at)`。
+    /// PARTITION BY 后面的部分：MySQL 是分区方式和各分区的定义原文，PostgreSQL 是分区键，如 `RANGE (created_at)`，
+    /// Oracle 是按数据字典拼出的完整写法，见 `core/db/oracle/partition`。
     pub partition_by: String,
     /// PostgreSQL：这张表是哪张表的分区，以及分区范围（`FOR VALUES ...` 或 `DEFAULT`）。
     /// 父表名和 inherits 一样，同一模式的只写表名，其他模式的是带引号的 `"模式"."表"`。
@@ -42,6 +45,8 @@ pub struct TableDef {
     pub storage: Vec<String>,
     /// PostgreSQL 的排除约束，expr 是 `EXCLUDE USING ...` 的完整写法。
     pub exclusions: Vec<CheckDef>,
+    /// Oracle 的全局临时表：ON COMMIT 后面的部分，`DELETE ROWS` 或 `PRESERVE ROWS`；普通表为空。
+    pub temporary: String,
 }
 
 impl TableDef {
@@ -97,6 +102,8 @@ pub struct IndexDef {
     /// PostgreSQL 分区上的索引挂在父表的哪个索引下面。父表索引用 ON ONLY 建、还没挂齐时才有，
     /// 建好后要 ATTACH；父表索引完整时分区的索引随父表自动建立，不单独读出。
     pub attach_to: String,
+    /// Oracle 分区索引写在列清单后面的部分：`LOCAL` 或 `GLOBAL PARTITION BY ...`。
+    pub partition: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -245,15 +252,83 @@ pub struct RoutineDef {
     pub params: Vec<RoutineParam>,
     /// 函数的返回类型，存储过程为空。
     pub returns: String,
+    /// 函数逐行返回结果（Oracle 的 PIPELINED），要放在 `TABLE()` 里查询。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pipelined: bool,
+    /// 包里公开的过程和函数，按声明的先后；同名的重载各算一个。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<RoutineMember>,
+}
+
+/// 包里的一个过程或函数。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutineMember {
+    pub name: String,
+    pub params: Vec<RoutineParam>,
+    /// 函数的返回类型，过程为空。
+    pub returns: String,
+    pub pipelined: bool,
+}
+
+/// 编译错误。行、列从 1 开始，列按字节计，都相对保存在数据库里的源码。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnitError {
+    /// 在包体或类型体里。
+    pub body: bool,
+    pub line: usize,
+    pub column: usize,
+    pub text: String,
+}
+
+/// 序列的选项。数值可能超过 64 位，按文本保存。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SequenceDef {
+    pub name: String,
+    /// 新建时是起始值；修改时不为空表示从这个值重新开始。
+    pub start: String,
+    pub increment: String,
+    /// 为空时用数据库的默认值。
+    pub min: String,
+    pub max: String,
+    /// 0 表示不缓存，为空时用数据库的默认值。
+    pub cache: String,
+    pub cycle: bool,
+    pub order: bool,
+    /// 数据字典里记的下一个值，只用来显示。
+    pub last: String,
+    /// 服务器支持从指定的值重新开始。
+    pub restartable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RoutineParam {
     pub name: String,
-    /// IN、OUT、INOUT、VARIADIC。
+    /// IN、OUT、INOUT、VARIADIC；Oracle 函数的返回值是 RETURN。
     pub mode: String,
+    /// Oracle 是可以用来声明变量的类型，不带长度。
     pub data_type: String,
+    /// 有默认值，调用时可以不传。
+    pub has_default: bool,
+    /// 能不能直接作为查询的列返回。
+    pub shape: ParamShape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ParamShape {
+    #[default]
+    Scalar,
+    /// 游标，读成单独的结果集。
+    Cursor,
+    /// 对象类型。
+    Object,
+    /// 嵌套表和可变数组。
+    Collection,
+    /// 在包里声明的记录、集合等，只能在 PL/SQL 里使用。
+    Opaque,
 }
 
 /// 用户列表里的一个账户（PostgreSQL 是角色）。
@@ -267,6 +342,8 @@ pub struct UserItem {
     pub role: bool,
     /// 当前登录的账户。
     pub current: bool,
+    /// 数据库自带的账户（Oracle）。
+    pub system: bool,
 }
 
 /// 授权的范围。
@@ -275,6 +352,7 @@ pub struct UserItem {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum GrantLevel {
+    /// 库；Oracle 是整个模式（23ai 起）。
     #[default]
     Database,
     /// PostgreSQL 的模式。
@@ -285,6 +363,10 @@ pub enum GrantLevel {
     Sequence,
     Function,
     Procedure,
+    /// Oracle 的程序包、类型和目录。
+    Package,
+    Type,
+    Directory,
     /// PostgreSQL 模式内现有的全部表（`ON ALL TABLES IN SCHEMA`），只用于授予，读回来是各张表。
     AllTables,
 }
@@ -308,6 +390,29 @@ pub struct Grant {
     pub privileges: Vec<String>,
     /// 可以把这些权限转授给别人（WITH GRANT OPTION）。
     pub grant_option: bool,
+    /// Oracle 的每项权限各自能不能转授，这里是能转授的，不用 grant_option。
+    pub grantable: Vec<String>,
+}
+
+/// Oracle 用户在一个表空间上的配额。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Quota {
+    pub tablespace: String,
+    /// `UNLIMITED`，或字节数，可以带单位，如 `100M`。
+    pub limit: String,
+    /// 已经用掉的字节数，只用于显示。
+    pub used: u64,
+}
+
+/// 在别的范围授予、这里只能查看的权限：在 PDB 里是根容器授予的，在根容器里是另一种范围的。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Inherited {
+    pub global: Vec<String>,
+    /// 写成 `SELECT ON "模式"."对象"`。
+    pub grants: Vec<String>,
+    pub roles: Vec<RoleGrant>,
 }
 
 /// 授予账户的一个角色（PostgreSQL 的成员关系）。
@@ -422,6 +527,20 @@ pub struct UserDef {
     pub max_updates: u32,
     pub max_connections: u32,
     pub max_user_connections: u32,
+    /// Oracle 的角色启用时要密码。
+    pub password_set: bool,
+    /// Oracle 的默认表空间、临时表空间和概要文件。
+    pub default_tablespace: String,
+    pub temp_tablespace: String,
+    pub profile: String,
+    pub quotas: Vec<Quota>,
+    /// global 里可以转授的（Oracle 的 WITH ADMIN OPTION），不用 global_grant。
+    pub global_admin: Vec<String>,
+    /// 连到 Oracle 的根容器时授权的范围：`all` 所有容器，`current` 只在根容器。其他时候为空。
+    pub scope: String,
+    pub inherited: Inherited,
+    /// 界面上不能编辑的授权，是完整的 GRANT 语句，只用于显示和导出。
+    pub others: Vec<String>,
 }
 
 impl Default for UserDef {
@@ -456,6 +575,15 @@ impl Default for UserDef {
             max_updates: 0,
             max_connections: 0,
             max_user_connections: 0,
+            password_set: false,
+            default_tablespace: String::new(),
+            temp_tablespace: String::new(),
+            profile: String::new(),
+            quotas: Vec::new(),
+            global_admin: Vec::new(),
+            scope: String::new(),
+            inherited: Inherited::default(),
+            others: Vec::new(),
         }
     }
 }
@@ -525,6 +653,22 @@ pub struct UserInfo {
     pub default_privileges: Vec<DefaultInfo>,
     /// 有资源限制（MySQL）。
     pub resource_limits: bool,
+    /// 可以选的表空间、临时表空间和概要文件（Oracle），为空时没有这些选项。
+    pub tablespaces: Vec<String>,
+    pub temp_tablespaces: Vec<String>,
+    pub profiles: Vec<String>,
+    /// 每项权限单独设置能不能转授（Oracle）。
+    pub privilege_options: bool,
+    /// 账户不能改名，新建时名称转成大写（Oracle）。
+    pub fixed_name: bool,
+    /// 角色可以设置密码（Oracle）。
+    pub role_password: bool,
+    /// 授予的角色默认就是登录后启用的，角色之间的授予没有这一项（Oracle）。
+    pub role_default_on: bool,
+    /// 连到 CDB 的根容器，授权分所有容器和当前容器两种范围（Oracle）。
+    pub scopes: bool,
+    /// 用户可以没有密码，这样的用户不能登录（Oracle 18c 起）。
+    pub no_authentication: bool,
     /// MySQL 语法上是 MariaDB。
     #[serde(skip)]
     pub mariadb: bool,

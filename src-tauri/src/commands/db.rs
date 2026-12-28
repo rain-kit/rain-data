@@ -110,8 +110,8 @@ pub async fn server_processes(s: S<'_>, id: String) -> ApiResult<Grid> {
 
 /// 结束进程；query_only 时只中断正在执行的语句。
 #[tauri::command]
-pub async fn server_kill(s: S<'_>, id: String, pid: u64, query_only: bool) -> ApiResult<()> {
-    s.pool.kill(&id, pid, query_only).await
+pub async fn server_kill(s: S<'_>, id: String, pid: String, query_only: bool) -> ApiResult<()> {
+    s.pool.kill(&id, &pid, query_only).await
 }
 
 /// 服务器变量或状态。

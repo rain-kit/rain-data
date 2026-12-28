@@ -859,7 +859,9 @@ export default function QueryTab({
   };
 
   useEffect(() => {
-    if (autoRun) requestAnimationFrame(() => runAll());
+    if (!autoRun) return;
+    const id = requestAnimationFrame(() => runAll());
+    return () => cancelAnimationFrame(id);
   }, []);
 
   const runAll = useCallback(() => {

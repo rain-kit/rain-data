@@ -193,6 +193,87 @@ export function SslPanel({ kind, prefer = true, net, onChange, errors, saved, on
   );
 }
 
+/** Oracle 的加密（TCPS）：证书在钱包里，按连接描述连接时是否加密由描述决定。 */
+export function OracleSslPanel({
+  net,
+  onChange,
+  saved,
+  onEnter,
+  mode,
+  fixed,
+  walletDir,
+  certDn,
+  onWalletDir,
+  onCertDn,
+}: PanelProps & {
+  mode: SslMode;
+  /** 是否加密由连接描述决定，这里只能选怎样校验。 */
+  fixed: boolean;
+  walletDir: string;
+  certDn: string;
+  onWalletDir: (v: string) => void;
+  onCertDn: (v: string) => void;
+}) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const ssl = net.ssl;
+  const modes: SslMode[] = fixed ? ["verifyCa", "verifyFull"] : ["disable", "verifyCa", "verifyFull"];
+  const browse = async () => {
+    try {
+      const p = await connApi.pickOracleWallet();
+      if (p) onWalletDir(p);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+  if (fixed && mode === "disable")
+    return (
+      <Section>
+        <p className="text-xs text-muted">{t("ssl.oracle.descriptorPlain")}</p>
+      </Section>
+    );
+  return (
+    <Section>
+      <Field label={t("ssl.mode")} hint={mode === "disable" ? t("ssl.mode.disableDesc") : `${t(`ssl.mode.${mode}Desc`)}${fixed ? "" : ` ${t("ssl.oracle.portHint")}`}`}>
+        <Select<SslMode>
+          value={mode}
+          onChange={(v) => onChange({ ...net, ssl: { ...ssl, mode: v } }, "ssl.mode")}
+          options={modes.map((m) => ({ value: m, label: t(`ssl.mode.${m}`) }))}
+        />
+      </Field>
+      {mode !== "disable" && (
+        <>
+          <Field label={t("ssl.oracle.wallet")} hint={t("ssl.oracle.walletHint")}>
+            <div className="flex gap-2">
+              <Input mono className="min-w-0 flex-1" value={walletDir} onChange={(e) => onWalletDir(e.target.value)} onKeyDown={onEnter} />
+              <Button type="button" icon={<FolderOpen size={14} />} onClick={browse}>
+                {t("editor.browse")}
+              </Button>
+            </div>
+          </Field>
+          {walletDir.trim() && (
+            <>
+              <SecretInput
+                label={t("ssl.oracle.walletPassword")}
+                value={ssl.password}
+                saved={saved.includes("ssl.password")}
+                onChange={(v) => onChange({ ...net, ssl: { ...ssl, password: v } }, "ssl.password")}
+                onEnter={onEnter}
+              />
+              <p className="-mt-1.5 text-xs text-muted">{t("ssl.oracle.walletPasswordHint")}</p>
+            </>
+          )}
+          {mode === "verifyFull" && (
+            <Field label={t("ssl.oracle.certDn")} hint={t("ssl.oracle.certDnHint")}>
+              <Input mono placeholder="CN=db.example.com,O=Example" value={certDn} onChange={(e) => onCertDn(e.target.value)} onKeyDown={onEnter} />
+            </Field>
+          )}
+        </>
+      )}
+    </Section>
+  );
+}
+
 export function ProxyFields({ net, onChange, errors, saved, onEnter }: PanelProps) {
   const { t } = useI18n();
   const { settings } = useSettings();

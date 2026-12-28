@@ -643,10 +643,9 @@ impl Connection {
         }
         if self.kind == DbKind::Oracle {
             trim(&mut self.oracle.service);
-            trim(&mut self.oracle.client_dir);
-            // 默认的模式就是登录的用户；加密连接（TCPS）还不支持。
+            // 默认的模式就是登录的用户。
             self.database.clear();
-            self.ssl = SslConfig::default();
+            self.normalize_oracle();
         } else {
             self.oracle = OracleOptions::default();
         }
@@ -722,7 +721,7 @@ impl Connection {
             }
             if self.ssl.pkcs12() {
                 self.ssl.key_file.clear();
-            } else {
+            } else if !self.ssl_password() {
                 self.ssl.password.clear();
             }
             if self.proxy_mode == ProxyMode::Custom && self.proxy.enabled() {
@@ -746,6 +745,54 @@ impl Connection {
         }
     }
 
+    /// Oracle 的加密：校验 CA，或者再核对服务器名称。填了连接描述时，是否加密由里面的协议决定。
+    fn normalize_oracle(&mut self) {
+        let o = &mut self.oracle;
+        for s in [
+            &mut o.client_dir,
+            &mut o.descriptor,
+            &mut o.wallet_dir,
+            &mut o.cert_dn,
+        ] {
+            trim(s);
+        }
+        let mut ssl = SslConfig {
+            mode: match self.ssl.mode {
+                SslMode::Disable | SslMode::Prefer => SslMode::Disable,
+                SslMode::Require | SslMode::VerifyCa => SslMode::VerifyCa,
+                SslMode::VerifyFull => SslMode::VerifyFull,
+            },
+            password: std::mem::take(&mut self.ssl.password),
+            ..Default::default()
+        };
+        if let Some(d) = oracle::net::Descriptor::parse(&o.descriptor) {
+            if let Some(a) = d.addresses().into_iter().next() {
+                self.host = a.host;
+                self.port = a.port;
+            }
+            (o.service, o.sid) = d.service().unwrap_or_default();
+            ssl.mode = match ssl.mode {
+                _ if !d.tls() => SslMode::Disable,
+                SslMode::Disable if d.dn_match() => SslMode::VerifyFull,
+                SslMode::Disable => SslMode::VerifyCa,
+                m => m,
+            };
+        }
+        if ssl.mode == SslMode::Disable {
+            o.wallet_dir.clear();
+        }
+        if ssl.mode != SslMode::VerifyFull {
+            o.cert_dn.clear();
+        }
+        self.ssl = ssl;
+    }
+
+    /// 有客户端证书（PKCS#12）或 Oracle 钱包的密码要保存。
+    fn ssl_password(&self) -> bool {
+        self.ssl.mode != SslMode::Disable
+            && (self.ssl.pkcs12() || !self.oracle.wallet_dir.is_empty())
+    }
+
     fn default_name(&self) -> String {
         if self.kind.is_file() {
             return std::path::Path::new(&self.file)
@@ -766,13 +813,38 @@ impl Connection {
                 return Err(msg!("err.conn.fileRequired", "请选择数据库文件"));
             }
         } else {
+            if self.kind == DbKind::Oracle
+                && !self.oracle.descriptor.is_empty()
+                && oracle::net::Descriptor::parse(&self.oracle.descriptor).is_none()
+            {
+                let value = &self.oracle.descriptor;
+                if !value.contains('(') {
+                    return Err(msg!(
+                        "err.conn.oracleAlias",
+                        "没有找到 TNS 别名“{value}”，请从 tnsnames.ora 选择，或填写完整的连接描述",
+                        value
+                    ));
+                }
+                return Err(msg!(
+                    "err.conn.oracleDescriptor",
+                    "连接描述无法识别，应写成 (DESCRIPTION=(ADDRESS=(PROTOCOL=…)(HOST=…)(PORT=…))(CONNECT_DATA=…))，并且括号要配对"
+                ));
+            }
             if self.host.is_empty() {
                 return Err(msg!("err.conn.hostRequired", "主机不能为空"));
             }
             if self.user.is_empty() && !self.kind.caps().optional_user {
                 return Err(msg!("err.conn.userRequired", "用户名不能为空"));
             }
-            if self.kind == DbKind::Oracle {
+            if self.kind == DbKind::Oracle && self.oracle.cert_dn.contains('"') {
+                let value = &self.oracle.cert_dn;
+                return Err(msg!(
+                    "err.conn.oracleCertDn",
+                    "证书 DN 不能包含引号：{value}",
+                    value
+                ));
+            }
+            if self.kind == DbKind::Oracle && self.oracle.descriptor.is_empty() {
                 if self.oracle.service.is_empty() {
                     return Err(msg!("err.conn.oracleServiceRequired", "请填写服务名或 SID"));
                 }
@@ -979,13 +1051,14 @@ impl Connection {
         if self.kind.is_file() {
             return out;
         }
+        let ssl = self.ssl_password();
         if self.save_password {
             out.push((crate::secrets::PASSWORD.to_string(), &mut self.password));
         }
         if self.proxy_mode == ProxyMode::Custom && !self.proxy.user.is_empty() {
             out.push(("proxy.password".to_string(), &mut self.proxy.password));
         }
-        if self.ssl.mode != SslMode::Disable && self.ssl.pkcs12() {
+        if ssl {
             out.push(("ssl.password".to_string(), &mut self.ssl.password));
         }
         if self.kv.sentinel.enabled() {
@@ -1131,6 +1204,58 @@ pub(crate) mod tests {
         c.normalize();
         assert!(c.oracle.is_default());
         assert!(!serde_json::to_string(&c).unwrap().contains("oracle"));
+    }
+
+    #[test]
+    fn oracle_security() {
+        let mut c = Connection {
+            kind: DbKind::Oracle,
+            host: "db".into(),
+            user: "u".into(),
+            save_password: true,
+            ssl: SslConfig {
+                mode: SslMode::VerifyFull,
+                ca_file: "/ca.pem".into(),
+                password: "pw".into(),
+                ..Default::default()
+            },
+            oracle: OracleOptions {
+                service: "s".into(),
+                wallet_dir: " /w ".into(),
+                cert_dn: "CN=db".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        c.normalize();
+        c.validate().unwrap();
+        assert_eq!(
+            (c.oracle.wallet_dir.as_str(), c.ssl.ca_file.as_str()),
+            ("/w", "")
+        );
+        let kinds = |c: &mut Connection| -> Vec<String> {
+            c.secrets_mut().into_iter().map(|(k, _)| k).collect()
+        };
+        assert_eq!(kinds(&mut c), ["password", "ssl.password"]);
+        c.ssl.mode = SslMode::Disable;
+        c.normalize();
+        assert!(c.oracle.wallet_dir.is_empty() && c.oracle.cert_dn.is_empty());
+        assert_eq!(kinds(&mut c), ["password"]);
+        assert!(c.ssl.password.is_empty());
+
+        // 连接描述决定是否加密，主机和服务名跟着它。
+        c.oracle.descriptor = "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=h)(PORT=1522))\
+             (CONNECT_DATA=(SID=X))(SECURITY=(SSL_SERVER_DN_MATCH=NO)))"
+            .into();
+        c.normalize();
+        c.validate().unwrap();
+        assert_eq!((c.host.as_str(), c.port), ("h", 1522));
+        assert_eq!((c.oracle.service.as_str(), c.oracle.sid), ("X", true));
+        assert_eq!(c.ssl.mode, SslMode::VerifyCa);
+        c.oracle.descriptor = "(DESCRIPTION=(ADDRESS=(HOST=h))".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.oracleDescriptor");
+        c.oracle.descriptor = "orcl".into();
+        assert_eq!(c.validate().unwrap_err().i18n, "err.conn.oracleAlias");
     }
 
     #[test]

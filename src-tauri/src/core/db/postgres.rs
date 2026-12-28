@@ -67,7 +67,7 @@ fn convert(e: tokio_postgres::Error) -> DbError {
         return DbError {
             message,
             position,
-            connection_lost: false,
+            ..DbError::new("")
         };
     }
     if e.is_closed() {
@@ -965,7 +965,9 @@ impl Session for PgSession {
                 };
                 Ok(Some(sql).filter(|s| !s.is_empty()))
             }
-            ObjectKind::Event => Ok(None),
+            ObjectKind::Event | ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => {
+                Ok(None)
+            }
             _ => Ok(self
                 .ddls(database, schema, std::slice::from_ref(obj))
                 .await?
@@ -1569,12 +1571,14 @@ impl Session for PgSession {
                 }
                 .to_string(),
                 data_type,
+                ..Default::default()
             })
             .collect();
         Ok(Some(RoutineDef {
             source,
             params,
             returns: r.get(3),
+            ..Default::default()
         }))
     }
 
@@ -1588,7 +1592,8 @@ impl Session for PgSession {
         .await
     }
 
-    async fn kill(&mut self, id: u64, query_only: bool) -> DbResult<()> {
+    async fn kill(&mut self, id: &str, query_only: bool) -> DbResult<()> {
+        let id = super::process_id(id)?;
         let f = if query_only {
             "pg_cancel_backend"
         } else {
@@ -1772,6 +1777,7 @@ impl Session for PgSession {
                 host: String::new(),
                 role: r.get(1),
                 current: r.get(2),
+                system: false,
             })
             .collect())
     }
@@ -1921,6 +1927,7 @@ impl Session for PgSession {
                         args,
                         privileges,
                         grant_option,
+                        ..Grant::default()
                     }
                 },
             )

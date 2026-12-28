@@ -6,8 +6,8 @@ import { CONN_COLORS, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PORT, DEFAULT_USER, isLin
 import { tm, useI18n } from "../lib/i18n";
 import { useConns, useToast } from "../lib/store";
 import { awsRegionOf } from "../lib/search";
-import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type OracleRole, type SaveConnReq, type SearchAuth, type SslMode } from "../lib/types";
-import { netFromConn, netToReq, ProxyFields, SecretInput, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
+import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type KindInfo, type OracleRole, type SaveConnReq, type SearchAuth, type SslMode, type TnsEntry, type TnsNames } from "../lib/types";
+import { netFromConn, netToReq, OracleSslPanel, ProxyFields, SecretInput, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
 import KindIcon from "./KindIcon";
 import { SshPanel } from "./SshEditor";
 import { Button, ComboInput, cx, Dialog, Field, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
@@ -89,6 +89,11 @@ interface Form {
   oracleSid: boolean;
   oracleRole: OracleRole;
   oracleClientDir: string;
+  /** 按连接描述（TNS）连接，不用主机、端口和服务名。 */
+  oracleTns: boolean;
+  oracleDescriptor: string;
+  oracleWallet: string;
+  oracleCertDn: string;
   net: NetForm;
 }
 
@@ -96,6 +101,16 @@ interface Form {
 const ORACLE_CLIENT_URL = "https://www.oracle.com/database/technologies/instant-client/downloads.html";
 /** 会写进连接描述符，不能带它的语法字符；规则和后端的 oracle::valid_name 一致。 */
 const ORACLE_NAME_RE = /^[^()='"\\\s]*$/;
+
+/** 实际的加密方式。按连接描述连接时由里面的协议决定，没有选过怎样校验时按描述里的设置；和后端的 normalize_oracle 一致。 */
+function oracleSslMode(f: Form): SslMode {
+  const m = f.net.ssl.mode;
+  const verify = m === "verifyCa" || m === "verifyFull";
+  if (!f.oracleTns) return verify ? m : m === "require" ? "verifyCa" : "disable";
+  if (!/PROTOCOL\s*=\s*"?TCPS\b/i.test(f.oracleDescriptor)) return "disable";
+  if (verify) return m;
+  return /SSL_SERVER_DN_MATCH\s*=\s*"?(NO|OFF|FALSE)\b/i.test(f.oracleDescriptor) ? "verifyCa" : "verifyFull";
+}
 
 const isSearchKind = (k: DbKind) => k === "elasticsearch" || k === "opensearch";
 /** 新建搜索引擎连接时的默认值：Elasticsearch 用 HTTP、不认证；OpenSearch 默认开启安全插件，用 HTTPS 和 admin。 */
@@ -249,6 +264,10 @@ function fromConn(c: ConnView | null, kind: DbKind, group?: string): Form {
     oracleSid: !!c?.oracle?.sid,
     oracleRole: c?.oracle?.role ?? "default",
     oracleClientDir: c?.oracle?.clientDir ?? "",
+    oracleTns: !!c?.oracle?.descriptor,
+    oracleDescriptor: c?.oracle?.descriptor ?? "",
+    oracleWallet: c?.oracle?.walletDir ?? "",
+    oracleCertDn: c?.oracle?.certDn ?? "",
     net: withSearchSsl(netFromConn(c), c ? null : k),
   };
   return isSearchKind(k) && form.searchUrlMode ? { ...form, searchUrl: searchUrlOf(form) } : form;
@@ -324,9 +343,17 @@ function toReq(form: Form, id: string): SaveConnReq {
       : undefined,
     oracle:
       f.kind === "oracle"
-        ? { service: f.oracleService.trim(), sid: f.oracleSid, role: f.oracleRole, clientDir: f.oracleClientDir.trim() }
+        ? {
+            service: f.oracleService.trim(),
+            sid: f.oracleSid,
+            role: f.oracleRole,
+            clientDir: f.oracleClientDir.trim(),
+            descriptor: f.oracleTns ? f.oracleDescriptor.trim() : undefined,
+            walletDir: f.oracleWallet.trim(),
+            certDn: f.oracleCertDn.trim(),
+          }
         : undefined,
-    ...netToReq(f.kind === "oracle" ? { ...f.net, ssl: { ...f.net.ssl, mode: "disable" } } : f.net, f.kind),
+    ...netToReq(f.kind === "oracle" ? { ...f.net, ssl: { ...f.net.ssl, mode: oracleSslMode(f), caFile: "", certFile: "", keyFile: "" } } : f.net, f.kind),
   };
 }
 
@@ -357,6 +384,8 @@ export default function ConnEditor({
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
   /** 检测 Oracle 客户端库的结果。 */
   const [client, setClient] = useState<{ state: "checking" } | { state: "ok"; version: string; restart: boolean } | { state: "error"; message: string } | null>(null);
+  /** 选过的 tnsnames.ora。 */
+  const [tns, setTns] = useState<TnsNames | null>(null);
   const [kinds, setKinds] = useState<KindInfo[]>([]);
 
   useEffect(() => {
@@ -368,6 +397,7 @@ export default function ConnEditor({
     setF(fromConn(conn, kind, group));
     setErrors({});
     setClient(null);
+    setTns(null);
     setTab("general");
     setStep(conn ? "form" : "kind");
   }, [open, conn, kind, group]);
@@ -401,7 +431,7 @@ export default function ConnEditor({
   };
 
   const setKind = (k: DbKind) => {
-    if ((k === "sqlite" && (tab === "ssh" || tab === "ssl")) || (k === "oracle" && tab === "ssl")) setTab("general");
+    if (k === "sqlite" && (tab === "ssh" || tab === "ssl")) setTab("general");
     setF((prev) => {
       const parsed = isSearchKind(prev.kind) && prev.searchUrlMode ? parseFormUrl(prev) : null;
       const cur = parsed ? applySearchUrl(prev, parsed) : prev;
@@ -476,14 +506,18 @@ export default function ConnEditor({
         if (!f.searchUrl.trim()) e.searchUrl = t("search.editor.urlRequired");
         else if (!u) e.searchUrl = t("search.editor.urlInvalid");
         else if (!SEARCH_PATH_RE.test(u.path)) e.searchUrl = t("err.conn.searchPathInvalid", { value: u.path });
-      } else {
+      } else if (!(oracle && f.oracleTns)) {
         if (!f.host.trim()) e.host = t("err.conn.hostRequired");
         else if (search && /[/\s]/.test(f.host.trim())) e.host = t("err.conn.searchHostInvalid");
         if (f.port.trim() && !isInt(f.port, 1, 65535)) e.port = t("editor.portInvalid");
         if (search && !SEARCH_PATH_RE.test(f.searchPath.trim())) e.searchPath = t("err.conn.searchPathInvalid", { value: f.searchPath.trim() });
       }
       if (!f.user.trim() && !info?.caps.optionalUser) e.user = t("err.conn.userRequired");
-      if (oracle) {
+      if (oracle && f.oracleTns) {
+        const d = f.oracleDescriptor.trim();
+        if (!d) e.oracleDescriptor = t("editor.oracle.descriptorRequired");
+        else if (!d.includes("(")) e.oracleDescriptor = t("err.conn.oracleAlias", { value: d });
+      } else if (oracle) {
         const name = f.oracleService.trim();
         if (!name) e.oracleService = t("err.conn.oracleServiceRequired");
         else if (!ORACLE_NAME_RE.test(name)) e.oracleService = t("err.conn.oracleNameInvalid", { value: name });
@@ -517,7 +551,7 @@ export default function ConnEditor({
           else if (nodes.length + 1 > MAX_SEEDS) e.clusterNodes = t("err.conn.clusterTooMany", { max: MAX_SEEDS });
         }
       }
-      Object.assign(e, validateNet(f.net, t, f.kind));
+      Object.assign(e, validateNet(oracle ? { ...f.net, ssl: { ...f.net.ssl, certFile: "", keyFile: "" } } : f.net, t, f.kind));
       if (!isInt(f.keepalive, 0, MAX_KEEPALIVE)) e.keepalive = t("editor.keepaliveInvalid", { max: MAX_KEEPALIVE });
     }
     if (!isInt(f.connectTimeout, 1, MAX_CONNECT_TIMEOUT)) e.connectTimeout = t("editor.timeoutInvalid", { max: MAX_CONNECT_TIMEOUT });
@@ -590,6 +624,30 @@ export default function ConnEditor({
       if (!p) return;
       set("oracleClientDir", p);
       checkClient(p);
+    } catch (e) {
+      toast.error(e);
+    }
+  };
+
+  /** 用选中的别名填写连接描述；怎样校验证书重新按描述里的设置来。 */
+  const applyTns = (e: TnsEntry, walletDir: string) => {
+    setF((cur) => ({
+      ...cur,
+      name: cur.name.trim() ? cur.name : e.alias,
+      oracleDescriptor: e.descriptor,
+      oracleWallet: e.tls && !cur.oracleWallet.trim() ? walletDir : cur.oracleWallet,
+      net: { ...cur.net, ssl: { ...cur.net.ssl, mode: "disable" } },
+    }));
+    setErrors((cur) => ({ ...cur, oracleDescriptor: undefined }));
+  };
+
+  const pickTns = async () => {
+    try {
+      const r = await connApi.pickTnsnames();
+      if (!r) return;
+      setTns(r);
+      if (!r.entries.length) toast.error(t("editor.oracle.tnsEmpty"));
+      else if (r.entries.length === 1) applyTns(r.entries[0], r.walletDir);
     } catch (e) {
       toast.error(e);
     }
@@ -700,7 +758,7 @@ export default function ConnEditor({
               ? []
               : [
                   { value: "ssh" as EditorTab, label: tabLabel("ssh", <Network size={14} />, "SSH") },
-                  ...(oracle ? [] : [{ value: "ssl" as EditorTab, label: tabLabel("ssl", <Lock size={14} />, "SSL") }]),
+                  { value: "ssl" as EditorTab, label: tabLabel("ssl", <Lock size={14} />, "SSL") },
                 ]),
             { value: "advanced" as EditorTab, label: tabLabel("advanced", <SlidersHorizontal size={14} />, t("editor.tab.advanced")) },
           ]}
@@ -708,6 +766,16 @@ export default function ConnEditor({
 
         {tab === "ssh" ? (
           <SshPanel {...netProps} />
+        ) : tab === "ssl" && oracle ? (
+          <OracleSslPanel
+            {...netProps}
+            mode={oracleSslMode(f)}
+            fixed={f.oracleTns}
+            walletDir={f.oracleWallet}
+            certDn={f.oracleCertDn}
+            onWalletDir={(v) => set("oracleWallet", v)}
+            onCertDn={(v) => set("oracleCertDn", v)}
+          />
         ) : tab === "ssl" ? (
           <SslPanel kind={f.kind} prefer={info?.caps.sslPrefer ?? true} {...netProps} />
         ) : tab === "general" ? (
@@ -779,7 +847,60 @@ export default function ConnEditor({
                       />
                     </Field>
                   )}
-                  {search && f.searchUrlMode ? (
+                  {oracle && (
+                    <Field label={t("editor.oracle.by")}>
+                      <Segmented
+                        className="self-start"
+                        value={f.oracleTns ? "tns" : f.oracleSid ? "sid" : "service"}
+                        options={[
+                          { value: "service", label: t("editor.oracle.service") },
+                          { value: "sid", label: "SID" },
+                          { value: "tns", label: t("editor.oracle.descriptor") },
+                        ]}
+                        onChange={(v) => setF((cur) => ({ ...cur, oracleTns: v === "tns", oracleSid: v === "tns" ? cur.oracleSid : v === "sid" }))}
+                      />
+                    </Field>
+                  )}
+                  {oracle && f.oracleTns ? (
+                    <>
+                      <Field
+                        label={t("editor.oracle.descriptor")}
+                        error={errors.oracleDescriptor}
+                        hint={t("editor.oracle.descriptorHint")}
+                        extra={
+                          <button type="button" className="text-xs text-accent hover:underline" onClick={pickTns}>
+                            {t("editor.oracle.tnsPick")}
+                          </button>
+                        }
+                      >
+                        <textarea
+                          rows={5}
+                          spellCheck={false}
+                          value={f.oracleDescriptor}
+                          placeholder="(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=localhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCLPDB1)))"
+                          onChange={(e) => set("oracleDescriptor", e.target.value)}
+                          className={cx(
+                            "w-full resize-y rounded-lg border bg-surface px-2.5 py-1.5 font-mono text-xs outline-none transition-colors focus:border-accent focus:ring-3 focus:ring-accent/15",
+                            errors.oracleDescriptor ? "border-red-500" : "border-line",
+                          )}
+                        />
+                      </Field>
+                      {tns && tns.entries.length > 0 && (
+                        <Field label={t("editor.oracle.tnsAlias")}>
+                          <Select
+                            value={tns.entries.find((e) => e.descriptor === f.oracleDescriptor)?.alias ?? ""}
+                            placeholder={t("editor.oracle.tnsChoose", { n: tns.entries.length })}
+                            searchPlaceholder={tns.entries.length > 8 ? t("choice.search") : undefined}
+                            options={tns.entries.map((e) => ({ value: e.alias, label: `${e.alias} · ${e.address}${e.service ? `/${e.service}` : ""}` }))}
+                            onChange={(v) => {
+                              const e = tns.entries.find((x) => x.alias === v);
+                              if (e) applyTns(e, tns.walletDir);
+                            }}
+                          />
+                        </Field>
+                      )}
+                    </>
+                  ) : search && f.searchUrlMode ? (
                     <Field label="URL" error={errors.searchUrl} hint={t("search.editor.urlHint")}>
                       <Input
                         mono
@@ -817,35 +938,21 @@ export default function ConnEditor({
                       </Field>
                     </div>
                   )}
-                  {oracle && (
-                    <div className="flex items-start gap-3">
-                      <Field label={t("editor.oracle.by")}>
-                        <Segmented
-                          className="self-start"
-                          value={f.oracleSid ? "sid" : "service"}
-                          options={[
-                            { value: "service", label: t("editor.oracle.service") },
-                            { value: "sid", label: "SID" },
-                          ]}
-                          onChange={(v) => set("oracleSid", v === "sid")}
-                        />
-                      </Field>
-                      <Field
-                        label={t(f.oracleSid ? "editor.oracle.sid" : "editor.oracle.service")}
-                        error={errors.oracleService}
-                        hint={t(f.oracleSid ? "editor.oracle.sidHint" : "editor.oracle.serviceHint")}
-                        className="min-w-0 flex-1"
-                      >
-                        <Input
-                          mono
-                          placeholder={f.oracleSid ? "ORCL" : "ORCLPDB1"}
-                          value={f.oracleService}
-                          invalid={!!errors.oracleService}
-                          onChange={(e) => set("oracleService", e.target.value)}
-                          onKeyDown={onEnter}
-                        />
-                      </Field>
-                    </div>
+                  {oracle && !f.oracleTns && (
+                    <Field
+                      label={t(f.oracleSid ? "editor.oracle.sid" : "editor.oracle.service")}
+                      error={errors.oracleService}
+                      hint={t(f.oracleSid ? "editor.oracle.sidHint" : "editor.oracle.serviceHint")}
+                    >
+                      <Input
+                        mono
+                        placeholder={f.oracleSid ? "ORCL" : "ORCLPDB1"}
+                        value={f.oracleService}
+                        invalid={!!errors.oracleService}
+                        onChange={(e) => set("oracleService", e.target.value)}
+                        onKeyDown={onEnter}
+                      />
+                    </Field>
                   )}
                   {f.sentinel && (
                     <>

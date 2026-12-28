@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -12,6 +13,9 @@ use tracing::warn;
 use crate::core::proxy::{self, ProxyConfig};
 use crate::core::ssh::SshClient;
 use crate::i18n::Msg;
+
+/// CONNECT 请求头的最大长度。
+const MAX_CONNECT_HEAD: usize = 8192;
 
 pub enum Upstream {
     /// name 是 SSH 主机的地址，出错时提示。
@@ -26,6 +30,8 @@ struct Shared {
     upstream: Upstream,
     host: String,
     port: u16,
+    /// 客户端可能先发 HTTP CONNECT。
+    http: bool,
     timeout: Duration,
     stop: CancellationToken,
     /// 最近一次转发失败的原因：驱动只能看到连接被关闭，连接失败时用它说明原因。
@@ -39,10 +45,12 @@ pub struct Forwarder {
 
 impl Forwarder {
     /// 开始监听，把每条连接转到 host:port；timeout 是经上游建立连接的超时。
+    /// http 为 true 时，客户端先发 CONNECT 就按 HTTP 代理应答，目标地址不看请求里写的；不发的直接转发。
     pub async fn start(
         upstream: Upstream,
         host: &str,
         port: u16,
+        http: bool,
         timeout: Duration,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -51,6 +59,7 @@ impl Forwarder {
             upstream,
             host: host.to_string(),
             port,
+            http,
             timeout,
             stop: CancellationToken::new(),
             error: Mutex::new(None),
@@ -106,8 +115,41 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
+/// 客户端先发 CONNECT 时读完请求头并返回 true。请求头不完整时出错。
+async fn read_connect(sock: &mut TcpStream) -> io::Result<bool> {
+    const VERB: &[u8] = b"CONNECT ";
+    let mut first = [0];
+    if sock.peek(&mut first).await? == 0 || first[0] != VERB[0] {
+        return Ok(false);
+    }
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_CONNECT_HEAD {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        head.push(sock.read_u8().await?);
+    }
+    if head.starts_with(VERB) {
+        Ok(true)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
 async fn relay(mut sock: TcpStream, shared: Arc<Shared>) {
     let stop = &shared.stop;
+    let mut connect = false;
+    if shared.http {
+        let head = tokio::time::timeout(shared.timeout, read_connect(&mut sock));
+        match head.await {
+            Ok(Ok(c)) => connect = c,
+            _ => return,
+        }
+    }
+    let ready = async |sock: &mut TcpStream| match connect {
+        true => sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await,
+        false => Ok(()),
+    };
     let fail = |m: Msg| {
         warn!(target = %format!("{}:{}", shared.host, shared.port), err = %m.text(), "转发失败");
         *shared.error.lock().unwrap() = Some(m);
@@ -120,7 +162,10 @@ async fn relay(mut sock: TcpStream, shared: Arc<Shared>) {
             {
                 Ok(mut remote) => tokio::select! {
                     _ = stop.cancelled() => Ok(()),
-                    r = tokio::io::copy_bidirectional(&mut sock, &mut remote) => r.map(|_| ()),
+                    r = async {
+                        ready(&mut sock).await?;
+                        tokio::io::copy_bidirectional(&mut sock, &mut remote).await
+                    } => r.map(|_| ()),
                 },
                 Err(e) => return fail(e.msg()),
             }
@@ -129,7 +174,10 @@ async fn relay(mut sock: TcpStream, shared: Arc<Shared>) {
             match proxy::dial(Some(p), &shared.host, shared.port, shared.timeout).await {
                 Ok(mut remote) => tokio::select! {
                     _ = stop.cancelled() => Ok(()),
-                    r = tokio::io::copy_bidirectional(&mut sock, &mut remote) => r.map(|_| ()),
+                    r = async {
+                        ready(&mut sock).await?;
+                        tokio::io::copy_bidirectional(&mut sock, &mut remote).await
+                    } => r.map(|_| ()),
                 },
                 Err(m) => return fail(m),
             }

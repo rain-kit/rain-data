@@ -511,6 +511,7 @@ mod tests {
             tls_host: String::new(),
             dialer: None,
             forward: None,
+            prepared: None,
             sentinel: None,
             cluster: None,
         };

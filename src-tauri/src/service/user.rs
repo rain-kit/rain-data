@@ -110,6 +110,9 @@ pub struct DropReq {
     /// release 时把拥有的对象转给这个角色；为空时直接删掉这些对象。
     #[serde(default)]
     pub reassign: String,
+    /// Oracle：连同用户拥有的对象一起删除。
+    #[serde(default)]
+    pub cascade: bool,
 }
 
 /// 删除时要执行的语句：databases 里每个库各执行一遍 each，最后执行 last。
@@ -119,7 +122,12 @@ pub struct DropPlan {
     pub databases: Vec<String>,
     pub each: Vec<String>,
     pub last: String,
+    /// 会跟着用户一起删掉的对象，最多列 [`MAX_OWNED`] 个；要确认后带上 cascade 才能删除。
+    pub owned: Vec<String>,
+    pub owned_total: usize,
 }
+
+const MAX_OWNED: usize = 500;
 
 pub async fn drop_plan(pool: &DbPool, conn_id: &str, req: &DropReq) -> ApiResult<DropPlan> {
     supported(pool, conn_id)?;
@@ -128,18 +136,29 @@ pub async fn drop_plan(pool: &DbPool, conn_id: &str, req: &DropReq) -> ApiResult
     }
     let kind = pool.conn(conn_id)?.kind;
     let info = pool.user_info(conn_id).await?;
-    let last = user::drop_user(kind, &info, &req.user);
+    let last = user::drop_user(kind, &info, &req.user, req.cascade);
     if !req.release || !info.members {
+        let mut owned = if req.user.role {
+            Vec::new()
+        } else {
+            pool.owned_objects(conn_id, &req.user.name).await?
+        };
+        let owned_total = owned.len();
+        owned.truncate(MAX_OWNED);
         return Ok(DropPlan {
             databases: Vec::new(),
             each: Vec::new(),
             last,
+            owned,
+            owned_total,
         });
     }
     Ok(DropPlan {
         databases: pool.all_databases(conn_id).await?,
         each: user::release_owned(&req.user, &req.reassign),
         last,
+        owned: Vec::new(),
+        owned_total: 0,
     })
 }
 

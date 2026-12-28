@@ -198,6 +198,8 @@ pub fn drop_if_exists(
         ),
         ObjectKind::Trigger => format!("DROP TRIGGER IF EXISTS {n}"),
         ObjectKind::Event => format!("DROP EVENT IF EXISTS {n}"),
+        // 只有 Oracle 有，在上面处理。
+        ObjectKind::Package | ObjectKind::Type | ObjectKind::Synonym => String::new(),
     }
 }
 
@@ -212,6 +214,9 @@ fn oracle_drop(kind: ObjectKind, name: &str) -> String {
         ObjectKind::Procedure => "PROCEDURE",
         ObjectKind::Trigger => "TRIGGER",
         ObjectKind::Event => "EVENT",
+        ObjectKind::Package => "PACKAGE",
+        ObjectKind::Type => "TYPE",
+        ObjectKind::Synonym => "SYNONYM",
     };
     let tail = if kind == ObjectKind::Table {
         " CASCADE CONSTRAINTS"
@@ -220,7 +225,7 @@ fn oracle_drop(kind: ObjectKind, name: &str) -> String {
     };
     format!(
         "BEGIN\n  EXECUTE IMMEDIATE {};\nEXCEPTION WHEN OTHERS THEN\n  \
-         IF SQLCODE NOT IN (-942, -2289, -4043, -4080, -12003) THEN RAISE; END IF;\nEND;",
+         IF SQLCODE NOT IN (-942, -1434, -2289, -4043, -4080, -12003) THEN RAISE; END IF;\nEND;",
         text_literal(DbKind::Oracle, &format!("DROP {what} {name}{tail}"), false)
     )
 }
@@ -750,7 +755,12 @@ impl Dumper<'_, '_> {
         for d in &defs {
             // 有数据时标识列先建成 BY DEFAULT，恢复见下面。
             let mut open = d.clone();
-            for c in open.columns.iter_mut().filter(|c| data && c.auto_increment) {
+            let filled = data && d.temporary.is_empty();
+            for c in open
+                .columns
+                .iter_mut()
+                .filter(|c| filled && c.auto_increment)
+            {
                 c.always = false;
             }
             match design::create_table_parts(self.scope(), &open) {
@@ -763,10 +773,22 @@ impl Dumper<'_, '_> {
             }
         }
         tables.extend(self.ddls(fallback).await?);
-        let (sequences, routines, views, triggers) = if structure {
-            let kinds = [ObjectKind::Function, ObjectKind::Procedure];
+        // 临时表的数据只在写入它的会话里。
+        let filled: Vec<&TableDef> = defs.iter().filter(|d| d.temporary.is_empty()).collect();
+        let (sequences, types, synonyms, routines, views, triggers) = if structure {
+            let kinds = [
+                ObjectKind::Function,
+                ObjectKind::Procedure,
+                ObjectKind::Package,
+            ];
             (
                 self.ddls(Self::by_kind(&objects, &[ObjectKind::Sequence]))
+                    .await?,
+                sort_views(
+                    self.ddls(Self::by_kind(&objects, &[ObjectKind::Type]))
+                        .await?,
+                ),
+                self.ddls(Self::by_kind(&objects, &[ObjectKind::Synonym]))
                     .await?,
                 self.ddls(Self::by_kind(&objects, &kinds)).await?,
                 sort_views(
@@ -783,18 +805,27 @@ impl Dumper<'_, '_> {
             Default::default()
         };
         self.p.total = if structure {
-            sequences.len() + tables.len() + routines.len() + views.len() + triggers.len()
+            [
+                &sequences, &types, &tables, &synonyms, &routines, &views, &triggers,
+            ]
+            .iter()
+            .map(|v| v.len())
+            .sum::<usize>()
         } else {
             0
-        } + if data { defs.len() } else { 0 };
+        } + if data { filled.len() } else { 0 };
 
         self.header().await?;
-        self.write_drops(&[&sequences, &routines, &tables, &views, &triggers])?;
+        self.write_drops(&[
+            &sequences, &types, &tables, &routines, &synonyms, &views, &triggers,
+        ])?;
         self.write_ddls("Sequences", &sequences)?;
+        // 表的列可能用到自定义类型。
+        self.write_ddls("Types", &types)?;
         self.write_ddls("Tables", &tables)?;
-        if data && !defs.is_empty() {
+        if data && !filled.is_empty() {
             self.section("Data")?;
-            for d in &defs {
+            for d in filled {
                 self.step(&d.name)?;
                 let table = file_name(spec, &d.name);
                 let auto: Vec<&ColumnDef> = d.columns.iter().filter(|c| c.auto_increment).collect();
@@ -819,6 +850,7 @@ impl Dumper<'_, '_> {
             self.section("Foreign keys")?;
             self.w(&format!("{}\n", join_statements(&fks)))?;
         }
+        self.write_ddls("Synonyms", &synonyms)?;
         let routines: Vec<_> = routines
             .into_iter()
             .map(|(o, d)| (o, finish(&d, kind)))
