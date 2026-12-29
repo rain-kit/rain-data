@@ -1,7 +1,7 @@
 //! 转储：把数据库（或其中选中的对象）写成可以直接执行的 SQL 文件，不依赖 mysqldump、pg_dump。
 //!
 //! 在一个快照事务里读取，保证结构和数据一致。顺序按依赖排好：
-//! Oracle 和 PostgreSQL 一样，外键放在数据之后；PostgreSQL 是序列、函数、表、数据、索引、序列当前值、外键、视图、触发器；外键最后加，避免表之间互相引用。
+//! Oracle、达梦、SQL Server 和 PostgreSQL 一样，外键放在数据之后；SQL Server 的每条语句单独一个批次；PostgreSQL 是序列、函数、表、数据、索引、序列当前值、外键、视图、触发器；外键最后加，避免表之间互相引用。
 //! MySQL 关掉外键检查后按序列、表、数据、视图、例程、触发器、事件的顺序写；SQLite 是表、数据、视图、触发器。
 //!
 //! MySQL、PostgreSQL 的表按结构模型（[`TableDef`]）生成，与表设计器、数据传输用同一套生成逻辑；
@@ -19,9 +19,10 @@ use super::db::{
 };
 use super::export::is_number;
 use super::schema::{ColumnDef, TableDef};
+use super::sql::clickhouse;
 use super::sql::ddl::Scope;
 use super::sql::design;
-use super::sql::dml::{bin_literal, multi_row_files, text_literal};
+use super::sql::dml::{bin_literal, multi_row_files, text_literal, typed_literal};
 use super::sql::split::finish;
 use super::sync::schema::{READ_BATCH, table_order, topo_order};
 
@@ -292,6 +293,7 @@ struct InsertSink<'a, 'o> {
     /// INSERT INTO t (列) [OVERRIDING SYSTEM VALUE] VALUES
     head: String,
     numeric: Vec<bool>,
+    types: Vec<String>,
     error: Option<DumpError>,
     first_set: bool,
 }
@@ -302,7 +304,10 @@ impl InsertSink<'_, '_> {
             Cell::Null => s.push_str("NULL"),
             Cell::Bin { hex, .. } => s.push_str(&bin_literal(self.kind, hex)),
             Cell::Text(v) if self.numeric.get(i) == Some(&true) && is_number(v) => s.push_str(v),
-            Cell::Text(v) => s.push_str(&text_literal(self.kind, v, self.backslash_escapes)),
+            Cell::Text(v) => {
+                let ty = self.types.get(i).map_or("", String::as_str);
+                s.push_str(&typed_literal(self.kind, ty, v, self.backslash_escapes));
+            }
         }
     }
 
@@ -313,6 +318,12 @@ impl InsertSink<'_, '_> {
             INSERT_ROWS
         } else {
             1
+        };
+        // SQL Server 的批次要整个编译，每条 INSERT 单独一个。
+        let end = if self.kind == DbKind::Mssql {
+            ";\nGO\n"
+        } else {
+            ";\n"
         };
         for row in rows {
             if n == 0 {
@@ -331,14 +342,14 @@ impl InsertSink<'_, '_> {
             s.push(')');
             n += 1;
             if n >= max || s.len() >= INSERT_BYTES {
-                s.push_str(";\n");
+                s.push_str(end);
                 self.out.write_all(s.as_bytes())?;
                 s.clear();
                 n = 0;
             }
         }
         if n > 0 {
-            s.push_str(";\n");
+            s.push_str(end);
             self.out.write_all(s.as_bytes())?;
         }
         Ok(())
@@ -354,6 +365,7 @@ impl ResultSink for InsertSink<'_, '_> {
     async fn columns(&mut self, columns: Vec<Column>) {
         if self.first_set {
             self.numeric = columns.iter().map(|c| c.numeric).collect();
+            self.types = columns.into_iter().map(|c| c.type_name).collect();
         }
     }
 
@@ -469,9 +481,9 @@ impl Dumper<'_, '_> {
         Ok(query_strings(self.s, sql).await?)
     }
 
-    /// 生成表结构时用的范围：MySQL、SQLite 不带库名，还原到哪个库都可以；PostgreSQL 带模式名。
+    /// 生成表结构时用的范围：MySQL、SQLite 不带库名，还原到哪个库都可以；PostgreSQL、SQL Server 带模式名。
     fn scope(&self) -> Scope<'_> {
-        let schema = if self.spec.kind == DbKind::Postgres {
+        let schema = if matches!(self.spec.kind, DbKind::Postgres | DbKind::Mssql) {
             self.spec.schema
         } else {
             ""
@@ -636,6 +648,7 @@ impl Dumper<'_, '_> {
             backslash_escapes: self.backslash_escapes,
             head,
             numeric: Vec::new(),
+            types: Vec::new(),
             error: None,
             first_set: true,
         };
@@ -658,7 +671,7 @@ impl Dumper<'_, '_> {
         let objects = self.objects().await?;
         match spec.kind {
             DbKind::Postgres => self.run_pg(objects).await,
-            DbKind::Oracle | DbKind::Dameng => self.run_oracle(objects).await,
+            DbKind::Oracle | DbKind::Dameng | DbKind::Mssql => self.run_oracle(objects).await,
             _ => self.run_other(objects).await,
         }
     }
@@ -685,6 +698,14 @@ impl Dumper<'_, '_> {
                     .zip(ddls)
                     .filter_map(|(o, d)| d.map(|d| (o, d))),
             );
+        }
+        // ClickHouse 的定义里都带着库名。
+        if spec.kind == DbKind::Clickhouse && !out.is_empty() {
+            let all = self.s.objects(spec.database, spec.schema).await?;
+            let names: HashSet<String> = all.into_iter().map(|o| o.name).collect();
+            for (_, d) in &mut out {
+                *d = clickhouse::strip_database(d, spec.database, &names);
+            }
         }
         Ok(out)
     }
@@ -713,13 +734,33 @@ impl Dumper<'_, '_> {
         self.section(title)?;
         for (o, d) in list {
             self.step(&o.name)?;
-            self.w(&format!("{d}\n\n"))?;
+            // 视图、过程等的 CREATE 必须是批次的第一条语句。
+            if self.spec.kind == DbKind::Mssql {
+                self.w(&format!("{}\n\n", finish(d, DbKind::Mssql)))?;
+            } else {
+                self.w(&format!("{d}\n\n"))?;
+            }
             self.p.done += 1;
         }
         Ok(())
     }
 
-    /// MySQL 和 SQLite。
+    /// 索引、外键这类一条接一条的语句。
+    fn write_statements(&mut self, title: &str, stmts: &[String]) -> Result<()> {
+        if !self.spec.content.structure() || stmts.is_empty() {
+            return Ok(());
+        }
+        self.section(title)?;
+        let text = if self.spec.kind == DbKind::Mssql {
+            let list: Vec<String> = stmts.iter().map(|s| finish(s, DbKind::Mssql)).collect();
+            list.join("\n")
+        } else {
+            join_statements(stmts)
+        };
+        self.w(&format!("{text}\n"))
+    }
+
+    /// MySQL、SQLite 和 ClickHouse。
     async fn run_other(&mut self, objects: Vec<ObjRef>) -> Result<()> {
         let spec = self.spec;
         let structure = spec.content.structure();
@@ -804,7 +845,7 @@ impl Dumper<'_, '_> {
         self.footer().await
     }
 
-    /// Oracle 和达梦：外键在数据之后加；标识列先改成可以写入指定的值，数据写完再恢复。
+    /// Oracle、达梦和 SQL Server：外键在数据之后加；标识列先改成可以写入指定的值，数据写完再恢复。
     async fn run_oracle(&mut self, objects: Vec<ObjRef>) -> Result<()> {
         let spec = self.spec;
         let kind = spec.kind;
@@ -893,10 +934,11 @@ impl Dumper<'_, '_> {
                 self.step(&d.name)?;
                 let table = file_name(spec, &d.name);
                 let auto: Vec<&ColumnDef> = d.columns.iter().filter(|c| c.auto_increment).collect();
-                // 达梦写入前后切换 IDENTITY_INSERT，不用改列。
-                let switch = kind == DbKind::Dameng && !auto.is_empty();
+                // 达梦和 SQL Server 写入前后切换 IDENTITY_INSERT，不用改列。
+                let switch = matches!(kind, DbKind::Dameng | DbKind::Mssql) && !auto.is_empty();
+                let set = |on: bool| finish(&design::identity_insert(&table, on), kind);
                 if switch {
-                    self.w(&format!("{};\n", design::identity_insert(&table, true)))?;
+                    self.w(&format!("{}\n", set(true)))?;
                 } else if !structure {
                     for c in auto.iter().filter(|c| c.always) {
                         self.w(&format!("{};\n", design::identity_open(&table, &c.name)))?;
@@ -905,7 +947,7 @@ impl Dumper<'_, '_> {
                 let cols = self.s.columns(spec.database, spec.schema, &d.name).await?;
                 self.data(&d.name, &cols, false).await?;
                 if switch {
-                    self.w(&format!("{};\n", design::identity_insert(&table, false)))?;
+                    self.w(&format!("{}\n", set(false)))?;
                     self.p.done += 1;
                     continue;
                 }
@@ -915,14 +957,8 @@ impl Dumper<'_, '_> {
                 self.p.done += 1;
             }
         }
-        if structure && !indexes.is_empty() {
-            self.section("Indexes")?;
-            self.w(&format!("{}\n", join_statements(&indexes)))?;
-        }
-        if structure && !fks.is_empty() {
-            self.section("Foreign keys")?;
-            self.w(&format!("{}\n", join_statements(&fks)))?;
-        }
+        self.write_statements("Indexes", &indexes)?;
+        self.write_statements("Foreign keys", &fks)?;
         self.write_ddls("Synonyms", &synonyms)?;
         let routines: Vec<_> = routines
             .into_iter()
@@ -1189,6 +1225,7 @@ mod tests {
             backslash_escapes: true,
             head: "INSERT INTO `t` (`a`, `b`) VALUES".into(),
             numeric: vec![true, false],
+            types: Vec::new(),
             error: None,
             first_set: true,
         };

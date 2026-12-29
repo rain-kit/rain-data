@@ -1037,6 +1037,8 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
         <input
           key={c}
           autoFocus
+          // 打开后全选，粘贴或输入时替换原来的值；直接按字符开始编辑时光标留在后面。
+          onFocus={(e) => !editing.dirty && e.currentTarget.select()}
           spellCheck={false}
           value={editing.text}
           onChange={(e) => setEditing({ ...editing, text: e.target.value, dirty: true })}

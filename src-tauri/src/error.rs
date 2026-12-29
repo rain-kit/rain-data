@@ -59,6 +59,14 @@ impl Code {
             position: None,
         }
     }
+
+    /// 驱动说清了原因时用它的文案，否则附带数据库返回的原文。
+    pub fn db(self, e: crate::core::db::DbError) -> ApiError {
+        match e.reason {
+            Some(m) => self.msg(*m),
+            None => self.cause(e),
+        }
+    }
 }
 
 impl From<Code> for ApiError {

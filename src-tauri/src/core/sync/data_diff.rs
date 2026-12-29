@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::core::db::{Cell, DbKind, hex_upper, parse_hex};
 use crate::core::export::is_number;
-use crate::core::sql::dml::{bin_literal, text_literal};
+use crate::core::sql::dml::{bin_literal, typed_literal};
 use crate::core::sync::type_map::{Family, base_name, family};
 
 /// 比较键一列的排序方式。
@@ -601,6 +601,8 @@ pub struct RowSql<'a> {
     pub table: &'a str,
     pub columns: &'a [String],
     pub values: &'a [ValueKind],
+    /// 各列类型。SQL Server 写回 hierarchyid、geography、geometry 时用。
+    pub types: &'a [String],
     pub key: usize,
     /// MySQL 的反斜杠是否为转义字符。
     pub backslash: bool,
@@ -623,7 +625,10 @@ impl RowSql<'_> {
                 ValueKind::Binary if self.kind != DbKind::Postgres => {
                     bin_literal(self.kind, &hex_upper(s.as_bytes()))
                 }
-                _ => text_literal(self.kind, s, self.backslash),
+                _ => {
+                    let ty = self.types.get(i).map_or("", String::as_str);
+                    typed_literal(self.kind, ty, s, self.backslash)
+                }
             },
         }
     }
@@ -910,6 +915,7 @@ mod tests {
             table: "`d`.`t`",
             columns: &cols,
             values: &values,
+            types: &[],
             key: 1,
             backslash: true,
             overriding: false,

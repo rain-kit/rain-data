@@ -9,7 +9,7 @@ use rust_xlsxwriter::{Format as XlsxFormat, Workbook, XlsxError};
 use serde::Deserialize;
 
 use crate::core::db::{Cell, Column, DbKind};
-use crate::core::sql::dml::{bin_literal, text_literal};
+use crate::core::sql::dml::{bin_literal, typed_literal};
 
 /// Excel 一个工作表最多 1048576 行，第一行是列名。
 pub const XLSX_MAX_ROWS: usize = 1_048_575;
@@ -119,6 +119,7 @@ pub fn create(path: &Path, opts: &Options, target: SqlTarget) -> Result<Box<dyn 
             target,
             prefix: String::new(),
             numeric: Vec::new(),
+            types: Vec::new(),
         }),
         Format::Markdown => Box::new(Markdown {
             out: text(false)?,
@@ -508,6 +509,7 @@ struct Sql {
     /// `INSERT INTO 表 (列) VALUES `
     prefix: String,
     numeric: Vec<bool>,
+    types: Vec<String>,
 }
 
 impl Writer for Sql {
@@ -519,6 +521,7 @@ impl Writer for Sql {
             .join(", ");
         self.prefix = format!("INSERT INTO {} ({cols}) VALUES ", self.target.table);
         self.numeric = columns.iter().map(|c| c.numeric).collect();
+        self.types = columns.iter().map(|c| c.type_name.clone()).collect();
         Ok(())
     }
 
@@ -538,7 +541,10 @@ impl Writer for Sql {
                     Cell::Text(v) if self.numeric.get(i) == Some(&true) && is_number(v) => {
                         s.push_str(v)
                     }
-                    Cell::Text(v) => s.push_str(&text_literal(t.kind, v, t.backslash_escapes)),
+                    Cell::Text(v) => {
+                        let ty = self.types.get(i).map_or("", String::as_str);
+                        s.push_str(&typed_literal(t.kind, ty, v, t.backslash_escapes));
+                    }
                 }
             }
             s.push_str(");\n");

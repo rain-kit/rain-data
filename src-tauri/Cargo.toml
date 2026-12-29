@@ -86,6 +86,13 @@ p12-keystore = "0.4.1"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+# 国密 SSL 解密私钥要算几万轮 SM3，不优化时握手会超时。
+[profile.dev.package.sm3]
+opt-level = 3
+
+[profile.dev.package.dm]
+opt-level = 1
+
 [profile.release]
 lto = true
 codegen-units = 1

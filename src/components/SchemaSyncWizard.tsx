@@ -672,7 +672,9 @@ export function SchemaSyncWizard({
   const [target, setTarget] = useState<TransferEndpoint>(() => endpointOf(null));
   const [options, setOptions] = useState<SchemaCompareOptions>(DEFAULT_OPTIONS);
   const [kinds, setKinds] = useState<ObjectKind[]>(OBJECT_KINDS);
-  const [progress, setProgress] = useState<SchemaReadProgress | null>(null);
+  // 源和目标同时读取，进度分开记。
+  const [progress, setProgress] = useState<Partial<Record<SchemaReadProgress["side"], SchemaReadProgress>>>({});
+  const onProgress = (p: SchemaReadProgress) => setProgress((all) => ({ ...all, [p.side]: p }));
   const [comparing, setComparing] = useState(false);
   const [planning, setPlanning] = useState(false);
   const [result, setResult] = useState<SchemaCompareResult | null>(null);
@@ -994,9 +996,9 @@ export function SchemaSyncWizard({
     const id = transferApi.newTask();
     task.current = id;
     setComparing(true);
-    setProgress(null);
+    setProgress({});
     try {
-      const r = await schemaSyncApi.compare(id, buildConfig(), setProgress);
+      const r = await schemaSyncApi.compare(id, buildConfig(), onProgress);
       if (r.cancelled) {
         schemaSyncApi.close(r.id).catch(() => {});
         toast.info(t("transfer.cancelled"));
@@ -1019,7 +1021,7 @@ export function SchemaSyncWizard({
     } finally {
       task.current = null;
       setComparing(false);
-      setProgress(null);
+      setProgress({});
     }
   };
 
@@ -1157,7 +1159,7 @@ export function SchemaSyncWizard({
       const id = transferApi.newTask();
       task.current = id;
       setSnapSaving(true);
-      const info = await schemaSyncApi.saveSnapshot(id, { ...source, path }, setProgress);
+      const info = await schemaSyncApi.saveSnapshot(id, { ...source, path }, onProgress);
       if (info) toast.success(t("sync.snapshotSaved", { file: fileName(info.path) }));
       else toast.info(t("transfer.cancelled"));
     } catch (e) {
@@ -1165,7 +1167,7 @@ export function SchemaSyncWizard({
     } finally {
       task.current = null;
       setSnapSaving(false);
-      setProgress(null);
+      setProgress({});
     }
   };
 
@@ -1370,8 +1372,11 @@ export function SchemaSyncWizard({
 
   const setOpt = <K extends keyof SchemaCompareOptions>(k: K, v: SchemaCompareOptions[K]) => setOptions((o) => ({ ...o, [k]: v }));
   const caps = dstConn?.caps;
-  const progressText =
-    progress && t("sync.reading", { side: t(`sync.side.${progress.side}`), done: progress.done, total: progress.total, object: progress.object });
+  const progressText = [progress.source, progress.target]
+    .filter((p) => p !== undefined)
+    .filter((p) => p.done < p.total)
+    .map((p) => t("sync.reading", { side: t(`sync.side.${p.side}`), done: p.done, total: p.total, object: p.object }))
+    .join(" · ");
 
   const sourceLabel = srcMode === "db" ? endpointText(source, conns) : fileName(snapshot?.path ?? "");
   const targetLabel = endpointText(target, conns);
@@ -2241,7 +2246,7 @@ export function SchemaSyncWizard({
           <>
             <span className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-muted">
               <Loader2 size={13} className="shrink-0 animate-spin" />
-              <span className="truncate">{running ? t("sync.running") : (progressText ?? t("common.loading"))}</span>
+              <span className="truncate">{running ? t("sync.running") : (progressText || t("common.loading"))}</span>
             </span>
             {running && onMinimize && (
               <Button icon={<Minus size={14} />} onClick={onMinimize}>

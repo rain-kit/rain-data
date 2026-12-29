@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use super::net;
 use crate::i18n::Msg;
 use crate::util::join_host_port;
 
@@ -95,7 +96,7 @@ pub async fn dial(
 ) -> Result<TcpStream, Msg> {
     let target = join_host_port(host, port);
     let Some(p) = proxy.filter(|p| p.enabled()) else {
-        return match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
+        return match tokio::time::timeout(timeout, net::connect(host, port)).await {
             Ok(Ok(s)) => {
                 let _ = s.set_nodelay(true);
                 Ok(s)
@@ -108,11 +109,9 @@ pub async fn dial(
     };
     let addr = p.addr();
     let work = async {
-        let mut s = TcpStream::connect((p.host.as_str(), p.port))
-            .await
-            .map_err(|e| {
-                msg!("err.proxy.connectFailed", "连接代理 {addr} 失败", addr).with_cause(e)
-            })?;
+        let mut s = net::connect(&p.host, p.port).await.map_err(|e| {
+            msg!("err.proxy.connectFailed", "连接代理 {addr} 失败", addr).with_cause(e)
+        })?;
         let _ = s.set_nodelay(true);
         match p.kind {
             ProxyKind::Http => http_connect(&mut s, p, &target).await?,

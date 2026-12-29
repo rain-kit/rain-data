@@ -637,7 +637,7 @@ async fn routines(f: &Fixture, id: &str) {
             name: saved.obj.name.clone(),
             pipelined: false,
             params: def.params.clone(),
-            values: ["5", "", "中"].map(String::from).to_vec(),
+            values: ["5", "", "N'中'"].map(String::from).to_vec(),
         },
     )
     .unwrap();
@@ -863,6 +863,7 @@ pub async fn clear(f: &Fixture, id: &str, database: &str) {
 /// 建一套有各种对象的结构和数据。
 pub const SAMPLE: &str = "\
 CREATE TYPE m_code FROM NVARCHAR(10) NOT NULL;
+GO
 CREATE SEQUENCE m_seq AS BIGINT START WITH 100 INCREMENT BY 5;
 CREATE TABLE m_parent (id INT IDENTITY(1, 1) CONSTRAINT pk_m_parent PRIMARY KEY, name NVARCHAR(50) CONSTRAINT df_m_name DEFAULT N'x' NOT NULL,
   note NVARCHAR(MAX), data VARBINARY(MAX), at DATETIME2(3), tz DATETIMEOFFSET(0), empty VARCHAR(10), g UNIQUEIDENTIFIER, total AS (LEN(name)) PERSISTED);

@@ -31,6 +31,9 @@ pub struct ExportReq {
     /// 导出查询结果：重新执行这条语句，只允许只读查询。
     #[serde(default)]
     pub sql: Option<String>,
+    /// 语句返回多个结果集时导出第几个，从 0 开始。
+    #[serde(default)]
+    pub result: usize,
     /// 导出整张表（按当前的筛选和排序）。
     #[serde(default)]
     pub table: Option<TableReq>,
@@ -61,8 +64,10 @@ struct ExportSink {
     progress: Channel<u64>,
     last: Instant,
     rows: u64,
+    /// 要导出的结果集前面还有几个。
+    skip: usize,
     columns: bool,
-    /// 第一个结果集已经结束，后面的不再写入。
+    /// 要导出的结果集已经结束，后面的不再写入。
     finished: bool,
     error: Option<ExportError>,
 }
@@ -74,8 +79,12 @@ impl ResultSink for ExportSink {
     }
 
     async fn columns(&mut self, columns: Vec<Column>) {
-        // 只导出第一个结果集。
+        // 只导出选中的结果集。
         if self.columns {
+            return;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
             return;
         }
         self.columns = true;
@@ -89,6 +98,9 @@ impl ResultSink for ExportSink {
     async fn rows(&mut self, rows: Vec<Vec<Cell>>) -> bool {
         if self.finished || self.error.is_some() || self.stop.load(Ordering::Relaxed) {
             return false;
+        }
+        if !self.columns {
+            return true;
         }
         let Some(w) = self.writer.as_mut() else {
             return false;
@@ -273,6 +285,7 @@ pub async fn run(
         progress,
         last: Instant::now(),
         rows: 0,
+        skip: req.result,
         columns: false,
         finished: false,
         error: None,

@@ -366,7 +366,7 @@ impl KvPool {
         let mut info = s
             .server_info()
             .await
-            .map_err(|e| error::DB_CONNECT_FAILED.cause(e))?;
+            .map_err(|e| error::DB_CONNECT_FAILED.db(e))?;
         if info.mode == "cluster" && !s.is_cluster() && opts.sentinel.is_none() {
             // 没有选 Cluster 但服务器是 Cluster：按 Cluster 重新连接，否则访问别的节点上的键会报 MOVED。
             opts.cluster = Some(Arc::new(vec![(opts.host.clone(), opts.port)]));

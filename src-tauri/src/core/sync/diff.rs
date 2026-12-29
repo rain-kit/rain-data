@@ -2560,6 +2560,10 @@ impl Ctx<'_> {
             if self.eq_expr(&c.on_update, &tc.on_update) {
                 c.on_update = tc.on_update.clone();
             }
+            // SQL Server 建好的标识列不能改起始值和增量，两边都是标识列时保留目标的，不算差异。
+            if self.kind == DbKind::Mssql && c.auto_increment && tc.auto_increment {
+                c.identity = tc.identity.clone();
+            }
         }
         let fix_col = |n: &str| -> String {
             new.columns

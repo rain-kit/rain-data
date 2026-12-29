@@ -269,6 +269,12 @@ pub fn table_stats(c: &Conn, owner: &str, table: Option<&str>) -> Result<Vec<Tab
     .into_iter()
     .map(|r| (text(&r, 0), r))
     .collect();
+    // 没有收集过统计信息时块数为空，改用分配的空间。
+    let segments = if stats.values().any(|r| num(r, 2).is_none()) {
+        table_segments(c, owner, table)
+    } else {
+        HashMap::new()
+    };
     let indexes: HashMap<String, Option<u64>> = scoped(
         c,
         "SELECT i.table_name, SUM(i.leaf_blocks * NVL(s.block_size, 8192)) FROM all_indexes i \
@@ -298,7 +304,10 @@ pub fn table_stats(c: &Conn, owner: &str, table: Option<&str>) -> Result<Vec<Tab
             Some(TableStat {
                 kind: Some(kind),
                 rows: s.and_then(|s| num(s, 1)),
-                data_size: s.and_then(|s| num(s, 2)),
+                no_stats: s.is_some_and(|s| num(s, 1).is_none()),
+                data_size: s
+                    .and_then(|s| num(s, 2))
+                    .or_else(|| segments.get(&name).copied()),
                 index_size: indexes.get(&name).copied().flatten(),
                 created: text(r, 2),
                 updated: text(r, 3),
@@ -309,6 +318,28 @@ pub fn table_stats(c: &Conn, owner: &str, table: Option<&str>) -> Result<Vec<Tab
             })
         })
         .collect())
+}
+
+/// 各表分配的空间（字节）。DBA_SEGMENTS 要有权限；没有时只能看到自己的，看不到的不列出。
+fn table_segments(c: &Conn, owner: &str, table: Option<&str>) -> HashMap<String, u64> {
+    let load = |from: &str| {
+        scoped(
+            c,
+            &format!(
+                "SELECT segment_name, SUM(bytes) FROM {from} = :1 AND segment_type LIKE 'TABLE%'"
+            ),
+            owner,
+            "segment_name",
+            table,
+            "GROUP BY segment_name",
+        )
+    };
+    load("dba_segments WHERE owner")
+        .or_else(|_| load("user_segments WHERE USER"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| Some((text(r, 0), num(r, 1)?)))
+        .collect()
 }
 
 pub fn schema_info(c: &Conn, owner: &str) -> Result<DatabaseInfo> {

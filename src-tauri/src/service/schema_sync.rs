@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -110,17 +111,23 @@ fn kind_mismatch() -> ApiError {
 
 /// 读取一侧的结构。wanted 决定读哪些类型的对象；PostgreSQL 先把模式放到 search_path 最前面，
 /// 这样定义里引用本模式的名称不带模式名，两侧可以直接比较。
+/// failed 由同时读取的两侧共用：一侧出错后，另一侧不再读后面的内容。
+#[allow(clippy::too_many_arguments)]
 async fn read_side(
     pool: &DbPool,
     ctl: &TaskCtl,
+    failed: &AtomicBool,
     kind: DbKind,
     end: &Endpoint,
     wanted: &(dyn Fn(ObjectKind) -> bool + Sync),
     side: &'static str,
     channel: &Channel<ReadProgress>,
 ) -> ApiResult<(SchemaDef, String)> {
-    let mut s = pool.temp_session(&end.conn_id, &end.database).await?;
-    ctl.set_canceller(s.canceller());
+    let mut s = pool
+        .temp_session(&end.conn_id, &end.database)
+        .await
+        .inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
+    let guard = ctl.add_canceller(s.canceller());
     let r: ApiResult<(SchemaDef, String)> = async {
         if kind == DbKind::Postgres && !end.schema.is_empty() {
             let sql = format!(
@@ -161,13 +168,17 @@ async fn read_side(
             &end.database,
             &end.schema,
             &list,
-            &|| ctl.stopped(),
+            &|| ctl.stopped() || failed.load(Ordering::Relaxed),
             &mut progress,
         )
         .await?;
         Ok((def, version))
     }
     .await;
+    if r.is_err() {
+        failed.store(true, Ordering::Relaxed);
+    }
+    drop(guard);
     s.close().await;
     r
 }
@@ -206,12 +217,32 @@ async fn compare_inner(
     let has = |k: ObjectKind| kinds.contains(&k);
     let tables = has(ObjectKind::Table);
 
-    let (source, sdb, sschema) = if req.source.conn_id.is_empty() {
+    // 目标还要读：SQLite 重建表时要恢复的触发器，PostgreSQL 修改表时要重建的依赖视图。
+    let target_wanted = |k: ObjectKind| {
+        has(k)
+            || (tables && kind == DbKind::Sqlite && k == ObjectKind::Trigger)
+            || (kind == DbKind::Postgres
+                && (tables || has(ObjectKind::View) || has(ObjectKind::MaterializedView))
+                && matches!(k, ObjectKind::View | ObjectKind::MaterializedView))
+    };
+    let failed = AtomicBool::new(false);
+    let read_target = read_side(
+        pool,
+        ctl,
+        &failed,
+        kind,
+        &req.target,
+        &target_wanted,
+        "target",
+        &channel,
+    );
+    let (source, sdb, sschema, target) = if req.source.conn_id.is_empty() {
         let snap = load_snapshot(Path::new(&req.source.snapshot))?;
         if snap.kind != kind {
             return Err(kind_mismatch());
         }
-        (snap.def, snap.database, snap.schema)
+        let (target, _) = read_target.await?;
+        (snap.def, snap.database, snap.schema, target)
     } else {
         if pool.conn(&req.source.conn_id)?.kind != kind {
             return Err(kind_mismatch());
@@ -221,31 +252,12 @@ async fn compare_inner(
             database: req.source.database.clone(),
             schema: req.source.schema.clone(),
         };
-        let (def, _) = read_side(pool, ctl, kind, &end, &|k| has(k), "source", &channel).await?;
-        (def, end.database, end.schema)
-    };
-    // 目标还要读：SQLite 重建表时要恢复的触发器，PostgreSQL 修改表时要重建的依赖视图。
-    let target_wanted = |k: ObjectKind| {
-        has(k)
-            || (tables && kind == DbKind::Sqlite && k == ObjectKind::Trigger)
-            || (kind == DbKind::Postgres
-                && (tables || has(ObjectKind::View) || has(ObjectKind::MaterializedView))
-                && matches!(k, ObjectKind::View | ObjectKind::MaterializedView))
-    };
-    let target = if ctl.stopped() {
-        SchemaDef::default()
-    } else {
-        read_side(
-            pool,
-            ctl,
-            kind,
-            &req.target,
-            &target_wanted,
-            "target",
-            &channel,
-        )
-        .await?
-        .0
+        // 两侧各用一个会话，同时读取。
+        let (source, target) = tokio::join!(
+            read_side(pool, ctl, &failed, kind, &end, &has, "source", &channel),
+            read_target
+        );
+        (source?.0, end.database, end.schema, target?.0)
     };
     let cancelled = ctl.stopped();
     let diffs = if cancelled {
@@ -381,8 +393,17 @@ pub async fn snapshot_save(
     channel: Channel<ReadProgress>,
 ) -> ApiResult<Option<SnapshotInfo>> {
     let kind = pool.conn(&req.source.conn_id)?.kind;
-    let (def, server_version) =
-        read_side(pool, ctl, kind, &req.source, &|_| true, "source", &channel).await?;
+    let (def, server_version) = read_side(
+        pool,
+        ctl,
+        &AtomicBool::new(false),
+        kind,
+        &req.source,
+        &|_| true,
+        "source",
+        &channel,
+    )
+    .await?;
     if ctl.stopped() {
         return Ok(None);
     }

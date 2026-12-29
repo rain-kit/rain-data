@@ -881,10 +881,12 @@ impl Connection {
         self.ssl = ssl;
     }
 
-    /// 有客户端证书（PKCS#12）或 Oracle 钱包的密码要保存。
+    /// 有客户端证书（PKCS#12）、达梦的国密私钥或 Oracle 钱包的密码要保存。
     fn ssl_password(&self) -> bool {
         self.ssl.mode != SslMode::Disable
-            && (self.ssl.pkcs12() || !self.oracle.wallet_dir.is_empty())
+            && (self.ssl.pkcs12()
+                || !self.oracle.wallet_dir.is_empty()
+                || self.kind == DbKind::Dameng && !self.ssl.key_file.is_empty())
     }
 
     fn default_name(&self) -> String {
@@ -1370,6 +1372,33 @@ pub(crate) mod tests {
         assert_eq!(c.validate().unwrap_err().i18n, "err.conn.oracleDescriptor");
         c.oracle.descriptor = "orcl".into();
         assert_eq!(c.validate().unwrap_err().i18n, "err.conn.oracleAlias");
+    }
+
+    /// 只有达梦的 PEM 私钥可以加密，密码要留下来；其他数据库和不加密时清掉。
+    #[test]
+    fn key_password() {
+        let saved = |kind: DbKind, mode: SslMode, key: &str| {
+            let mut c = Connection {
+                kind,
+                host: "db".into(),
+                ssl: SslConfig {
+                    mode,
+                    cert_file: "/client.pem".into(),
+                    key_file: key.into(),
+                    password: "1234".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            c.normalize();
+            let listed = c.secrets_mut().iter().any(|(k, _)| k == "ssl.password");
+            assert_eq!(listed, !c.ssl.password.is_empty());
+            listed
+        };
+        assert!(saved(DbKind::Dameng, SslMode::VerifyFull, "/key.pem"));
+        assert!(!saved(DbKind::Dameng, SslMode::VerifyFull, " "));
+        assert!(!saved(DbKind::Dameng, SslMode::Disable, "/key.pem"));
+        assert!(!saved(DbKind::Postgres, SslMode::VerifyFull, "/key.pem"));
     }
 
     #[test]

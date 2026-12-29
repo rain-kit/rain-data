@@ -237,7 +237,40 @@ pub fn is_read_only(sql: &str, kind: DbKind) -> bool {
             | "USE"
             | "HELP"
     ) || (kind == DbKind::Sqlite && is_query_pragma(sql))
-        || (kind == DbKind::Clickhouse && clickhouse_query(sql))
+        || (kind == DbKind::Clickhouse && (clickhouse_query(sql) || clickhouse_set(sql)))
+}
+
+/// ClickHouse 的 `SET 名称 = 值, ...`：只影响自己的会话。能放开写入的设置除外。
+fn clickhouse_set(sql: &str) -> bool {
+    use super::lint::token::{T, scan};
+    let s = scan(sql, DbKind::Clickhouse);
+    let is = |i: usize, t: T| s.toks.get(i).is_some_and(|k| k.t == t);
+    if s.unclosed.is_some() || !s.is(0, "SET") {
+        return false;
+    }
+    let mut i = 1;
+    loop {
+        let locked = ["readonly", "allow_ddl", "profile"];
+        if !is(i, T::Word) || locked.iter().any(|n| s.is(i, n)) || !s.punct(i + 1, '=') {
+            return false;
+        }
+        i += 2;
+        if s.punct(i, '-') {
+            i += 1;
+        }
+        if ![T::Word, T::Num, T::Str].iter().any(|t| is(i, *t)) {
+            return false;
+        }
+        i += 1;
+        if !s.punct(i, ',') {
+            break;
+        }
+        i += 1;
+    }
+    if s.punct(i, ';') {
+        i += 1;
+    }
+    i == s.toks.len()
 }
 
 /// Oracle 的 `WITH FUNCTION ...` 和 `WITH PROCEDURE ...`。
@@ -464,12 +497,25 @@ mod tests {
             assert!(returns_rows(sql, k), "{sql}");
         }
         for sql in [
+            "SET max_threads = 1",
+            "set a = -1.5, b = 'x' /* c */, d = true;",
+        ] {
+            assert!(is_read_only(sql, k), "{sql}");
+            assert!(!is_pure_query(sql, k), "{sql}");
+        }
+        for sql in [
             "INSERT INTO t VALUES (1)",
             "ALTER TABLE t DELETE WHERE 1",
             "OPTIMIZE TABLE t",
             "SYSTEM FLUSH LOGS",
             "KILL QUERY WHERE 1",
             "SET readonly = 0",
+            "SET max_threads = 1, `readonly` = 0",
+            "SET max_threads = 1, READONLY = 0",
+            "SET allow_ddl = 1",
+            "SET profile = 'default'",
+            "SET ROLE admin",
+            "SET max_threads = 1; DROP TABLE t",
         ] {
             assert!(!is_read_only(sql, k), "{sql}");
             assert_eq!(tx_effect(sql, k), None, "{sql}");

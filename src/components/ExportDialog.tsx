@@ -43,8 +43,8 @@ function load<T extends object>(key: string, defaults: T): T {
   }
 }
 
-/** 导出的数据来源：查询语句（重新执行）或整张表。 */
-export type ExportSource = { sql: string } | { table: TableSource };
+/** 导出的数据来源：查询语句（重新执行，result 是第几个结果集）或整张表。 */
+export type ExportSource = { sql: string; result?: number } | { table: TableSource };
 
 /** 导出查询结果或表：选择格式和选项，在标签会话上执行并写入文件。 */
 export default function ExportDialog({

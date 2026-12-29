@@ -16,13 +16,15 @@ mod users;
 pub mod wallet;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use self::client::{Conn, Params, Role, Value};
 use super::explain::{Plan, PlanNode};
+use super::running::{RESPOND, Running, unresponsive};
 use super::{
     Canceller, Cell, Column, ColumnInfo, ConnectOptions, DatabaseInfo, DbError, DbObject, DbResult,
     Grid, LintInfo, ObjRef, OracleRole, Pdb, Relation, ResultSink, Session, TableStat, Variable,
@@ -90,6 +92,9 @@ const NLS: &str = "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' \
 
 /// 从这个版本起可以把会话设为只读，由服务器拒绝写入。
 const READ_ONLY_SESSION: u32 = 23;
+
+/// 从这个版本起可以在另一个会话里中断语句（ALTER SYSTEM CANCEL SQL）。
+const CANCEL_SQL: u32 = 18;
 
 /// 加载客户端库并返回它的版本。dir 为空时由系统查找；找不到时返回客户端库的错误。
 pub fn client_version(dir: &str) -> DbResult<String> {
@@ -207,23 +212,77 @@ fn join_error(e: tokio::task::JoinError) -> DbError {
 struct Shared {
     conn: Conn,
     busy: Mutex<()>,
+    /// 停止后放弃了等待，还在执行的语句结束时回滚，不能提交。
+    abandoned: AtomicBool,
 }
 
-struct OracleCanceller(Arc<Shared>);
+struct OracleCanceller {
+    /// 不占用连接，会话丢弃后就能断开。
+    shared: Weak<Shared>,
+    running: Arc<Running>,
+    /// 另开连接时用。
+    opts: ConnectOptions,
+    /// 会话的 SID 和所在的实例，服务器不支持从别的会话中断时为空。
+    session: Option<(u64, u64)>,
+}
 
 #[async_trait]
 impl Canceller for OracleCanceller {
+    /// 先由客户端库发送中断。经过端口映射或防火墙时它可能到不了服务器，过一会儿还没有停下时
+    /// 另开连接执行 ALTER SYSTEM CANCEL SQL（要有 ALTER SYSTEM 权限），仍然没有停下就放弃等待。
     async fn cancel(&self) -> DbResult<()> {
-        let s = self.0.clone();
-        tokio::task::spawn_blocking(move || s.conn.interrupt())
-            .await
-            .map_err(join_error)?
-            .map_err(|e| convert(e, ""))
+        let Some(s) = self.shared.upgrade() else {
+            return Ok(());
+        };
+        let n = self.running.current();
+        let sent = tokio::task::spawn_blocking(move || s.conn.interrupt());
+        if n == 0 {
+            return sent.await.map_err(join_error)?.map_err(|e| convert(e, ""));
+        }
+        if self.running.settled(n, Duration::from_secs(2)).await {
+            return Ok(());
+        }
+        if let Some(session) = self.session {
+            let (opts, running) = (self.opts.clone(), self.running.clone());
+            let job = tokio::task::spawn_blocking(move || cancel_sql(&opts, session, &running, n));
+            // 没有权限或连不上时，只能等前面发送的中断。
+            let _ = tokio::time::timeout(RESPOND * 2, job).await;
+        }
+        if !self.running.settled(n, RESPOND).await {
+            self.running.abandon.notify_waiters();
+        }
+        Ok(())
     }
+}
+
+/// 另开一个会话，中断 (sid, 实例) 正在执行的语句。已经不在执行请求 n 时什么也不做。
+fn cancel_sql(
+    o: &ConnectOptions,
+    (sid, inst): (u64, u64),
+    running: &Running,
+    n: u64,
+) -> client::Result<()> {
+    let side = OracleSession::open(o)?;
+    let c = &side.shared.conn;
+    let rows = c.query(
+        "SELECT serial# FROM gv$session WHERE sid = :1 AND inst_id = :2",
+        &[&sid.to_string(), &inst.to_string()],
+    )?;
+    if let Some(serial) = rows.first().and_then(|r| meta::num(r, 0))
+        && running.current() == n
+    {
+        c.prepare(&format!(
+            "ALTER SYSTEM CANCEL SQL '{sid}, {serial}, @{inst}'"
+        ))?
+        .execute()?;
+    }
+    Ok(())
 }
 
 pub struct OracleSession {
     shared: Arc<Shared>,
+    running: Arc<Running>,
+    canceller: Arc<OracleCanceller>,
     /// 执行了 SET TRANSACTION，之后的语句不自动提交。
     manual: bool,
     /// 连接是只读的，并且服务器不支持只读会话：查询前开始只读事务，函数里也不能写入。
@@ -282,7 +341,14 @@ fn normalize(sql: &str) -> String {
 }
 
 /// 在阻塞线程里执行一条语句，结果经 tx 送出。stop 为 true 时不再读取后面的行。
-fn run(c: &Conn, r: &Request, tx: &mpsc::Sender<Event>, stop: &AtomicBool) -> client::Result<()> {
+fn run(
+    shared: &Shared,
+    r: &Request,
+    tx: &mpsc::Sender<Event>,
+    stop: &AtomicBool,
+) -> client::Result<()> {
+    let c = &shared.conn;
+    let abandoned = || shared.abandoned.load(Ordering::SeqCst);
     let send = |e: Event| {
         if tx.blocking_send(e).is_err() {
             stop.store(true, Ordering::Relaxed);
@@ -297,7 +363,7 @@ fn run(c: &Conn, r: &Request, tx: &mpsc::Sender<Event>, stop: &AtomicBool) -> cl
         }
     };
     let settle = || -> client::Result<()> {
-        if r.auto && c.in_transaction()? {
+        if r.auto && !abandoned() && c.in_transaction()? {
             c.commit()?;
         }
         Ok(())
@@ -368,6 +434,9 @@ fn run(c: &Conn, r: &Request, tx: &mpsc::Sender<Event>, stop: &AtomicBool) -> cl
         if r.auto {
             let _ = c.rollback();
         }
+    }
+    if abandoned() {
+        let _ = c.rollback();
     }
     result
 }
@@ -490,11 +559,33 @@ impl OracleSession {
             set_schema(&conn, &o.database)?;
         }
         let schema = current_schema(&conn)?;
+        let session = (major >= CANCEL_SQL).then(|| session_id(&conn)).flatten();
+        let shared = Arc::new(Shared {
+            conn,
+            busy: Mutex::new(()),
+            abandoned: AtomicBool::new(false),
+        });
+        let running = Arc::new(Running::default());
         Ok(OracleSession {
-            shared: Arc::new(Shared {
-                conn,
-                busy: Mutex::new(()),
+            canceller: Arc::new(OracleCanceller {
+                shared: Arc::downgrade(&shared),
+                running: running.clone(),
+                opts: ConnectOptions {
+                    read_only: false,
+                    database: String::new(),
+                    connect_timeout: o.connect_timeout.min(RESPOND),
+                    // 不留着临时的钱包目录，要用到它的连接就不能另开。
+                    prepared: Some(Arc::new(Prepared {
+                        routes: p.routes.clone(),
+                        forwards: p.forwards.clone(),
+                        wallet: None,
+                    })),
+                    ..o.clone()
+                },
+                session,
             }),
+            shared,
+            running,
             manual: false,
             guard_reads: o.read_only && !native_read_only,
             read_only: o.read_only,
@@ -561,6 +652,18 @@ fn settle_ddl(c: &Conn) -> client::Result<()> {
     Ok(())
 }
 
+/// 会话的 SID 和所在的实例。
+fn session_id(c: &Conn) -> Option<(u64, u64)> {
+    let rows = c
+        .query(
+            "SELECT SYS_CONTEXT('USERENV', 'SID'), SYS_CONTEXT('USERENV', 'INSTANCE') FROM dual",
+            &[],
+        )
+        .ok()?;
+    let r = rows.first()?;
+    Some((meta::num(r, 0)?, meta::num(r, 1)?))
+}
+
 fn current_schema(c: &Conn) -> client::Result<String> {
     Ok(c.query(
         "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual",
@@ -575,7 +678,7 @@ fn current_schema(c: &Conn) -> client::Result<String> {
 #[async_trait]
 impl Session for OracleSession {
     fn canceller(&self) -> Arc<dyn Canceller> {
-        Arc::new(OracleCanceller(self.shared.clone()))
+        self.canceller.clone()
     }
 
     fn is_closed(&self) -> bool {
@@ -646,12 +749,30 @@ impl Session for OracleSession {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let (tx, mut rx) = mpsc::channel::<Event>(4);
+        let running = self.running.clone();
+        let _guard = running.begin();
+        let abandon = running.abandon.notified();
+        tokio::pin!(abandon);
         let worker = tokio::task::spawn_blocking(move || {
             let _busy = shared.busy.lock().unwrap_or_else(|e| e.into_inner());
-            run(&shared.conn, &request, &tx, &worker_stop)
+            run(&shared, &request, &tx, &worker_stop)
         });
         let mut skip = false;
-        while let Some(ev) = rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                ev = rx.recv() => ev,
+                _ = &mut abandon => {
+                    // 执行语句的线程还在等服务器，由它在结束时回滚并断开。
+                    self.shared.abandoned.store(true, Ordering::SeqCst);
+                    stop.store(true, Ordering::Relaxed);
+                    self.closed = true;
+                    self.manual = false;
+                    return Err(unresponsive());
+                }
+            };
+            let Some(ev) = ev else {
+                break;
+            };
             match ev {
                 Event::Columns(c) => {
                     skip = false;

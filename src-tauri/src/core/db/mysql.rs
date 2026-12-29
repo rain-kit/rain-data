@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,6 +21,7 @@ use super::{
     parse_u64, query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
+use crate::core::net;
 use crate::core::schema::{
     Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DesignInfo, FK_RULES, ForeignKeyDef,
     Grant, GrantLevel, IndexDef, IndexPart, LevelInfo, Privilege, RoleGrant, RoutineDef,
@@ -240,6 +242,22 @@ fn ssl_opts(o: &ConnectOptions) -> DbResult<Option<SslOpts>> {
     Ok(Some(ssl))
 }
 
+/// 建立连接。返回的设置里是连上的那个地址，取消语句时用。
+async fn open(o: &ConnectOptions, builder: OptsBuilder) -> mysql_async::Result<(Opts, Conn)> {
+    let attempt = |ips: Option<Vec<IpAddr>>| {
+        let opts: Opts = builder.clone().resolved_ips(ips).into();
+        async move { Conn::new(opts.clone()).await.map(|c| (opts, c)) }
+    };
+    if let Some((addrs, wait)) = net::choices(&o.host, o.port).await {
+        let one = |a: SocketAddr| attempt(Some(vec![a.ip()]));
+        let fatal = |e: &mysql_async::Error| !matches!(e, mysql_async::Error::Io(_));
+        if let Some(r) = net::race(addrs, wait, one, fatal).await {
+            return r;
+        }
+    }
+    attempt(None).await
+}
+
 impl MysqlSession {
     pub async fn connect(o: &ConnectOptions) -> DbResult<Self> {
         let mut init = Vec::new();
@@ -263,14 +281,13 @@ impl MysqlSession {
             // 受影响行数按匹配的行计算，值没变的 UPDATE 也算 1 行，表数据编辑靠它判断行是否还在。
             .client_found_rows(true)
             .init(init);
-        let mut opts: Opts = builder.clone().ssl_opts(ssl_opts(o)?).into();
-        let conn = match Conn::new(opts.clone()).await {
+        let secure = builder.clone().ssl_opts(ssl_opts(o)?);
+        let (opts, conn) = match open(o, secure).await {
             // 服务器没开 SSL：prefer 模式退回不加密的连接。
             Err(mysql_async::Error::Driver(DriverError::NoClientSslFlagFromServer))
                 if o.ssl.mode == SslMode::Prefer =>
             {
-                opts = builder.ssl_opts(None).into();
-                Conn::new(opts.clone()).await
+                open(o, builder.ssl_opts(None::<SslOpts>)).await
             }
             r => r,
         }
@@ -598,6 +615,7 @@ impl MysqlSession {
                     name,
                     kind: Some(kind),
                     rows: parse_u64(next()).filter(|_| table),
+                    no_stats: false,
                     data_size: parse_u64(next()),
                     index_size: parse_u64(next()),
                     engine: next().unwrap_or_default(),

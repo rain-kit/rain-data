@@ -1,4 +1,4 @@
-import { ArrowLeft, Check, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, Check, FilePlus, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { connApi, errorMessage, settingsApi } from "../lib/api";
 import { loadGroups } from "../lib/groups";
@@ -654,9 +654,9 @@ export default function ConnEditor({
     }
   };
 
-  const pickFile = async () => {
+  const pickFile = async (create = false) => {
     try {
-      const p = await connApi.pickSqliteFile();
+      const p = await (create ? connApi.createSqliteFile() : connApi.pickSqliteFile());
       if (p) set("file", p);
     } catch (e) {
       toast.error(e);
@@ -874,8 +874,11 @@ export default function ConnEditor({
                       onChange={(e) => set("file", e.target.value)}
                       onKeyDown={onEnter}
                     />
-                    <Button type="button" icon={<FolderOpen size={14} />} onClick={pickFile}>
+                    <Button type="button" icon={<FolderOpen size={14} />} onClick={() => pickFile()}>
                       {t("editor.browse")}
+                    </Button>
+                    <Button type="button" icon={<FilePlus size={14} />} onClick={() => pickFile(true)} title={t("editor.createFileHint")}>
+                      {t("editor.createFile")}
                     </Button>
                   </div>
                 </Field>
@@ -1183,10 +1186,10 @@ export default function ConnEditor({
                     <>
                       <div className="flex items-start gap-3">
                         {!(search && f.searchAuth !== "basic" && !aws) && (
-                          <Field label={aws ? "Access Key ID" : t(principal ? "editor.mssql.appId" : "editor.user")} error={errors.user} className="min-w-0 flex-1">
+                          <Field label={aws ? "Access Key ID" : t(principal ? "editor.mssql.appId" : "editor.user")} error={errors.user} hint={f.kind === "clickhouse" ? t("editor.clickhouse.userHint") : undefined} className="min-w-0 flex-1">
                             <Input
                               mono
-                              placeholder={info?.caps.optionalUser && !(mssql && !noPassword) ? t("editor.userOptional") : undefined}
+                              placeholder={f.kind === "clickhouse" ? "default" : info?.caps.optionalUser && !(mssql && !noPassword) ? t("editor.userOptional") : undefined}
                               value={f.user}
                               invalid={!!errors.user}
                               onChange={(e) => set("user", e.target.value)}

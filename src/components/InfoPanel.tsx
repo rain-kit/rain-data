@@ -365,7 +365,7 @@ export default function InfoPanel({
       const num = (v: number | null, f: (n: number) => string) => (v === null ? "" : f(v));
       items = [
         ...where,
-        [t("objects.col.rows"), num(s.rows, formatNumber)],
+        [t("objects.col.rows"), s.noStats ? t("info.noStats") : num(s.rows, formatNumber)],
         [t("objects.col.dataSize"), num(s.dataSize, formatBytes)],
         [t("objects.col.indexSize"), num(s.indexSize, formatBytes)],
         [t("objects.col.engine"), s.engine],

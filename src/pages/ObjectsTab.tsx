@@ -24,7 +24,7 @@ interface Props {
   onFocus: (target: InfoTarget) => void;
 }
 
-type Col = keyof Omit<TableStat, "name" | "kind">;
+type Col = keyof Omit<TableStat, "name" | "kind" | "noStats">;
 
 /** 详细信息视图的列，所有行都没有值的列不显示。 */
 const COLUMNS: { key: Col; label: MessageKey; numeric?: boolean; format?: (v: number) => string }[] = [

@@ -621,11 +621,11 @@ mod tests {
         list.iter_mut().for_each(Connection::normalize);
         let (a, b) = (&list[0], &list[1]);
         assert_eq!(
-            (a.kind, a.host.as_str(), a.port, a.database.as_str()),
+            (a.kind, a.host.as_str(), a.port(), a.database.as_str()),
             (DbKind::Clickhouse, "ch", 8443, "logs")
         );
         assert_eq!(a.ssl.mode, SslMode::Require);
-        assert_eq!((b.host.as_str(), b.port), ("h", 8123));
+        assert_eq!((b.host.as_str(), b.port()), ("h", 8123));
         assert_eq!(b.ssl.mode, SslMode::Disable);
         assert_eq!(b.clickhouse.path, "/ch");
     }

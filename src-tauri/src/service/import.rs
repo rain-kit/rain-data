@@ -443,6 +443,7 @@ pub async fn run(
             key: &key,
             mode: req.mode,
             backslash_escapes,
+            types: &types,
             binary: &binary,
             bits: &bits,
         },

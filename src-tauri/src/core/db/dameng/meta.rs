@@ -554,9 +554,10 @@ impl DmSession {
             .iter()
             .filter_map(|r| text(r, 0).strip_prefix("MTAB$_").map(str::to_string))
             .collect();
+        // 没有收集过统计信息时 NUM_ROWS 为空，改用服务器记录的行数。
         let stats: HashMap<String, Row> = self
             .rows(&format!(
-                "SELECT TABLE_NAME, NUM_ROWS, TABLE_USED_PAGES(OWNER, TABLE_NAME) * PAGE() FROM ALL_TABLES \
+                "SELECT TABLE_NAME, COALESCE(NUM_ROWS, TABLE_ROWCOUNT(OWNER, TABLE_NAME)), TABLE_USED_PAGES(OWNER, TABLE_NAME) * PAGE() FROM ALL_TABLES \
                  WHERE OWNER = {o}{}",
                 only("TABLE_NAME", table)
             ))

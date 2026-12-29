@@ -273,7 +273,7 @@ async fn open_cluster(
             Ok(s) => s
                 .into_cluster((host.clone(), *port), connector.clone())
                 .await
-                .map_err(|e| error::DB_CONNECT_FAILED.cause(e)),
+                .map_err(|e| error::DB_CONNECT_FAILED.db(e)),
             Err(e) => Err(e),
         };
         match r {
@@ -309,7 +309,7 @@ async fn find_master(opts: &ConnectOptions, s: &SentinelOptions) -> ApiResult<Co
             session
                 .sentinel_master(&s.master)
                 .await
-                .map_err(|e| error::DB_CONNECT_FAILED.cause(e))
+                .map_err(|e| error::DB_CONNECT_FAILED.db(e))
         };
         let r = tokio::time::timeout(o.connect_timeout, ask)
             .await
@@ -398,7 +398,7 @@ fn connect_error(opts: &ConnectOptions, e: db::DbError) -> ApiError {
         None if opts.kind == DbKind::Oracle && db::oracle::client_missing(&e.message) => {
             error::ORACLE_CLIENT_MISSING.cause(e)
         }
-        None => error::DB_CONNECT_FAILED.cause(e),
+        None => error::DB_CONNECT_FAILED.db(e),
     }
 }
 
@@ -964,7 +964,7 @@ impl ConnService {
                 let info = s
                     .server_info()
                     .await
-                    .map_err(|e| error::DB_CONNECT_FAILED.cause(e))?;
+                    .map_err(|e| error::DB_CONNECT_FAILED.db(e))?;
                 let mode = if c.kv.sentinel.enabled() {
                     "sentinel".into()
                 } else {
@@ -993,7 +993,7 @@ impl ConnService {
         s.close().await;
         Ok(TestResult {
             elapsed_ms: begin.elapsed().as_millis() as u64,
-            server_version: version.map_err(|e| error::DB_CONNECT_FAILED.cause(e))?,
+            server_version: version.map_err(|e| error::DB_CONNECT_FAILED.db(e))?,
             mode: None,
             warnings: Vec::new(),
         })

@@ -34,6 +34,8 @@ pub struct SourceOptions {
     pub delimiter: String,
     /// CSV、Excel 的第一行是列名。
     pub header: bool,
+    /// CSV 里 NULL 的写法，和它完全相同的值读成 NULL；为空时不处理。
+    pub null_text: String,
     /// Excel 的工作表，为空时用第一个。
     pub sheet: String,
 }
@@ -147,7 +149,11 @@ fn read_csv(path: &Path, opts: &SourceOptions, sink: &mut dyn RowSink) -> Result
         }
         first = false;
         fill_names(&mut columns, rec.len());
-        let row: Row = rec.iter().map(|s| Some(s.to_string())).collect();
+        let null = |s: &str| !s.is_empty() && s == opts.null_text;
+        let row: Row = rec
+            .iter()
+            .map(|s| (!null(s)).then(|| s.to_string()))
+            .collect();
         if !sink.row(&columns, row, count.load(Ordering::Relaxed), total) {
             break;
         }
@@ -493,12 +499,14 @@ pub fn infer_type(kind: DbKind, values: &[Option<&str>]) -> String {
         (DbKind::Mssql, "float") => "float".into(),
         (DbKind::Mssql, _) if max <= 255 => "nvarchar(255)".into(),
         (DbKind::Mssql, _) => "nvarchar(max)".into(),
-        (DbKind::Clickhouse, "int") => "Int64".into(),
-        (DbKind::Clickhouse, "bigint") if max <= 76 => "Decimal(76, 0)".into(),
-        (DbKind::Clickhouse, "float") => "Float64".into(),
+        // ClickHouse 的列默认不能为空，写入 NULL 会悄悄变成空字符串或 0。
+        // 这里只看了开头的行，后面也可能有 NULL，所以都建成可以为空的。
+        (DbKind::Clickhouse, "int") => "Nullable(Int64)".into(),
+        (DbKind::Clickhouse, "bigint") if max <= 76 => "Nullable(Decimal(76, 0))".into(),
+        (DbKind::Clickhouse, "float") => "Nullable(Float64)".into(),
+        (DbKind::Clickhouse, _) => "Nullable(String)".into(),
         (DbKind::Sqlite, "int") => "INTEGER".into(),
         (DbKind::Sqlite, "float") => "REAL".into(),
-        (DbKind::Clickhouse, _) => "String".into(),
         (DbKind::Sqlite | DbKind::Redis | DbKind::Elasticsearch | DbKind::Opensearch, _) => {
             "TEXT".into()
         }
@@ -531,6 +539,8 @@ pub struct Target<'a> {
     pub key: &'a [String],
     pub mode: Mode,
     pub backslash_escapes: bool,
+    /// 和 columns 对应的列类型。SQL Server 按它转换 hierarchyid 和空间类型的文本，为空时都按文本写。
+    pub types: &'a [String],
     /// 和 columns 对应，是否为二进制列。为空时都按文本写。
     pub binary: &'a [bool],
     /// 和 columns 对应，是否为 MySQL 的 BIT 列。
@@ -560,7 +570,8 @@ impl Target<'_> {
                 return super::sql::dml::bin_literal(self.kind, &hex.to_ascii_uppercase());
             }
         }
-        super::sql::dml::text_literal(self.kind, s, self.backslash_escapes)
+        let ty = self.types.get(col).map_or("", String::as_str);
+        super::sql::dml::typed_literal(self.kind, ty, s, self.backslash_escapes)
     }
 
     fn q(&self, name: &str) -> String {
@@ -739,6 +750,7 @@ mod tests {
             key: &key,
             mode: Mode::Append,
             backslash_escapes: false,
+            types: &[],
             binary: &[],
             bits: &[],
         };
@@ -787,6 +799,21 @@ mod tests {
              WHEN MATCHED THEN UPDATE SET t.\"name\" = s.\"name\" \
              WHEN NOT MATCHED THEN INSERT (\"id\", \"name\") VALUES (s.\"id\", s.\"name\")"
         );
+        // 空间类型按导出时的写法还原，保留 SRID。
+        let types = ["int".to_string(), "geometry".to_string()];
+        t.kind = DbKind::Mssql;
+        t.table = "[dbo].[t]";
+        t.mode = Mode::Append;
+        t.types = &types;
+        let a: Row = vec![Some("1".into()), Some("SRID=3857;POINT (20 10)".into())];
+        let b: Row = vec![Some("2".into()), Some("POINT (1 2)".into())];
+        let c: Row = vec![Some("3".into()), None];
+        assert_eq!(
+            t.insert(&[&a, &b, &c]),
+            "INSERT INTO [dbo].[t] ([id], [name]) VALUES \
+             (N'1', geometry::STGeomFromText(N'POINT (20 10)', 3857)), \
+             (N'2', geometry::Parse(N'POINT (1 2)')), (N'3', NULL)"
+        );
     }
 
     fn temp(name: &str, data: &[u8]) -> std::path::PathBuf {
@@ -814,6 +841,17 @@ mod tests {
         assert_eq!(r.rows[0], [Some("1".into()), Some("a,b".into())]);
         assert_eq!(r.rows[1][1].as_deref(), Some("x\"y"));
         assert_eq!(r.rows[2], [Some("3".into()), None]);
+        let _ = std::fs::remove_file(p);
+
+        // NULL 的写法要完全相同才算，空的值仍是空字符串。
+        let p = temp("null.csv", b"a,b,c\n\\N,,x\\N\n");
+        let mut opts = opts;
+        assert_eq!(all(&p, &opts).rows[0][0].as_deref(), Some("\\N"));
+        opts.null_text = "\\N".into();
+        assert_eq!(
+            all(&p, &opts).rows[0],
+            [None, Some("".into()), Some("x\\N".into())]
+        );
         let _ = std::fs::remove_file(p);
 
         // GBK 编码、分号分隔、没有列名。
@@ -920,5 +958,14 @@ mod tests {
             "TEXT"
         );
         assert_eq!(infer_type(DbKind::Mysql, &[]), "VARCHAR(255)");
+        for (v, ty) in [
+            ("1", "Nullable(Int64)"),
+            ("12345678901234567890", "Nullable(Decimal(76, 0))"),
+            ("2.5", "Nullable(Float64)"),
+            ("x", "Nullable(String)"),
+        ] {
+            assert_eq!(infer_type(DbKind::Clickhouse, &[Some(v)]), ty);
+            assert!(create_table(DbKind::Clickhouse, "t", &[("a".into(), ty.into())]).is_some());
+        }
     }
 }

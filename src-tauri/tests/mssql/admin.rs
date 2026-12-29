@@ -63,6 +63,14 @@ pub async fn encrypted(c: &Containers) {
         let label = format!("{mode:?} ca={with_ca} strict={strict} tunnel={tunnel}");
         let id = f.save(conn);
         let r = f.pool.open(&id, None).await;
+        // SQL Server 2022 的 Linux / Docker 镜像即使配了证书也不接受 TDS 8.0。
+        // 证书本身有问题时也是这个错误，由前面同样校验证书、不用严格加密的一项检查。
+        let refused = |e: &rain_data::error::ApiError| e.msg.i18n == "err.mssql.tls";
+        if strict && good && r.as_ref().is_err_and(refused) {
+            eprintln!("跳过 {label}：当前服务器不接受严格加密（TDS 8.0）");
+            f.pool.close(&id);
+            continue;
+        }
         assert_eq!(r.is_ok(), good, "{label}: {:?}", r.err());
         if good {
             let tab = tab_on(&f, &id, "master").await;

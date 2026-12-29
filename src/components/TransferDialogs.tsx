@@ -594,7 +594,7 @@ export function ImportWizard({ target, table, onClose, onDone }: { target: ObjTa
   const { conn } = target;
   const [step, setStep] = useState(0);
   const [path, setPath] = useState("");
-  const [source, setSource] = useState<SourceOptions>({ format: "csv", encoding: "utf-8", delimiter: ",", header: true, sheet: "" });
+  const [source, setSource] = useState<SourceOptions>({ format: "csv", encoding: "utf-8", delimiter: ",", header: true, nullText: "\\N", sheet: "" });
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [tables, setTables] = useState<string[]>([]);
@@ -760,6 +760,9 @@ export function ImportWizard({ target, table, onClose, onDone }: { target: ObjTa
                   ]}
                   onChange={(delimiter) => setSource((s) => ({ ...s, delimiter }))}
                 />
+              </Field>
+              <Field label={t("transfer.nullText")} hint={t("transfer.nullTextHint")} className="col-span-2">
+                <Input mono value={source.nullText ?? ""} onChange={(e) => setSource((s) => ({ ...s, nullText: e.target.value }))} />
               </Field>
             </>
           )}

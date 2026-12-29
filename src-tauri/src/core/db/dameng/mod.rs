@@ -7,20 +7,21 @@ mod meta;
 mod users;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dm::{CertError, Connection, GmOptions, Reply, Tls, TlsOptions, Value, Verify};
-use tokio::net::TcpStream;
-use tokio::sync::Notify;
 
 use super::explain::{Plan, PlanNode};
 use super::postgres::tls_connector;
+use super::running::{RESPOND, Running, unresponsive};
 use super::{
     Canceller, Cell, Collect, Column, ColumnInfo, ColumnSource, ConnectOptions, DatabaseInfo,
     DbError, DbKind, DbObject, DbResult, Grid, LintInfo, ObjRef, Relation, ResultSink, Session,
     SslMode, TableStat, Variable, query_scalar, query_strings, read_pem,
 };
+use crate::core::net;
 use crate::core::schema::{
     DesignInfo, ForeignKeyDef, RoutineDef, SequenceDef, TableDef, UnitError, UserDef, UserInfo,
     UserItem, ViewDef,
@@ -169,47 +170,21 @@ fn normalize(sql: &str) -> &str {
     }
 }
 
-/// 正在执行的请求，取消时用。
-#[derive(Default)]
-struct Running {
-    /// 每执行一条语句加一，空闲时为 0，避免取消到下一条语句。
-    current: AtomicU64,
-    next: AtomicU64,
-    /// 要求停止，分批读取时据此不再读下一批。
-    stop: AtomicBool,
-    /// 没有权限取消时，直接放弃等待，断开连接。
-    abandon: Notify,
-}
-
-struct Guard(Arc<Running>);
-
-impl Running {
-    fn begin(self: &Arc<Self>) -> Guard {
-        self.stop.store(false, Ordering::SeqCst);
-        let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        self.current.store(n, Ordering::SeqCst);
-        Guard(self.clone())
-    }
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        self.0.current.store(0, Ordering::SeqCst);
-    }
-}
-
 struct DmCanceller {
     opts: ConnectOptions,
     session: Option<i64>,
     running: Arc<Running>,
+    /// 没有权限中断语句，放弃等待时说明原因。
+    denied: AtomicBool,
 }
 
 #[async_trait]
 impl Canceller for DmCanceller {
     /// 另开一条连接调用 SP_CANCEL_SESSION_OPERATION，会话保留。
     /// 它只有 DBA 能执行，没有权限时断开正在执行的会话，服务器会跟着停下并回滚。
+    /// 它也打断不了 DBMS_LOCK.SLEEP 这样的等待，过一会儿还没有停下时同样断开。
     async fn cancel(&self) -> DbResult<()> {
-        let n = self.running.current.load(Ordering::SeqCst);
+        let n = self.running.current();
         if n == 0 {
             return Ok(());
         }
@@ -219,7 +194,7 @@ impl Canceller for DmCanceller {
                 .session
                 .ok_or_else(|| DbError::new("unknown session id"))?;
             let mut c = open(&self.opts, false).await?;
-            let r = if self.running.current.load(Ordering::SeqCst) == n {
+            let r = if self.running.current() == n {
                 c.execute(&format!("SP_CANCEL_SESSION_OPERATION({id})"))
                     .await
                     .map(|_| ())
@@ -231,7 +206,10 @@ impl Canceller for DmCanceller {
             r
         }
         .await;
-        if r.is_err() && self.running.current.load(Ordering::SeqCst) == n {
+        let denied = r.is_err();
+        let wait = if denied { Duration::ZERO } else { RESPOND };
+        if !self.running.settled(n, wait).await {
+            self.denied.store(denied, Ordering::SeqCst);
             self.running.abandon.notify_waiters();
         }
         Ok(())
@@ -240,7 +218,7 @@ impl Canceller for DmCanceller {
 
 /// 连接服务器并登录。
 async fn open(o: &ConnectOptions, read_only: bool) -> DbResult<Connection> {
-    let tcp = TcpStream::connect((o.host.as_str(), o.port))
+    let tcp = net::connect(&o.host, o.port)
         .await
         .map_err(|e| DbError::lost(e.to_string()))?;
     let _ = tcp.set_nodelay(true);
@@ -332,6 +310,7 @@ impl DmSession {
                 opts: o.clone(),
                 session: conn.session_id(),
                 running: running.clone(),
+                denied: AtomicBool::new(false),
             }),
             running,
             manual: false,
@@ -349,7 +328,7 @@ impl DmSession {
         Ok(s)
     }
 
-    /// 发一次请求并等待。要求停止又没有权限取消时放弃等待，连接作废。
+    /// 发一次请求并等待。要求停止而服务器停不下来时放弃等待，连接作废。
     async fn request<T>(
         &mut self,
         sql: &str,
@@ -359,10 +338,14 @@ impl DmSession {
         let abandon = running.abandon.notified();
         let r = tokio::select! {
             r = f(&mut self.conn) => r.map_err(|e| convert(e, sql)),
-            _ = abandon => Err(DbError::lost("canceled").because(msg!(
-                "err.dameng.cancelDisconnected",
-                "已停止。当前用户没有权限只中断语句，连接已断开，没有提交的修改已回滚；授予 DBA 角色后可以保留连接"
-            ))),
+            _ = abandon => Err(if self.canceller.denied.load(Ordering::SeqCst) {
+                DbError::lost("canceled").because(msg!(
+                    "err.dameng.cancelDisconnected",
+                    "已停止。当前用户没有权限只中断语句，连接已断开，没有提交的修改已回滚；授予 DBA 角色后可以保留连接"
+                ))
+            } else {
+                unresponsive()
+            }),
         };
         if self.conn.is_broken() || r.as_ref().is_err_and(|e| e.connection_lost) {
             self.closed = true;

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aes::{Aes128, Aes256};
 use base64::Engine;
 use cipher::{BlockCipherDecrypt, KeyInit};
+use hmac::Mac;
 use ring::pbkdf2;
 use sm2::dsa::signature::{Signer, Verifier};
 use sm2::dsa::{Signature, SigningKey, VerifyingKey};
@@ -20,7 +21,7 @@ use x509_cert::der::{Decode, Encode, oid::ObjectIdentifier};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, SubjectAltName};
 
-use crate::tlcp::hmac_sm3;
+use crate::tlcp::mac;
 
 /// 签名时混入的默认用户标识。
 const DIST_ID: &str = "1234567812345678";
@@ -464,11 +465,18 @@ fn decrypt_key(der: &[u8], password: &str) -> Result<Vec<u8>> {
 }
 
 fn pbkdf2_sm3(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) {
+    // 要算几万轮，密钥只处理一次。
+    let keyed = mac(password);
+    let sum = |parts: &[&[u8]]| -> [u8; 32] {
+        let mut m = keyed.clone();
+        parts.iter().for_each(|p| m.update(p));
+        m.finalize().into_bytes().into()
+    };
     for (i, chunk) in out.chunks_mut(32).enumerate() {
-        let mut u = hmac_sm3(password, &[salt, &(i as u32 + 1).to_be_bytes()]);
+        let mut u = sum(&[salt, &(i as u32 + 1).to_be_bytes()]);
         let mut t = u;
         for _ in 1..rounds {
-            u = hmac_sm3(password, &[&u]);
+            u = sum(&[&u]);
             t.iter_mut().zip(u).for_each(|(a, b)| *a ^= b);
         }
         chunk.copy_from_slice(&t[..chunk.len()]);

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use tracing::warn;
 
 use crate::core::db::Canceller;
@@ -17,7 +18,20 @@ pub const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 #[derive(Default)]
 pub struct TaskCtl {
     stop: AtomicBool,
-    canceller: Mutex<Option<Arc<dyn Canceller>>>,
+    cancellers: Mutex<Vec<Arc<dyn Canceller>>>,
+}
+
+/// 释放时不再用这个会话取消，见 [`TaskCtl::add_canceller`]。
+pub struct CancelGuard<'a> {
+    ctl: &'a TaskCtl,
+    canceller: Arc<dyn Canceller>,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        let mut list = self.ctl.cancellers.lock().unwrap();
+        list.retain(|c| !Arc::ptr_eq(c, &self.canceller));
+    }
 }
 
 impl TaskCtl {
@@ -27,7 +41,17 @@ impl TaskCtl {
 
     /// 取消时用它中断正在执行的语句。
     pub fn set_canceller(&self, c: Arc<dyn Canceller>) {
-        *self.canceller.lock().unwrap() = Some(c);
+        *self.cancellers.lock().unwrap() = vec![c];
+    }
+
+    /// 同时用几个会话时各加一个，取消时都中断。
+    #[must_use]
+    pub fn add_canceller(&self, c: Arc<dyn Canceller>) -> CancelGuard<'_> {
+        self.cancellers.lock().unwrap().push(c.clone());
+        CancelGuard {
+            ctl: self,
+            canceller: c,
+        }
     }
 }
 
@@ -73,11 +97,11 @@ impl Tasks {
             return;
         };
         ctl.stop.store(true, Ordering::Relaxed);
-        let c = ctl.canceller.lock().unwrap().clone();
-        if let Some(c) = c
-            && let Err(e) = c.cancel().await
-        {
-            warn!(err = %e, "取消任务失败");
+        let list = ctl.cancellers.lock().unwrap().clone();
+        for r in join_all(list.iter().map(|c| c.cancel())).await {
+            if let Err(e) = r {
+                warn!(err = %e, "取消任务失败");
+            }
         }
     }
 }

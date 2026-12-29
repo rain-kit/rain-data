@@ -276,6 +276,29 @@ pub(super) fn alter(old: (&JobDef, &AgentDef), new: (&JobDef, &AgentDef)) -> R<O
             &[("job_name", job.clone()), ("step_id", id.to_string())],
         ));
     }
+    // 同一个作业里步骤不能重名：新名称还被后面的步骤占着时（如交换顺序），先把那一步改成临时的名称。
+    let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+    let used = |name: &str| {
+        let mut steps = oa.steps.iter().chain(&na.steps);
+        steps.any(|s| same(&s.name, name))
+    };
+    for (i, (o, s)) in oa.steps.iter().zip(&na.steps).enumerate() {
+        // 自己的名称没有变时是真的重名，留给数据库报错。
+        if !same(&o.name, &s.name) && na.steps[..i].iter().any(|s| same(&s.name, &o.name)) {
+            let mut name = format!("rd_step_{}", i + 1);
+            while used(&name) {
+                name.push('_');
+            }
+            out.push(call(
+                "sp_update_jobstep",
+                &[
+                    ("job_name", job.clone()),
+                    ("step_id", (i + 1).to_string()),
+                    ("step_name", lit(&name)),
+                ],
+            ));
+        }
+    }
     for (i, s) in na.steps.iter().enumerate() {
         let last = i + 1 == m;
         match oa.steps.get(i) {

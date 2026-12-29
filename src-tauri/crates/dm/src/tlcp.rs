@@ -84,11 +84,11 @@ impl TryRng for Random {
 
 impl TryCryptoRng for Random {}
 
-fn mac(key: &[u8]) -> Hmac<Sm3> {
+pub(crate) fn mac(key: &[u8]) -> Hmac<Sm3> {
     <Hmac<Sm3> as hmac::KeyInit>::new_from_slice(key).expect("any key length")
 }
 
-pub(crate) fn hmac_sm3(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+fn hmac_sm3(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut m = mac(key);
     parts.iter().for_each(|p| m.update(p));
     m.finalize().into_bytes().into()

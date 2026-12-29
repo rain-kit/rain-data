@@ -75,7 +75,11 @@ pub(super) fn column(m: &ColumnMetadata) -> Column {
         T::Json => "json".into(),
         T::Vector => "vector".into(),
         T::SsVariant => "sql_variant".into(),
-        T::Udt => "udt".into(),
+        T::Udt => m
+            .type_info
+            .udt_info()
+            .map(|u| u.type_name().to_string())
+            .unwrap_or_else(|| "udt".into()),
         _ => String::new(),
     };
     Column {
@@ -156,8 +160,10 @@ fn float(v: f64, short: String, exp: String) -> String {
 
 fn utf16(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     let s = String::from_utf16_lossy(&units);
     match s.strip_prefix('\u{feff}') {
@@ -166,11 +172,11 @@ fn utf16(bytes: &[u8]) -> String {
     }
 }
 
-pub(super) fn cell(v: ColumnValues, limit: usize) -> Cell {
+pub(super) fn cell(v: ColumnValues, m: Option<&ColumnMetadata>, limit: usize) -> Cell {
     use ColumnValues as V;
     Cell::Text(match v {
         V::Null => return Cell::Null,
-        V::Bytes(b) => return Cell::bin_upto(&b, limit),
+        V::Bytes(b) => return udt_or_bin(&b, m, limit),
         V::TinyInt(n) => n.to_string(),
         V::SmallInt(n) => n.to_string(),
         V::Int(n) => n.to_string(),
@@ -229,6 +235,23 @@ pub(super) fn cell(v: ColumnValues, limit: usize) -> Cell {
     })
 }
 
+fn udt_or_bin(bytes: &[u8], m: Option<&ColumnMetadata>, limit: usize) -> Cell {
+    let name = m
+        .and_then(|m| m.type_info.udt_info())
+        .map(|u| u.type_name())
+        .unwrap_or("");
+    let text = match name {
+        "hierarchyid" => super::udt::hierarchyid(bytes),
+        "geography" => super::udt::spatial(bytes, true),
+        "geometry" => super::udt::spatial(bytes, false),
+        _ => None,
+    };
+    match text {
+        Some(s) => Cell::Text(s),
+        None => Cell::bin_upto(bytes, limit),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use mssql_tds::datatypes::column_values::{
@@ -238,7 +261,7 @@ mod tests {
     use super::*;
 
     fn text(v: ColumnValues) -> String {
-        match cell(v, 64) {
+        match cell(v, None, 64) {
             Cell::Text(s) => s,
             c => panic!("{c:?}"),
         }

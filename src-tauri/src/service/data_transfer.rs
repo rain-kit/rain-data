@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tokio::sync::mpsc;
@@ -313,6 +314,7 @@ fn target_of(opts: &TransferOptions, table_opts: &[TableOpt], name: &str) -> Str
 }
 
 /// 转换各表的定义。defs 按 table_order 排好序；used 是目标里已有的索引、约束等名称（小写）。
+#[allow(clippy::too_many_arguments)]
 fn plan(
     from: DbKind,
     to: DbKind,
@@ -512,15 +514,11 @@ pub(crate) struct Cancellers(pub(crate) Vec<Arc<dyn Canceller>>);
 #[async_trait]
 impl Canceller for Cancellers {
     async fn cancel(&self) -> DbResult<()> {
-        let mut first = Ok(());
-        for c in &self.0 {
-            if let Err(e) = c.cancel().await
-                && first.is_ok()
-            {
-                first = Err(e);
-            }
-        }
-        first
+        // 同时发出：等一边停下可能要几秒。
+        join_all(self.0.iter().map(|c| c.cancel()))
+            .await
+            .into_iter()
+            .collect()
     }
 }
 
@@ -598,6 +596,8 @@ struct TableWrite {
     head: String,
     convs: Vec<Conv>,
     families: Vec<Family>,
+    /// 目标列的类型。
+    types: Vec<String>,
     batch: Vec<String>,
     bytes: usize,
     /// 已读取的行数，出错时据此报告行号。
@@ -674,7 +674,7 @@ impl Engine<'_> {
     }
 
     fn scope(&self) -> Scope<'_> {
-        // 写文件时不带库名，在哪个库里执行就写入哪个库；PostgreSQL 带上模式。
+        // 写文件时不带库名，在哪个库里执行就写入哪个库；PostgreSQL、SQL Server 带上模式。
         let database = if self.file() {
             ""
         } else {
@@ -1229,7 +1229,7 @@ impl Engine<'_> {
         }
     }
 
-    fn value(&self, c: Cell, fam: Family, s: &mut String) {
+    fn value(&self, c: Cell, fam: Family, ty: &str, s: &mut String) {
         match c {
             Cell::Null => s.push_str("NULL"),
             Cell::Bin { hex, .. } => s.push_str(&bin_literal(self.to, &hex)),
@@ -1240,7 +1240,7 @@ impl Engine<'_> {
             {
                 s.push_str(&v)
             }
-            Cell::Text(v) => s.push_str(&self.lit(&v)),
+            Cell::Text(v) => s.push_str(&dml::typed_literal(self.to, ty, &v, self.backslash)),
         }
     }
 
@@ -1354,6 +1354,7 @@ impl Engine<'_> {
                     self.value(
                         c,
                         w.families.get(i).copied().unwrap_or(Family::Other),
+                        w.types.get(i).map_or("", String::as_str),
                         &mut s,
                     );
                 }
@@ -1388,7 +1389,7 @@ impl Engine<'_> {
         let name = p.target.name.clone();
         let target = self.tname(&name);
         // 目标列：新建的表按转换后的定义，已有的表按目标里实际的列。
-        let mut cols: Vec<(&ColumnMap, String, Family)> = Vec::new();
+        let mut cols: Vec<(&ColumnMap, String, String)> = Vec::new();
         let identity = if existed {
             let (db, schema) = (self.target.database.clone(), self.target.schema.clone());
             let info = match self
@@ -1420,7 +1421,7 @@ impl Engine<'_> {
                         info.iter()
                             .find(|c| c.name.eq_ignore_ascii_case(&m.target) && !c.generated)
                     }) {
-                    Some(c) => cols.push((m, c.name.clone(), family(self.to, &c.type_name))),
+                    Some(c) => cols.push((m, c.name.clone(), c.type_name.clone())),
                     None => self.entry(
                         Level::Warn,
                         msg!(
@@ -1443,7 +1444,7 @@ impl Engine<'_> {
                     .iter()
                     .find(|c| c.name == m.target)
                     .map_or("", |c| c.data_type.as_str());
-                cols.push((m, m.target.clone(), family(self.to, ty)));
+                cols.push((m, m.target.clone(), ty.to_string()));
             }
             p.target.columns.iter().any(|c| c.auto_increment)
         };
@@ -1496,7 +1497,8 @@ impl Engine<'_> {
                     }
                 })
                 .collect(),
-            families: cols.iter().map(|(.., f)| *f).collect(),
+            families: cols.iter().map(|(.., t)| family(self.to, t)).collect(),
+            types: cols.iter().map(|(.., t)| t.clone()).collect(),
             batch: Vec::new(),
             bytes: 0,
             read: 0,
@@ -2282,12 +2284,17 @@ pub async fn run(
     }
     ctl.set_canceller(Arc::new(Cancellers(cancellers)));
 
+    let mut target = req.target.clone();
+    // SQL Server 调用标量函数必须写模式名，写成文件时不能去掉，用源的模式。
+    if file && from == DbKind::Mssql && to == DbKind::Mssql && target.schema.is_empty() {
+        target.schema = req.source.schema.clone();
+    }
     let mut eng = Engine {
         out,
         from,
         to,
         source: &req.source,
-        target: &req.target,
+        target: &target,
         opts: &req.options,
         ctl,
         channel,

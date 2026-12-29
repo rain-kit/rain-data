@@ -1,6 +1,6 @@
 # 待办：接入更多数据库
 
-已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Oracle、达梦、SQL Server、ClickHouse、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。MongoDB 还没有排版本。Elasticsearch / OpenSearch 还有下面没勾上的 P2；Oracle（[v0.2.0](./v0.2.0.md)）、达梦（[v0.2.1](./v0.2.1.md)）、SQL Server（[v0.2.3](./v0.2.3.md)）和 ClickHouse（[v0.2.4](./v0.2.4.md)）的功能已经写完，链接是各版本的开发计划，接下来按 [v0.2x测试.md](./v0.2x测试.md) 统一测试。
+已支持 MySQL（含 MariaDB）、PostgreSQL、SQLite、Oracle、达梦、SQL Server、ClickHouse、Redis、Elasticsearch 和 OpenSearch。MariaDB 使用 MySQL 连接，驱动按服务器版本区分。MongoDB 还没有排版本。Elasticsearch / OpenSearch 还有下面没勾上的 P2。Oracle、达梦、SQL Server 和 ClickHouse 的功能已经写完，0.2 到此结束；还没测完和没有环境的项见文末。
 
 优先级：**P0** 该数据库首个版本必须有；**P1** 随后补齐；**P2** 有需求再做。Oracle、达梦、SQL Server 和 ClickHouse 例外：每种数据库的 P0、P1、P2 在同一个版本里全部做完，才开始下一种，优先级只表示先做哪个。
 
@@ -13,7 +13,7 @@
 
 ## Oracle
 
-`odpic-sys`（ODPI-C）；官方的 `oracledb` 不需要 Instant Client，等它能取消语句、保留时区后再换。12c 及以上。v0.2.0 已经做完下面全部功能；12c、19c 和 macOS 还没有在真实环境里验证。不随安装包附带 Instant Client（许可），连接页检测本机是否已安装并给出下载指引。
+`odpic-sys`（ODPI-C）；官方的 `oracledb` 不需要 Instant Client，等它能取消语句、保留时区后再换。12c 及以上。功能已经做完，在 Oracle 23ai 上测过；12c、19c 和 macOS 还没有在真实环境里验证。不随安装包附带 Instant Client（许可），连接页检测本机是否已安装并给出下载指引。
 
 - [x] P0 主机、端口（默认 1521）、服务名或 SID；用户名密码，角色（默认 / SYSDBA / SYSOPER）
 - [x] P0 SSH 隧道、HTTP / SOCKS5 代理
@@ -47,7 +47,7 @@
 
 ## 达梦
 
-在 `dm-rust`（纯 Rust，不用安装客户端）的基础上修改。只支持 DM8。v0.2.1 已经写完下面全部功能，还没有统一测试，见 [v0.2x测试.md](./v0.2x测试.md)。
+在 `dm-rust`（纯 Rust，不用安装客户端）的基础上修改。只支持 DM8。功能已经做完，在 8.1.4.6 上测过，其他版本还没有验证。
 
 - [x] P0 主机、端口（默认 5236）、用户名密码、默认模式；SSL，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
 - [x] P0 对象树：模式 → 表、视图、物化视图、函数、存储过程、触发器、序列，按需加载；查看 DDL
@@ -69,7 +69,7 @@
 
 ## SQL Server
 
-`mssql-tds`（微软维护的 TDS 驱动）。2012 及以上、Azure SQL Database。v0.2.3 已经写完下面全部功能，还没有连过真实的服务器，见 [v0.2x测试.md](./v0.2x测试.md)。
+`mssql-tds`（微软维护的 TDS 驱动）。2012 及以上、Azure SQL Database。功能已经做完，在 Docker 里的 2017、2019、2022 上测过。2012 到 2016、Azure、Windows 域和 Microsoft Entra ID 还没有验证。
 
 - [x] P0 主机、端口（默认 1433）、实例名（SQL Server Browser 的 UDP 1434）；SQL Server 身份验证
 - [x] P0 加密：关闭 / 优先 / 必须，信任服务器证书，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
@@ -101,7 +101,7 @@
 
 ## ClickHouse
 
-HTTP 接口。v0.2.4 已经写完下面全部功能，还没有测试，见 [v0.2x测试.md](./v0.2x测试.md)。`UPDATE` / `DELETE` 是异步变更，界面要提示，默认只读，打开编辑后才能改。
+HTTP 接口。功能已经做完，在 26.8 和 26.3 上测过。`UPDATE` / `DELETE` 是异步变更，界面要提示，默认只读，打开编辑后才能改。
 
 - [x] P0 HTTP / HTTPS，用户名密码，SSH 隧道
 - [x] P0 对象树：数据库 → 表、视图、物化视图、字典
@@ -195,9 +195,50 @@ HTTP 接口。v0.2.4 已经写完下面全部功能，还没有测试，见 [v0.
 | MongoDB | Docker `mongo`（单节点 + 三节点副本集） |
 
 - [x] Oracle：`/` 拆分、`DBMS_OUTPUT` 的顺序、`NUMBER` 精度和 `TIMESTAMP WITH TIME ZONE` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
-- [ ] 达梦：`/` 拆分、消息的顺序、`DECIMAL` 精度和带时区的时间往返、取消（DBA 和普通用户）、GB18030 实例的中文和表情符号往返
-- [ ] SQL Server：`GO` 拆分、多结果集和消息的顺序、`datetimeoffset` 和 `uniqueidentifier` 往返，以及与 MySQL、PostgreSQL、SQLite 两两互传
-- [ ] ClickHouse：嵌套类型、`Decimal256`、`DateTime64` 往返，返回一部分结果后出错，变更完成后逐值比较
+- [x] 达梦：`/` 拆分、消息的顺序、`DECIMAL` 精度和带时区的时间往返、取消（DBA 和普通用户）、GB18030 实例 — 2026-12-29，8.1.4.6。生僻字和表情符号还没有单独测
+- [x] SQL Server：`GO` 拆分、多结果集和消息的顺序、`datetimeoffset` 和 `uniqueidentifier` 往返，以及与 MySQL、PostgreSQL、SQLite 互传 — 2026-12-29，2017 / 2019 / 2022。与 Oracle、达梦互传还没有测
+- [x] ClickHouse：嵌套类型、`Decimal256`、`DateTime64` 往返，返回一部分结果后出错，变更完成后逐值比较 — 2026-12-29，26.8 / 26.3
 - [x] Elasticsearch、OpenSearch：`keyword` 与 `text`、`date`、`nested`、`geo_point` 往返，`search_after` 分页；Elasticsearch 7.10.2 OSS 和 OpenSearch 1.x 再测没有 PIT 时的翻页上限；OpenSearch 再测 SQL、PPL
 - [x] Elasticsearch、OpenSearch：导出（没有 PIT 时用 `scroll`）和 `_bulk` 导入的往返
 - [ ] MongoDB：`ObjectId`、`Long`、`Decimal128`、`Date`、`Binary`、嵌套文档和数组往返
+
+## 0.2 结束后仍未做
+
+功能代码已经写完，下面这些没有做完，不再为 0.2 改代码。
+
+没有环境，确认有了再测：
+
+- [ ] Oracle 12c、19c；macOS 和 Linux 桌面上的 Instant Client
+- [ ] 达梦 8.1.4.6 以外的版本
+- [ ] SQL Server 2012 到 2016、Azure SQL Database、Windows 域账户、Microsoft Entra ID
+- [ ] ClickHouse Cloud，以及 26.3 以前的版本
+- [ ] Windows ARM64、macOS、Linux 安装包
+
+还没有测的：
+
+- [ ] 推送后 CI 的 `check`、`oracle`、`dameng`、`mssql`、`clickhouse`
+- [ ] 达梦驱动客户端证书 live（`DM_TEST_TLCP`）
+- [ ] 语句美化后能执行，再美化一次不变（MySQL 的 `DELIMITER`、PostgreSQL 的 `$$` 和 `BEGIN ATOMIC`、SQLite 触发器，以及四种新数据库）
+- [ ] 批量执行：出错时继续、合并发送、关闭自动提交；出错语句在一批的开头、中间和结尾；SQL Server 带 `GO`，Oracle 和达梦带 `/`
+- [ ] 四种新数据库的边界值、空行、五种格式导出再导入、复制成 INSERT
+- [ ] 导入 JSON、Excel、GBK 和带 BOM 的 UTF-8；中途停止和坏行回滚
+- [ ] 只读连接上每个写入入口，以及藏在注释、大小写和多条语句里的写入
+- [ ] SQL Server 和 ClickHouse 的低权限账户
+- [ ] SQL Server 与 Oracle、达梦互传；自增列、分区表和临时表传到其他数据库；外键互相引用、表名超长、目标表已存在
+- [ ] 数据同步：键只差大小写、空格或重音；比较之后源或目标被改过；停止或断开后重跑
+- [ ] 达梦、SQL Server、ClickHouse 的百万行性能；十万行五十列的滚动；几千张表的对象树
+- [ ] 断开网络、并发标签、长时间放置、睡眠唤醒、反复开关连接
+- [ ] 用真实的 Navicat `.ncx` 和 DBeaver `data-sources.json` 导入四种新数据库的连接
+- [ ] 应用内更新页显示这个版本的说明
+- [ ] 系统缩放 150%
+- [ ] ClickHouse 两个分片、每个分片两个副本的小集群
+
+已知现象，这次不改：
+
+- [ ] 关闭连接只有标签正在执行或有未提交修改时才确认。上次没有弹出确认框，标题没有核对到
+- [ ] 停止执行默认没有快捷键
+- [ ] SQL Server 同库数据同步结果相同时，「下一步」仍可点，没有复现步骤
+- [ ] 更新日志还没有写：ClickHouse 导入向导新建表的列可以为空；达梦国密私钥密码会保存。已经保存过的达梦连接要重新填一次私钥密码
+- [ ] 达梦不同字符集的实例之间，含非 ASCII 字符的 `CHAR` 主键在数据同步时对不上
+- [ ] 达梦和 Oracle 互传时，`INTERVAL` 存成文本
+- [ ] 达梦非安全版本不能登录 SYSSSO

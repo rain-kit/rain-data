@@ -110,6 +110,31 @@ fn unquote(s: &str) -> String {
     out
 }
 
+/// 去掉对本库对象的引用前面的库名，转储的文件才能还原到别的库。objects 是本库的对象名。
+pub fn strip_database(
+    sql: &str,
+    database: &str,
+    objects: &std::collections::HashSet<String>,
+) -> String {
+    let toks = tokens(sql);
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    for (i, w) in toks.windows(3).enumerate() {
+        let [db, dot, name] = w else { continue };
+        if dot.text == "."
+            && (i == 0 || toks[i - 1].text != ".")
+            && !db.text.starts_with('\'')
+            && unquote(db.text) == database
+            && objects.contains(&unquote(name.text))
+        {
+            out.push_str(&sql[at..db.start]);
+            at = name.start;
+        }
+    }
+    out.push_str(&sql[at..]);
+    out
+}
+
 /// 建表语句里数据字典没有给出的部分。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Create {
@@ -627,6 +652,19 @@ mod tests {
         assert_eq!(fixed_changed(&old, &new), None);
         new.merge_tree.order_by = "(id, a)".into();
         assert_eq!(fixed_changed(&old, &new), Some("ORDER BY"));
+    }
+
+    #[test]
+    fn strip() {
+        let objects = ["t", "v", "to"].map(String::from).into();
+        let f = |s: &str| strip_database(s, "d", &objects);
+        assert_eq!(
+            f(
+                "CREATE MATERIALIZED VIEW d.v TO `d`.`to` AS SELECT d.x, 'd.t' FROM d.t JOIN e.t ON e.d.t = 1"
+            ),
+            "CREATE MATERIALIZED VIEW v TO `to` AS SELECT d.x, 'd.t' FROM t JOIN e.t ON e.d.t = 1"
+        );
+        assert_eq!(f("SELECT 1"), "SELECT 1");
     }
 
     #[test]

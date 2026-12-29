@@ -218,6 +218,8 @@ export const connApi = {
   kinds: () => invoke<KindInfo[]>("conn_kinds"),
   /** 选择 SQLite 数据库文件，取消时返回 null。 */
   pickSqliteFile: () => invoke<string | null>("pick_sqlite_file"),
+  /** 选择位置并新建空的 SQLite 数据库文件，取消时返回 null。 */
+  createSqliteFile: () => invoke<string | null>("create_sqlite_file"),
   /** 选择 Oracle Instant Client 所在的目录，取消时返回 null。 */
   pickOracleClient: () => invoke<string | null>("pick_oracle_client"),
   /** 选择 Oracle 钱包所在的目录，取消时返回 null。 */

@@ -376,7 +376,7 @@ impl DbPool {
         tauri::async_runtime::spawn(async move {
             t.cancel().await;
             let s = t.state.lock().await.session.take();
-            // Oracle 的取消句柄也引用着连接，不清掉时别处还拿着标签就断不开。
+            // 取消句柄里有另开连接要用的转发端口，不清掉时别处还拿着标签就一直占着。
             t.canceller.lock().unwrap().take();
             if let Some(s) = s {
                 s.close().await;

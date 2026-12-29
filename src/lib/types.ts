@@ -434,7 +434,7 @@ export interface SslConfig {
   /** PKCS#12（.p12 / .pfx）或 PEM 证书。 */
   certFile?: string;
   keyFile?: string;
-  /** PKCS#12 的密码，只在保存请求里出现。 */
+  /** PKCS#12、达梦的国密私钥或 Oracle 钱包的密码，只在保存请求里出现。 */
   password?: string;
 }
 
@@ -574,6 +574,8 @@ export interface TableStat {
   kind: ObjectKind | null;
   /** 估计的行数。 */
   rows: number | null;
+  /** 行数来自统计信息，而这张表还没有收集过。 */
+  noStats: boolean;
   dataSize: number | null;
   indexSize: number | null;
   engine: string;
@@ -1681,6 +1683,8 @@ export interface ExportReq {
   options: ExportOptions;
   /** 导出查询结果：重新执行这条只读语句。 */
   sql?: string;
+  /** 语句返回多个结果集时导出第几个，从 0 开始。 */
+  result?: number;
   table?: TableSource;
   /** SQL 格式 INSERT 语句里的表名，导出查询结果时用。 */
   insertTable?: string;
@@ -2203,6 +2207,8 @@ export interface SourceOptions {
   encoding: string;
   delimiter: string;
   header: boolean;
+  /** CSV 里 NULL 的写法，不填时不处理。 */
+  nullText?: string;
   sheet: string;
 }
 

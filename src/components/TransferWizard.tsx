@@ -202,6 +202,8 @@ export function EndPicker({
         <Field label={t(conn.caps.databasesAreSchemas ? "transfer.schema" : "transfer.database")}>
           <Select
             value={value.database}
+            searchPlaceholder={dbOptions.length > 8 ? t("choice.search") : undefined}
+            emptyText={t("choice.none")}
             options={databaseOptions(dbOptions, value.database, sameName, {
               idle: conn.caps.databasesAreSchemas
                 ? t(opened && !databases.length ? "transfer.noSchema" : "transfer.pickSchema")
@@ -214,7 +216,13 @@ export function EndPicker({
       )}
       {conn?.caps.schemas && (!conn.caps.databases || value.database) && (
         <Field label={t("transfer.schema")}>
-          <Select value={value.schema} options={withValue(schemas, value.schema).map((s) => ({ value: s, label: s }))} onChange={(schema) => onChange({ schema })} />
+          <Select
+            value={value.schema}
+            searchPlaceholder={schemas.length > 8 ? t("choice.search") : undefined}
+            emptyText={t("choice.none")}
+            options={withValue(schemas, value.schema).map((s) => ({ value: s, label: s }))}
+            onChange={(schema) => onChange({ schema })}
+          />
         </Field>
       )}
     </div>

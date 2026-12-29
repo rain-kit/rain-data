@@ -53,8 +53,10 @@ pub fn validate(kind: DbKind, t: &TableDef) -> R<()> {
             return Err(msg!("err.design.columnDuplicate", "列名 {name} 重复", name));
         }
         seen.push(name.to_string());
-        // SQLite 的列可以没有类型。
-        if c.data_type.trim().is_empty() && kind != DbKind::Sqlite {
+        // SQLite 的列可以没有类型，SQL Server 计算列的类型由表达式决定。
+        let untyped =
+            kind == DbKind::Sqlite || (kind == DbKind::Mssql && !c.generated.trim().is_empty());
+        if c.data_type.trim().is_empty() && !untyped {
             return Err(msg!("err.design.typeEmpty", "列 {name} 没有类型", name));
         }
     }

@@ -72,6 +72,9 @@ enum Event {
 impl SqliteSession {
     pub async fn open(o: &ConnectOptions) -> DbResult<Self> {
         let path = o.file.clone();
+        // 不自动创建：路径写错或文件移走时，会悄悄变成一个空的数据库。
+        let name = path.display().to_string();
+        let missing = !name.starts_with("file:") && name != ":memory:" && !path.exists();
         let mode = if o.read_only {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
@@ -85,7 +88,14 @@ impl SqliteSession {
         })
         .await
         .map_err(join_error)?
-        .map_err(convert)?;
+        .map_err(|e| match convert(e) {
+            e if missing => e.because(msg!(
+                "err.sqlite.fileMissing",
+                "数据库文件不存在：{file}。要新建数据库，请在连接编辑窗口的“数据库文件”旁边点“新建”",
+                file = name
+            )),
+            e => e,
+        })?;
         let canceller = Arc::new(SqliteCanceller(conn.get_interrupt_handle()));
         Ok(SqliteSession {
             conn: Arc::new(Mutex::new(conn)),

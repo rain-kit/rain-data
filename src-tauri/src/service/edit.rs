@@ -94,7 +94,7 @@ struct ColumnFacts {
 }
 
 /// SQLite 和 ClickHouse 修改为默认值时要写出默认值表达式，其他数据库直接用 DEFAULT，不用查。
-/// ClickHouse 还要看列的类型。
+/// ClickHouse 还要看列的类型；SQL Server 写回 hierarchyid、geography、geometry 时也要看类型。
 async fn column_facts(
     pool: &DbPool,
     tab: &Tab,
@@ -103,7 +103,10 @@ async fn column_facts(
     table: &str,
 ) -> ApiResult<ColumnFacts> {
     let mut out = ColumnFacts::default();
-    if !matches!(tab.kind, DbKind::Sqlite | DbKind::Clickhouse) {
+    if !matches!(
+        tab.kind,
+        DbKind::Sqlite | DbKind::Clickhouse | DbKind::Mssql
+    ) {
         return Ok(out);
     }
     let columns = pool.columns(&tab.conn_id, database, schema, table).await?;
@@ -208,8 +211,8 @@ fn sets_identity(kind: DbKind, change: &Change, auto: &HashSet<String>) -> bool 
 }
 
 /// 执行一条 INSERT，带回新行在 returning 列上的值。
-/// PostgreSQL 和 SQLite 用 RETURNING，SQL Server 用 OUTPUT；MySQL 和有触发器的 SQL Server 表取写入的值，
-/// 用默认值的自增列取 LAST_INSERT_ID()、SCOPE_IDENTITY()，其他用默认值的列不知道值。
+/// PostgreSQL 和 SQLite 用 RETURNING，SQL Server 用 OUTPUT；有触发器的 SQL Server 表按标识列读回这一行。
+/// MySQL 和没有标识列的 SQL Server 表取写入的值，用默认值的自增列取 LAST_INSERT_ID()，其他用默认值的列不知道值。
 #[allow(clippy::too_many_arguments)]
 async fn insert_returning(
     s: &mut dyn Session,
@@ -301,6 +304,23 @@ async fn insert_returning(
         s.execute(&sql, &mut c).await?;
         if let Some(Cell::Text(id)) = c.0.and_then(|r| r.into_iter().next()) {
             last_id = Some(id);
+        }
+        // 没有写的列用了默认值，触发器也可能改过写入的值：有标识列时按它读回这一行。
+        if let (Some(id), Some(col)) = (&last_id, auto.iter().next()) {
+            let cols: Vec<String> = returning.iter().map(|c| kind.quote_ident(c)).collect();
+            let sql = format!(
+                "SELECT {} FROM {table} WHERE {} = {id}",
+                cols.join(", "),
+                kind.quote_ident(col)
+            );
+            let mut c = Collect::with_limit(2);
+            c.binary = Some(usize::MAX);
+            s.execute(&sql, &mut c).await?;
+            return Ok(if c.rows.len() == 1 {
+                c.rows.pop()
+            } else {
+                None
+            });
         }
     } else if kind != DbKind::Mysql {
         let cols = returning

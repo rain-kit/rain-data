@@ -22,7 +22,6 @@ use serde::de::Error as _;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 
 use crate::core::db::{ConnectOptions, DbError, DbResult, SslMode};
 use crate::core::forward::Forwarder;
@@ -749,7 +748,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// 连接服务器，需要时加上 TLS。
 async fn open_stream(o: &ConnectOptions) -> DbResult<Box<dyn Stream>> {
-    let tcp = TcpStream::connect((o.host.as_str(), o.port))
+    let tcp = crate::core::net::connect(&o.host, o.port)
         .await
         .map_err(|e| DbError::new(format!("{}:{}: {e}", o.host, o.port)))?;
     let _ = tcp.set_nodelay(true);

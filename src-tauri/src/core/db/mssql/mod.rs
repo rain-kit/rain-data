@@ -6,6 +6,7 @@
 mod jobs;
 mod meta;
 mod plan;
+mod udt;
 mod users;
 mod value;
 
@@ -462,8 +463,8 @@ impl MssqlSession {
     /// 读出当前的结果集。返回 false 表示不再需要后面的内容，请求已经停止。
     async fn result(&mut self, sql: &str, sink: &mut dyn ResultSink) -> DbResult<bool> {
         let limit = sink.binary_limit();
-        let columns = self.client.get_metadata().iter().map(value::column);
-        let columns: Vec<Column> = columns.collect();
+        let meta = self.client.get_metadata().clone();
+        let columns: Vec<Column> = meta.iter().map(value::column).collect();
         sink.columns(columns).await;
         let mut rows = Vec::new();
         let mut wanted = true;
@@ -473,7 +474,12 @@ impl MssqlSession {
                     if !wanted {
                         continue;
                     }
-                    rows.push(r.into_iter().map(|v| value::cell(v, limit)).collect());
+                    rows.push(
+                        r.into_iter()
+                            .zip(meta.iter())
+                            .map(|(v, m)| value::cell(v, Some(m), limit))
+                            .collect(),
+                    );
                     if rows.len() >= BATCH_ROWS {
                         wanted = sink.rows(std::mem::take(&mut rows)).await;
                         // 只有一条查询时直接停止；批次里还有别的语句时要读完，否则后面的不会执行。

@@ -1,6 +1,7 @@
 //! PostgreSQL：执行用简单查询协议，拿到服务器格式化好的文本；返回行的语句先 prepare 一次取列类型。
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,6 +19,7 @@ use super::{
     TableStat, ValueKind, Variable, query_grid, query_variables, read_pem, terminate,
 };
 use crate::core::forward::Forwarder;
+use crate::core::net;
 use crate::core::schema::{
     Charset, CheckDef, Collation, ColumnDef, DatabaseOptions, DefaultGrant, DefaultInfo,
     DefaultObject, DesignInfo, FK_RULES, ForeignKeyDef, Grant, GrantLevel, IndexDef, IndexPart,
@@ -200,7 +202,23 @@ impl PgSession {
             cfg.options("-c default_transaction_read_only=on");
         }
         let tls = tls(&o.ssl)?;
-        let (client, connection) = cfg.connect(tls.clone()).await.map_err(convert)?;
+        // 取消语句时用的也是连上的这个地址。
+        let connected = match net::choices(&o.host, o.port).await {
+            Some((addrs, wait)) => {
+                let attempt = |a: SocketAddr| {
+                    let (mut cfg, tls) = (cfg.clone(), tls.clone());
+                    async move { cfg.hostaddr(a.ip()).connect(tls).await }
+                };
+                let fatal = |e: &tokio_postgres::Error| e.as_db_error().is_some();
+                net::race(addrs, wait, attempt, fatal).await
+            }
+            None => None,
+        };
+        let (client, connection) = match connected {
+            Some(r) => r,
+            None => cfg.connect(tls.clone()).await,
+        }
+        .map_err(convert)?;
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
         tokio::spawn(async move {

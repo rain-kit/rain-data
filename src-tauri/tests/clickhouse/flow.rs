@@ -270,7 +270,8 @@ async fn failures(f: &Fixture, id: &str) {
     let sql = "SELECT '中', 1 +* 2";
     let ev = f.run(&tab.id, sql, 100).await;
     let err = &of_type(&ev, "error")[0]["error"];
-    let at = sql[..sql.find('*').unwrap()].encode_utf16().count();
+    // `*` 可以当作表达式，服务器报的是它后面的 `2`。
+    let at = sql[..sql.find('2').unwrap()].encode_utf16().count();
     assert_eq!(err["position"], at, "{err}");
 
     let sql = "SELECT number, throwIf(number = 200000, 'boom') FROM numbers(300000) SETTINGS max_block_size = 1000, max_threads = 1";
@@ -779,7 +780,7 @@ async fn lint_and_plan(f: &Fixture, id: &str) {
     };
     let tab = tab_on(f, id, A).await;
     for sql in [
-        "SELECT id, name FROM item FINAL PREWHERE id > 1 WHERE price > 1 LIMIT 1 BY name LIMIT 10",
+        "SELECT id, name FROM item PREWHERE id > 1 WHERE price > 1 LIMIT 1 BY name LIMIT 10",
         "SELECT arrayMap(x -> x || 'a', tags) FROM item",
         "SELECT id, t FROM item ARRAY JOIN tags AS t",
         "WITH 1 AS one SELECT one + id FROM item SETTINGS max_threads = 1",
@@ -791,6 +792,9 @@ async fn lint_and_plan(f: &Fixture, id: &str) {
         assert!(keys(sql).is_empty(), "{sql}: {:?}", keys(sql));
         ok(f, &tab, sql).await;
     }
+    // item 是普通的 MergeTree，不能带 FINAL 执行，只检查语法。
+    let sql = "SELECT id FROM item FINAL PREWHERE id > 1";
+    assert!(keys(sql).is_empty(), "{sql}: {:?}", keys(sql));
     assert_eq!(keys("SELECT nme FROM item"), ["lint.unknownColumnBare"]);
     assert_eq!(keys("SELECT * FROM no_such_table"), ["lint.unknownTable"]);
 

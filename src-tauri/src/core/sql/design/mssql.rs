@@ -37,6 +37,8 @@ pub fn comment(
     comment: &str,
     fresh: bool,
 ) -> String {
+    // 只用于显示的定义不带模式名，扩展属性的模式不能空着。
+    let schema = if schema.is_empty() { "dbo" } else { schema };
     let object = lit(&K.qualified("", schema, table));
     let mut target = format!("N'SCHEMA', {}, N'{what}', {}", lit(schema), lit(table));
     let minor = match column {

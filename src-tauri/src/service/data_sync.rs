@@ -158,6 +158,7 @@ struct TableData {
     /// 带库名或模式名的目标表名。
     table: String,
     values: Vec<ValueKind>,
+    types: Vec<String>,
     /// PostgreSQL 的自增列：插入指定的值，插入后重设序列。
     identity: Vec<String>,
     /// Oracle、达梦要写入的标识列：写入前放开，写完恢复。
@@ -383,6 +384,7 @@ struct Resolved {
     dst_table: String,
     src_cols: Vec<String>,
     dst_cols: Vec<String>,
+    types: Vec<String>,
     spec: Spec,
     /// 可以分段校验：比较键按数据库自己的顺序排序、不为 NULL，两边都有以它开头的索引。
     segmentable: bool,
@@ -630,6 +632,7 @@ impl Comparer<'_> {
             },
             table: String::new(),
             values: Vec::new(),
+            types: Vec::new(),
             identity: Vec::new(),
             identity_defs: Vec::new(),
             files: Vec::new(),
@@ -651,6 +654,7 @@ impl Comparer<'_> {
                 data.summary.key = r.spec.orders.len();
                 data.table = r.dst_table.clone();
                 data.values = r.spec.values.clone();
+                data.types = r.types.clone();
                 data.identity = r.identity.clone();
                 data.identity_defs = r.identity_defs.clone();
                 self.emit(index, &data.summary);
@@ -858,6 +862,7 @@ impl Comparer<'_> {
             dst_table: kind.qualified(&te.database, &te.schema, &tdef.name),
             src_cols,
             dst_cols,
+            types: picked.iter().map(|&p| tcol(p).data_type.clone()).collect(),
             spec,
             segmentable,
             swap_sets,
@@ -966,6 +971,7 @@ impl Comparer<'_> {
                     table: &r.src_table,
                     columns: &r.src_cols,
                     values: &r.spec.values,
+                    types: &r.types,
                     key: k,
                     backslash: true,
                     overriding: false,
@@ -1379,6 +1385,7 @@ impl<'a> Planner<'a> {
             table: &d.table,
             columns: &d.summary.columns,
             values: &d.values,
+            types: &d.types,
             key: d.summary.key,
             backslash: self.data.backslash,
             overriding: !d.identity.is_empty(),

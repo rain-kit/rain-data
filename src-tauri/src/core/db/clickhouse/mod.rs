@@ -398,6 +398,24 @@ impl ChSession {
         })
     }
 
+    /// 带列名的 CSV 把元组拆成几列后，表头和数据的列数对不上，也不能再导入。
+    /// 服务器有这个设置、又没有另外指定时，让元组写在一列里。
+    async fn whole_tuples(&mut self, format: &ServerFormat, name: &str) -> ServerFormat {
+        let mut format = format.clone();
+        if format.name != "CSVWithNames" || format.settings.iter().any(|(k, _)| k == name) {
+            return format;
+        }
+        let sql = format!(
+            "SELECT name FROM system.settings WHERE name = {} AND readonly = 0",
+            meta::lit(name)
+        );
+        // 查不到时按服务器的默认方式转换。
+        if self.rows(&sql).await.is_ok_and(|r| !r.is_empty()) {
+            format.settings.push((name.into(), "0".into()));
+        }
+        format
+    }
+
     /// 元数据查询的全部行。
     async fn rows(&mut self, sql: &str) -> DbResult<Vec<Row>> {
         query_strings(self, sql).await
@@ -739,11 +757,13 @@ impl Session for ChSession {
         format: &ServerFormat,
         out: &mut dyn ByteSink,
     ) -> DbResult<()> {
+        let name = "output_format_csv_serialize_tuple_into_separate_columns";
+        let format = self.whole_tuples(format, name).await;
         let id = new_id();
         let running = self.running.clone();
         let (_guard, token) = running.begin(&id);
         let r = tokio::select! {
-            r = self.export(sql, &id, format, out) => r,
+            r = self.export(sql, &id, &format, out) => r,
             _ = token.cancelled() => Err(DbError::lost("Query was cancelled")),
         };
         self.settle(r, sql)
@@ -755,11 +775,13 @@ impl Session for ChSession {
         format: &ServerFormat,
         body: ByteStream,
     ) -> DbResult<u64> {
+        let name = "input_format_csv_deserialize_separate_columns_into_tuple";
+        let format = self.whole_tuples(format, name).await;
         let id = new_id();
         let running = self.running.clone();
         let (_guard, token) = running.begin(&id);
         let r = tokio::select! {
-            r = self.import(sql, &id, format, body) => r,
+            r = self.import(sql, &id, &format, body) => r,
             _ = token.cancelled() => Err(DbError::lost("Query was cancelled")),
         };
         self.settle(r, sql)

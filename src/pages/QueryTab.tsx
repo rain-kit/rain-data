@@ -49,6 +49,8 @@ interface StmtResult {
   start: number;
   end: number;
   sql: string;
+  /** 是这条语句的第几个结果集，从 0 开始。 */
+  part?: number;
   columns: Column[] | null;
   /** 列来自的表在语句里出现了不止一次，结果不能编辑。 */
   repeated?: boolean;
@@ -488,7 +490,7 @@ export default function QueryTab({
   }, []);
 
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [exporting, setExporting] = useState<{ sql: string; name?: string } | null>(null);
+  const [exporting, setExporting] = useState<{ sql: string; result?: number; name?: string } | null>(null);
 
   /** 格式化选中部分，没有选中时格式化全部。 */
   const formatSql = async () => {
@@ -591,7 +593,14 @@ export default function QueryTab({
       let failed = false;
       const runDb = database;
       const onEvent = (e: QueryEvent, finish: () => void) => {
-        const cur = live.current[live.current.length - 1];
+        let cur = live.current[live.current.length - 1];
+        /** 同一条语句又返回了结果：另起一项，前面的保留。 */
+        const another = () => {
+          const { index, start, end, sql, database, name } = cur;
+          const part = live.current.filter((r) => r.index === index && r.columns).length;
+          cur = { index, start, end, sql, database, name, part, columns: null, rows: [], affected: null, rowCount: 0, truncated: false, elapsedMs: null, error: null };
+          live.current.push(cur);
+        };
         switch (e.type) {
           case "stmt":
             stmtTotal.current = e.total;
@@ -613,6 +622,7 @@ export default function QueryTab({
             editor.current?.markRunning({ from: e.start, to: e.end });
             break;
           case "columns":
+            if (cur && (cur.columns || cur.elapsedMs !== null)) another();
             if (cur) Object.assign(cur, { columns: e.columns, repeated: e.repeated });
             if (firstResult) {
               firstResult = false;
@@ -630,6 +640,11 @@ export default function QueryTab({
             if (cur) cur.read = e;
             break;
           case "done":
+            if (cur?.columns && cur.elapsedMs !== null) {
+              // 结果集之后语句本身结束，没有影响行数时不用再列一项。
+              if (e.affected === null) break;
+              another();
+            }
             if (cur) Object.assign(cur, { affected: e.affected, rowCount: e.rows, truncated: e.truncated, elapsedMs: e.elapsedMs });
             break;
           case "error":
@@ -638,6 +653,8 @@ export default function QueryTab({
               bulkLive.current.txError = e.error;
               break;
             }
+            // 已经完成的结果保留，错误另列一项。
+            if (cur && cur.elapsedMs !== null) another();
             if (cur) cur.error = e.error;
             else
               live.current.push({
@@ -912,10 +929,12 @@ export default function QueryTab({
 
   const shown = typeof view === "number" ? results[view] : null;
   // 复制为 INSERT / UPDATE 时用语句里的第一个表名，和导出 SQL 的默认表名一致。
+  // 后面的结果集不一定来自第一个表。
   const shownSql = shown?.sql;
+  const shownPart = shown?.part;
   const sqlTable = useMemo(
-    () => (shownSql === undefined ? undefined : { kind: conn.kind, name: quoteIdent(conn.kind, referencedTables(shownSql, conn.kind)[0] ?? "result"), key: [] }),
-    [conn.kind, shownSql],
+    () => (shownSql === undefined ? undefined : { kind: conn.kind, name: quoteIdent(conn.kind, (shownPart ? undefined : referencedTables(shownSql, conn.kind)[0]) ?? "result"), key: [] }),
+    [conn.kind, shownSql, shownPart],
   );
   // 没有注释的结果用保存的查询名称，有多个时从第二个起加序号。
   let unnamed = 0;
@@ -923,7 +942,8 @@ export default function QueryTab({
     .map((r, i) => ({ r, i }))
     .filter(({ r }) => r.columns)
     .map(({ r, i }) => {
-      if (r.name || !saved) return { r, i, label: r.name };
+      if (r.name) return { r, i, label: r.part ? `${r.name} (${r.part + 1})` : r.name };
+      if (!saved) return { r, i, label: undefined };
       unnamed++;
       return { r, i, label: unnamed > 1 ? `${saved.name} (${unnamed})` : saved.name };
     });
@@ -944,7 +964,7 @@ export default function QueryTab({
     if (!r) return onStatus(running ? { sql: "", state: "running" } : null);
     // 超过 PROGRESS_MIN 条时显示进度，语句之间的空档也算执行中，免得底部栏闪烁。
     const total = stmtTotal.current;
-    const progress = running && total > PROGRESS_MIN ? { current: Math.min(results.length, total), total } : undefined;
+    const progress = running && total > PROGRESS_MIN ? { current: Math.min((results[results.length - 1]?.index ?? 0) + 1, total), total } : undefined;
     onStatus({
       sql: r.sql,
       state: r.error ? "error" : r.cancelled ? "cancelled" : r.elapsedMs === null || progress ? "running" : "done",
@@ -1107,7 +1127,7 @@ export default function QueryTab({
               variant="ghost"
               icon={<Download size={13} />}
               disabled={running || !shown?.columns}
-              onClick={() => shown?.columns && setExporting({ sql: shown.sql, name: shownLabel })}
+              onClick={() => shown?.columns && setExporting({ sql: shown.sql, result: shown.part, name: shownLabel })}
             >
               {t("export.title")}
             </Button>
@@ -1205,9 +1225,9 @@ export default function QueryTab({
         open={exporting !== null}
         onClose={() => setExporting(null)}
         session={session}
-        name={referencedTables(exporting?.sql ?? "", conn.kind)[0] ?? "result"}
+        name={(exporting?.result ? undefined : referencedTables(exporting?.sql ?? "", conn.kind)[0]) ?? "result"}
         fileName={exporting?.name}
-        source={{ sql: exporting?.sql ?? "" }}
+        source={{ sql: exporting?.sql ?? "", result: exporting?.result ?? 0 }}
         serverFormats={conn.caps.serverFormats}
       />
       <Confirm

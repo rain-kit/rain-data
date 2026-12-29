@@ -1089,7 +1089,7 @@ export default function Workbench({
       />
       <Confirm
         open={!!closingConn}
-        title={t("tab.busyTitle")}
+        title={t("conn.close")}
         message={tabs.some((x) => x.connId === closingConn && busy[x.key]) ? t("tab.busyMessage") : t("tab.dirtyMessage")}
         confirmText={t("conn.close")}
         danger
@@ -1098,7 +1098,7 @@ export default function Workbench({
       />
       <Confirm
         open={!!closingDb}
-        title={t("tab.busyTitle")}
+        title={t("obj.closeDatabase")}
         message={closingDb && tabs.some((x) => inDb(x, closingDb.connId, closingDb.database) && busy[x.key]) ? t("tab.busyMessage") : t("tab.dirtyMessage")}
         confirmText={t("obj.closeDatabase")}
         danger

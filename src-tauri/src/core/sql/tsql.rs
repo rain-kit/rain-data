@@ -389,7 +389,7 @@ pub(crate) fn statements(sql: &str) -> Vec<Statement> {
     // 当前语句还没有结束。
     let mut open = false;
     let (mut depth, mut cases) = (0usize, 0usize);
-    // 当前语句里已经出现过：UPDATE 的 SET、INSERT 的 SELECT 或 EXEC、授权语句的 TO 或 FROM。
+    // 当前语句里已经出现过：UPDATE 的 SET、INSERT 的 VALUES、SELECT 或 EXEC、授权语句的 TO 或 FROM。
     let mut inner = false;
     // WITH 开头，还没有读到主语句。
     let mut cte = false;
@@ -444,7 +444,7 @@ pub(crate) fn statements(sql: &str) -> Vec<Statement> {
                     // 外键的 ON DELETE、ON UPDATE；SET NOCOUNT ON 后面的是新语句。
                     || (after(&["ON"]) && matches!(cur.verb.as_str(), "CREATE" | "ALTER"));
                 start = !goes_on;
-            } else if t.any(&["TO", "FROM"]) {
+            } else if t.any(&["TO", "FROM"]) || (t.is("VALUES") && cur.verb == "INSERT") {
                 inner = true;
             } else if t.is("WHERE") {
                 cur.filtered = true;

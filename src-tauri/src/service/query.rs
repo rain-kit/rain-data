@@ -514,7 +514,8 @@ impl QueryService {
                             // 提交失败时事务已经回滚。
                             tx = false;
                         }
-                        if !stop.load(Ordering::Relaxed) {
+                        // 停止时断开了连接，要让用户知道。
+                        if lost || !stop.load(Ordering::Relaxed) {
                             sink.send(QueryEvent::Error { error });
                         }
                         break;

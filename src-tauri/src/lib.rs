@@ -61,6 +61,7 @@ pub fn run() {
             commands::conn::conn_import_dbeaver,
             commands::conn::conn_import_ardm,
             commands::conn::pick_sqlite_file,
+            commands::conn::create_sqlite_file,
             commands::conn::pick_key_file,
             commands::conn::pick_oracle_client,
             commands::conn::pick_oracle_wallet,

@@ -10,6 +10,8 @@ pub struct Reader {
     rest: Vec<u8>,
     names: Option<Vec<String>>,
     columns: usize,
+    /// 各列是不是数组、Map、元组，见 [`is_nested`]。
+    nested: Vec<bool>,
     limit: usize,
     /// 旧版本的错误没有标记：像错误原文的一行先放在这里，读完后再判断。
     suspect: Option<Vec<u8>>,
@@ -29,6 +31,7 @@ impl Reader {
             rest: Vec::new(),
             names: None,
             columns: 0,
+            nested: Vec::new(),
             limit,
             suspect: None,
             tagged,
@@ -66,10 +69,13 @@ impl Reader {
             Some(s) => s,
             None => std::mem::take(&mut self.rest),
         };
-        for line in tail.split(|c| *c == b'\n') {
+        let parts: Vec<&[u8]> = tail.split(|c| *c == b'\n').collect();
+        let last = parts.iter().rposition(|l| !l.is_empty());
+        for (i, line) in parts.iter().enumerate() {
             // 只有一个 String 列时，空字符串也是一行，所以只跳过结尾换行之后的那一段。
             if !line.is_empty() {
-                if !self.tagged && is_error(line) && error_tail(line) {
+                // 错误原文一定在末尾；查询结果里碰巧有这样的文字时，它后面还有别的行。
+                if Some(i) == last && !self.tagged && is_error(line) && error_tail(line) {
                     return Err(http::server_error(200, line));
                 }
                 self.line(line, &mut out);
@@ -98,9 +104,14 @@ impl Reader {
                     })
                     .collect();
                 self.columns = columns.len();
+                self.nested = columns.iter().map(|c| is_nested(&c.type_name)).collect();
                 out.columns = Some(columns);
             }
-            None => out.rows.push(fields.map(|f| cell(f, self.limit)).collect()),
+            None => {
+                let nested = self.nested.iter().copied().chain(std::iter::repeat(false));
+                let row = fields.zip(nested).map(|(f, n)| cell(f, n, self.limit));
+                out.rows.push(row.collect());
+            }
         }
     }
 }
@@ -121,11 +132,24 @@ fn text(field: &[u8]) -> String {
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn cell(field: &[u8], limit: usize) -> Cell {
+fn cell(field: &[u8], nested: bool, limit: usize) -> Cell {
     if field == b"\\N" {
         return Cell::Null;
     }
-    Cell::from_bytes_upto(unescape(field), limit)
+    let bytes = if nested {
+        field.to_vec()
+    } else {
+        unescape(field)
+    };
+    Cell::from_bytes_upto(bytes, limit)
+}
+
+/// 数组这类值里的字符串带引号，反斜杠转义是字面量的一部分，去掉后就不能再写回去。
+fn is_nested(ty: &str) -> bool {
+    let t = inner_type(ty);
+    ["Array(", "Map(", "Tuple(", "Nested("]
+        .iter()
+        .any(|p| t.starts_with(p))
 }
 
 pub fn unescape(field: &[u8]) -> Vec<u8> {
@@ -224,6 +248,17 @@ mod tests {
         assert!(matches!(rows[0][0], Cell::Bin { len: 2, .. }));
         let (columns, rows) = read(b"s\nString\n", 2, true).unwrap();
         assert_eq!((columns.len(), rows.len()), (1, 0));
+    }
+
+    #[test]
+    fn nested_values() {
+        let data = "a\tm\ts\nArray(String)\tMap(String, String)\tString\n\
+                    ['it\\'s','a\\tb','c\\\\d']\t{'k\\'':'v'}\tit\\'s\n";
+        let (_, rows) = read(data.as_bytes(), 5, true).unwrap();
+        assert_eq!(
+            rows[0],
+            [t(r"['it\'s','a\tb','c\\d']"), t(r"{'k\'':'v'}"), t("it's")]
+        );
     }
 
     #[test]

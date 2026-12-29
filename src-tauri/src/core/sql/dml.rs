@@ -84,7 +84,7 @@ pub struct Target<'a> {
     pub defaults: &'a HashMap<String, Option<String>>,
     /// MySQL 的 BIT 列，写入的数字不加引号；加了引号会按字符编码存进去。
     pub bits: &'a HashSet<String>,
-    /// ClickHouse 各列的类型。
+    /// 各列的类型。ClickHouse 用来写默认值和 Map，SQL Server 用来写回 hierarchyid 和空间类型。
     pub types: &'a HashMap<String, String>,
     /// 只用于预览：文件内容只写出开头部分。
     pub preview: bool,
@@ -109,7 +109,7 @@ impl Target<'_> {
             Value::Text(s) if self.bits.contains(&a.column) => {
                 bit_literal(s).unwrap_or_else(|| self.text(s))
             }
-            Value::Text(s) => self.text(s),
+            Value::Text(s) => self.typed_text(&a.column, s),
             Value::Default if self.kind == DbKind::Sqlite => self
                 .defaults
                 .get(&a.column)
@@ -133,6 +133,10 @@ impl Target<'_> {
 
     fn type_of(&self, column: &str) -> &str {
         self.types.get(column).map_or("", String::as_str)
+    }
+
+    fn typed_text(&self, column: &str, s: &str) -> String {
+        typed_literal(self.kind, self.type_of(column), s, self.backslash_escapes)
     }
 
     /// UPDATE 里的值。ClickHouse 的文本不能直接转换成 Map，用 values 表函数解析。
@@ -236,7 +240,9 @@ impl Target<'_> {
                     {
                         format!("isNaN({col})")
                     }
-                    Some(Original::Text(s)) => format!("{col} = {}", self.text(s)),
+                    Some(Original::Text(s)) => {
+                        format!("{col} = {}", self.typed_text(&k.column, s))
+                    }
                     Some(Original::Bin { hex, len }) if hex.len() == len * 2 => {
                         format!("{col} = {}", self.bin(hex))
                     }
@@ -298,6 +304,30 @@ impl Target<'_> {
                 format!("INSERT INTO {table} ({cols}) VALUES ({vals})")
             }
         })
+    }
+}
+
+/// 按列类型写的文本字面量。SQL Server 的 hierarchyid、geography、geometry 读出来是路径或 WKT，
+/// 写回时转换成原来的类型；`SRID=n;` 开头的 WKT 带着默认值以外的 SRID。其他类型和 [`text_literal`] 一样。
+pub fn typed_literal(kind: DbKind, type_name: &str, s: &str, backslash_escapes: bool) -> String {
+    let lit = |s: &str| text_literal(kind, s, backslash_escapes);
+    if kind != DbKind::Mssql {
+        return lit(s);
+    }
+    let ty = type_name.to_ascii_lowercase();
+    match ty.as_str() {
+        "hierarchyid" => format!("CAST({} AS hierarchyid)", lit(s)),
+        "geography" | "geometry" => {
+            let srid = s
+                .strip_prefix("SRID=")
+                .and_then(|r| r.split_once(';'))
+                .and_then(|(n, wkt)| Some((n.parse::<i32>().ok()?, wkt)));
+            match srid {
+                Some((n, wkt)) => format!("{ty}::STGeomFromText({}, {n})", lit(wkt)),
+                None => format!("{ty}::Parse({})", lit(s)),
+            }
+        }
+        _ => lit(s),
     }
 }
 
@@ -516,6 +546,23 @@ mod tests {
         assert_eq!(text_literal(k, "中'文\\", true), "N'中''文\\'");
         assert_eq!(bin_literal(k, "00FF"), "0x00FF");
         assert_eq!(bin_literal(k, ""), "0x");
+        for (ty, v, want) in [
+            ("hierarchyid", "/1/2/", "CAST(N'/1/2/' AS hierarchyid)"),
+            (
+                "geography",
+                "POINT (20 10)",
+                "geography::Parse(N'POINT (20 10)')",
+            ),
+            (
+                "geometry",
+                "SRID=3857;POINT (20 10)",
+                "geometry::STGeomFromText(N'POINT (20 10)', 3857)",
+            ),
+            ("nvarchar(20)", "SRID=1;x", "N'SRID=1;x'"),
+            ("[dbo].[geometry]", "x", "N'x'"),
+        ] {
+            assert_eq!(typed_literal(k, ty, v, true), want);
+        }
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub(crate) fn load_ca_certificates(path: &Path) -> TdsResult<Vec<Certificate>> {
             break;
         };
         let end = start + end + END.len();
-        certs.push(Certificate::from_pem(rest[start..end].as_bytes()).map_err(invalid)?);
+        certs.push(Certificate::from_pem(&rest.as_bytes()[start..end]).map_err(invalid)?);
         rest = &rest[end..];
     }
     if certs.is_empty() {

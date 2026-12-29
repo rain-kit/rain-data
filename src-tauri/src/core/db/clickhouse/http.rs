@@ -86,7 +86,13 @@ impl Http {
         let base = format!("{scheme}://{host}:{}/{path}{slash}", o.port);
         let auth = (!o.user.is_empty() || !o.password.is_empty())
             .then(|| {
-                let pair = format!("{}:{}", o.user, o.password);
+                // 只填了密码时按 default 用户登录。
+                let user = if o.user.is_empty() {
+                    "default"
+                } else {
+                    o.user.as_str()
+                };
+                let pair = format!("{user}:{}", o.password);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(pair);
                 HeaderValue::from_str(&format!("Basic {b64}")).map(|mut h| {
                     h.set_sensitive(true);

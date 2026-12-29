@@ -7,6 +7,7 @@ pub mod mssql;
 pub mod mysql;
 pub mod oracle;
 pub mod postgres;
+mod running;
 pub mod sqlite;
 
 use std::fmt;
@@ -703,10 +704,10 @@ pub struct SslConfig {
     /// 客户端证书：PKCS#12 文件（.p12 / .pfx），或和 key_file 配对的 PEM 证书（只有 PostgreSQL 支持）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert_file: String,
-    /// 客户端私钥（PEM，PKCS#8 或 PKCS#1 RSA，不能加密）。
+    /// 客户端私钥（PEM，PKCS#8 或 PKCS#1 RSA，不能加密；达梦的国密私钥可以加密）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key_file: String,
-    /// PKCS#12 文件的密码。不写入 connections.json，由 secrets 保存。
+    /// PKCS#12 文件、达梦的国密私钥或 Oracle 钱包的密码。不写入 connections.json，由 secrets 保存。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
 }
@@ -1201,6 +1202,8 @@ pub struct TableStat {
     pub kind: Option<ObjectKind>,
     /// 估算的行数。
     pub rows: Option<u64>,
+    /// 行数来自统计信息，而这张表还没有收集过。
+    pub no_stats: bool,
     pub data_size: Option<u64>,
     pub index_size: Option<u64>,
     pub engine: String,

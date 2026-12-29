@@ -131,6 +131,27 @@ pub async fn pick_sqlite_file(app: AppHandle) -> ApiResult<Option<String>> {
     Ok(choose(dlg).await.map(|p| p.display().to_string()))
 }
 
+/// 选择位置并新建空的 SQLite 数据库文件，取消时返回 None。选了已有的文件时直接用它，不清空。
+#[tauri::command]
+pub async fn create_sqlite_file(app: AppHandle) -> ApiResult<Option<String>> {
+    let dlg = app
+        .dialog()
+        .file()
+        .set_title(pick([
+            "新建 SQLite 数据库文件",
+            "新增 SQLite 資料庫檔案",
+            "Create a SQLite database file",
+        ]))
+        .add_filter("SQLite", &["db", "sqlite", "sqlite3", "db3"]);
+    let Some(path) = pick_save(dlg, "database.db").await else {
+        return Ok(None);
+    };
+    match std::fs::File::create_new(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(error::FILE_IO.cause(e)),
+        _ => Ok(Some(path.display().to_string())),
+    }
+}
+
 /// 选择 SSL 证书或证书私钥文件（kind 为 cert / key），取消时返回 None。
 #[tauri::command]
 pub async fn pick_key_file(app: AppHandle, kind: String) -> ApiResult<Option<String>> {

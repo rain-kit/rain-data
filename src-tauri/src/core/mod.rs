@@ -3,6 +3,7 @@ pub mod dump;
 pub mod export;
 pub mod forward;
 pub mod import;
+pub mod net;
 pub mod proxy;
 pub mod redis;
 pub mod schema;
