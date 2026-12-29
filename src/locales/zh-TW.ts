@@ -2890,6 +2890,8 @@ const zhTW: Messages = {
   "tools.json.minify": "壓縮",
   "tools.json.escape": "跳脫",
   "tools.json.unescape": "移除跳脫",
+  "tools.json.items": "{count} 個元素",
+  "tools.json.fields": "{count} 個欄位",
   "tools.base64.invalid": "不是有效的 Base64，或解碼結果不是 UTF-8 文字",
   "tools.hex.invalid": "不是有效的十六進位，或解碼結果不是 UTF-8 文字",
   "tools.url.invalid": "包含無效的 % 編碼",

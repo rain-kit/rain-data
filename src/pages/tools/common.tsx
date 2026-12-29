@@ -4,6 +4,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { Button, cx, IconButton, Segmented, TextArea } from "../../components/ui";
 import { useI18n } from "../../lib/i18n";
 import { useToast } from "../../lib/store";
+import { charCount } from "../../lib/tools";
 import type { MessageKey } from "../../locales/zh-CN";
 
 export function useCopy() {
@@ -72,6 +73,13 @@ export function Pane({ title, actions, className, children }: { title: ReactNode
   );
 }
 
+/** 标题旁边的数量，如行数、字符数、元素个数。 */
+export function CountBadge({ children }: { children: ReactNode }) {
+  return (
+    <span className="rounded bg-subtle px-1.5 py-0.5 font-mono text-[11px] font-normal text-muted tabular-nums">{children}</span>
+  );
+}
+
 /** 一行只读结果，右侧带复制按钮。 */
 export function ResultRow({ label, value, extra }: { label: ReactNode; value: string; extra?: ReactNode }) {
   return (
@@ -94,6 +102,8 @@ export interface Mode {
   run: (input: string) => string;
   /** 出错时显示这条文案，不设置则显示原始错误。 */
   error?: MessageKey;
+  /** 转换成功后显示在输出标题旁边的数量。 */
+  info?: (output: string) => { label: MessageKey; count: number } | null;
 }
 
 /** 左边输入、右边实时输出的转换工具。 */
@@ -105,7 +115,8 @@ export function Converter({ modes, placeholder }: { modes: Mode[]; placeholder?:
   const result = useMemo(() => {
     if (!input) return { output: "" };
     try {
-      return { output: current.run(input) };
+      const output = current.run(input);
+      return { output, info: current.info?.(output) };
     } catch (e) {
       return { output: "", error: e instanceof Error ? e.message : String(e) };
     }
@@ -129,7 +140,7 @@ export function Converter({ modes, placeholder }: { modes: Mode[]; placeholder?:
           actions={
             <>
               {input.length > 0 && (
-                <span className="mr-1 font-mono text-[11px] text-muted tabular-nums">{t("tools.chars", { count: input.length })}</span>
+                <span className="mr-1 font-mono text-[11px] text-muted tabular-nums">{t("tools.chars", { count: charCount(input) })}</span>
               )}
               <CopyButton text={input} />
             </>
@@ -138,11 +149,16 @@ export function Converter({ modes, placeholder }: { modes: Mode[]; placeholder?:
           <TextArea className="flex-1" value={input} placeholder={placeholder} autoFocus onChange={(e) => setInput(e.target.value)} />
         </Pane>
         <Pane
-          title={t("tools.output")}
+          title={
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <span>{t("tools.output")}</span>
+              {result.info && <CountBadge>{t(result.info.label, { count: result.info.count })}</CountBadge>}
+            </span>
+          }
           actions={
             <>
               {result.output.length > 0 && (
-                <span className="mr-1 font-mono text-[11px] text-muted tabular-nums">{t("tools.chars", { count: result.output.length })}</span>
+                <span className="mr-1 font-mono text-[11px] text-muted tabular-nums">{t("tools.chars", { count: charCount(result.output) })}</span>
               )}
               <CopyButton text={result.output} />
             </>

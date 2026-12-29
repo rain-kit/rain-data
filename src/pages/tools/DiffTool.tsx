@@ -14,7 +14,8 @@ import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { Button, cx, TextArea } from "../../components/ui";
 import { useI18n } from "../../lib/i18n";
 import { compareText, splitLines, type DiffCell, type DiffPart, type DiffRow } from "../../lib/textDiff";
-import { CopyButton, FilterChip, Pane } from "./common";
+import { charCount } from "../../lib/tools";
+import { CopyButton, CountBadge, FilterChip, Pane } from "./common";
 
 type ViewMode = "split" | "unified";
 type Tone = "same" | "remove" | "add";
@@ -179,15 +180,12 @@ export default function DiffTool() {
   }, [empty]);
 
   const chunks = useMemo(() => buildChunks(result.rows, onlyChanges && !result.same, expanded), [result, onlyChanges, expanded]);
-  const leftCount = splitLines(left).length;
-  const rightCount = splitLines(right).length;
 
-  const paneTitle = (label: string, count: number) => (
+  const paneTitle = (label: string, text: string) => (
     <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
       <span>{label}</span>
-      <span className="rounded bg-subtle px-1.5 py-0.5 font-mono text-[11px] font-normal text-muted tabular-nums">
-        {t("tools.diff.lines", { count })}
-      </span>
+      <CountBadge>{t("tools.diff.lines", { count: splitLines(text).length })}</CountBadge>
+      <CountBadge>{t("tools.chars", { count: charCount(text) })}</CountBadge>
     </span>
   );
 
@@ -239,7 +237,7 @@ export default function DiffTool() {
 
       {!collapsed && (
         <div className={cx("grid grid-cols-2 gap-3", empty ? "min-h-48 flex-1" : "shrink-0")}>
-          <Pane title={paneTitle(t("tools.diff.original"), leftCount)} actions={<CopyButton text={left} />}>
+          <Pane title={paneTitle(t("tools.diff.original"), left)} actions={<CopyButton text={left} />}>
             <TextArea
               className={empty ? "flex-1" : "h-28"}
               value={left}
@@ -247,7 +245,7 @@ export default function DiffTool() {
               onChange={(e) => setLeft(e.target.value)}
             />
           </Pane>
-          <Pane title={paneTitle(t("tools.diff.modified"), rightCount)} actions={<CopyButton text={right} />}>
+          <Pane title={paneTitle(t("tools.diff.modified"), right)} actions={<CopyButton text={right} />}>
             <TextArea className={empty ? "flex-1" : "h-28"} value={right} onChange={(e) => setRight(e.target.value)} />
           </Pane>
         </div>

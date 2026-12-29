@@ -6,15 +6,21 @@ import {
   jsonEscape,
   jsonFormat,
   jsonMinify,
+  jsonSize,
   jsonUnescape,
   unicodeEscape,
   unicodeUnescape,
 } from "../../lib/tools";
 import { Converter, type Mode } from "./common";
 
+const jsonInfo: Mode["info"] = (output) => {
+  const size = jsonSize(output);
+  return size && { label: size.kind === "array" ? "tools.json.items" : "tools.json.fields", count: size.count };
+};
+
 const jsonModes: Mode[] = [
-  { value: "format", label: "tools.json.format", run: jsonFormat },
-  { value: "minify", label: "tools.json.minify", run: jsonMinify },
+  { value: "format", label: "tools.json.format", run: jsonFormat, info: jsonInfo },
+  { value: "minify", label: "tools.json.minify", run: jsonMinify, info: jsonInfo },
   { value: "escape", label: "tools.json.escape", run: jsonEscape },
   { value: "unescape", label: "tools.json.unescape", run: jsonUnescape },
 ];

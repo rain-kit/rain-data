@@ -2889,6 +2889,8 @@ const zhCN = {
   "tools.json.minify": "压缩",
   "tools.json.escape": "转义",
   "tools.json.unescape": "去除转义",
+  "tools.json.items": "{count} 个元素",
+  "tools.json.fields": "{count} 个字段",
   "tools.base64.invalid": "不是有效的 Base64，或解码结果不是 UTF-8 文本",
   "tools.hex.invalid": "不是有效的十六进制，或解码结果不是 UTF-8 文本",
   "tools.url.invalid": "包含无效的 % 编码",

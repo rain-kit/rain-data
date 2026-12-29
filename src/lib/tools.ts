@@ -4,6 +4,9 @@ import { reformatJson } from "./format";
 
 export const toHex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
+/** 字符数，包含空格和换行；表情等占两个 UTF-16 单元的字符算一个。 */
+export const charCount = (text: string) => text.length - (text.match(/[\ud800-\udbff][\udc00-\udfff]/g)?.length ?? 0);
+
 // ---------- 编解码 ----------
 
 export function base64Encode(text: string): string {
@@ -48,6 +51,14 @@ export function unicodeUnescape(text: string): string {
 
 export const jsonFormat = (text: string) => reformatJson(text);
 export const jsonMinify = (text: string) => reformatJson(text, 0);
+
+/** 最外层是数组时返回元素个数，是对象时返回字段个数，其他值返回 null。 */
+export function jsonSize(text: string): { kind: "array" | "object"; count: number } | null {
+  const v: unknown = JSON.parse(text);
+  if (Array.isArray(v)) return { kind: "array", count: v.length };
+  return typeof v === "object" && v !== null ? { kind: "object", count: Object.keys(v).length } : null;
+}
+
 export const jsonEscape = (text: string) => JSON.stringify(text).slice(1, -1);
 
 /** 输入可以带或不带两端的引号。 */
