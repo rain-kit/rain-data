@@ -1722,16 +1722,17 @@ export default function ObjectTree({
           suffix={<Search size={13} className="mr-1.5 text-muted" />}
         />
       </div>
-      <div className="flex h-11 shrink-0 items-center gap-1 pr-2 pl-4">
-        <span className="truncate text-xs font-semibold tracking-wide text-muted">{t("tree.title")}</span>
-        <Menu
-          items={[newConn, newGroup]}
-          trigger={(open) => (
-            <IconButton label={t("conn.add")} size="sm" onClick={open}>
-              <Plus size={16} />
-            </IconButton>
-          )}
-        />
+      <div className="flex h-11 shrink-0 items-center gap-1 pr-2 pl-3">
+        <Button
+          size="sm"
+          variant="ghost"
+          className="min-w-0 overflow-hidden px-2 text-muted hover:text-ink"
+          icon={<Plus size={15} />}
+          title={t("conn.new")}
+          onClick={() => setEditor({ open: true, conn: null })}
+        >
+          <span className="truncate">{t("conn.new")}</span>
+        </Button>
         <span className="flex-1" />
         <Button
           size="sm"

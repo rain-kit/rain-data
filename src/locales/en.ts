@@ -490,6 +490,8 @@ const en: Messages = {
 
   "editor.titlePick": "New connection",
   "editor.pickKind": "Choose the database type, then enter the connection details in the next step.",
+  "editor.searchKind": "Search databases",
+  "editor.noKindMatch": "No matching databases",
   "editor.titleNew": "New {kind} connection",
   "editor.titleEdit": "Edit {kind} connection",
   "editor.tab.general": "General",

@@ -485,6 +485,8 @@ const zhCN = {
 
   "editor.titlePick": "新建连接",
   "editor.pickKind": "选择要连接的数据库类型，下一步填写连接信息。",
+  "editor.searchKind": "搜索数据库",
+  "editor.noKindMatch": "没有匹配的数据库",
   "editor.titleNew": "新建 {kind} 连接",
   "editor.titleEdit": "编辑 {kind} 连接",
   "editor.tab.general": "常规",

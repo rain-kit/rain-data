@@ -487,6 +487,8 @@ const zhTW: Messages = {
 
   "editor.titlePick": "新增連線",
   "editor.pickKind": "選擇要連線的資料庫類型，下一步填寫連線資訊。",
+  "editor.searchKind": "搜尋資料庫",
+  "editor.noKindMatch": "沒有符合的資料庫",
   "editor.titleNew": "新增 {kind} 連線",
   "editor.titleEdit": "編輯 {kind} 連線",
   "editor.tab.general": "一般",

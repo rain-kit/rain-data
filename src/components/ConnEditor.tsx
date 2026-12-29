@@ -1,4 +1,4 @@
-import { ArrowLeft, Check, FilePlus, FolderOpen, Loader2, Lock, Network, PlugZap, Settings2, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, Check, FilePlus, FolderOpen, Loader2, Lock, Network, PlugZap, Search, Settings2, SlidersHorizontal } from "lucide-react";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { connApi, errorMessage, settingsApi } from "../lib/api";
 import { loadGroups } from "../lib/groups";
@@ -10,7 +10,7 @@ import { DEFAULT_KV_CONFIG, SENTINEL_PORT, type ConnView, type DbKind, type Kind
 import { netFromConn, netToReq, OracleSslPanel, ProxyFields, SecretInput, Section, SslPanel, validateNet, type NetForm } from "./ConnNetwork";
 import KindIcon from "./KindIcon";
 import { SshPanel } from "./SshEditor";
-import { Button, ComboInput, cx, Dialog, Field, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
+import { Button, ComboInput, cx, Dialog, Empty, Field, Input, PasswordInput, Segmented, Select, SwitchRow } from "./ui";
 
 type EditorTab = "general" | "ssh" | "ssl" | "advanced";
 
@@ -35,6 +35,23 @@ const loadKinds = () =>
     kindsCache = null;
     throw e;
   }));
+
+/** 选择数据库类型时，除显示名和 kind 以外也能搜到的写法。 */
+const KIND_ALIASES: Partial<Record<DbKind, string[]>> = {
+  mysql: ["mariadb"],
+  postgres: ["pg"],
+  dameng: ["達夢"],
+  clickhouse: ["ck"],
+  elasticsearch: ["es"],
+};
+
+/** 按名称筛选数据库类型，不区分大小写，忽略空格。和简写完全一致时只留那一种，否则 es 会先匹配到 Postgres。 */
+function searchKinds(query: string): DbKind[] {
+  const norm = (s: string) => s.toLowerCase().replace(/\s+/g, "");
+  const q = norm(query);
+  const exact = KINDS.filter((k) => KIND_ALIASES[k]?.includes(q));
+  return exact.length ? exact : KINDS.filter((k) => [KIND_LABEL[k], k, ...(KIND_ALIASES[k] ?? [])].some((s) => norm(s).includes(q)));
+}
 
 /** 达梦的时区只能写成偏移。 */
 const OFFSET_ZONE_RE = /^([+-]\d{1,2}:\d{2}|UTC|GMT|Z)?$/i;
@@ -420,6 +437,7 @@ export default function ConnEditor({
   const [tab, setTab] = useState<EditorTab>("general");
   /** 新建时先选数据库类型，再填写连接信息。 */
   const [step, setStep] = useState<"kind" | "form">(conn ? "form" : "kind");
+  const [kindQuery, setKindQuery] = useState("");
   const [busy, setBusy] = useState<"test" | "save" | null>(null);
   /** 检测 Oracle 客户端库的结果。 */
   const [client, setClient] = useState<{ state: "checking" } | { state: "ok"; version: string; restart: boolean } | { state: "error"; message: string } | null>(null);
@@ -439,6 +457,7 @@ export default function ConnEditor({
     setTns(null);
     setTab("general");
     setStep(conn ? "form" : "kind");
+    setKindQuery("");
   }, [open, conn, kind, group]);
 
   const groups = useMemo(() => [...new Set([...loadGroups(), ...conns.map((c) => c.group).filter((g): g is string => !!g)])], [conns, open]);
@@ -721,6 +740,16 @@ export default function ConnEditor({
   );
   const netProps = { net: f.net, onChange: setNet, errors, saved: conn?.savedSecrets ?? [], onEnter };
 
+  const shownKinds = searchKinds(kindQuery);
+  /** 选中的类型被筛掉时改为第一个匹配项，进入下一步时才写进表单，清空搜索后仍是原来的选择。 */
+  const picked = shownKinds.includes(f.kind) ? f.kind : shownKinds[0];
+  const goForm = () => {
+    if (!picked) return;
+    if (picked !== f.kind) setKind(picked);
+    setKindQuery("");
+    setStep("form");
+  };
+
   if (step === "kind")
     return (
       <Dialog
@@ -734,7 +763,7 @@ export default function ConnEditor({
           <>
             <span className="flex-1" />
             <Button onClick={onClose}>{t("common.cancel")}</Button>
-            <Button variant="primary" onClick={() => setStep("form")}>
+            <Button variant="primary" onClick={goForm} disabled={!picked}>
               {t("transfer.next")}
             </Button>
           </>
@@ -742,26 +771,40 @@ export default function ConnEditor({
       >
         <div className="flex flex-col gap-3">
           <span className="text-xs text-muted">{t("editor.pickKind")}</span>
-          <div className="grid grid-cols-4 gap-2.5">
-            {KINDS.map((k) => {
-              const active = f.kind === k;
-              return (
-                <button
-                  key={k}
-                  type="button"
-                  autoFocus={active}
-                  onClick={() => setKind(k)}
-                  onDoubleClick={() => setStep("form")}
-                  className={cx(
-                    "flex flex-col items-center gap-2 rounded-xl border px-3 py-4 transition-all",
-                    active ? "border-accent bg-accent/6 ring-1 ring-accent/25" : "border-line bg-surface hover:bg-subtle/60",
-                  )}
-                >
-                  <KindIcon kind={k} size={32} />
-                  <span className="max-w-full truncate text-sm font-medium">{KIND_LABEL[k]}</span>
-                </button>
-              );
-            })}
+          <Input
+            autoFocus
+            value={kindQuery}
+            placeholder={t("editor.searchKind")}
+            onChange={(e) => setKindQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // 输入法选字时的回车不算。
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) goForm();
+            }}
+            suffix={<Search size={14} className="mr-1.5 text-muted" />}
+          />
+          {/* 高度按三行留好，筛选时窗口不跳动。 */}
+          <div className="min-h-76">
+            {shownKinds.length ? (
+              <div className="grid grid-cols-4 gap-2.5">
+                {shownKinds.map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setKind(k)}
+                    onDoubleClick={goForm}
+                    className={cx(
+                      "flex flex-col items-center gap-2 rounded-xl border px-3 py-4 transition-all",
+                      picked === k ? "border-accent bg-accent/6 ring-1 ring-accent/25" : "border-line bg-surface hover:bg-subtle/60",
+                    )}
+                  >
+                    <KindIcon kind={k} size={32} />
+                    <span className="max-w-full truncate text-sm font-medium">{KIND_LABEL[k]}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <Empty icon={<Search size={22} />} title={t("editor.noKindMatch")} />
+            )}
           </div>
         </div>
       </Dialog>
