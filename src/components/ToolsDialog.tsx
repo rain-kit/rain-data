@@ -50,7 +50,7 @@ const tools = [
 
 type ToolId = (typeof tools)[number]["id"];
 /** 常用分类里的工具同时也在各自的分类中。 */
-const common: ToolId[] = ["json", "uuid", "password", "timestamp", "qrcode", "diff"];
+const common: ToolId[] = ["json", "uuid", "password", "timestamp", "qrcode", "text"];
 const toolsIn = (c: Category) => (c === "common" ? common.map((id) => tools.find((x) => x.id === id)!) : tools.filter((x) => x.category === c));
 
 const STORAGE_KEY = "tool";
