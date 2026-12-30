@@ -430,7 +430,21 @@ async fn edit_rows(f: &Fixture, id: &str) {
         .await
         .unwrap();
     assert!(r.inserted[0].is_some(), "{r:?}");
+    // 触发器里的语句影响多行时，仍然按修改语句自己的行数检查。
+    ok(
+        f,
+        &tab,
+        "CREATE TRIGGER trg_ed2 ON ed AFTER UPDATE AS UPDATE ed SET at = at;",
+    )
+    .await;
+    let rename = |id: &str| json!({ "op": "update", "key": [{ "column": "id", "value": id }], "set": [{ "column": "name", "value": text("y") }] });
+    let req = edits("ed", json!([rename("1"), rename("3")]), &[]);
+    let r = edit::apply(&f.pool, &f.queries, &tab, &req, false)
+        .await
+        .unwrap();
+    assert_eq!((r.statements, r.requests), (2, 1));
     ok(f, &tab, "DROP TABLE ed").await;
+    super::batch_updates(f, &tab, A, DBO).await;
     f.pool.tab_close(&tab.id);
 }
 

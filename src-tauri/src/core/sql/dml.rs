@@ -219,6 +219,35 @@ impl Target<'_> {
         ))
     }
 
+    /// 一次数出几处修改各影响几行，每个键一列（ClickHouse）。
+    pub fn count_many(&self, keys: &[&[KeyPart]]) -> Result<String, DmlError> {
+        let conditions = keys
+            .iter()
+            .map(|k| self.condition(k))
+            .collect::<Result<Vec<_>, _>>()?;
+        let list = |head: &str, sep: &str| {
+            let items: Vec<String> = conditions.iter().map(|c| format!("{head}({c})")).collect();
+            items.join(sep)
+        };
+        Ok(format!(
+            "SELECT {} FROM {} WHERE {}",
+            list("countIf", ", "),
+            self.kind.qualified(self.database, self.schema, self.table),
+            list("", " OR ")
+        ))
+    }
+
+    /// 把几条修改语句合并成一个变更，按顺序生效（ClickHouse）。stmts 是 [`Target::statement`] 生成的。
+    pub fn merge_updates(&self, stmts: &[String]) -> String {
+        let table = self.kind.qualified(self.database, self.schema, self.table);
+        let head = format!("ALTER TABLE {table} ");
+        let parts: Vec<&str> = stmts
+            .iter()
+            .map(|s| s.strip_prefix(&head).unwrap_or(s))
+            .collect();
+        format!("{head}{}", parts.join(", "))
+    }
+
     fn condition(&self, key: &[KeyPart]) -> Result<String, DmlError> {
         if key.is_empty() {
             return Err(DmlError::NoKey);
@@ -305,6 +334,43 @@ impl Target<'_> {
             }
         })
     }
+}
+
+/// 能不能用 [`checked_block`] 把多条语句放进一次请求。
+pub fn has_checked_block(kind: DbKind) -> bool {
+    kind == DbKind::Mssql || kind.plsql()
+}
+
+/// 把多条 UPDATE 拼成一次请求，依次执行。有一条出错或者不是正好影响一行时停下，整个请求报错。
+/// 返回请求的内容和每条语句的起始位置（按字符计）。
+pub fn checked_block(kind: DbKind, stmts: &[String]) -> (String, Vec<usize>) {
+    let mssql = kind == DbKind::Mssql;
+    // 开头要有声明：只写 BEGIN 时可能会当成开始事务。
+    let mut out = String::from(if mssql {
+        ""
+    } else {
+        "DECLARE\n  rd_n INT;\nBEGIN\n"
+    });
+    let mut chars = out.chars().count();
+    let mut starts = Vec::with_capacity(stmts.len());
+    for sql in stmts {
+        starts.push(chars);
+        out.push_str(sql);
+        let check = if mssql {
+            // 违反约束之类的错误不会让批次停下，这时 @@ROWCOUNT 是 0。
+            ";\nIF @@ROWCOUNT <> 1 GOTO rd_bad;\n"
+        } else {
+            ";\nIF SQL%ROWCOUNT <> 1 THEN RAISE_APPLICATION_ERROR(-20999, 'rd_bad'); END IF;\n"
+        };
+        out.push_str(check);
+        chars += sql.chars().count() + check.len();
+    }
+    out.push_str(if mssql {
+        "RETURN;\nrd_bad:\nRAISERROR(N'rd_bad', 16, 1);"
+    } else {
+        "END;"
+    });
+    (out, starts)
 }
 
 /// 按列类型写的文本字面量。SQL Server 的 hierarchyid、geography、geometry 读出来是路径或 WKT，
@@ -535,6 +601,45 @@ mod tests {
         assert_eq!(t.count(&insert).unwrap(), None);
         assert_eq!(text_literal(k, "a\\'b", false), "'a\\\\''b'");
         assert_eq!(bin_literal(k, "00FF"), "unhex('00FF')");
+    }
+
+    #[test]
+    fn merged_updates() {
+        let d = HashMap::new();
+        let t = target(DbKind::Clickhouse, &d);
+        let (k1, k2) = (key("1"), key("2"));
+        assert_eq!(
+            t.count_many(&[&k1, &k2]).unwrap(),
+            "SELECT countIf(`id` = '1'), countIf(`id` = '2') FROM `shop`.`users` \
+             WHERE (`id` = '1') OR (`id` = '2')"
+        );
+        let stmts = [("1", "x"), ("2", "y")].map(|(id, v)| {
+            t.statement(&Change::Update {
+                key: key(id),
+                set: vec![set("a", Value::Text(v.into()))],
+            })
+            .unwrap()
+        });
+        assert_eq!(
+            t.merge_updates(&stmts),
+            "ALTER TABLE `shop`.`users` UPDATE `a` = 'x' WHERE `id` = '1', \
+             UPDATE `a` = 'y' WHERE `id` = '2'"
+        );
+
+        let list = ["UPDATE 中".to_string(), "UPDATE b".to_string()];
+        assert_eq!(
+            checked_block(DbKind::Mssql, &list).0,
+            "UPDATE 中;\nIF @@ROWCOUNT <> 1 GOTO rd_bad;\n\
+             UPDATE b;\nIF @@ROWCOUNT <> 1 GOTO rd_bad;\n\
+             RETURN;\nrd_bad:\nRAISERROR(N'rd_bad', 16, 1);"
+        );
+        for kind in [DbKind::Oracle, DbKind::Dameng] {
+            let (sql, starts) = checked_block(kind, &list);
+            let second: String = sql.chars().skip(starts[1]).collect();
+            assert!(second.starts_with("UPDATE b;"), "{sql}");
+            assert!(sql.starts_with("DECLARE\n") && sql.ends_with("END IF;\nEND;"));
+        }
+        assert!(!has_checked_block(DbKind::Mysql) && !has_checked_block(DbKind::Sqlite));
     }
 
     static NO_TYPES: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();

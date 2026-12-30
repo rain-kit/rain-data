@@ -601,6 +601,116 @@ async fn edit_table(f: &Fixture, id: &str, tab: &Tab, database: &str, schema: &s
     assert_eq!(names().await, ["苹果", "pear", "a'b\\c"]);
 
     edit_result(f, id, tab, database, schema).await;
+    batch_updates(f, tab, database, schema).await;
+}
+
+/// 全部是修改时合并成少量请求提交，有新增或删除时逐条执行；出错时整体回滚，错误里的序号和逐条执行时一样。
+async fn batch_updates(f: &Fixture, tab: &Tab, database: &str, schema: &str) {
+    let name = |s: &str| {
+        if tab.kind.plsql() {
+            s.to_uppercase()
+        } else {
+            s.to_string()
+        }
+    };
+    let ddl = "CREATE TABLE batch_item (id INT PRIMARY KEY, name VARCHAR(50), n INT NOT NULL)";
+    let ev = f.run(&tab.id, ddl, 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    let text = |v: &str| json!({ "t": "text", "v": v });
+    let insert = |id: u32| {
+        json!({ "op": "insert", "values": [
+            { "column": name("id"), "value": text(&id.to_string()) },
+            { "column": name("name"), "value": text("a") },
+            { "column": name("n"), "value": text("1") },
+        ] })
+    };
+    let update = |id: u32, n: &str| {
+        json!({ "op": "update", "key": [{ "column": name("id"), "value": id.to_string() }], "set": [
+            { "column": name("name"), "value": text("a'b;\n-- :x ? /* 中") },
+            { "column": name("n"), "value": text(n) },
+        ] })
+    };
+    let updates = |n: &str| -> Vec<Value> { (1..=1200).map(|i| update(i, n)).collect() };
+    let apply = async |changes: Vec<Value>| {
+        let req = EditReq {
+            database: database.into(),
+            schema: schema.into(),
+            table: name("batch_item"),
+            changes: serde_json::from_value(Value::Array(changes)).unwrap(),
+            returning: vec![],
+        };
+        let r = edit::apply(&f.pool, &f.queries, tab, &req, false).await;
+        if let Ok(r) = &r {
+            eprintln!(
+                "batch_updates {:?}：{} 处修改，{} 次请求，{} ms",
+                tab.kind, r.statements, r.requests, r.elapsed_ms
+            );
+        }
+        r
+    };
+    let state = async || {
+        let sql = "SELECT COUNT(*), SUM(n), COUNT(DISTINCT name) FROM batch_item";
+        let ev = f.run(&tab.id, sql, 10).await;
+        assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+        of_type(&ev, "rows")[0]["rows"][0].clone()
+    };
+
+    // 有新增或删除：逐条执行。
+    let r = apply((1..=1200).map(insert).collect()).await.unwrap();
+    assert_eq!((r.statements, r.requests), (1200, 1200));
+    let mut mixed: Vec<Value> = (1..=20).map(|i| update(i, "1")).collect();
+    mixed.push(insert(1201));
+    let r = apply(mixed.clone()).await.unwrap();
+    assert_eq!((r.statements, r.requests), (21, 21));
+    mixed.pop();
+    mixed.push(json!({ "op": "delete", "key": [{ "column": name("id"), "value": "1201" }] }));
+    let r = apply(mixed).await.unwrap();
+    assert_eq!((r.statements, r.requests), (21, 21));
+    assert_eq!(state().await, json!(["1200", "1200", "2"]));
+
+    // 全部是修改：合并。
+    let max = match tab.kind {
+        DbKind::Sqlite => 1200,
+        DbKind::Mysql | DbKind::Postgres => 3,
+        _ => 6,
+    };
+    let r = apply(updates("2")).await.unwrap();
+    assert_eq!((r.statements, r.requests), (1200, max));
+    let after = json!(["1200", "2400", "1"]);
+    assert_eq!(state().await, after);
+
+    // 第 650 条出错：行不存在、值为空、值不能转换（SQLite 不检查类型）。
+    let mut null = update(650, "3");
+    null["set"][1]["value"] = json!({ "t": "null" });
+    let mut cases = vec![(update(9999, "3"), 500003), (null, 500004)];
+    if tab.kind != DbKind::Sqlite {
+        cases.push((update(650, "x"), 500004));
+    }
+    for (bad, code) in cases {
+        let mut list = updates("3");
+        list[649] = bad.clone();
+        let e = apply(list).await.unwrap_err();
+        let body = serde_json::to_value(&e).unwrap();
+        assert_eq!(e.code, code, "{:?} {bad} {body}", tab.kind);
+        assert_eq!(body["params"]["n"], "650", "{:?} {bad} {body}", tab.kind);
+        assert_eq!(state().await, after, "{:?} {bad}", tab.kind);
+    }
+
+    // 已经有事务时只撤销这次提交的，前面的写入还在。
+    let sql = "UPDATE batch_item SET n = 100 WHERE id = 1200";
+    let ev = f.run_with(&tab.id, sql, true, 10).await;
+    assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
+    let mut list = updates("3");
+    list[649] = update(9999, "3");
+    assert_eq!(apply(list).await.unwrap_err().code, 500003);
+    assert_eq!(state().await, json!(["1200", "2498", "1"]));
+    let r = apply(updates("3")).await.unwrap();
+    assert!(r.in_tx && r.requests == max, "{r:?}");
+    assert_eq!(state().await, json!(["1200", "3600", "1"]));
+    f.queries.end_tx(tab, false).await.unwrap();
+    assert_eq!(state().await, after);
+    let ev = f.run(&tab.id, "DROP TABLE batch_item", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
 }
 
 /// 查询结果编辑：每列的来源表，手动提交模式下修改留在事务里，已有事务时用保存点，提交后按键重新读取。
@@ -4874,6 +4984,9 @@ async fn bulk_run(f: &Fixture, id: &str, database: &str) {
         assert_eq!(summary["errors"], errors.len(), "{opts:?} {summary}");
         assert_eq!(summary["committed"], committed, "{opts:?} {summary}");
         assert_eq!(summary["rolledBack"], rolled_back, "{opts:?} {summary}");
+        if !rolled_back {
+            assert_eq!(summary["affected"], rows, "{opts:?} {summary}");
+        }
         assert!(of_type(&ev, "stmt").is_empty() && of_type(&ev, "rows").is_empty());
         assert_eq!(ev.last().unwrap()["inTx"], false, "{opts:?}");
         let n = count(f.run(&tab.id, "SELECT COUNT(*) FROM bulk_t", 10).await);

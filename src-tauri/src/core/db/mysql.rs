@@ -463,7 +463,8 @@ impl MysqlSession {
         };
         let bin_limit = sink.binary_limit();
         while let Some(cols) = result.columns() {
-            if cols.is_empty() {
+            let no_rows = cols.is_empty();
+            if no_rows {
                 // 不返回行的语句：影响行数在读取下一个结果集之前取。
                 sink.done(Some(result.affected_rows())).await;
                 result.next().await.map_err(|e| fail(e, &self.closed))?;
@@ -494,6 +495,11 @@ impl MysqlSession {
                 }
             }
             if result.is_empty() {
+                // 最后一条不返回行的语句已经读到、还没有回报时，is_empty() 也是 true，漏掉它会少一个结果。
+                // 前面是结果集时，它是存储过程结束时的状态，不算单独的结果。
+                if no_rows && result.columns().is_some() {
+                    sink.done(Some(result.affected_rows())).await;
+                }
                 break;
             }
         }

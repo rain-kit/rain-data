@@ -525,6 +525,7 @@ async fn edit_rows(f: &Fixture, id: &str) {
     let cols = &of_type(&ev, "columns")[0]["columns"];
     assert_eq!(cols[1]["source"]["table"], "ED", "{cols}");
     assert_eq!(cols[1]["source"]["column"], "NAME", "{cols}");
+    super::batch_updates(f, &tab, A, "").await;
     f.pool.tab_close(&tab.id);
 }
 

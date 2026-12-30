@@ -32,6 +32,7 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
  - `mutations` 打开时表数据默认只读，提交走 `service/edit` 的 `apply_mutations`：逐条执行，中途出错返回 `editPartial` 和已完成的数量；提交前用 `impact` 数出每处修改影响几行。排序键和分区键的列在 `TableMeta.locked` 里，不能修改。
  - 只读连接用服务器的 `readonly = 2`，前面仍有语句分类拦截；`SET 名称 = 值` 只影响自己的会话，可以执行，`readonly`、`allow_ddl`、`profile` 除外。变更、磁盘和分区、集群、服务器格式的导入在 `service/clickhouse.rs`，界面是 `components/ClickhouseServer.tsx` 和 `components/MutationBar.tsx`。
 - 批量执行（查询标签执行的增删改语句超过 1000 条时，由用户在 `components/BulkRunDialog.tsx` 里选择出错时继续、合并发送、关闭自动提交）：`service/query/bulk.rs` 只回报进度、出错的语句和汇总，结果集丢弃。`Capabilities.batch` 声明一次请求能不能发送多条语句：`Sequential` 依次执行到出错为止，按回报的结果数定位出错的语句；`Atomic` 整批在一个隐式事务里，先按出错位置、再按结果数定位，再重新执行这一批里它前面的语句。`error_aborts_tx` 表示事务里出错后只能回滚，事务里要用保存点隔开每次请求，整批撤销后才能重新执行；整批撤销的那条错误等重新执行到它时再报，出错的语句按顺序列出。新增 SQL 数据库时一并声明。
+- 表数据和查询结果的提交（`service/edit`）：先删除、再修改、最后新增，在一个事务里执行，修改和删除必须正好影响一行。全部是修改时由 `service/edit/batch.rs` 合并成少量几次请求，有新增或删除时逐条执行。`Capabilities.batch` 不是 `None` 的直接发送多条语句，按每条回报的影响行数检查；SQL Server、Oracle、达梦用 `core/sql/dml` 的 `checked_block` 放进一个批次或语句块，由服务器检查；SQLite 逐条执行；ClickHouse 在 `apply_mutations` 里合并成一个变更。每批前建一个保存点，出错又不知道是哪一条时撤销这一批再逐条执行，所以合并失败只会变慢，集成测试靠 `ApplyResult.requests` 确认真的合并了。新增 SQL 数据库时一并确认能不能合并。
 - 实时语法检查在 `core/sql/lint`（结构检查、sqlparser 语法检查、版本规则、表列引用检查），只用本地数据，不访问数据库。驱动通过 `Session::lint_info` 提供版本、表名大小写、表的查找范围和同一连接下各库或模式的表（超过 `MAX_LINT_RELATIONS` 时只给查找范围内的），由 `service/lint` 按「连接 + 数据库」缓存；新增 SQL 数据库时一并实现，并在 `core/sql/lint` 里补上方言和版本规则。
 - 语句拆分和美化：`core/sql/split` 是唯一的拆分规则，查询执行、运行 SQL 文件、函数编辑器、同步和语法检查都用它；美化在前端 `src/lib/sqlFormat.ts` 的 `formatScript`（sql-formatter），查询标签和视图编辑器都调用它，不要直接调用 `format`。美化后的 SQL 必须还能执行，和原文只差空白和关键字大小写。新增 SQL 数据库时，两处一起检查：
   - 客户端命令和自定义分隔符（如 MySQL 的 `DELIMITER`、SQL Server 的 `GO`、Oracle 单独一行的 `/`）：不是 SQL，拆分时要识别；sql-formatter 不认识，会把它们和语句并成一行，要在 `formatScript` 里先拆开、原样保留，只美化语句，识别规则和 `core/sql/split` 一致。
@@ -100,6 +101,8 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
 - 不要手动编辑 `package-lock.json`。
 
 ## 改动后的检查
+
+下面的测试（`cargo test`、集成测试、性能测试）都要先问用户，得到同意后才运行；`tsc`、`cargo fmt`、`cargo clippy` 直接运行。
 
 - 前端：`npx tsc --noEmit`
 - 后端格式：改过 Rust 代码后，提交前在 `src-tauri` 下运行 `cargo fmt`，用默认配置，不加 `rustfmt.toml`，也不要手动调整成别的排版；`cargo fmt --check` 没有输出才算通过。

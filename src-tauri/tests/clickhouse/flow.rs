@@ -506,6 +506,40 @@ async fn edit_rows(f: &Fixture, id: &str) {
         [json!(["5"])]
     );
 
+    // 全部是修改时合并成少量变更，结果和逐条执行一样。
+    ok(
+        f,
+        &tab,
+        "CREATE TABLE many (id UInt64, v String, n Int32) ENGINE = MergeTree ORDER BY id;\n\
+         INSERT INTO many SELECT number + 1, 'a', 0 FROM numbers(150)",
+    )
+    .await;
+    let update = |id: u32, n: &str| {
+        json!({ "op": "update", "key": [{ "column": "id", "value": id.to_string() }], "set": [
+            { "column": "v", "value": text(&format!("u{id}")) }, { "column": "n", "value": text(n) },
+        ] })
+    };
+    let mut changes: Vec<Value> = (1..=120).map(|i| update(i, "1")).collect();
+    changes[70] = update(9999, "1");
+    let req = edits("many", Value::Array(changes));
+    let hits = edit::impact(&f.pool, &f.queries, &tab, &req).await.unwrap();
+    let hits: Vec<(usize, u64)> = hits.iter().map(|h| (h.index, h.rows)).collect();
+    assert_eq!(hits, [(70, 0)]);
+    let r = edit::apply(&f.pool, &f.queries, &tab, &req, false)
+        .await
+        .unwrap();
+    assert_eq!((r.statements, r.requests, r.mutation), (120, 3, true));
+    settled(f, id, "many").await;
+    assert_eq!(
+        all_rows(
+            f,
+            &tab,
+            "SELECT count(), countIf(v = concat('u', toString(id)) AND n = 1), countIf(v = 'a') FROM many"
+        )
+        .await,
+        [json!(["150", "119", "31"])]
+    );
+
     // 有投影的表不能用轻量删除，改用 ALTER TABLE ... DELETE。
     ok(
         f,

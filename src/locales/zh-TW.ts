@@ -2341,6 +2341,7 @@ const zhTW: Messages = {
   "err.txFailed": "交易已被資料庫復原，沒有提交的修改沒有儲存",
   "err.editPartial": "提交到一半出錯，前面的修改已經生效",
   "err.edit.partial": "共 {total} 處修改，前 {done} 處已經提交，第 {next} 處失敗，後面的沒有執行",
+  "err.edit.partialRange": "共 {total} 處修改，前 {done} 處已經提交，第 {next} 到 {last} 處失敗，後面的沒有執行",
   "err.exportNotQuery": "只能匯出唯讀查詢陳述式的結果",
   "err.exportNoResult": "陳述式沒有傳回結果集",
   "err.exportTooManyRows": "Excel 最多 1048575 列，請改用 CSV",

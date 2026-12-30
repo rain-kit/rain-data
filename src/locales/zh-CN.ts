@@ -2340,6 +2340,7 @@ const zhCN = {
   "err.txFailed": "事务已被数据库回滚，没有提交的修改没有保存",
   "err.editPartial": "提交到一半出错，前面的修改已经生效",
   "err.edit.partial": "共 {total} 处修改，前 {done} 处已经提交，第 {next} 处失败，后面的没有执行",
+  "err.edit.partialRange": "共 {total} 处修改，前 {done} 处已经提交，第 {next} 到 {last} 处失败，后面的没有执行",
   "err.exportNotQuery": "只能导出只读查询语句的结果",
   "err.exportNoResult": "语句没有返回结果集",
   "err.exportTooManyRows": "Excel 最多 1048575 行，请改用 CSV",

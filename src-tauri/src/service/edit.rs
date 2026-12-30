@@ -1,4 +1,6 @@
-//! 表数据编辑：预览暂存修改对应的 SQL，或在一个事务里提交。
+//! 表数据编辑：预览暂存修改对应的 SQL，或在一个事务里提交。全部是修改时合并成少量几次请求，见 [`batch`]。
+
+mod batch;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -10,7 +12,9 @@ use tracing::{info, warn};
 use super::pool::{DbPool, Tab, TabState};
 use super::query::QueryService;
 use crate::core::db::ResultSink;
-use crate::core::db::{Cell, Collect, Column, DbError, DbKind, Session, parse_hex, query_scalar};
+use crate::core::db::{
+    Cell, Collect, Column, DbError, DbKind, Session, clickhouse, parse_hex, query_scalar,
+};
 use crate::core::sql::design;
 use crate::core::sql::dml::{self, Assign, Change, DmlError, KeyPart, Target, Value};
 use crate::core::sync::type_map::is_bit;
@@ -34,6 +38,9 @@ pub struct EditReq {
 #[serde(rename_all = "camelCase")]
 pub struct ApplyResult {
     pub statements: usize,
+    /// 实际发送了几次请求，全部是修改时会合并。
+    #[serde(skip)]
+    pub requests: usize,
     pub elapsed_ms: u64,
     /// 提交后会话上还有没结束的事务（手动提交模式下由用户提交或回滚）。
     pub in_tx: bool,
@@ -562,6 +569,31 @@ async fn exec(s: &mut dyn Session, sql: &str) -> Result<Option<u64>, DbError> {
 
 const SAVEPOINT: &str = "rain_edit";
 
+/// ClickHouse 一个变更最多合并的修改数：每处修改是单独的一步，太多时服务器处理很慢。
+const MERGE_UPDATES: usize = 50;
+/// ClickHouse 合并后的语句最大字节数，低于默认的 max_query_size（256 KB）；统计行数时条件要写两遍。
+const MERGE_BYTES: usize = 100 * 1024;
+
+/// 要修改的行不存在或不止一行，n 从 1 开始。
+fn row_changed(n: usize, count: u64) -> ApiError {
+    error::EDIT_ROW_CHANGED.msg(msg!(
+        "err.edit.rowChanged",
+        "第 {n} 条语句影响了 {count} 行，要修改的行不存在或已被修改，已回滚",
+        n,
+        count
+    ))
+}
+
+/// 第 n 条语句（从 1 开始）执行失败，不知道是哪一条时为 None。
+fn edit_failed(n: Option<usize>, e: &DbError) -> ApiError {
+    match n {
+        Some(n) => error::EDIT_FAILED.msg(
+            msg!("err.edit.stmtFailed", "第 {n} 条语句执行失败，已回滚", n).with_cause(&e.message),
+        ),
+        None => error::EDIT_FAILED.cause(&e.message),
+    }
+}
+
 /// 提交前数出的影响行数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Impact {
@@ -586,6 +618,39 @@ pub async fn impact(
     let mut st = tab.state.lock().await;
     let s = st.session(tab).await?;
     let mut out = Vec::new();
+    if batch::only_updates(&req.changes) {
+        let keys: Vec<&[KeyPart]> = req
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Update { key, .. } => Some(key.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let sizes = keys
+            .iter()
+            .map(|k| target.count_many(&[k]).map(|s| s.len()).map_err(dml_error))
+            .collect::<ApiResult<Vec<_>>>()?;
+        let mut i = 0;
+        while i < keys.len() {
+            let end = batch::chunk_end(&sizes, i, MERGE_UPDATES, MERGE_BYTES);
+            let sql = target.count_many(&keys[i..end]).map_err(dml_error)?;
+            let mut c = Collect::with_limit(1);
+            s.execute(&sql, &mut c).await?;
+            let counts = c.rows.pop().unwrap_or_default();
+            for index in i..end {
+                let rows = match counts.get(index - i) {
+                    Some(Cell::Text(v)) => v.parse().unwrap_or(0),
+                    _ => 0,
+                };
+                if rows != 1 {
+                    out.push(Impact { index, rows });
+                }
+            }
+            i = end;
+        }
+        return Ok(out);
+    }
     for (index, change) in req.changes.iter().enumerate() {
         let Some(sql) = target.count(change).map_err(dml_error)? else {
             continue;
@@ -598,8 +663,42 @@ pub async fn impact(
     Ok(out)
 }
 
+/// 合并的变更出错后能不能逐条重新执行：服务器明确拒绝时可以，修改重复执行结果也一样。
+/// 超时（159）、被取消（394）和连接断开时不再继续。
+fn can_rerun(e: &DbError) -> bool {
+    !e.connection_lost && clickhouse::code(e).is_some_and(|c| !matches!(c, 159 | 394))
+}
+
+/// 没有事务时提交到一半出错：前 done 处已经生效，不能当成什么都没改；第 done + 1 到 last 处失败。
+fn partial(total: usize, done: usize, last: usize, e: DbError) -> ApiError {
+    if done == 0 {
+        return e.into();
+    }
+    let next = done + 1;
+    let msg = if last > next {
+        msg!(
+            "err.edit.partialRange",
+            "共 {total} 处修改，前 {done} 处已经提交，第 {next} 到 {last} 处失败，后面的没有执行",
+            total,
+            done,
+            next,
+            last
+        )
+    } else {
+        msg!(
+            "err.edit.partial",
+            "共 {total} 处修改，前 {done} 处已经提交，第 {next} 处失败，后面的没有执行",
+            total,
+            done,
+            next
+        )
+    };
+    error::EDIT_PARTIAL.msg(msg.with_cause(&e.message))
+}
+
 /// 没有事务的数据库（ClickHouse）：按先删除、再修改、最后新增的顺序逐条执行，出错时前面的已经生效。
 /// 修改是在后台完成的变更；删除先用轻量删除，用不了时改用 ALTER TABLE ... DELETE。
+/// 每个变更都要重写数据，全部是修改时先合并成少量几个变更，合并的出错时再逐条执行。
 async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<ApplyResult> {
     let started = Instant::now();
     let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
@@ -610,8 +709,36 @@ async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<A
     let changes = dml::ordered(&req.changes);
     let total = changes.len();
     let mut mutation = false;
-    for (n, change) in changes.into_iter().enumerate() {
+    let mut requests = 0;
+    let mut merged = 0;
+    if batch::only_updates(&req.changes) {
+        let stmts = changes
+            .iter()
+            .map(|c| target.statement(c).map_err(dml_error))
+            .collect::<ApiResult<Vec<_>>>()?;
+        let sizes: Vec<usize> = stmts.iter().map(String::len).collect();
+        while merged < total {
+            let end = batch::chunk_end(&sizes, merged, MERGE_UPDATES, MERGE_BYTES);
+            // 这一批的错误不直接报，从它的第一条开始逐条执行，由出错的那条报。
+            let sql = target.merge_updates(&stmts[merged..end]);
+            requests += 1;
+            match exec(&mut **s, &sql).await {
+                Ok(_) => merged = end,
+                Err(e) if can_rerun(&e) => break,
+                Err(e) => {
+                    warn!(table = %req.table, done = merged, total, "提交修改失败");
+                    if e.connection_lost {
+                        st.discard();
+                    }
+                    return Err(partial(total, merged, end, e));
+                }
+            }
+        }
+        mutation = merged > 0;
+    }
+    for (n, change) in changes.into_iter().enumerate().skip(merged) {
         let sql = target.statement(change).map_err(dml_error)?;
+        requests += 1;
         let mut r = exec(&mut **s, &sql).await;
         mutation |= matches!(change, Change::Update { .. });
         if let (Err(e), Change::Delete { key }) = (&r, change)
@@ -627,26 +754,13 @@ async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<A
         if e.connection_lost {
             st.discard();
         }
-        // 前面的已经生效，不能当成什么都没改。
-        return Err(if n > 0 {
-            error::EDIT_PARTIAL.msg(
-                msg!(
-                    "err.edit.partial",
-                    "共 {total} 处修改，前 {done} 处已经提交，第 {next} 处失败，后面的没有执行",
-                    total,
-                    done = n,
-                    next = n + 1
-                )
-                .with_cause(&e.message),
-            )
-        } else {
-            e.into()
-        });
+        return Err(partial(total, n, n + 1, e));
     }
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    info!(table = %req.table, statements = total, elapsed_ms, "已提交修改");
+    info!(table = %req.table, statements = total, requests, elapsed_ms, "已提交修改");
     Ok(ApplyResult {
         statements: total,
+        requests,
         elapsed_ms,
         in_tx: false,
         inserted: Vec::new(),
@@ -654,7 +768,35 @@ async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<A
     })
 }
 
+/// 全部是修改时合并执行，返回发送了几次请求。一批失败又不知道是哪一条时，逐条执行这一批。
+async fn exec_updates(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> ApiResult<usize> {
+    let mut requests = 0;
+    let mut i = 0;
+    while i < stmts.len() {
+        let end = batch::end(kind, stmts, i);
+        if end - i > 1 {
+            requests += 1;
+            if batch::run(s, kind, &stmts[i..end], i).await? {
+                i = end;
+                continue;
+            }
+        }
+        for (n, sql) in stmts.iter().enumerate().take(end).skip(i) {
+            requests += 1;
+            match exec_change(s, kind, sql).await {
+                Ok(Some(1)) => {}
+                Ok(affected) => return Err(row_changed(n + 1, affected.unwrap_or(0))),
+                Err(e) if e.connection_lost => return Err(e.into()),
+                Err(e) => return Err(edit_failed(Some(n + 1), &e)),
+            }
+        }
+        i = end;
+    }
+    Ok(requests)
+}
+
 /// 在一个事务里依次执行：先删除、再修改、最后新增。修改和删除必须正好影响一行，否则回滚。
+/// 全部是修改时合并成少量几次请求，有新增或删除时逐条执行。
 /// 会话上已经有事务（查询标签的手动提交模式）时改用保存点，出错只撤销这次的修改；
 /// keep_tx 为 true 时开始的事务不提交，留给用户提交或回滚。
 pub async fn apply(
@@ -701,7 +843,24 @@ pub async fn apply(
         let stmts = statements(tab, req, backslash, &facts, &bits, false)?;
         let table = tab.kind.qualified(&req.database, &req.schema, &req.table);
         exec(&mut **s, &begin).await?;
-        for (i, (sql, change)) in stmts.iter().enumerate() {
+        let mut requests = stmts.len();
+        let updates = batch::only_updates(&req.changes);
+        if updates {
+            let list: Vec<String> = stmts.iter().map(|(sql, _)| sql.clone()).collect();
+            match exec_updates(&mut **s, tab.kind, &list).await {
+                Ok(n) => requests = n,
+                // 连接断开等情况由下面丢掉会话。
+                Err(e) if e.code == error::DB_EXEC_FAILED.0 => return Err(e),
+                Err(err) => {
+                    if let Err(e) = exec(&mut **s, &rollback).await {
+                        warn!(error = %e.message, "回滚失败");
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let rest = if updates { &[] } else { stmts.as_slice() };
+        for (i, (sql, change)) in rest.iter().enumerate() {
             let n = i + 1;
             let identity = sets_identity(tab.kind, change, &auto);
             if identity {
@@ -734,20 +893,10 @@ pub async fn apply(
                 exec(&mut **s, &design::identity_insert(&table, false)).await?;
             }
             let failed = match r {
-                Ok(affected) if affected != Some(1) => Some(error::EDIT_ROW_CHANGED.msg(msg!(
-                    "err.edit.rowChanged",
-                    "第 {n} 条语句影响了 {count} 行，要修改的行不存在或已被修改，已回滚",
-                    n,
-                    count = affected.unwrap_or(0)
-                ))),
+                Ok(affected) if affected != Some(1) => Some(row_changed(n, affected.unwrap_or(0))),
                 Ok(_) => None,
                 Err(e) if e.connection_lost => return Err(ApiError::from(e)),
-                Err(e) => Some(
-                    error::EDIT_FAILED.msg(
-                        msg!("err.edit.stmtFailed", "第 {n} 条语句执行失败，已回滚", n)
-                            .with_cause(&e.message),
-                    ),
-                ),
+                Err(e) => Some(edit_failed(Some(n), &e)),
             };
             if let Some(err) = failed {
                 if let Err(e) = exec(&mut **s, &rollback).await {
@@ -759,18 +908,25 @@ pub async fn apply(
         if let Some(commit) = &commit {
             exec(&mut **s, commit).await?;
         }
-        Ok(stmts.len())
+        Ok((stmts.len(), requests))
     }
     .await;
     match r {
-        Ok(statements) => {
+        Ok((statements, requests)) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if commit.is_none() {
                 st.tx = true;
             }
-            info!(statements, elapsed_ms, in_tx = st.tx, "表数据已提交");
+            info!(
+                statements,
+                requests,
+                elapsed_ms,
+                in_tx = st.tx,
+                "表数据已提交"
+            );
             Ok(ApplyResult {
                 statements,
+                requests,
                 elapsed_ms,
                 in_tx: st.tx,
                 inserted,

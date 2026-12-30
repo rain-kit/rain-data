@@ -2374,6 +2374,7 @@ const en: Messages = {
   "err.txFailed": "The database rolled back the transaction; uncommitted changes were not saved",
   "err.editPartial": "The commit failed halfway. Earlier changes have been applied",
   "err.edit.partial": "{total} changes in total: the first {done} were applied, change {next} failed and the rest were not run",
+  "err.edit.partialRange": "{total} changes in total: the first {done} were applied, changes {next} to {last} failed and the rest were not run",
   "err.exportNotQuery": "Only results of read-only queries can be exported",
   "err.exportNoResult": "The statement returned no result set",
   "err.exportTooManyRows": "Excel supports at most 1048575 rows; use CSV instead",

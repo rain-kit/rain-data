@@ -40,7 +40,8 @@ const SESSION_IS_LOCKED: u32 = 373;
 /// 一行元数据。
 type Row = Vec<Option<String>>;
 
-fn code(e: &DbError) -> Option<u32> {
+/// 服务器的错误号，不是服务器返回的错误时为 None。
+pub fn code(e: &DbError) -> Option<u32> {
     http::code(&e.message)
 }
 
