@@ -97,7 +97,7 @@
 - [x] P2 SQL Server 代理作业
 - [x] P2 登录名、用户、角色和权限
 
-`mssql-tds` 0.5 不能指定 CA 文件，所以放在 `src-tauri/crates/mssql-tds` 里加上了这一项。官方测试镜像只有 x64，CI 在 x64 上跑。
+`mssql-tds` 0.5 不能指定 CA 文件，所以放在 `src-tauri/crates/mssql-tds` 里加上了这一项。官方测试镜像只有 x64。
 
 ## ClickHouse
 
@@ -216,7 +216,7 @@ HTTP 接口。功能已经做完，在 26.8 和 26.3 上测过。`UPDATE` / `DEL
 
 还没有测的：
 
-- [ ] 推送后 CI 的 `check`、`oracle`、`dameng`、`mssql`、`clickhouse`
+- [ ] 推送后 CI 的 `check`
 - [ ] 达梦驱动客户端证书 live（`DM_TEST_TLCP`）
 - [ ] 语句美化后能执行，再美化一次不变（MySQL 的 `DELIMITER`、PostgreSQL 的 `$$` 和 `BEGIN ATOMIC`、SQLite 触发器，以及四种新数据库）
 - [ ] 批量执行：出错时继续、合并发送、关闭自动提交；出错语句在一批的开头、中间和结尾；SQL Server 带 `GO`，Oracle 和达梦带 `/`
