@@ -16,6 +16,8 @@ import {
   splitJoin,
   splitSeps,
   textStats,
+  toJsonArray,
+  toSqlIn,
   type CaseMode,
   type JoinSep,
   type LineOp,
@@ -25,7 +27,8 @@ import {
 import type { MessageKey } from "../../locales/zh-CN";
 import { CopyButton, CountBadge, FilterChip, Pane } from "./common";
 
-type Mode = "case" | "split" | "replace" | "lines" | "space";
+type Mode = "case" | "split" | "replace" | "lines" | "space" | "convert";
+type ConvertKind = "json" | "sqlIn";
 
 const modes: { value: Mode; label: MessageKey }[] = [
   { value: "case", label: "tools.text.mode.case" },
@@ -33,6 +36,7 @@ const modes: { value: Mode; label: MessageKey }[] = [
   { value: "replace", label: "tools.text.mode.replace" },
   { value: "lines", label: "tools.text.mode.lines" },
   { value: "space", label: "tools.text.mode.space" },
+  { value: "convert", label: "tools.text.mode.convert" },
 ];
 
 export default function TextTool() {
@@ -41,6 +45,14 @@ export default function TextTool() {
   const [input, setInput] = useState("");
   const [caseMode, setCaseMode] = useState<CaseMode>("upper");
   const [splitFrom, setSplitFrom] = useState<SplitSep>("comma");
+  const [convertKind, setConvertKind] = useState<ConvertKind>("json");
+  const [convertFrom, setConvertFrom] = useState<SplitSep>("newline");
+  const [convertCustom, setConvertCustom] = useState("");
+  const [convertEscapes, setConvertEscapes] = useState(false);
+  const [convertRegex, setConvertRegex] = useState(false);
+  const [convertTrim, setConvertTrim] = useState(true);
+  const [convertDropEmpty, setConvertDropEmpty] = useState(true);
+  const [jsonPretty, setJsonPretty] = useState(false);
   const [joinTo, setJoinTo] = useState<JoinSep>("newline");
   const [splitCustom, setSplitCustom] = useState("");
   const [joinCustom, setJoinCustom] = useState(",");
@@ -74,7 +86,11 @@ export default function TextTool() {
         return { output: r.output, count: r.count };
       }
       if (mode === "lines") return { output: processLines(input, lineOp), count: 0 };
-      return { output: processSpace(input, spaceOp), count: 0 };
+      if (mode === "space") return { output: processSpace(input, spaceOp), count: 0 };
+      const from = resolveSep(convertFrom, convertCustom, convertEscapes);
+      if (!from) return { output: "", count: 0, error: t("tools.text.splitEmpty") };
+      const opts = { trim: convertTrim, dropEmpty: convertDropEmpty, regex: convertRegex };
+      return convertKind === "json" ? toJsonArray(input, from, { ...opts, pretty: jsonPretty }) : toSqlIn(input, from, opts);
     } catch (e) {
       const cause = e instanceof Error ? e.message : String(e);
       return { output: "", count: 0, error: t("tools.invalid", { cause }) };
@@ -97,6 +113,14 @@ export default function TextTool() {
     ignoreCase,
     replaceAll,
     replaceEscapes,
+    convertKind,
+    convertFrom,
+    convertCustom,
+    convertEscapes,
+    convertRegex,
+    convertTrim,
+    convertDropEmpty,
+    jsonPretty,
     lineOp,
     spaceOp,
     t,
@@ -220,6 +244,57 @@ export default function TextTool() {
         </div>
       )}
 
+      {mode === "convert" && (
+        <div className="flex shrink-0 flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Segmented
+              value={convertKind}
+              onChange={setConvertKind}
+              options={[
+                { value: "json", label: t("tools.text.convert.json") },
+                { value: "sqlIn", label: t("tools.text.convert.sqlIn") },
+              ]}
+            />
+            <span className="text-xs text-muted">{t("tools.text.splitBy")}</span>
+            <Select size="sm" className="w-28" value={convertFrom} onChange={setConvertFrom} options={sepOptions(splitSeps)} />
+            {convertFrom === "custom" && (
+              <Input
+                mono
+                className="h-7 w-36 text-xs"
+                value={convertCustom}
+                placeholder={t("tools.text.customSep")}
+                onChange={(e) => setConvertCustom(e.target.value)}
+              />
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <FilterChip active={convertTrim} onClick={() => setConvertTrim((v) => !v)}>
+              {t("tools.text.trimParts")}
+            </FilterChip>
+            <FilterChip active={convertDropEmpty} onClick={() => setConvertDropEmpty((v) => !v)}>
+              {t("tools.text.dropEmpty")}
+            </FilterChip>
+            {convertKind === "json" && (
+              <FilterChip active={jsonPretty} onClick={() => setJsonPretty((v) => !v)}>
+                {t("tools.text.jsonPretty")}
+              </FilterChip>
+            )}
+            <FilterChip
+              active={convertRegex}
+              onClick={() => {
+                setConvertRegex((v) => !v);
+                if (!convertRegex) setConvertFrom("custom");
+              }}
+            >
+              {t("tools.text.regex")}
+            </FilterChip>
+            <FilterChip active={convertEscapes} onClick={() => setConvertEscapes((v) => !v)}>
+              {t("tools.text.escapes")}
+            </FilterChip>
+          </div>
+        </div>
+      )}
+
       <div className="grid min-h-56 flex-1 grid-cols-2 gap-3.5">
         <Pane
           title={
@@ -242,7 +317,9 @@ export default function TextTool() {
           title={
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
               <span>{t("tools.output")}</span>
-              {mode === "split" && result.output && <CountBadge>{t("tools.text.parts", { count: result.count })}</CountBadge>}
+              {(mode === "split" || mode === "convert") && input && !result.error && (
+                <CountBadge>{t("tools.text.parts", { count: result.count })}</CountBadge>
+              )}
               {mode === "replace" && input && find && !result.error && (
                 <CountBadge>{t("tools.text.replaced", { count: result.count })}</CountBadge>
               )}

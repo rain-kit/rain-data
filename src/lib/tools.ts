@@ -297,12 +297,11 @@ export function resolveSep(kind: SplitSep | JoinSep, custom: string, escapes: bo
   return escapes ? unescapeText(custom) : custom;
 }
 
-export function splitJoin(
+export function splitParts(
   text: string,
   from: string,
-  to: string,
   opts: { trim?: boolean; dropEmpty?: boolean; regex?: boolean } = {},
-): { output: string; count: number } {
+): string[] {
   if (!from) throw new Error("empty");
   let parts: string[];
   if (opts.regex) parts = text.split(new RegExp(from, "u"));
@@ -311,7 +310,37 @@ export function splitJoin(
   else parts = text.split(from);
   if (opts.trim) parts = parts.map((p) => p.trim());
   if (opts.dropEmpty) parts = parts.filter(Boolean);
+  return parts;
+}
+
+export function splitJoin(
+  text: string,
+  from: string,
+  to: string,
+  opts: { trim?: boolean; dropEmpty?: boolean; regex?: boolean } = {},
+): { output: string; count: number } {
+  const parts = splitParts(text, from, opts);
   return { output: parts.join(to), count: parts.length };
+}
+
+/** 按分隔符拆开后写成 JSON 字符串数组，引号和特殊字符由 JSON.stringify 转义。 */
+export function toJsonArray(
+  text: string,
+  from: string,
+  opts: { trim?: boolean; dropEmpty?: boolean; regex?: boolean; pretty?: boolean } = {},
+): { output: string; count: number } {
+  const parts = splitParts(text, from, opts);
+  return { output: opts.pretty ? JSON.stringify(parts, null, 2) : JSON.stringify(parts), count: parts.length };
+}
+
+/** 按分隔符拆开后写成 SQL 字符串列表，每项用单引号，内部单引号写成两个。 */
+export function toSqlIn(
+  text: string,
+  from: string,
+  opts: { trim?: boolean; dropEmpty?: boolean; regex?: boolean } = {},
+): { output: string; count: number } {
+  const parts = splitParts(text, from, opts);
+  return { output: parts.map((p) => `'${p.replaceAll("'", "''")}'`).join(","), count: parts.length };
 }
 
 export interface ReplaceOpts {
