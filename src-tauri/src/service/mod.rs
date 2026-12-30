@@ -36,3 +36,4 @@ pub mod task;
 pub mod tunnel;
 pub mod user;
 pub mod view;
+pub mod ws;

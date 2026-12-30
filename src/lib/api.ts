@@ -617,10 +617,47 @@ export interface HttpResult {
   elapsedMs: number;
 }
 
-/** 工具窗口的 HTTP 请求，由后端发出。 */
+export interface WsConnectReq {
+  url: string;
+  headers: HttpHeader[];
+  protocol: string;
+  timeoutSecs: number;
+}
+
+export interface WsConnectResult {
+  id: number;
+  url: string;
+  status: number;
+  statusText: string;
+  protocol: string;
+  requestHeaders: HttpHeader[];
+  headers: HttpHeader[];
+  elapsedMs: number;
+}
+
+export interface WsSendReq {
+  kind: "text" | "binary" | "ping";
+  data: string;
+}
+
+export interface WsEvent {
+  id: number;
+  kind: string;
+  data: string;
+  binary: boolean;
+  size: number;
+  truncated: boolean;
+  code?: number;
+  reason?: string;
+}
+
+/** 工具窗口的 HTTP / WebSocket 请求，由后端发出。 */
 export const toolApi = {
   request: (req: HttpReq) => invoke<HttpResult>("http_request", { req }),
   cancel: () => invoke<void>("http_cancel"),
+  wsConnect: (req: WsConnectReq) => invoke<WsConnectResult>("ws_connect", { req }),
+  wsSend: (req: WsSendReq) => invoke<void>("ws_send", { req }),
+  wsDisconnect: () => invoke<void>("ws_disconnect"),
 };
 
 export const updateApi = {
@@ -647,6 +684,8 @@ export const events = {
   onHostKeyDone: (fn: (requestId: string) => void) => sub<string>("hostkey:done", fn),
   /** macOS 菜单栏的数据管理里选了一项，载荷为页面名。 */
   onDataMenu: (fn: (page: Profile["kind"] | "runs") => void) => sub<Profile["kind"] | "runs">("menu:data", fn),
+  /** 工具窗口的 WebSocket 收到消息、关闭或出错。 */
+  onWsMessage: (fn: (e: WsEvent) => void) => sub<WsEvent>("ws:message", fn),
 };
 
 /** 订阅事件，返回同步的取消函数，方便在 useEffect 中直接使用。 */

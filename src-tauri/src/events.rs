@@ -17,6 +17,8 @@ pub const HOST_KEY: &str = "hostkey:prompt";
 pub const HOST_KEY_DONE: &str = "hostkey:done";
 /// 在 macOS 菜单栏的数据管理里选了一项，载荷为页面名（transfer、structureSync、dataSync、runs）。
 pub const DATA_MANAGE: &str = "menu:data";
+/// 工具窗口的 WebSocket 收到消息、关闭或出错，载荷为 WsEvent。
+pub const WS_MESSAGE: &str = "ws:message";
 
 /// 业务层通过它通知界面，测试中可以替换成记录或空实现。
 pub trait EventSink: Send + Sync {

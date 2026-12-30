@@ -75,6 +75,7 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["n
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["full"] }
 tokio-native-tls = "0.3"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-postgres = { version = "0.7.19", features = ["runtime"], default-features = false }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = "0.1.45"

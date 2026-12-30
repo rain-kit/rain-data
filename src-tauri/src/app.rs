@@ -22,6 +22,7 @@ use crate::service::saved_query::SavedQueries;
 use crate::service::schema_sync::SchemaSyncs;
 use crate::service::task::Tasks;
 use crate::service::tunnel::TunnelService;
+use crate::service::ws::WsTool;
 use crate::store::ConnStore;
 use crate::update::{self, Updater};
 use crate::window;
@@ -43,6 +44,7 @@ pub struct AppState {
     pub run_logs: RunLogs,
     pub updater: Updater,
     pub http: HttpTool,
+    pub ws: WsTool,
 }
 
 struct TauriSink(AppHandle);
@@ -75,7 +77,7 @@ pub fn setup(
         ConnStore::new(data_dir.join("connections.json")),
         data_dir.join("ssh.json"),
         Secrets::new(Box::new(FileBackend::open(&data_dir)?)),
-        sink,
+        sink.clone(),
         TunnelService::new(host_keys.clone()),
     ));
     conns.proxy().set_config(cfg.proxy.clone());
@@ -101,6 +103,7 @@ pub fn setup(
         tasks: Arc::new(Tasks::default()),
         updater,
         http: HttpTool::new(),
+        ws: WsTool::new(sink),
     });
 
     update::spawn(handle.clone());
