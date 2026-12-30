@@ -214,3 +214,203 @@ export function parseBigInt(text: string, base: number): bigint {
   }
   return neg ? -v : v;
 }
+
+// ---------- 文本 ----------
+
+export const caseModes = ["upper", "lower", "title", "sentence", "camel", "pascal", "snake", "kebab", "constant", "invert"] as const;
+export type CaseMode = (typeof caseModes)[number];
+
+const capWord = (w: string) => w.charAt(0).toLocaleUpperCase() + w.slice(1).toLocaleLowerCase();
+
+/** 按空白、下划线、连字符和驼峰边界拆成词，供标识符风格转换。 */
+function identWords(text: string): string[] {
+  return text
+    .replace(/([a-z\d])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[_\-./\\]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/** 保留原来的换行符，逐行变换。 */
+export function mapLines(text: string, fn: (line: string) => string): string {
+  return text.split(/(\r?\n)/).map((part, i) => (i % 2 === 0 ? fn(part) : part)).join("");
+}
+
+function convertIdent(line: string, mode: CaseMode): string {
+  const words = identWords(line);
+  if (!words.length) return line;
+  switch (mode) {
+    case "camel":
+      return words.map((w, i) => (i === 0 ? w.toLocaleLowerCase() : capWord(w))).join("");
+    case "pascal":
+      return words.map(capWord).join("");
+    case "snake":
+      return words.map((w) => w.toLocaleLowerCase()).join("_");
+    case "kebab":
+      return words.map((w) => w.toLocaleLowerCase()).join("-");
+    case "constant":
+      return words.map((w) => w.toLocaleUpperCase()).join("_");
+    default:
+      return line;
+  }
+}
+
+export function convertCase(text: string, mode: CaseMode): string {
+  switch (mode) {
+    case "upper":
+      return text.toLocaleUpperCase();
+    case "lower":
+      return text.toLocaleLowerCase();
+    case "title":
+      return text.replace(/\S+/g, (w) => capWord(w));
+    case "sentence":
+      return text.toLocaleLowerCase().replace(/(^|[.!?。！？]\s*)(\p{L})/gu, (_, p: string, c: string) => p + c.toLocaleUpperCase());
+    case "invert":
+      return [...text]
+        .map((c) => {
+          const u = c.toLocaleUpperCase();
+          const l = c.toLocaleLowerCase();
+          return c === u && c !== l ? l : u;
+        })
+        .join("");
+    default:
+      return mapLines(text, (line) => convertIdent(line, mode));
+  }
+}
+
+/** 把 `\n` `\r` `\t` `\\` 换成对应字符，其余反斜杠原样保留。 */
+export function unescapeText(s: string): string {
+  return s.replace(/\\([nrt\\])/g, (_, c: string) => ({ n: "\n", r: "\r", t: "\t", "\\": "\\" })[c]!);
+}
+
+export const splitSeps = ["newline", "comma", "space", "tab", "custom"] as const;
+export type SplitSep = (typeof splitSeps)[number];
+export const joinSeps = ["newline", "comma", "space", "tab", "custom"] as const;
+export type JoinSep = (typeof joinSeps)[number];
+
+export function resolveSep(kind: SplitSep | JoinSep, custom: string, escapes: boolean): string {
+  if (kind === "newline") return "\n";
+  if (kind === "comma") return ",";
+  if (kind === "space") return " ";
+  if (kind === "tab") return "\t";
+  return escapes ? unescapeText(custom) : custom;
+}
+
+export function splitJoin(
+  text: string,
+  from: string,
+  to: string,
+  opts: { trim?: boolean; dropEmpty?: boolean; regex?: boolean } = {},
+): { output: string; count: number } {
+  if (!from) throw new Error("empty");
+  let parts: string[];
+  if (opts.regex) parts = text.split(new RegExp(from, "u"));
+  else if (from === "\n") parts = text.split(/\r?\n/);
+  else if (from === " ") parts = text.split(/\s+/);
+  else parts = text.split(from);
+  if (opts.trim) parts = parts.map((p) => p.trim());
+  if (opts.dropEmpty) parts = parts.filter(Boolean);
+  return { output: parts.join(to), count: parts.length };
+}
+
+export interface ReplaceOpts {
+  regex?: boolean;
+  ignoreCase?: boolean;
+  all?: boolean;
+  escapes?: boolean;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** 查找为空时原样返回。非正则时替换内容按字面写入，`$` 不会被当成捕获组。 */
+export function replaceText(text: string, find: string, replacement: string, opts: ReplaceOpts = {}): { output: string; count: number } {
+  if (!find) return { output: text, count: 0 };
+  const needle = opts.escapes ? unescapeText(find) : find;
+  const repl = opts.escapes ? unescapeText(replacement) : replacement;
+  if (!needle) return { output: text, count: 0 };
+
+  if (opts.regex || opts.ignoreCase) {
+    const source = opts.regex ? needle : escapeRegExp(needle);
+    const flags = `${opts.all === false ? "" : "g"}${opts.ignoreCase ? "i" : ""}u`;
+    const re = new RegExp(source, flags);
+    const count = [...text.matchAll(new RegExp(source, flags.includes("g") ? flags : `${flags}g`))].length;
+    const output = opts.regex ? text.replace(re, repl) : text.replace(re, repl.replace(/\$/g, "$$$$"));
+    return { output, count: opts.all === false ? Math.min(count, 1) : count };
+  }
+
+  if (opts.all === false) {
+    const i = text.indexOf(needle);
+    return i < 0 ? { output: text, count: 0 } : { output: text.slice(0, i) + repl + text.slice(i + needle.length), count: 1 };
+  }
+  const parts = text.split(needle);
+  return { output: parts.join(repl), count: parts.length - 1 };
+}
+
+export const lineOps = ["sortAsc", "sortDesc", "unique", "reverse", "dropEmpty", "number"] as const;
+export type LineOp = (typeof lineOps)[number];
+
+function splitKeepNl(text: string): { lines: string[]; nl: string; trailing: boolean } {
+  const nl = text.includes("\r\n") ? "\r\n" : "\n";
+  const trailing = /(?:\r?\n)$/.test(text);
+  const lines = text.split(/\r?\n/);
+  if (trailing) lines.pop();
+  return { lines, nl, trailing };
+}
+
+export function processLines(text: string, op: LineOp): string {
+  const { lines, nl, trailing } = splitKeepNl(text);
+  let next = lines;
+  switch (op) {
+    case "sortAsc":
+      next = [...lines].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));
+      break;
+    case "sortDesc":
+      next = [...lines].sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" }));
+      break;
+    case "unique": {
+      const seen = new Set<string>();
+      next = lines.filter((l) => (seen.has(l) ? false : (seen.add(l), true)));
+      break;
+    }
+    case "reverse":
+      next = [...lines].reverse();
+      break;
+    case "dropEmpty":
+      next = lines.filter((l) => l.trim() !== "");
+      break;
+    case "number":
+      next = lines.map((l, i) => `${i + 1}\t${l}`);
+      break;
+  }
+  return next.join(nl) + (trailing && next.length ? nl : "");
+}
+
+export const spaceOps = ["trim", "trimLines", "collapse", "removeAll", "dropBlank"] as const;
+export type SpaceOp = (typeof spaceOps)[number];
+
+export function processSpace(text: string, op: SpaceOp): string {
+  switch (op) {
+    case "trim":
+      return text.trim();
+    case "trimLines":
+      return mapLines(text, (l) => l.trim());
+    case "collapse":
+      return mapLines(text, (l) => l.replace(/[ \t]+/g, " ").replace(/^ +| +$/g, ""));
+    case "removeAll":
+      return text.replace(/\s+/g, "");
+    case "dropBlank":
+      return processLines(text, "dropEmpty");
+  }
+}
+
+export function textStats(text: string): { chars: number; lines: number; words: number } {
+  const trimmed = text.trim();
+  return {
+    chars: charCount(text),
+    lines: text ? splitKeepNl(text).lines.length : 0,
+    words: trimmed ? trimmed.split(/\s+/).length : 0,
+  };
+}

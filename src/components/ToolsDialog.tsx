@@ -1,4 +1,5 @@
 import {
+  ALargeSmall,
   Asterisk,
   Binary,
   Braces,
@@ -23,6 +24,7 @@ import HashTool from "../pages/tools/HashTool";
 import JwtTool from "../pages/tools/JwtTool";
 import QrTool from "../pages/tools/QrTool";
 import RadixTool from "../pages/tools/RadixTool";
+import TextTool from "../pages/tools/TextTool";
 import TimestampTool from "../pages/tools/TimestampTool";
 import { Card, cx, Dialog, Segmented } from "./ui";
 
@@ -37,6 +39,7 @@ const tools = [
   { id: "unicode", category: "codec", icon: Type, component: UnicodeTool },
   { id: "jwt", category: "codec", icon: KeyRound, component: JwtTool },
   { id: "qrcode", category: "codec", icon: QrCode, component: QrTool },
+  { id: "text", category: "text", icon: ALargeSmall, component: TextTool },
   { id: "diff", category: "text", icon: Diff, component: DiffTool },
   { id: "hash", category: "crypto", icon: Hash, component: HashTool },
   { id: "uuid", category: "crypto", icon: Fingerprint, component: UuidTool },
