@@ -537,7 +537,8 @@ impl TdsConnectionProvider {
                     // Check for cancellation
                     if cancellation_token
                         .as_ref()
-                        .map_or_else(|| false, |token| token.is_cancelled())
+                        // Rain Data: is_some_and, clippy::unnecessary_lazy_evaluations
+                        .is_some_and(|token| token.is_cancelled())
                     {
                         return Err(OperationCancelledError(
                             "Login has been cancelled.".to_string(),

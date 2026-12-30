@@ -104,16 +104,14 @@ impl SslHandler {
             .encryption_options
             .host_name_in_cert
             .as_ref()
-            .map_or_else(
-                || self.server_host_name.as_str(),
-                |host_name| {
-                    if host_name.is_empty() {
-                        self.server_host_name.as_str()
-                    } else {
-                        host_name.as_str()
-                    }
-                },
-            );
+            // Rain Data: map_or, clippy::unnecessary_lazy_evaluations
+            .map_or(self.server_host_name.as_str(), |host_name| {
+                if host_name.is_empty() {
+                    self.server_host_name.as_str()
+                } else {
+                    host_name.as_str()
+                }
+            });
 
         info!(
             "TLS config: encryption_mode={:?}, trust_server_certificate={}, server_certificate={:?}, host_name_in_cert={:?}, resolved_host_name={}, server_host_name={}",
