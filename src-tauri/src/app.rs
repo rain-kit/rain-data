@@ -12,6 +12,7 @@ use crate::service::conn::ConnService;
 use crate::service::data_sync::DataSyncs;
 use crate::service::history::History;
 use crate::service::hostkey::HostKeyService;
+use crate::service::http::HttpTool;
 use crate::service::lint::LintService;
 use crate::service::pool::DbPool;
 use crate::service::profile::Profiles;
@@ -41,6 +42,7 @@ pub struct AppState {
     pub profiles: Profiles,
     pub run_logs: RunLogs,
     pub updater: Updater,
+    pub http: HttpTool,
 }
 
 struct TauriSink(AppHandle);
@@ -98,6 +100,7 @@ pub fn setup(
         host_keys,
         tasks: Arc::new(Tasks::default()),
         updater,
+        http: HttpTool::new(),
     });
 
     update::spawn(handle.clone());

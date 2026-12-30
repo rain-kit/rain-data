@@ -152,6 +152,7 @@ export const ErrorCode = {
   savedQueryNotFound: 400008,
   txFailed: 400010,
   editPartial: 500009,
+  httpCancelled: 1100002,
 } as const;
 
 export const errorCode = (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as ApiError).code : undefined);
@@ -587,6 +588,39 @@ export const connFileApi = {
   importDbeaver: () => invoke<ImportConnResult | null>("conn_import_dbeaver"),
   /** 选择 Another Redis Desktop Manager 导出的 .ano 文件并导入，取消时返回 null。 */
   importArdm: () => invoke<ImportConnResult | null>("conn_import_ardm"),
+};
+
+export interface HttpHeader {
+  name: string;
+  value: string;
+}
+
+export interface HttpReq {
+  method: string;
+  url: string;
+  headers: HttpHeader[];
+  body: string;
+  timeoutSecs: number;
+  followRedirects: boolean;
+}
+
+export interface HttpResult {
+  status: number;
+  statusText: string;
+  url: string;
+  requestHeaders: HttpHeader[];
+  headers: HttpHeader[];
+  body: string;
+  binary: boolean;
+  truncated: boolean;
+  size: number;
+  elapsedMs: number;
+}
+
+/** 工具窗口的 HTTP 请求，由后端发出。 */
+export const toolApi = {
+  request: (req: HttpReq) => invoke<HttpResult>("http_request", { req }),
+  cancel: () => invoke<void>("http_cancel"),
 };
 
 export const updateApi = {

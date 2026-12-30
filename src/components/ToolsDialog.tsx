@@ -7,6 +7,7 @@ import {
   Clock,
   Diff,
   Fingerprint,
+  Globe,
   Hash,
   Hexagon,
   KeyRound,
@@ -21,6 +22,7 @@ import { Base64Tool, HexTool, JsonTool, UnicodeTool, UrlTool } from "../pages/to
 import DiffTool from "../pages/tools/DiffTool";
 import { PasswordTool, UuidTool } from "../pages/tools/generators";
 import HashTool from "../pages/tools/HashTool";
+import HttpTool from "../pages/tools/HttpTool";
 import JwtTool from "../pages/tools/JwtTool";
 import QrTool from "../pages/tools/QrTool";
 import RadixTool from "../pages/tools/RadixTool";
@@ -28,10 +30,11 @@ import TextTool from "../pages/tools/TextTool";
 import TimestampTool from "../pages/tools/TimestampTool";
 import { Card, cx, Dialog, Segmented } from "./ui";
 
-type Category = "common" | "codec" | "text" | "crypto" | "convert";
-const categories: Category[] = ["common", "codec", "text", "crypto", "convert"];
+type Category = "common" | "codec" | "text" | "crypto" | "convert" | "request";
+const categories: Category[] = ["common", "codec", "text", "crypto", "convert", "request"];
 
 const tools = [
+  { id: "http", category: "request", icon: Globe, component: HttpTool },
   { id: "json", category: "codec", icon: Braces, component: JsonTool },
   { id: "base64", category: "codec", icon: Binary, component: Base64Tool },
   { id: "hex", category: "codec", icon: Hexagon, component: HexTool },
@@ -50,7 +53,7 @@ const tools = [
 
 type ToolId = (typeof tools)[number]["id"];
 /** 常用分类里的工具同时也在各自的分类中。 */
-const common: ToolId[] = ["json", "uuid", "password", "timestamp", "qrcode", "text"];
+const common: ToolId[] = ["json", "http", "uuid", "password", "timestamp", "qrcode", "text"];
 const toolsIn = (c: Category) => (c === "common" ? common.map((id) => tools.find((x) => x.id === id)!) : tools.filter((x) => x.category === c));
 
 const STORAGE_KEY = "tool";
@@ -106,7 +109,7 @@ function Tools() {
             );
           })}
         </Card>
-        <Card className="min-w-0 flex-1 overflow-y-auto p-4">
+        <Card className={cx("min-w-0 flex-1 p-4", current === "http" ? "flex min-h-0 flex-col overflow-hidden" : "overflow-y-auto")}>
           <Tool key={current} />
         </Card>
       </div>

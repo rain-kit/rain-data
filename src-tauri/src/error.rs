@@ -366,3 +366,11 @@ pub const SEARCH_WINDOW: Code = Code(
     "err.searchWindow",
     "已经到了 index.max_result_window 的上限，不能继续往后翻页",
 );
+
+// -------------------- 工具 1100000 -------------------- //
+pub const HTTP_FAILED: Code = Code(1100001, "err.httpFailed", "请求失败");
+pub const HTTP_CANCELLED: Code = Code(1100002, "err.httpCancelled", "已停止");
+pub const HTTP_URL_INVALID: Code = Code(1100003, "err.httpUrlInvalid", "只支持 http 或 https 地址");
+pub const HTTP_METHOD_INVALID: Code = Code(1100004, "err.httpMethodInvalid", "不支持的请求方法");
+pub const HTTP_HEADER_INVALID: Code = Code(1100005, "err.httpHeaderInvalid", "请求头无效");
+pub const HTTP_TIMEOUT: Code = Code(1100006, "err.httpTimeout", "请求超时");
