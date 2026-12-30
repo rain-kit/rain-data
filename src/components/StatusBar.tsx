@@ -226,12 +226,13 @@ export default function StatusBar({
               <span className="text-amber-600 dark:text-amber-400">{t("query.cancelled")}</span>
             ) : null}
             {sel &&
-              (
-                [
-                  ["status.selCount", String(sel.rows)],
-                  ["status.selSum", sel.sum],
-                  ["status.selAvg", sel.avg],
-                ] as const
+              ("chars" in sel
+                ? ([["status.selChars", String(sel.chars)]] as const)
+                : ([
+                    ["status.selCount", String(sel.rows)],
+                    ["status.selSum", sel.sum],
+                    ["status.selAvg", sel.avg],
+                  ] as const)
               ).map(([k, v]) => (
                 <button key={k} type="button" className="group hover:text-ink" title={t("status.copyValue")} onClick={() => copyText(v)}>
                   {t(k)}: <span className="text-ink/80 tabular-nums group-hover:text-ink group-hover:underline">{v}</span>

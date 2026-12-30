@@ -41,8 +41,9 @@ import { editorFont } from "../lib/fonts";
 import { cellCopyText, cellText, MOD, reformatJson, sqlDateText, keepEol } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { eventKey, hotkey, isHotkey, useKeymap, withHotkey } from "../lib/keys";
-import { cellStats, setSelStats, TabKeyContext } from "../lib/runStatus";
+import { cellStats, isPlainText, setSelStats, TabKeyContext } from "../lib/runStatus";
 import { useSettings, useToast } from "../lib/store";
+import { charCount } from "../lib/tools";
 import type { Cell, Column, ColumnChoice, EditValue, Sort } from "../lib/types";
 import { ChoicePopup, type ChoiceItem } from "./ChoiceList";
 import DatePick from "./DatePick";
@@ -291,7 +292,7 @@ interface Props {
   findCurrent?: { r: number; c: number } | null;
   /** 选中的单元格内容要比列宽多 LONG_RATIO 倍才显示得下时为 true，选中别的单元格时为 false。 */
   onLongCell?: (long: boolean) => void;
-  /** 选中多个单元格时在底部栏显示行数、求和与平均值（所在标签由 TabKeyContext 给出）。 */
+  /** 在底部栏显示选区的统计：多个单元格时是行数、求和与平均值，一个内容是字符串的单元格时是字符数（所在标签由 TabKeyContext 给出）。 */
   selectionStats?: boolean;
 }
 
@@ -487,9 +488,20 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
 
   const tabKey = useContext(TabKeyContext);
   const statsKey = selectionStats ? tabKey : null;
+  const oneCol = sel && !multi ? order[sel.c] : undefined;
+  const selValue = oneCol === undefined ? undefined : rows[sel!.r]?.[oneCol];
+  /** 只选中一个单元格时的内容，正在编辑时是输入框里的；显示为默认值的单元格没有内容。 */
+  const selText = (() => {
+    if (!statsKey || oneCol === undefined || selValue === undefined) return null;
+    if (editing?.dirty && editing.r === sel!.r && editing.c === oneCol) return editing.text;
+    const mark = edit ? edit.cellMark(sel!.r, oneCol) : cellMark?.(sel!.r, oneCol);
+    return typeof selValue === "string" && mark !== "default" && !asBinary(selValue, columns[oneCol]) ? selValue : null;
+  })();
+  const selType = oneCol === undefined ? "" : (columns[oneCol]?.typeName ?? "");
+  const chars = useMemo(() => (selText !== null && isPlainText(selText, selType) ? charCount(selText) : null), [selText, selType]);
   useEffect(() => {
     if (!statsKey) return;
-    if (!multi || !bounds || !rows.length) return setSelStats(statsKey, null);
+    if (!multi || !bounds || !rows.length) return setSelStats(statsKey, chars === null ? null : { chars });
     const r1 = Math.min(bounds.r1, rows.length - 1);
     const cols = order.slice(bounds.c0, bounds.c1 + 1);
     const cells: { value: Cell; numeric: boolean }[] = [];
@@ -497,7 +509,7 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
       for (let r = bounds.r0; r <= r1; r++) for (const c of cols) cells.push({ value: rows[r][c], numeric: true });
     } else cells.push({ value: "", numeric: false });
     setSelStats(statsKey, { rows: r1 - bounds.r0 + 1, ...cellStats(cells) });
-  }, [statsKey, range, rows, order, columns]);
+  }, [statsKey, range, rows, order, columns, chars]);
   useEffect(() => () => void (statsKey && setSelStats(statsKey, null)), [statsKey]);
 
   useLayoutEffect(() => {
@@ -514,8 +526,6 @@ export default forwardRef<GridHandle, Props>(function ResultGrid(
   const shownWidths = order.map((i) => colWidths[i]);
 
   const measureCtx = useRef<CanvasRenderingContext2D | null>(null);
-  const oneCol = sel && !multi ? order[sel.c] : undefined;
-  const selValue = oneCol === undefined ? undefined : rows[sel!.r]?.[oneCol];
   const selWidth = oneCol === undefined ? 0 : colWidths[oneCol];
   useEffect(() => {
     if (!onLongCell) return;

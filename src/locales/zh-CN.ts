@@ -398,6 +398,7 @@ const zhCN = {
   "status.selCount": "计数",
   "status.selSum": "求和",
   "status.selAvg": "平均值",
+  "status.selChars": "字符数",
   "status.copyValue": "点击复制",
   "info.general": "常规",
   "info.empty": "选中连接、数据库或表后在这里查看它的信息",

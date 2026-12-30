@@ -53,7 +53,7 @@ export function useTabFacts(tabKey: string | null): TabFact[] | null {
 }
 
 /** 表格里选中多个单元格时的统计，显示在底部栏右侧。 */
-export interface SelStats {
+export interface RangeStats {
   /** 选中的行数。 */
   rows: number;
   /** 选中的都是数字列（空值不算）时为求和、平均值，有非数字的列或值时都是 "0"。 */
@@ -61,11 +61,23 @@ export interface SelStats {
   avg: string;
 }
 
+/** 只选中一个单元格并且内容是字符串时的字符数，显示在同一个位置。 */
+export interface TextStats {
+  chars: number;
+}
+
+export type SelStats = RangeStats | TextStats;
+
 const selStats = new Map<string, SelStats>();
+
+function sameStats(a: SelStats, b: SelStats): boolean {
+  if ("chars" in a) return "chars" in b && a.chars === b.chars;
+  return !("chars" in b) && a.rows === b.rows && a.sum === b.sum && a.avg === b.avg;
+}
 
 export function setSelStats(tabKey: string, s: SelStats | null) {
   const cur = selStats.get(tabKey);
-  if (s ? cur && cur.rows === s.rows && cur.sum === s.sum && cur.avg === s.avg : !cur) return;
+  if (s ? cur && sameStats(cur, s) : !cur) return;
   if (s) selStats.set(tabKey, s);
   else selStats.delete(tabKey);
   listeners.forEach((f) => f());
@@ -77,6 +89,24 @@ export function useSelStats(tabKey: string | null): SelStats | null {
 
 const NUMBER_RE = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 const DECIMAL_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
+/** 数字类型的特殊值。 */
+const SPECIAL_NUMBER_RE = /^[+-]?(nan|inf|infinity)$/i;
+const BOOL_RE = /^(true|false)$/i;
+/** 日期，后面可以有时间和时区（偏移或 Asia/Shanghai 这样的区域名）。 */
+const DATE_RE =
+  /^[+-]?\d{4,}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?( ?(Z|UTC|[+-]\d{1,2}(:?\d{2}){0,2}|[A-Za-z_]+\/[\w+/-]+))?)?( BC)?$/;
+/** 时间和时长，前面可以有天数，后面可以有时区偏移。 */
+const TIME_RE = /^[+-]?(\d+ )?\d{1,3}:\d{2}:\d{2}(\.\d+)?( ?(Z|[+-]\d{2}(:?\d{2}){0,2}))?$/;
+
+/**
+ * 内容是不是字符串：按内容判断，和列的类型无关，数字、布尔值、日期和时间不算。
+ * 只有 PostgreSQL 布尔列的 t、f 单看内容分不出来，要看 typeName。
+ */
+export function isPlainText(text: string, typeName: string): boolean {
+  if (/^[tf]$/.test(text) && /^bool/i.test(typeName)) return false;
+  return ![NUMBER_RE, SPECIAL_NUMBER_RE, BOOL_RE, DATE_RE, TIME_RE].some((re) => re.test(text));
+}
+
 /** 平均值比原值多保留的小数位。 */
 const AVG_DIGITS = 6;
 

@@ -400,6 +400,7 @@ const zhTW: Messages = {
   "status.selCount": "計數",
   "status.selSum": "加總",
   "status.selAvg": "平均值",
+  "status.selChars": "字元數",
   "status.copyValue": "點擊複製",
   "info.general": "一般",
   "info.empty": "選取連線、資料庫或資料表後在這裡查看它的資訊",

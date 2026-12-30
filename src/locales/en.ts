@@ -401,6 +401,7 @@ const en: Messages = {
   "status.selCount": "Count",
   "status.selSum": "Sum",
   "status.selAvg": "Average",
+  "status.selChars": "Characters",
   "status.copyValue": "Click to copy",
   "info.general": "General",
   "info.empty": "Select a connection, database or table to see its details here",
