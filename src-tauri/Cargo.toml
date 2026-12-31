@@ -27,7 +27,7 @@ calamine = { version = "0.41.0", features = ["dates"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 csv = "1.4.0"
 dirs = "7.0.0"
-dm = { package = "dm-rs", git = "https://github.com/jamie778899/dm-rs.git", rev = "667430514716b0ce911ba5da22c8c9cdd732995c" }
+dm = { package = "dm-rs", version = "0.1.0" }
 encoding_rs = "0.8.44"
 encoding_rs_io = "0.1.8"
 flate2 = "1.1.11"

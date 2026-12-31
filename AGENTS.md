@@ -17,7 +17,7 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
   - 没有自动提交，由会话模拟：每条语句成功后提交；执行 `SET TRANSACTION READ WRITE` 之后停止，直到 COMMIT、ROLLBACK 或 DDL。DDL 会隐式提交，语句拆分结果里的 `commits` 标出这类语句，手动提交时前端先确认。
   - 空字符串就是 NULL，编辑、比较和同步都按相等处理。只读连接靠语句分类拦截，PL/SQL 块和 `CALL` 一律拒绝，23ai 起再打开会话的 `READ_ONLY`。
   - 和其他数据库不同的功能入口看能力：`table_design`、`transfer`、`routine_edit`（能不能编辑例程）、`packages`、`types`、`synonyms`、`trigger_edit`、`sequence_edit`、`monitor`（有没有服务器监控）、`jobs`（定时作业）、`containers`（列出可插拔数据库）。新增 SQL 数据库时一并声明。
-- 达梦（只支持 DM8）：驱动是独立仓库 `dm-rs`（包名 `dm-rs`，库名 `dm`），含协议、SM4 通信加密和国密 SSL；本仓库用 git 依赖引用，并固定到具体提交。`core/db/dameng` 是会话，`meta.rs` 读数据字典，`users.rs` 读用户、会话和参数。层级、PL/SQL 的拆分和隐式事务和 Oracle 共用，按 `DbKind::plsql()` 判断，前端对应 `lib/format.ts` 的 `upperNames`；分页用 `LIMIT ... OFFSET`。
+- 达梦（只支持 DM8）：驱动是独立仓库 `dm-rs`（包名 `dm-rs`，库名 `dm`），含协议、SM4 通信加密和国密 SSL；本仓库用 crates.io 上的版本引用。`core/db/dameng` 是会话，`meta.rs` 读数据字典，`users.rs` 读用户、会话和参数。层级、PL/SQL 的拆分和隐式事务和 Oracle 共用，按 `DbKind::plsql()` 判断，前端对应 `lib/format.ts` 的 `upperNames`；分页用 `LIMIT ... OFFSET`。
   - 用普通 SSL 还是国密 SSL 由服务器决定，握手后才知道，两种设置都要先准备好；加密失败直接报错，不退回明文。`server_version` 后面带上实际使用的加密方式。
   - 取消靠另开一个会话调用 `SP_CANCEL_SESSION_OPERATION`，没有权限，或 5 秒后还没有停下（它打断不了 `DBMS_LOCK.SLEEP`）时断开连接。正在执行的请求和放弃等待在 `core/db/running.rs`，和 Oracle 共用。
   - 大小写、字符集、空字符串是否等于 NULL 随实例变化，连接后读出来再用，不要写死。写入自增列要先打开 `IDENTITY_INSERT`。

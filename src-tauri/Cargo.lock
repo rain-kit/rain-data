@@ -1327,7 +1327,8 @@ dependencies = [
 [[package]]
 name = "dm-rs"
 version = "0.1.0"
-source = "git+https://github.com/jamie778899/dm-rs.git?rev=667430514716b0ce911ba5da22c8c9cdd732995c#667430514716b0ce911ba5da22c8c9cdd732995c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c4f174f7a6021e6736782d440302cc9b20b3aab0d241cef42ee321ef46fa75d"
 dependencies = [
  "aes",
  "base64 0.23.1",
