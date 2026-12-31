@@ -3114,11 +3114,12 @@ dependencies = [
 [[package]]
 name = "mssql-tds"
 version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da2868effee59c48ec437410b27617333a1f8500bcfbf97b5500c179475fb883"
 dependencies = [
  "async-trait",
  "bigdecimal",
  "bitflags",
- "block2",
  "byteorder",
  "bytes",
  "core-foundation",

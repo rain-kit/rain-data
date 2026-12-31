@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/dm", "crates/mssql-tds"]
+members = [".", "crates/dm"]
 default-members = [".", "crates/dm"]
 
 [package]
@@ -34,7 +34,8 @@ flate2 = "1.1.11"
 fontdb = "0.24.0"
 futures-util = "0.3.34"
 hmac = "0.13.0"
-mssql-tds = { path = "crates/mssql-tds" }
+# 不用默认功能：macOS 上的 tls-network-framework 要求编译目标是 10.15 以上。
+mssql-tds = { version = "0.5.0", default-features = false, features = ["integrated-auth", "tls-schannel-direct-on-windows"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "native-tls-tls"] }
 native-tls = "0.2.18"
 postgres-native-tls = "0.5.3"

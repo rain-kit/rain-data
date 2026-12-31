@@ -21,7 +21,7 @@ Rain Data：基于 Tauri 2 的数据库客户端，功能参考 Navicat（连接
   - 用普通 SSL 还是国密 SSL 由服务器决定，握手后才知道，两种设置都要先准备好；加密失败直接报错，不退回明文。`server_version` 后面带上实际使用的加密方式。
   - 取消靠另开一个会话调用 `SP_CANCEL_SESSION_OPERATION`，没有权限，或 5 秒后还没有停下（它打断不了 `DBMS_LOCK.SLEEP`）时断开连接。正在执行的请求和放弃等待在 `core/db/running.rs`，和 Oracle 共用。
   - 大小写、字符集、空字符串是否等于 NULL 随实例变化，连接后读出来再用，不要写死。写入自增列要先打开 `IDENTITY_INSERT`。
-- SQL Server（2012 及以上、Azure SQL Database）：驱动是 `src-tauri/crates/mssql-tds`（改自微软的 `mssql-tds`，加上了指定 CA，和上游的差别写在它的 README 里），类型只在 `core/db/mssql` 里使用。`mod.rs` 是会话，`value.rs` 转换值，`meta.rs` 读系统视图和拼 DDL，`plan.rs` 解析执行计划，`users.rs`、`jobs.rs` 读账户和代理作业。
+- SQL Server（2012 及以上、Azure SQL Database）：驱动是 crates.io 上微软的 `mssql-tds`，不改它的源码；校验证书时只能用系统信任的 CA，并且一定核对主机名，所以没有指定 CA 文件和“校验 CA”。类型只在 `core/db/mssql` 里使用。`mod.rs` 是会话，`value.rs` 转换值，`meta.rs` 读系统视图和拼 DDL，`plan.rs` 解析执行计划，`users.rs`、`jobs.rs` 读账户和代理作业。
  - 以 `GO` 分隔的批次为单位执行，不按分号拆开，规则在 `core/sql/tsql.rs`；一个批次里有多条语句，分类时逐条判断、取最严的结果。服务器给的错误位置是批次内的行号，由后端换算成 UTF-16 偏移。
  - 没有会话级的只读，只读连接全靠语句分类拦截，`EXEC` 和识别不了的语句一律拒绝。
  - 有些能力要连接后才知道（Azure SQL Database 和 Express 没有代理），在 `Session::adjust_caps` 里关掉，不要在前端判断版本。

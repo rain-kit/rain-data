@@ -72,7 +72,7 @@
 `mssql-tds`（微软维护的 TDS 驱动）。2012 及以上、Azure SQL Database。功能已经做完，在 Docker 里的 2017、2019、2022 上测过。2012 到 2016、Azure、Windows 域和 Microsoft Entra ID 还没有验证。
 
 - [x] P0 主机、端口（默认 1433）、实例名（SQL Server Browser 的 UDP 1434）；SQL Server 身份验证
-- [x] P0 加密：关闭 / 优先 / 必须，信任服务器证书，指定 CA；SSH 隧道、HTTP / SOCKS5 代理
+- [x] P0 加密：关闭 / 优先 / 必须，信任服务器证书，用系统信任的 CA 校验；SSH 隧道、HTTP / SOCKS5 代理
 - [x] P0 对象树：数据库 → 模式 → 表、视图，按需加载；`USE` 后跟随当前库
 - [x] P0 语法高亮；按 `GO` 拆分批次（`GO n` 重复 n 次，`GO` 必须单独一行）
 - [x] P0 执行、取消（attention 包）、多结果集；出错位置按批次内行号换算成 UTF-16 偏移
@@ -97,7 +97,7 @@
 - [x] P2 SQL Server 代理作业
 - [x] P2 登录名、用户、角色和权限
 
-`mssql-tds` 0.5 不能指定 CA 文件，所以放在 `src-tauri/crates/mssql-tds` 里加上了这一项。官方测试镜像只有 x64。
+直接用官方的 `mssql-tds` 0.5。它不能指定 CA 文件，校验证书时用系统信任的 CA；上游的 [#635](https://github.com/microsoft/mssql-rs/issues/635) 支持后再加上这一项。官方测试镜像只有 x64。
 
 ## ClickHouse
 

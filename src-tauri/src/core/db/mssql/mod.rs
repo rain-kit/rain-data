@@ -1,4 +1,4 @@
-//! SQL Server 和 Azure SQL Database：执行单位是 `GO` 分开的批次，驱动在 `crates/mssql-tds`。
+//! SQL Server 和 Azure SQL Database：执行单位是 `GO` 分开的批次，驱动是微软的 `mssql-tds`。
 //!
 //! 每个数据库单独建会话（Azure SQL Database 不能用 `USE` 切换）。没有会话级的只读，只读连接靠语句分类拦截。
 //! 登录时语言固定为 us_english，日期按年月日写都能识别，不受登录名的语言影响。
@@ -36,7 +36,6 @@ use crate::core::schema::{
 };
 use crate::core::sql::job::{JobDetail, JobInfo, JobItem, JobRun};
 use crate::core::sql::{classify, tsql};
-use crate::util::expand_home;
 
 const K: DbKind = DbKind::Mssql;
 
@@ -124,14 +123,7 @@ fn convert(e: Error, sql: &str) -> DbError {
             let reason = match &e {
                 Error::TlsHandshakeError { .. } => Some(msg!(
                     "err.mssql.tls",
-                    "加密连接没有建立，请检查 SSL 页里的校验方式和 CA 证书"
-                )),
-                Error::CertificateNotFound { path }
-                | Error::InvalidCertificateFormat { path }
-                | Error::CertificateFileIoError { path, .. } => Some(msg!(
-                    "err.mssql.caFile",
-                    "CA 证书文件 {path} 不能使用",
-                    path = path.display()
+                    "加密连接没有建立。校验证书时，签发它的 CA 要在系统信任的根证书里，证书里的名称要和主机名一致"
                 )),
                 _ => None,
             };
@@ -262,11 +254,9 @@ async fn context(o: &ConnectOptions) -> DbResult<ClientContext> {
             SslMode::Prefer => EncryptionSetting::On,
             _ => EncryptionSetting::Required,
         },
+        // 驱动只能用系统信任的 CA 校验，并且一定核对主机名，VerifyCa 也按 VerifyFull 处理。
         trust_server_certificate: !verify && !o.mssql.strict,
         host_name_in_cert: (host != o.host).then(|| host.to_string()),
-        ca_certificate: ((verify || o.mssql.strict) && !o.ssl.ca_file.is_empty())
-            .then(|| expand_home(&o.ssl.ca_file)),
-        skip_host_name: o.ssl.mode == SslMode::VerifyCa,
         ..EncryptionOptions::new()
     };
     if host != o.host {

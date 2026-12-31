@@ -20,57 +20,33 @@ pub async fn run(f: &Fixture, id: &str, server: &Server) {
     jobs(f, id, server).await;
 }
 
-/// 各种加密方式和 SSH 隧道。证书由容器自己的 CA 签给 localhost 和 mssql。
+/// 各种加密方式和 SSH 隧道。证书由容器自己的 CA 签发，系统不信任它，校验证书时都应该连不上。
 pub async fn encrypted(c: &Containers) {
     let f = Fixture::new();
-    std::fs::create_dir_all(&f.dir).unwrap();
-    let ca = f.dir.join("mssql-ca.crt").display().to_string();
-    let out = c
-        .compose(&["cp", "mssql:/certs/ca.crt", &ca])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     let ssh = f.ssh(ssh_host(c.port("ssh", "22")), vec![]);
     let direct = Server::new(&format!("localhost:{}", c.port("mssql", "1433")));
-    // (校验方式, CA 证书, 严格加密, 经隧道, 能不能连上)
-    for (mode, with_ca, strict, tunnel, good) in [
-        (SslMode::Disable, false, false, false, true),
-        (SslMode::Prefer, false, false, false, true),
-        (SslMode::Require, false, false, false, true),
-        (SslMode::VerifyCa, true, false, false, true),
-        (SslMode::VerifyFull, true, false, false, true),
-        (SslMode::VerifyFull, false, false, false, false),
-        (SslMode::VerifyFull, true, true, false, true),
-        (SslMode::Require, false, true, false, false),
-        (SslMode::Require, false, false, true, true),
-        (SslMode::VerifyFull, true, false, true, true),
+    // (校验方式, 严格加密, 经隧道, 能不能连上)
+    for (mode, strict, tunnel, good) in [
+        (SslMode::Disable, false, false, true),
+        (SslMode::Prefer, false, false, true),
+        (SslMode::Require, false, false, true),
+        (SslMode::VerifyCa, false, false, false),
+        (SslMode::VerifyFull, false, false, false),
+        (SslMode::Require, true, false, false),
+        (SslMode::Require, false, true, true),
+        (SslMode::VerifyFull, false, true, false),
     ] {
         let mut conn = direct.conn("sa", PASSWORD);
         conn.ssl.mode = mode;
         conn.mssql.strict = strict;
-        if with_ca {
-            conn.ssl.ca_file = ca.clone();
-        }
         if tunnel {
             conn.host = "mssql".into();
             conn.port = 1433;
             conn.ssh_id = ssh.clone();
         }
-        let label = format!("{mode:?} ca={with_ca} strict={strict} tunnel={tunnel}");
+        let label = format!("{mode:?} strict={strict} tunnel={tunnel}");
         let id = f.save(conn);
         let r = f.pool.open(&id, None).await;
-        // SQL Server 2022 的 Linux / Docker 镜像即使配了证书也不接受 TDS 8.0。
-        // 证书本身有问题时也是这个错误，由前面同样校验证书、不用严格加密的一项检查。
-        let refused = |e: &rain_data::error::ApiError| e.msg.i18n == "err.mssql.tls";
-        if strict && good && r.as_ref().is_err_and(refused) {
-            eprintln!("跳过 {label}：当前服务器不接受严格加密（TDS 8.0）");
-            f.pool.close(&id);
-            continue;
-        }
         assert_eq!(r.is_ok(), good, "{label}: {:?}", r.err());
         if good {
             let tab = tab_on(&f, &id, "master").await;

@@ -830,10 +830,11 @@ impl Connection {
         if o.auth != MssqlAuth::Windows {
             o.spn.clear();
         }
-        // TDS 8.0 一定校验证书。
-        if o.strict && !self.ssl.mode.verify() {
+        // TDS 8.0 一定校验证书。校验时用系统信任的 CA，并且一定核对主机名，没有单独的 VerifyCa。
+        if o.strict || self.ssl.mode.verify() {
             self.ssl.mode = SslMode::VerifyFull;
         }
+        self.ssl.ca_file.clear();
         self.ssl.cert_file.clear();
         self.ssl.key_file.clear();
         self.ssl.password.clear();

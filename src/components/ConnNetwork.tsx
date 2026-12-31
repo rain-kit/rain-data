@@ -42,10 +42,10 @@ export function netToReq(n: NetForm, kind: DbKind): Pick<SaveConnReq, "sshId" | 
   const { mode, ...p } = n.proxy;
   return {
     sshId: n.ssh.enabled ? n.ssh.id : "",
-    // SQL Server 不用客户端证书。
+    // SQL Server 不能指定 CA，也不用客户端证书。
     ssl: {
       ...n.ssl,
-      caFile: n.ssl.caFile.trim(),
+      caFile: kind === "mssql" ? "" : n.ssl.caFile.trim(),
       certFile: kind === "mssql" ? "" : n.ssl.certFile.trim(),
       keyFile: kind === "mysql" || kind === "mssql" ? "" : n.ssl.keyFile.trim(),
     },
@@ -165,25 +165,25 @@ export function SslPanel({ kind, prefer = true, verify, net, onChange, errors, s
   const set = <K extends keyof NetForm["ssl"]>(k: K, v: NetForm["ssl"][K]) => onChange({ ...net, ssl: { ...ssl, [k]: v } }, `ssl.${k}`);
   const pkcs12 = isPkcs12(ssl.certFile);
   const verified = ssl.mode === "verifyCa" || ssl.mode === "verifyFull";
-  const modes: SslMode[] = verify ? ["verifyCa", "verifyFull"] : prefer ? ["disable", "prefer", "require", "verifyCa", "verifyFull"] : ["disable", "require", "verifyCa", "verifyFull"];
-  const mode = verify && !verified ? "verifyFull" : !prefer && ssl.mode === "prefer" ? "disable" : ssl.mode;
-  const clientCert = kind !== "mssql";
+  // SQL Server 只能用系统信任的 CA 校验，并且一定核对主机名：没有“校验 CA”和各个证书文件，保存时后端把“校验 CA”改成“完全校验”。
+  const mssql = kind === "mssql";
+  const all: SslMode[] = verify ? ["verifyCa", "verifyFull"] : prefer ? ["disable", "prefer", "require", "verifyCa", "verifyFull"] : ["disable", "require", "verifyCa", "verifyFull"];
+  const modes = mssql ? all.filter((m) => m !== "verifyCa") : all;
+  const mode = (verify && !verified) || (mssql && verified) ? "verifyFull" : !prefer && ssl.mode === "prefer" ? "disable" : ssl.mode;
   return (
     <Section>
-      <Field label={t("ssl.mode")} hint={t(`ssl.mode.${mode}Desc`)}>
+      <Field label={t("ssl.mode")} hint={t(mssql && mode === "verifyFull" ? "ssl.mode.verifyFullDescMssql" : `ssl.mode.${mode}Desc`)}>
         <Select<SslMode> value={mode} onChange={(v) => set("mode", v)} options={modes.map((m) => ({ value: m, label: t(`ssl.mode.${m}`) }))} />
       </Field>
-      {mode !== "disable" && (
+      {mode !== "disable" && !mssql && (
         <>
           <Field label={t("ssl.caFile")} hint={t(kind === "dameng" ? "ssl.caFileHintDameng" : "ssl.caFileHint")}>
             <FileInput pick="cert" value={ssl.caFile} onChange={(v) => set("caFile", v)} onEnter={onEnter} />
           </Field>
-          {clientCert && (
-            <Field label={t("ssl.certFile")} error={errors["ssl.certFile"]} hint={t(kind === "mysql" ? "ssl.certFileHintMysql" : "ssl.certFileHint")}>
-              <FileInput pick="cert" value={ssl.certFile} invalid={!!errors["ssl.certFile"]} onChange={(v) => set("certFile", v)} onEnter={onEnter} />
-            </Field>
-          )}
-          {!clientCert ? null : pkcs12 ? (
+          <Field label={t("ssl.certFile")} error={errors["ssl.certFile"]} hint={t(kind === "mysql" ? "ssl.certFileHintMysql" : "ssl.certFileHint")}>
+            <FileInput pick="cert" value={ssl.certFile} invalid={!!errors["ssl.certFile"]} onChange={(v) => set("certFile", v)} onEnter={onEnter} />
+          </Field>
+          {pkcs12 ? (
             <SecretInput
               label={t("ssl.pkcs12Password")}
               value={ssl.password}
