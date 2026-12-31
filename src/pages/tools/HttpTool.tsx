@@ -1,11 +1,11 @@
-import { CircleAlert, Square } from "lucide-react";
+import { ChevronDown, CircleAlert, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, cx, Input, PasswordInput, Select, TextArea } from "../../components/ui";
+import { Button, cx, Input, Menu, PasswordInput, Select, TextArea } from "../../components/ui";
 import { ErrorCode, errorCode, errorMessage, toolApi, type HttpHeader, type HttpResult } from "../../lib/api";
 import { formatBytes, formatDuration, reformatJson } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import type { MessageKey } from "../../locales/zh-CN";
-import { CopyButton } from "./common";
+import { CopyButton, useCopy } from "./common";
 import { emptyKv, filledCount, HeaderList, KvTable, TabBar, type Kv } from "./requestUi";
 
 const methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] as const;
@@ -46,6 +46,62 @@ function withScheme(raw: string) {
   return /^https?:\/\//i.test(s) ? s : `https://${s}`;
 }
 
+function shellQuote(s: string) {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function psQuote(s: string) {
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+function requestHeaders(headers: Kv[], auth: AuthKind, token: string, user: string, password: string): HttpHeader[] {
+  const reqHeaders: HttpHeader[] = headers.filter((h) => h.enabled && h.name.trim()).map((h) => ({ name: h.name.trim(), value: h.value }));
+  if (auth === "bearer" && token.trim() && !reqHeaders.some((h) => h.name.toLowerCase() === "authorization")) {
+    reqHeaders.push({ name: "Authorization", value: `Bearer ${token.trim()}` });
+  }
+  if (auth === "basic" && (user || password) && !reqHeaders.some((h) => h.name.toLowerCase() === "authorization")) {
+    reqHeaders.push({ name: "Authorization", value: `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`${user}:${password}`)))}` });
+  }
+  return reqHeaders;
+}
+
+interface CopyRequest {
+  method: Method;
+  url: string;
+  headers: HttpHeader[];
+  body: string;
+  timeoutSecs: number;
+  followRedirects: boolean;
+}
+
+function curlOf(opts: CopyRequest) {
+  const parts = [`curl -X ${opts.method} ${shellQuote(opts.url)}`];
+  if (opts.followRedirects) {
+    parts.push("-L");
+    parts.push("--max-redirs 10");
+  }
+  parts.push(`--max-time ${opts.timeoutSecs}`);
+  for (const h of opts.headers) parts.push(`-H ${shellQuote(`${h.name}: ${h.value}`)}`);
+  if (opts.body) parts.push(`--data-raw ${shellQuote(opts.body)}`);
+  return parts.join(" \\\n  ");
+}
+
+function powershellOf(opts: CopyRequest) {
+  const lines: string[] = [];
+  if (opts.headers.length) {
+    lines.push("$headers = @{");
+    for (const h of opts.headers) lines.push(`  ${psQuote(h.name)} = ${psQuote(h.value)}`);
+    lines.push("}");
+  }
+  const parts = ["Invoke-WebRequest", `-Uri ${psQuote(opts.url)}`, `-Method ${opts.method}`];
+  if (opts.headers.length) parts.push("-Headers $headers");
+  if (opts.body) parts.push(`-Body ${psQuote(opts.body)}`);
+  parts.push(`-TimeoutSec ${opts.timeoutSecs}`);
+  parts.push(`-MaximumRedirection ${opts.followRedirects ? 10 : 0}`);
+  lines.push(parts.join(" `\n  "));
+  return lines.join("\n");
+}
+
 function readParams(url: string): Kv[] {
   try {
     const href = withScheme(url);
@@ -77,6 +133,7 @@ function applyParams(url: string, rows: Kv[]): string {
 
 export default function HttpTool() {
   const { t } = useI18n();
+  const copy = useCopy();
   const [method, setMethod] = useState<Method>("GET");
   const [url, setUrl] = useState("");
   const [params, setParams] = useState<Kv[]>([emptyKv()]);
@@ -130,17 +187,10 @@ export default function HttpTool() {
     setError("");
     try {
       const timeout = Number(timeoutSecs);
-      const reqHeaders: HttpHeader[] = headers.filter((h) => h.enabled && h.name.trim()).map((h) => ({ name: h.name.trim(), value: h.value }));
-      if (auth === "bearer" && token.trim() && !reqHeaders.some((h) => h.name.toLowerCase() === "authorization")) {
-        reqHeaders.push({ name: "Authorization", value: `Bearer ${token.trim()}` });
-      }
-      if (auth === "basic" && (user || password) && !reqHeaders.some((h) => h.name.toLowerCase() === "authorization")) {
-        reqHeaders.push({ name: "Authorization", value: `Basic ${btoa(String.fromCharCode(...new TextEncoder().encode(`${user}:${password}`)))}` });
-      }
       const r = await toolApi.request({
         method,
         url: target,
-        headers: reqHeaders,
+        headers: requestHeaders(headers, auth, token, user, password),
         body: canBody && bodyMode === "raw" ? body : "",
         timeoutSecs: Number.isFinite(timeout) ? timeout : 30,
         followRedirects: follow,
@@ -162,6 +212,21 @@ export default function HttpTool() {
     seq.current += 1;
     setSending(false);
     void toolApi.cancel();
+  };
+
+  const copyRequest = (as: "curl" | "powershell") => {
+    const raw = url.trim();
+    if (!raw) return;
+    const timeout = Number(timeoutSecs);
+    const req: CopyRequest = {
+      method,
+      url: withScheme(raw),
+      headers: requestHeaders(headers, auth, token, user, password),
+      body: canBody && bodyMode === "raw" ? body : "",
+      timeoutSecs: Number.isFinite(timeout) ? timeout : 30,
+      followRedirects: follow,
+    };
+    void copy(as === "powershell" ? powershellOf(req) : curlOf(req));
   };
 
   const tabLabel = (key: MessageKey, count?: number) => (
@@ -216,17 +281,33 @@ export default function HttpTool() {
       </div>
 
       <div className="flex min-h-0 flex-[0.95] flex-col">
-        <TabBar
-          value={reqTab}
-          onChange={setReqTab}
-          items={[
-            { value: "params", label: tabLabel("tools.http.params", paramCount) },
-            { value: "auth", label: t("tools.http.auth") },
-            { value: "headers", label: tabLabel("tools.http.headers", headerCount) },
-            { value: "body", label: t("tools.http.body") },
-            { value: "settings", label: t("tools.http.settings") },
-          ]}
-        />
+        <div className="flex shrink-0 items-end gap-2">
+          <TabBar
+            className="min-w-0 flex-1"
+            value={reqTab}
+            onChange={setReqTab}
+            items={[
+              { value: "params", label: tabLabel("tools.http.params", paramCount) },
+              { value: "auth", label: t("tools.http.auth") },
+              { value: "headers", label: tabLabel("tools.http.headers", headerCount) },
+              { value: "body", label: t("tools.http.body") },
+              { value: "settings", label: t("tools.http.settings") },
+            ]}
+          />
+          <Menu
+            align="end"
+            items={[
+              { label: "cURL", onClick: () => copyRequest("curl") },
+              { label: "PowerShell", onClick: () => copyRequest("powershell") },
+            ]}
+            trigger={(open, isOpen) => (
+              <Button size="sm" className="mb-1.5" disabled={!url.trim()} onClick={open}>
+                {t("tools.copy")}
+                <ChevronDown size={13} className={cx("transition-transform", isOpen && "rotate-180")} />
+              </Button>
+            )}
+          />
+        </div>
         <div className="flex min-h-0 flex-1 flex-col pt-2">
           {reqTab === "params" && (
             <KvTable rows={params} onChange={changeParams} keyPlaceholder={t("tools.http.key")} valuePlaceholder={t("tools.http.value")} />

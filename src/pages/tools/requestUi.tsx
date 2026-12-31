@@ -17,13 +17,15 @@ export function TabBar<T extends string>({
   value,
   onChange,
   items,
+  className,
 }: {
   value: T;
   onChange: (v: T) => void;
   items: { value: T; label: ReactNode }[];
+  className?: string;
 }) {
   return (
-    <div className="flex shrink-0 items-center gap-0.5 border-b border-line">
+    <div className={cx("flex shrink-0 items-center gap-0.5 border-b border-line", className)}>
       {items.map((item) => (
         <button
           key={item.value}
