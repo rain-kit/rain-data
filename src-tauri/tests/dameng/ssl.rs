@@ -5,7 +5,7 @@ use super::oracle::tab_on;
 use super::*;
 use rain_data::error::ApiResult;
 
-const GM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/dm/tests/gm/");
+const GM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dameng/gm/");
 const GM_PROJECT: &[&str] = &["-p", "rain-data-it-dameng-gm", "--profile", "dameng-gm"];
 
 /// 连接并查询一次，返回显示的服务器版本。

@@ -50,7 +50,7 @@ x-dameng: &dameng
   entrypoint: ["bash", "/dm/start.sh"]
   volumes:
     - ./dameng:/dm:ro
-    - ../../crates/dm/tests/gm:/gm:ro
+    - ../dameng/gm:/gm:ro
   ports: ["127.0.0.1::5236"]
   healthcheck:
     test: ["CMD-SHELL", "grep -q 'SYSTEM IS READY' /tmp/dm.log"]
@@ -190,7 +190,7 @@ services:
       <<: *dameng-env
       ENCRYPT: "1"
       CIPHER: SM4_CBC
-  # 国密 SSL，证书在 crates/dm/tests/gm 里，签给 localhost，私钥密码 1234。
+  # 国密 SSL，证书在 tests/dameng/gm 里，签给 localhost，私钥密码 1234。
   dameng-gm:
     <<: *dameng
     image: rain-data-it-dameng-gm
@@ -202,7 +202,7 @@ services:
     environment:
       <<: *dameng-env
       ENCRYPT: "3"
-  # 会要求客户端证书的 TLCP 服务器（达梦不要求），crates/dm 的 client_certificate 用。握手失败时它会退出。
+  # 会要求客户端证书的 TLCP 服务器（达梦不要求），驱动的 client_certificate 用。握手失败时它会退出。
   tlcp:
     image: rain-data-it-gmssl
     profiles: [dameng-gm]
@@ -211,7 +211,7 @@ services:
       target: gmssl
     working_dir: /gm
     command: /src/build/bin/gmssl tlcp_server -port 4433 -cert server.pem -key sign-key.pem -pass 1234 -ex_key enc-key.pem -ex_pass 1234 -cacert root.pem
-    volumes: ["../../crates/dm/tests/gm:/gm:ro"]
+    volumes: ["../dameng/gm:/gm:ro"]
     ports: ["127.0.0.1::4433"]
     restart: always
 

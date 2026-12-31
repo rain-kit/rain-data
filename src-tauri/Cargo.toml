@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/dm"]
-default-members = [".", "crates/dm"]
+members = ["."]
+default-members = ["."]
 
 [package]
 name = "rain-data"
@@ -27,7 +27,7 @@ calamine = { version = "0.41.0", features = ["dates"] }
 chrono = { version = "0.4.46", features = ["serde"] }
 csv = "1.4.0"
 dirs = "7.0.0"
-dm = { path = "crates/dm" }
+dm = { package = "dm-rs", git = "https://github.com/jamie778899/dm-rs.git", rev = "667430514716b0ce911ba5da22c8c9cdd732995c" }
 encoding_rs = "0.8.44"
 encoding_rs_io = "0.1.8"
 flate2 = "1.1.11"
@@ -92,7 +92,7 @@ tauri-build = { version = "2", features = [] }
 [profile.dev.package.sm3]
 opt-level = 3
 
-[profile.dev.package.dm]
+[profile.dev.package.dm-rs]
 opt-level = 1
 
 [profile.release]
