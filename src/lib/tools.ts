@@ -9,29 +9,52 @@ export const charCount = (text: string) => text.length - (text.match(/[\ud800-\u
 
 // ---------- 编解码 ----------
 
-export function base64Encode(text: string): string {
+const utf8Decode = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+
+export function toBase64(bytes: Uint8Array): string {
   let bin = "";
-  for (const b of new TextEncoder().encode(text)) bin += String.fromCharCode(b);
+  for (const b of bytes) bin += String.fromCharCode(b);
   return btoa(bin);
 }
 
-/** 同时接受 URL 安全字符和省略的填充，内容必须是合法的 UTF-8。 */
-export function base64Decode(text: string): string {
+/** 同时接受 URL 安全字符和省略的填充。 */
+function fromBase64(text: string): Uint8Array {
   let s = text.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/");
   s += "=".repeat((4 - (s.length % 4)) % 4);
-  const bytes = Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 }
 
-export const hexEncode = (text: string) => toHex(new TextEncoder().encode(text));
-
-/** 忽略大小写、空白、`:` `-` `,` 分隔和 `0x`、`\x` 前缀，内容必须是合法的 UTF-8。 */
-export function hexDecode(text: string): string {
+/** 忽略大小写、空白、`:` `-` `,` 分隔和 `0x`、`\x` 前缀。 */
+function fromHex(text: string): Uint8Array {
   const s = text.replace(/0x|\\x/gi, "").replace(/[\s:,-]/g, "");
   if (s.length % 2 !== 0 || /[^0-9a-f]/i.test(s)) throw new Error("hex");
   const bytes = new Uint8Array(s.length / 2);
   for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return bytes;
+}
+
+export const base64Encode = (text: string) => toBase64(new TextEncoder().encode(text));
+
+/** 内容必须是合法的 UTF-8。 */
+export const base64Decode = (text: string) => utf8Decode(fromBase64(text));
+
+export const hexEncode = (text: string) => toHex(new TextEncoder().encode(text));
+
+/** 内容必须是合法的 UTF-8。 */
+export const hexDecode = (text: string) => utf8Decode(fromHex(text));
+
+/** 二进制内容的写法，与后端 core/crypto 的 Encoding 一致。 */
+export type BinaryEncoding = "text" | "hex" | "base64";
+
+/** 按写法解码后的字节数，内容无效时返回 null。 */
+export function byteLength(text: string, encoding: BinaryEncoding): number | null {
+  try {
+    if (encoding === "hex") return fromHex(text).length;
+    if (encoding === "base64") return fromBase64(text).length;
+    return new TextEncoder().encode(text).length;
+  } catch {
+    return null;
+  }
 }
 
 export function unicodeEscape(text: string): string {

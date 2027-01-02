@@ -96,6 +96,63 @@ export function ErrorText({ children }: { children: ReactNode }) {
   return <div className="shrink-0 text-xs text-red-600 dark:text-red-400">{children}</div>;
 }
 
+/** 右侧的输出区：没有输入时显示提示，出错时显示原因。 */
+export function OutputPane({
+  output,
+  error,
+  empty,
+  hint,
+  info,
+  actions,
+}: {
+  output: string;
+  error?: string;
+  empty: boolean;
+  hint: string;
+  /** 标题旁边的数量。 */
+  info?: ReactNode;
+  actions?: ReactNode;
+}) {
+  const { t } = useI18n();
+  return (
+    <Pane
+      title={
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <span>{t("tools.output")}</span>
+          {info}
+        </span>
+      }
+      actions={
+        <>
+          {output.length > 0 && (
+            <span className="mr-1 font-mono text-[11px] text-muted tabular-nums">{t("tools.chars", { count: charCount(output) })}</span>
+          )}
+          {actions}
+          <CopyButton text={output} />
+        </>
+      }
+    >
+      {empty ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-line bg-subtle/25 px-6 text-center text-muted">
+          <div className="flex size-10 items-center justify-center rounded-2xl bg-subtle text-muted/70">
+            <ArrowLeftRight size={18} />
+          </div>
+          <span className="text-xs">{hint}</span>
+        </div>
+      ) : error ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2.5 rounded-xl border border-red-500/25 bg-red-500/[0.04] p-6 text-center">
+          <div className="flex size-10 items-center justify-center rounded-2xl bg-red-500/10 text-red-600 dark:text-red-400">
+            <CircleAlert size={20} />
+          </div>
+          <span className="max-w-xs text-xs leading-relaxed break-words text-red-600 dark:text-red-400">{error}</span>
+        </div>
+      ) : (
+        <TextArea className="flex-1 bg-subtle/30" readOnly value={output} />
+      )}
+    </Pane>
+  );
+}
+
 export interface Mode {
   value: string;
   label: MessageKey;
@@ -148,42 +205,13 @@ export function Converter({ modes, placeholder }: { modes: Mode[]; placeholder?:
         >
           <TextArea className="flex-1" value={input} placeholder={placeholder} autoFocus onChange={(e) => setInput(e.target.value)} />
         </Pane>
-        <Pane
-          title={
-            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <span>{t("tools.output")}</span>
-              {result.info && <CountBadge>{t(result.info.label, { count: result.info.count })}</CountBadge>}
-            </span>
-          }
-          actions={
-            <>
-              {result.output.length > 0 && (
-                <span className="mr-1 font-mono text-[11px] text-muted tabular-nums">{t("tools.chars", { count: charCount(result.output) })}</span>
-              )}
-              <CopyButton text={result.output} />
-            </>
-          }
-        >
-          {!input ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-line bg-subtle/25 px-6 text-center text-muted">
-              <div className="flex size-10 items-center justify-center rounded-2xl bg-subtle text-muted/70">
-                <ArrowLeftRight size={18} />
-              </div>
-              <span className="text-xs">{t("tools.outputHint")}</span>
-            </div>
-          ) : result.error ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 rounded-xl border border-red-500/25 bg-red-500/[0.04] p-6 text-center">
-              <div className="flex size-10 items-center justify-center rounded-2xl bg-red-500/10 text-red-600 dark:text-red-400">
-                <CircleAlert size={20} />
-              </div>
-              <span className="max-w-xs text-xs leading-relaxed break-words text-red-600 dark:text-red-400">
-                {current.error ? t(current.error) : t("tools.invalid", { cause: result.error })}
-              </span>
-            </div>
-          ) : (
-            <TextArea className="flex-1 bg-subtle/30" readOnly value={result.output} />
-          )}
-        </Pane>
+        <OutputPane
+          output={result.output}
+          error={result.error && (current.error ? t(current.error) : t("tools.invalid", { cause: result.error }))}
+          empty={!input}
+          hint={t("tools.outputHint")}
+          info={result.info && <CountBadge>{t(result.info.label, { count: result.info.count })}</CountBadge>}
+        />
       </div>
     </div>
   );

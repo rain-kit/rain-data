@@ -4341,6 +4341,7 @@ name = "rain-data"
 version = "0.2.2"
 dependencies = [
  "aes",
+ "aes-gcm",
  "async-trait",
  "base64 0.23.1",
  "blowfish",
@@ -4365,6 +4366,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roxmltree",
+ "rsa",
  "rusqlite",
  "russh",
  "rust_xlsxwriter",
@@ -4608,6 +4610,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "signature",
  "spki",

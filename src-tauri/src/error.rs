@@ -381,3 +381,4 @@ pub const WS_TIMEOUT: Code = Code(1100010, "err.wsTimeout", "连接超时");
 pub const WS_NOT_CONNECTED: Code = Code(1100011, "err.wsNotConnected", "还没有连接");
 pub const WS_PAYLOAD_INVALID: Code = Code(1100012, "err.wsPayloadInvalid", "要发送的内容无效");
 pub const WS_CANCELLED: Code = Code(1100013, "err.wsCancelled", "已停止");
+pub const CRYPTO_FAILED: Code = Code(1100014, "err.cryptoFailed", "计算失败");

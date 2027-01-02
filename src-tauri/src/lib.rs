@@ -292,6 +292,8 @@ pub fn run() {
             commands::tools::ws_connect,
             commands::tools::ws_send,
             commands::tools::ws_disconnect,
+            commands::tools::crypto_aes,
+            commands::tools::crypto_rsa,
         ])
         .setup(move |app| app::setup(app, data_dir, cfg));
     // 只在 macOS 替换系统默认菜单：去掉 File、View、Help，加上数据管理，其余按应用语言显示。

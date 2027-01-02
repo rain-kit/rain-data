@@ -12,13 +12,16 @@ import {
   Hash,
   Hexagon,
   KeyRound,
+  KeySquare,
   Link,
+  LockKeyhole,
   QrCode,
   Type,
   type LucideIcon,
 } from "lucide-react";
 import { useState, type ComponentType } from "react";
 import { useI18n } from "../lib/i18n";
+import AesTool from "../pages/tools/AesTool";
 import { Base64Tool, HexTool, JsonTool, UnicodeTool, UrlTool } from "../pages/tools/codecs";
 import DiffTool from "../pages/tools/DiffTool";
 import { PasswordTool, UuidTool } from "../pages/tools/generators";
@@ -27,13 +30,14 @@ import HttpTool from "../pages/tools/HttpTool";
 import JwtTool from "../pages/tools/JwtTool";
 import QrTool from "../pages/tools/QrTool";
 import RadixTool from "../pages/tools/RadixTool";
+import RsaTool from "../pages/tools/RsaTool";
 import TextTool from "../pages/tools/TextTool";
 import TimestampTool from "../pages/tools/TimestampTool";
 import WsTool from "../pages/tools/WsTool";
 import { Card, cx, Dialog, Segmented } from "./ui";
 
-type Category = "common" | "codec" | "text" | "crypto" | "convert" | "request";
-const categories: Category[] = ["common", "codec", "text", "crypto", "convert", "request"];
+type Category = "common" | "codec" | "text" | "crypto" | "generate" | "convert" | "request";
+const categories: Category[] = ["common", "codec", "text", "crypto", "generate", "convert", "request"];
 
 const tools = [
   { id: "http", category: "request", icon: Globe, component: HttpTool },
@@ -47,9 +51,11 @@ const tools = [
   { id: "qrcode", category: "codec", icon: QrCode, component: QrTool },
   { id: "text", category: "text", icon: ALargeSmall, component: TextTool },
   { id: "diff", category: "text", icon: Diff, component: DiffTool },
-  { id: "hash", category: "crypto", icon: Hash, component: HashTool },
-  { id: "uuid", category: "crypto", icon: Fingerprint, component: UuidTool },
-  { id: "password", category: "crypto", icon: Asterisk, component: PasswordTool },
+  { id: "aes", category: "crypto", icon: LockKeyhole, component: AesTool },
+  { id: "rsa", category: "crypto", icon: KeySquare, component: RsaTool },
+  { id: "hash", category: "generate", icon: Hash, component: HashTool },
+  { id: "uuid", category: "generate", icon: Fingerprint, component: UuidTool },
+  { id: "password", category: "generate", icon: Asterisk, component: PasswordTool },
   { id: "timestamp", category: "convert", icon: Clock, component: TimestampTool },
   { id: "radix", category: "convert", icon: Calculator, component: RadixTool },
 ] as const satisfies { id: string; category: Exclude<Category, "common">; icon: LucideIcon; component: ComponentType }[];

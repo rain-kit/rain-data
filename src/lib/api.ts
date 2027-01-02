@@ -1,6 +1,7 @@
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { tm } from "./i18n";
+import type { BinaryEncoding } from "./tools";
 import type {
   ApiErrorBody,
   ApplyResult,
@@ -651,8 +652,49 @@ export interface WsEvent {
   reason?: string;
 }
 
-/** 工具窗口的 HTTP / WebSocket 请求，由后端发出。 */
+export type AesMode = "cbc" | "ecb" | "ctr" | "gcm";
+export type AesPadding = "pkcs7" | "zero" | "none";
+
+export interface AesReq {
+  decrypt: boolean;
+  mode: AesMode;
+  padding: AesPadding;
+  key: string;
+  keyEncoding: BinaryEncoding;
+  iv: string;
+  ivEncoding: BinaryEncoding;
+  aad: string;
+  input: string;
+  plainEncoding: BinaryEncoding;
+  cipherEncoding: BinaryEncoding;
+}
+
+export type RsaOp = "encrypt" | "decrypt" | "sign" | "verify";
+export type RsaPadding = "oaep" | "pss" | "pkcs1";
+export type RsaHash = "sha1" | "sha256" | "sha384" | "sha512";
+
+export interface RsaReq {
+  op: RsaOp;
+  key: string;
+  padding: RsaPadding;
+  hash: RsaHash;
+  mgfHash: RsaHash;
+  input: string;
+  signature: string;
+  plainEncoding: BinaryEncoding;
+  cipherEncoding: BinaryEncoding;
+}
+
+export interface RsaResult {
+  output: string;
+  /** 验签的结果，其他操作为 null。 */
+  valid: boolean | null;
+}
+
+/** 工具窗口里由后端完成的部分：HTTP / WebSocket 请求和加解密。 */
 export const toolApi = {
+  aes: (req: AesReq) => invoke<string>("crypto_aes", { req }),
+  rsa: (req: RsaReq) => invoke<RsaResult>("crypto_rsa", { req }),
   request: (req: HttpReq) => invoke<HttpResult>("http_request", { req }),
   cancel: () => invoke<void>("http_cancel"),
   wsConnect: (req: WsConnectReq) => invoke<WsConnectResult>("ws_connect", { req }),
