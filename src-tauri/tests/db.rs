@@ -604,7 +604,7 @@ async fn edit_table(f: &Fixture, id: &str, tab: &Tab, database: &str, schema: &s
     batch_updates(f, tab, database, schema).await;
 }
 
-/// 全部是修改时合并成少量请求提交，有新增或删除时逐条执行；出错时整体回滚，错误里的序号和逐条执行时一样。
+/// 删除和修改合并成少量请求提交，新增逐条执行；出错时整体回滚，错误里的序号和逐条执行时一样。
 async fn batch_updates(f: &Fixture, tab: &Tab, database: &str, schema: &str) {
     let name = |s: &str| {
         if tab.kind.plsql() {
@@ -655,17 +655,24 @@ async fn batch_updates(f: &Fixture, tab: &Tab, database: &str, schema: &str) {
         of_type(&ev, "rows")[0]["rows"][0].clone()
     };
 
-    // 有新增或删除：逐条执行。
+    // 新增逐条执行，同时提交的删除和修改仍然合并。
+    let sqlite = tab.kind == DbKind::Sqlite;
     let r = apply((1..=1200).map(insert).collect()).await.unwrap();
     assert_eq!((r.statements, r.requests), (1200, 1200));
     let mut mixed: Vec<Value> = (1..=20).map(|i| update(i, "1")).collect();
     mixed.push(insert(1201));
     let r = apply(mixed.clone()).await.unwrap();
-    assert_eq!((r.statements, r.requests), (21, 21));
+    assert_eq!(
+        (r.statements, r.requests),
+        (21, if sqlite { 21 } else { 2 })
+    );
     mixed.pop();
     mixed.push(json!({ "op": "delete", "key": [{ "column": name("id"), "value": "1201" }] }));
     let r = apply(mixed).await.unwrap();
-    assert_eq!((r.statements, r.requests), (21, 21));
+    assert_eq!(
+        (r.statements, r.requests),
+        (21, if sqlite { 21 } else { 1 })
+    );
     assert_eq!(state().await, json!(["1200", "1200", "2"]));
 
     // 全部是修改：合并。
@@ -709,6 +716,37 @@ async fn batch_updates(f: &Fixture, tab: &Tab, database: &str, schema: &str) {
     assert_eq!(state().await, json!(["1200", "3600", "1"]));
     f.queries.end_tx(tab, false).await.unwrap();
     assert_eq!(state().await, after);
+
+    // 删除：第 650 条的行不存在，或者被外键引用（SQLite 不一定检查外键）。
+    let delete = |id: u32| json!({ "op": "delete", "key": [{ "column": name("id"), "value": id.to_string() }] });
+    let deletes = |to: u32| -> Vec<Value> { (1..=to).map(delete).collect() };
+    let mut list = deletes(1200);
+    list[649] = delete(9999);
+    let e = apply(list).await.unwrap_err();
+    let body = serde_json::to_value(&e).unwrap();
+    assert_eq!((e.code, &body["params"]["n"]), (500003, &json!("650")));
+    assert_eq!(state().await, after);
+    if !sqlite {
+        for sql in [
+            "CREATE TABLE batch_ref (id INT, FOREIGN KEY (id) REFERENCES batch_item (id))",
+            "INSERT INTO batch_ref (id) VALUES (650)",
+        ] {
+            let ev = f.run(&tab.id, sql, 10).await;
+            assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+        }
+        let e = apply(deletes(1200)).await.unwrap_err();
+        let body = serde_json::to_value(&e).unwrap();
+        assert_eq!(e.code, 500004, "{:?} {body}", tab.kind);
+        assert_eq!(body["params"]["n"], "650", "{:?} {body}", tab.kind);
+        assert_eq!(state().await, after);
+        let ev = f.run(&tab.id, "DROP TABLE batch_ref", 10).await;
+        assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+    }
+    let mut list = deletes(1199);
+    list.extend([update(1200, "5"), insert(1201)]);
+    let r = apply(list).await.unwrap();
+    assert_eq!((r.statements, r.requests), (1201, max + 1));
+    assert_eq!(state().await, json!(["2", "6", "2"]));
     let ev = f.run(&tab.id, "DROP TABLE batch_item", 10).await;
     assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
 }

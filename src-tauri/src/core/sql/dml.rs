@@ -198,28 +198,37 @@ impl Target<'_> {
         ))
     }
 
-    /// 数出这处修改会影响几行，新增时为 None。
-    pub fn count(&self, change: &Change) -> Result<Option<String>, DmlError> {
-        let (Change::Update { key, .. } | Change::Delete { key }) = change else {
-            return Ok(None);
-        };
-        Ok(Some(format!(
-            "SELECT count() FROM {} WHERE {}",
-            self.kind.qualified(self.database, self.schema, self.table),
-            self.condition(key)?
-        )))
+    /// 符合其中任意一个键。
+    fn any_of(&self, keys: &[&[KeyPart]]) -> Result<String, DmlError> {
+        if let [key] = keys {
+            return self.condition(key);
+        }
+        let parts = keys
+            .iter()
+            .map(|k| Ok(format!("({})", self.condition(k)?)))
+            .collect::<Result<Vec<_>, DmlError>>()?;
+        Ok(parts.join(" OR "))
     }
 
-    /// 轻量删除用不了时（旧版本、不支持的引擎、表上有投影）改用的删除语句，在后台完成。
-    pub fn delete_mutation(&self, key: &[KeyPart]) -> Result<String, DmlError> {
+    /// 用一条语句删除几个键的行（ClickHouse 的轻量删除）。
+    pub fn delete_many(&self, keys: &[&[KeyPart]]) -> Result<String, DmlError> {
         Ok(format!(
-            "ALTER TABLE {} DELETE WHERE {}",
+            "DELETE FROM {} WHERE {}",
             self.kind.qualified(self.database, self.schema, self.table),
-            self.condition(key)?
+            self.any_of(keys)?
         ))
     }
 
-    /// 一次数出几处修改各影响几行，每个键一列（ClickHouse）。
+    /// 轻量删除用不了时（旧版本、不支持的引擎、表上有投影）改用的删除语句，在后台完成。
+    pub fn delete_mutation(&self, keys: &[&[KeyPart]]) -> Result<String, DmlError> {
+        Ok(format!(
+            "ALTER TABLE {} DELETE WHERE {}",
+            self.kind.qualified(self.database, self.schema, self.table),
+            self.any_of(keys)?
+        ))
+    }
+
+    /// 一次数出几处修改或删除各影响几行，每个键一列（ClickHouse）。
     pub fn count_many(&self, keys: &[&[KeyPart]]) -> Result<String, DmlError> {
         let conditions = keys
             .iter()
@@ -341,7 +350,7 @@ pub fn has_checked_block(kind: DbKind) -> bool {
     kind == DbKind::Mssql || kind.plsql()
 }
 
-/// 把多条 UPDATE 拼成一次请求，依次执行。有一条出错或者不是正好影响一行时停下，整个请求报错。
+/// 把多条 UPDATE、DELETE 拼成一次请求，依次执行。有一条出错或者不是正好影响一行时停下，整个请求报错。
 /// 返回请求的内容和每条语句的起始位置（按字符计）。
 pub fn checked_block(kind: DbKind, stmts: &[String]) -> (String, Vec<usize>) {
     let mssql = kind == DbKind::Mssql;
@@ -579,8 +588,8 @@ mod tests {
             )
         );
         assert_eq!(
-            t.count(&update).unwrap().unwrap(),
-            format!("SELECT count() FROM `shop`.`users` WHERE {cond}")
+            t.count_many(&[&key]).unwrap(),
+            format!("SELECT countIf({cond}) FROM `shop`.`users` WHERE ({cond})")
         );
         let delete = Change::Delete { key: key.clone() };
         assert_eq!(
@@ -588,7 +597,7 @@ mod tests {
             format!("DELETE FROM `shop`.`users` WHERE {cond}")
         );
         assert_eq!(
-            t.delete_mutation(&key).unwrap(),
+            t.delete_mutation(&[&key]).unwrap(),
             format!("ALTER TABLE `shop`.`users` DELETE WHERE {cond}")
         );
         let insert = Change::Insert {
@@ -598,13 +607,12 @@ mod tests {
             t.statement(&insert).unwrap(),
             "INSERT INTO `shop`.`users` (`a`) VALUES (DEFAULT)"
         );
-        assert_eq!(t.count(&insert).unwrap(), None);
         assert_eq!(text_literal(k, "a\\'b", false), "'a\\\\''b'");
         assert_eq!(bin_literal(k, "00FF"), "unhex('00FF')");
     }
 
     #[test]
-    fn merged_updates() {
+    fn merged_changes() {
         let d = HashMap::new();
         let t = target(DbKind::Clickhouse, &d);
         let (k1, k2) = (key("1"), key("2"));
@@ -612,6 +620,14 @@ mod tests {
             t.count_many(&[&k1, &k2]).unwrap(),
             "SELECT countIf(`id` = '1'), countIf(`id` = '2') FROM `shop`.`users` \
              WHERE (`id` = '1') OR (`id` = '2')"
+        );
+        assert_eq!(
+            t.delete_many(&[&k1, &k2]).unwrap(),
+            "DELETE FROM `shop`.`users` WHERE (`id` = '1') OR (`id` = '2')"
+        );
+        assert_eq!(
+            t.delete_mutation(&[&k1, &k2]).unwrap(),
+            "ALTER TABLE `shop`.`users` DELETE WHERE (`id` = '1') OR (`id` = '2')"
         );
         let stmts = [("1", "x"), ("2", "y")].map(|(id, v)| {
             t.statement(&Change::Update {

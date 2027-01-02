@@ -1,4 +1,4 @@
-//! 表数据编辑：预览暂存修改对应的 SQL，或在一个事务里提交。全部是修改时合并成少量几次请求，见 [`batch`]。
+//! 表数据编辑：预览暂存修改对应的 SQL，或在一个事务里提交。删除和修改合并成少量几次请求，见 [`batch`]。
 
 mod batch;
 
@@ -38,7 +38,7 @@ pub struct EditReq {
 #[serde(rename_all = "camelCase")]
 pub struct ApplyResult {
     pub statements: usize,
-    /// 实际发送了几次请求，全部是修改时会合并。
+    /// 实际发送了几次请求，删除和修改会合并。
     #[serde(skip)]
     pub requests: usize,
     pub elapsed_ms: u64,
@@ -571,6 +571,8 @@ const SAVEPOINT: &str = "rain_edit";
 
 /// ClickHouse 一个变更最多合并的修改数：每处修改是单独的一步，太多时服务器处理很慢。
 const MERGE_UPDATES: usize = 50;
+/// ClickHouse 一条删除语句最多合并的行数：条件用 OR 连起来，只重写一次数据。
+const MERGE_DELETES: usize = 500;
 /// ClickHouse 合并后的语句最大字节数，低于默认的 max_query_size（256 KB）；统计行数时条件要写两遍。
 const MERGE_BYTES: usize = 100 * 1024;
 
@@ -618,52 +620,41 @@ pub async fn impact(
     let mut st = tab.state.lock().await;
     let s = st.session(tab).await?;
     let mut out = Vec::new();
-    if batch::only_updates(&req.changes) {
-        let keys: Vec<&[KeyPart]> = req
-            .changes
-            .iter()
-            .filter_map(|c| match c {
-                Change::Update { key, .. } => Some(key.as_slice()),
-                _ => None,
-            })
-            .collect();
-        let sizes = keys
-            .iter()
-            .map(|k| target.count_many(&[k]).map(|s| s.len()).map_err(dml_error))
-            .collect::<ApiResult<Vec<_>>>()?;
-        let mut i = 0;
-        while i < keys.len() {
-            let end = batch::chunk_end(&sizes, i, MERGE_UPDATES, MERGE_BYTES);
-            let sql = target.count_many(&keys[i..end]).map_err(dml_error)?;
-            let mut c = Collect::with_limit(1);
-            s.execute(&sql, &mut c).await?;
-            let counts = c.rows.pop().unwrap_or_default();
-            for index in i..end {
-                let rows = match counts.get(index - i) {
-                    Some(Cell::Text(v)) => v.parse().unwrap_or(0),
-                    _ => 0,
-                };
-                if rows != 1 {
-                    out.push(Impact { index, rows });
-                }
+    let (places, keys): (Vec<usize>, Vec<&[KeyPart]>) = req
+        .changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c {
+            Change::Update { key, .. } | Change::Delete { key } => Some((i, key.as_slice())),
+            Change::Insert { .. } => None,
+        })
+        .unzip();
+    let sizes = keys
+        .iter()
+        .map(|k| target.count_many(&[k]).map(|s| s.len()).map_err(dml_error))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let mut i = 0;
+    while i < keys.len() {
+        let end = batch::chunk_end(&sizes, i, MERGE_UPDATES, MERGE_BYTES);
+        let sql = target.count_many(&keys[i..end]).map_err(dml_error)?;
+        let mut c = Collect::with_limit(1);
+        s.execute(&sql, &mut c).await?;
+        let counts = c.rows.pop().unwrap_or_default();
+        for (n, &index) in places[i..end].iter().enumerate() {
+            let rows = match counts.get(n) {
+                Some(Cell::Text(v)) => v.parse().unwrap_or(0),
+                _ => 0,
+            };
+            if rows != 1 {
+                out.push(Impact { index, rows });
             }
-            i = end;
         }
-        return Ok(out);
-    }
-    for (index, change) in req.changes.iter().enumerate() {
-        let Some(sql) = target.count(change).map_err(dml_error)? else {
-            continue;
-        };
-        let rows = query_scalar(&mut **s, &sql).await?.parse().unwrap_or(0);
-        if rows != 1 {
-            out.push(Impact { index, rows });
-        }
+        i = end;
     }
     Ok(out)
 }
 
-/// 合并的变更出错后能不能逐条重新执行：服务器明确拒绝时可以，修改重复执行结果也一样。
+/// 合并的变更出错后能不能换一种方式重新执行：服务器明确拒绝时可以，修改和删除重复执行结果也一样。
 /// 超时（159）、被取消（394）和连接断开时不再继续。
 fn can_rerun(e: &DbError) -> bool {
     !e.connection_lost && clickhouse::code(e).is_some_and(|c| !matches!(c, 159 | 394))
@@ -696,9 +687,32 @@ fn partial(total: usize, done: usize, last: usize, e: DbError) -> ApiError {
     error::EDIT_PARTIAL.msg(msg.with_cause(&e.message))
 }
 
-/// 没有事务的数据库（ClickHouse）：按先删除、再修改、最后新增的顺序逐条执行，出错时前面的已经生效。
+/// 用一条语句删除几行，返回是不是改用了在后台完成的变更。
+async fn delete_merged(
+    s: &mut dyn Session,
+    target: &Target<'_>,
+    changes: &[&Change],
+) -> ApiResult<Result<bool, DbError>> {
+    let keys: Vec<&[KeyPart]> = changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::Delete { key } => Some(key.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let sql = target.delete_many(&keys).map_err(dml_error)?;
+    match exec(s, &sql).await {
+        Ok(_) => return Ok(Ok(false)),
+        Err(e) if !can_rerun(&e) => return Ok(Err(e)),
+        Err(_) => {}
+    }
+    let sql = target.delete_mutation(&keys).map_err(dml_error)?;
+    Ok(exec(s, &sql).await.map(|_| true))
+}
+
+/// 没有事务的数据库（ClickHouse）：按先删除、再修改、最后新增的顺序执行，出错时前面的已经生效。
 /// 修改是在后台完成的变更；删除先用轻量删除，用不了时改用 ALTER TABLE ... DELETE。
-/// 每个变更都要重写数据，全部是修改时先合并成少量几个变更，合并的出错时再逐条执行。
+/// 每条语句都要重写数据，删除和修改先各自合并成少量几条，合并的出错时再逐条执行。
 async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<ApplyResult> {
     let started = Instant::now();
     let facts = column_facts(pool, tab, &req.database, &req.schema, &req.table).await?;
@@ -711,19 +725,39 @@ async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<A
     let mut mutation = false;
     let mut requests = 0;
     let mut merged = 0;
-    if batch::only_updates(&req.changes) {
-        let stmts = changes
+    let mergeable = batch::mergeable(&req.changes);
+    if mergeable > 0 {
+        let stmts = changes[..mergeable]
             .iter()
             .map(|c| target.statement(c).map_err(dml_error))
             .collect::<ApiResult<Vec<_>>>()?;
         let sizes: Vec<usize> = stmts.iter().map(String::len).collect();
-        while merged < total {
-            let end = batch::chunk_end(&sizes, merged, MERGE_UPDATES, MERGE_BYTES);
-            // 这一批的错误不直接报，从它的第一条开始逐条执行，由出错的那条报。
-            let sql = target.merge_updates(&stmts[merged..end]);
+        let deletes = changes
+            .iter()
+            .filter(|c| matches!(c, Change::Delete { .. }))
+            .count();
+        while merged < mergeable {
+            // 删除排在前面，和修改分开合并。
+            let deleting = merged < deletes;
+            let (stop, max) = if deleting {
+                (deletes, MERGE_DELETES)
+            } else {
+                (mergeable, MERGE_UPDATES)
+            };
+            let end = batch::chunk_end(&sizes[..stop], merged, max, MERGE_BYTES);
             requests += 1;
-            match exec(&mut **s, &sql).await {
-                Ok(_) => merged = end,
+            let r = if deleting {
+                delete_merged(&mut **s, &target, &changes[merged..end]).await?
+            } else {
+                let sql = target.merge_updates(&stmts[merged..end]);
+                exec(&mut **s, &sql).await.map(|_| true)
+            };
+            match r {
+                Ok(background) => {
+                    mutation |= background;
+                    merged = end;
+                }
+                // 这一批的错误不直接报，从它的第一条开始逐条执行，由出错的那条报。
                 Err(e) if can_rerun(&e) => break,
                 Err(e) => {
                     warn!(table = %req.table, done = merged, total, "提交修改失败");
@@ -734,7 +768,6 @@ async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<A
                 }
             }
         }
-        mutation = merged > 0;
     }
     for (n, change) in changes.into_iter().enumerate().skip(merged) {
         let sql = target.statement(change).map_err(dml_error)?;
@@ -745,7 +778,7 @@ async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<A
             && !e.connection_lost
         {
             // 原来的错误可能只是不支持轻量删除，换一种还不行时报后一种的。
-            let sql = target.delete_mutation(key).map_err(dml_error)?;
+            let sql = target.delete_mutation(&[key]).map_err(dml_error)?;
             r = exec(&mut **s, &sql).await;
             mutation |= r.is_ok();
         }
@@ -768,8 +801,8 @@ async fn apply_mutations(pool: &DbPool, tab: &Tab, req: &EditReq) -> ApiResult<A
     })
 }
 
-/// 全部是修改时合并执行，返回发送了几次请求。一批失败又不知道是哪一条时，逐条执行这一批。
-async fn exec_updates(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> ApiResult<usize> {
+/// 合并执行删除和修改，返回发送了几次请求。一批失败又不知道是哪一条时，逐条执行这一批。
+async fn exec_merged(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> ApiResult<usize> {
     let mut requests = 0;
     let mut i = 0;
     while i < stmts.len() {
@@ -796,7 +829,7 @@ async fn exec_updates(s: &mut dyn Session, kind: DbKind, stmts: &[String]) -> Ap
 }
 
 /// 在一个事务里依次执行：先删除、再修改、最后新增。修改和删除必须正好影响一行，否则回滚。
-/// 全部是修改时合并成少量几次请求，有新增或删除时逐条执行。
+/// 删除和修改合并成少量几次请求，新增逐条执行。
 /// 会话上已经有事务（查询标签的手动提交模式）时改用保存点，出错只撤销这次的修改；
 /// keep_tx 为 true 时开始的事务不提交，留给用户提交或回滚。
 pub async fn apply(
@@ -843,12 +876,12 @@ pub async fn apply(
         let stmts = statements(tab, req, backslash, &facts, &bits, false)?;
         let table = tab.kind.qualified(&req.database, &req.schema, &req.table);
         exec(&mut **s, &begin).await?;
-        let mut requests = stmts.len();
-        let updates = batch::only_updates(&req.changes);
-        if updates {
-            let list: Vec<String> = stmts.iter().map(|(sql, _)| sql.clone()).collect();
-            match exec_updates(&mut **s, tab.kind, &list).await {
-                Ok(n) => requests = n,
+        let merged = batch::mergeable(&req.changes);
+        let mut requests = stmts.len() - merged;
+        if merged > 0 {
+            let list: Vec<String> = stmts[..merged].iter().map(|(sql, _)| sql.clone()).collect();
+            match exec_merged(&mut **s, tab.kind, &list).await {
+                Ok(n) => requests += n,
                 // 连接断开等情况由下面丢掉会话。
                 Err(e) if e.code == error::DB_EXEC_FAILED.0 => return Err(e),
                 Err(err) => {
@@ -859,8 +892,7 @@ pub async fn apply(
                 }
             }
         }
-        let rest = if updates { &[] } else { stmts.as_slice() };
-        for (i, (sql, change)) in rest.iter().enumerate() {
+        for (i, (sql, change)) in stmts.iter().enumerate().skip(merged) {
             let n = i + 1;
             let identity = sets_identity(tab.kind, change, &auto);
             if identity {

@@ -1974,7 +1974,7 @@ const zhCN = {
   "table.editMode": "编辑数据",
   "table.editModeHint": "修改和删除由服务器在后台改写数据文件，开销较大，不能回滚，不适合频繁执行",
   "table.mutationTitle": "提交修改",
-  "table.mutationMessage": "这些修改会逐条执行，由服务器在后台改写数据，不能回滚。完成之前查询到的可能还是旧数据。",
+  "table.mutationMessage": "这些修改由服务器在后台改写数据，不能回滚。完成之前查询到的可能还是旧数据。",
   "table.impactMessage": "下面的修改影响的不是正好一行：",
   "table.impactNone": "第 {row} 行：数据已经变化，没有匹配的行",
   "table.impactUpdate": "第 {row} 行：有 {n} 行完全一样，会一起修改",

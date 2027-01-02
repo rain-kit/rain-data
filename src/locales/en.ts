@@ -2008,7 +2008,7 @@ const en: Messages = {
   "table.editMode": "Edit data",
   "table.editModeHint": "Updates and deletes rewrite data files in the background on the server. They are expensive, cannot be rolled back and should not be run often",
   "table.mutationTitle": "Commit changes",
-  "table.mutationMessage": "The changes run one by one and the server rewrites the data in the background. They cannot be rolled back, and queries may return old data until they finish.",
+  "table.mutationMessage": "The server rewrites the data in the background. They cannot be rolled back, and queries may return old data until they finish.",
   "table.impactMessage": "These changes do not affect exactly one row:",
   "table.impactNone": "Row {row}: the data has changed and no row matches",
   "table.impactUpdate": "Row {row}: {n} matching rows will all be updated",

@@ -1,5 +1,5 @@
-//! 提交的全部是修改时，把多条 UPDATE 合并成一次请求，不用每行等一次网络往返。
-//! 有新增或删除时不合并，由 [`super::apply`] 逐条执行。
+//! 提交删除和修改时，把多条 DELETE、UPDATE 合并成一次请求，不用每行等一次网络往返。
+//! 新增要取回新行的键，不合并，由 [`super::apply`] 排在后面逐条执行。
 //!
 //! - MySQL、PostgreSQL 一次请求发送多条语句，每条各自回报影响的行数；
 //! - SQL Server、Oracle、达梦放进一个批次或语句块，由服务器检查每条是否正好影响一行（[`dml::checked_block`]）；
@@ -25,9 +25,13 @@ const BATCH_BYTES: usize = 512 * 1024;
 const BLOCK_STMT_BYTES: usize = 4000;
 const SAVEPOINT: &str = "rain_edit_batch";
 
-/// 全部是修改，并且不止一处。
-pub(super) fn only_updates(changes: &[Change]) -> bool {
-    changes.len() > 1 && changes.iter().all(|c| matches!(c, Change::Update { .. }))
+/// 按执行顺序（[`dml::ordered`]）开头有几处可以合并：全部的删除和修改，只有一处时不用合并，为 0。
+pub(super) fn mergeable(changes: &[Change]) -> usize {
+    let n = changes
+        .iter()
+        .filter(|c| !matches!(c, Change::Insert { .. }))
+        .count();
+    if n > 1 { n } else { 0 }
 }
 
 /// 从第 i 条开始最多取 max 条，总共不超过 bytes 字节，返回结尾（不含），至少取一条。
@@ -148,17 +152,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_changes_are_not_merged() {
+    fn inserts_are_not_merged() {
         let update = Change::Update {
             key: vec![],
             set: vec![],
         };
         let delete = Change::Delete { key: vec![] };
         let insert = Change::Insert { values: vec![] };
-        assert!(only_updates(&[update.clone(), update.clone()]));
-        assert!(!only_updates(std::slice::from_ref(&update)));
-        assert!(!only_updates(&[update.clone(), update.clone(), delete]));
-        assert!(!only_updates(&[update.clone(), update, insert]));
+        let count = |list: &[&Change]| {
+            let list: Vec<Change> = list.iter().map(|c| (*c).clone()).collect();
+            mergeable(&list)
+        };
+        assert_eq!(count(&[&update, &update]), 2);
+        assert_eq!(count(&[&delete, &delete, &delete]), 3);
+        assert_eq!(count(&[&insert, &update, &delete, &insert]), 2);
+        assert_eq!(count(&[&delete]), 0);
+        assert_eq!(count(&[&update, &insert]), 0);
+        assert_eq!(count(&[&insert, &insert]), 0);
     }
 
     #[test]

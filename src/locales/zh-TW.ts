@@ -1976,7 +1976,7 @@ const zhTW: Messages = {
   "table.editMode": "編輯資料",
   "table.editModeHint": "修改和刪除由伺服器在背景改寫資料檔，開銷較大，不能復原，不適合頻繁執行",
   "table.mutationTitle": "提交修改",
-  "table.mutationMessage": "這些修改會逐條執行，由伺服器在背景改寫資料，不能復原。完成之前查詢到的可能還是舊資料。",
+  "table.mutationMessage": "這些修改由伺服器在背景改寫資料，不能復原。完成之前查詢到的可能還是舊資料。",
   "table.impactMessage": "下面的修改影響的不是正好一列：",
   "table.impactNone": "第 {row} 列：資料已經變化，沒有相符的列",
   "table.impactUpdate": "第 {row} 列：有 {n} 列完全一樣，會一起修改",

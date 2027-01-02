@@ -506,7 +506,7 @@ async fn edit_rows(f: &Fixture, id: &str) {
         [json!(["5"])]
     );
 
-    // 全部是修改时合并成少量变更，结果和逐条执行一样。
+    // 修改合并成少量变更，结果和逐条执行一样。
     ok(
         f,
         &tab,
@@ -540,12 +540,37 @@ async fn edit_rows(f: &Fixture, id: &str) {
         [json!(["150", "119", "31"])]
     );
 
+    // 删除和修改各自合并。
+    let delete =
+        |id: u32| json!({ "op": "delete", "key": [{ "column": "id", "value": id.to_string() }] });
+    let mut changes: Vec<Value> = (1..=100).map(delete).collect();
+    changes[70] = delete(9999);
+    changes.extend((101..=110).map(|i| update(i, "2")));
+    let req = edits("many", Value::Array(changes));
+    let hits = edit::impact(&f.pool, &f.queries, &tab, &req).await.unwrap();
+    let hits: Vec<(usize, u64)> = hits.iter().map(|h| (h.index, h.rows)).collect();
+    assert_eq!(hits, [(70, 0)]);
+    let r = edit::apply(&f.pool, &f.queries, &tab, &req, false)
+        .await
+        .unwrap();
+    assert_eq!((r.statements, r.requests, r.mutation), (110, 2, true));
+    settled(f, id, "many").await;
+    assert_eq!(
+        all_rows(
+            f,
+            &tab,
+            "SELECT count(), countIf(id <= 100), countIf(n = 2) FROM many"
+        )
+        .await,
+        [json!(["51", "1", "10"])]
+    );
+
     // 有投影的表不能用轻量删除，改用 ALTER TABLE ... DELETE。
     ok(
         f,
         &tab,
         "CREATE TABLE pj (id UInt64, v String, PROJECTION p (SELECT v, count() GROUP BY v)) ENGINE = MergeTree ORDER BY id;\n\
-         INSERT INTO pj VALUES (1, 'a'), (2, 'b');",
+         INSERT INTO pj VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');",
     )
     .await;
     let key = key_of(f, &tab, id, "pj", "id = 1").await;
@@ -553,6 +578,19 @@ async fn edit_rows(f: &Fixture, id: &str) {
     edit::apply(&f.pool, &f.queries, &tab, &req, false)
         .await
         .unwrap();
+    settled(f, id, "pj").await;
+    let keys = [
+        key_of(f, &tab, id, "pj", "id = 3").await,
+        key_of(f, &tab, id, "pj", "id = 4").await,
+    ];
+    let req = edits(
+        "pj",
+        json!([{ "op": "delete", "key": keys[0] }, { "op": "delete", "key": keys[1] }]),
+    );
+    let r = edit::apply(&f.pool, &f.queries, &tab, &req, false)
+        .await
+        .unwrap();
+    assert_eq!((r.statements, r.requests, r.mutation), (2, 1, true));
     settled(f, id, "pj").await;
     assert_eq!(all_rows(f, &tab, "SELECT id FROM pj").await, [json!(["2"])]);
     f.pool.tab_close(&tab.id);
