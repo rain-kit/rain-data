@@ -5,7 +5,7 @@
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rain_data::config::ProxySettings;
 use rain_data::core::db::{Cell, DbKind, ObjRef, ObjectKind, SslConfig, SslMode, ValueKind};
@@ -5183,8 +5183,44 @@ async fn keepalive(f: &Fixture, mut conn: Connection, database: &str) {
             secs > 0,
             "keepalive={secs}: {ev:?}"
         );
+        if secs == 0 {
+            reconnect_idle(f, &tab).await;
+        }
         f.pool.close(&id);
     }
+}
+
+/// 空闲的会话被断开后，读取表数据时重连再试；空闲较久的会话执行语句前先确认连接还在；
+/// 有没提交的事务时不重连。
+async fn reconnect_idle(f: &Fixture, tab: &Tab) {
+    let wait = || tokio::time::sleep(Duration::from_secs(4));
+    let req = PageReq {
+        database: "information_schema".into(),
+        schema: String::new(),
+        table: "SCHEMATA".into(),
+        page: 0,
+        page_size: 1,
+        sort: vec![],
+        filter: String::new(),
+    };
+    f.queries.page(tab, &req).await.unwrap();
+    wait().await;
+    assert_eq!(f.queries.page(tab, &req).await.unwrap().rows.len(), 1);
+    wait().await;
+    assert!(f.queries.count(tab, &req).await.unwrap().count > 0);
+    wait().await;
+    let long_ago = Instant::now() - Duration::from_secs(60);
+    tab.state.lock().await.used = long_ago;
+    let ev = f.run(&tab.id, "SELECT 1", 10).await;
+    assert!(of_type(&ev, "error").is_empty(), "{ev:?}");
+
+    let ev = f.run(&tab.id, "BEGIN", 10).await;
+    assert_eq!(ev.last().unwrap()["inTx"], true, "{ev:?}");
+    wait().await;
+    tab.state.lock().await.used = long_ago;
+    let ev = f.run(&tab.id, "SELECT 1", 10).await;
+    assert!(!of_type(&ev, "error").is_empty(), "{ev:?}");
+    assert_eq!(ev.last().unwrap()["inTx"], false, "{ev:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -2,6 +2,7 @@
 //! 每个查询标签和表数据标签各有一个独占会话，互不阻塞。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,8 @@ use super::conn::{ConnService, open_session};
 use super::kv::KvPool;
 use super::search::SearchPool;
 use crate::core::db::{
-    Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbKind, DbObject,
-    DbResult, Grid, LintInfo, ObjRef, Relation, Session, TableStat, Variable,
+    Canceller, Capabilities, Collect, ColumnInfo, ConnectOptions, DatabaseInfo, DbError, DbKind,
+    DbObject, DbResult, Grid, LintInfo, ObjRef, Relation, Session, TableStat, Variable,
 };
 use crate::core::db::{DataModel, Pdb};
 use crate::core::redis::ServerInfo;
@@ -38,6 +39,12 @@ type Guard = tokio::sync::OwnedMutexGuard<Box<dyn Session>>;
 
 /// 检查哪些连接到了保活时间的间隔。
 const KEEPALIVE_TICK: Duration = Duration::from_secs(1);
+
+/// 标签会话空闲超过这么久，使用前先确认连接还在：服务器或防火墙断开空闲连接时，
+/// 多数驱动要到下一次请求才发现。
+const IDLE_CHECK: Duration = Duration::from_secs(30);
+/// 确认时等这么久没有响应就当作已经断开（防火墙丢弃数据包时不会报错，只会一直等）。
+const IDLE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 同一个数据库最多同时使用的元数据会话数。已有的会话都在执行时才新建，
 /// 展开对象树不用排在补全、统计信息这类慢查询后面。
@@ -132,6 +139,8 @@ pub struct Tab {
     opts: ConnectOptions,
     pub state: tokio::sync::Mutex<TabState>,
     canceller: Mutex<Option<Arc<dyn Canceller>>>,
+    /// 标签正在关闭，连接断开后不再重试。
+    closing: AtomicBool,
 }
 
 pub struct TabState {
@@ -139,6 +148,8 @@ pub struct TabState {
     pub database: String,
     /// 会话上有没结束的事务。
     pub tx: bool,
+    /// 最近一次取用会话的时间。
+    pub used: Instant,
 }
 
 impl Tab {
@@ -172,7 +183,22 @@ impl Tab {
 
 impl TabState {
     /// 当前会话，断开时先重连。有没提交的事务时不重连：事务已经丢失，不能在新会话上接着执行。
+    /// 空闲了一段时间的会话先确认连接还在。
     pub async fn session(&mut self, tab: &Tab) -> ApiResult<&mut Box<dyn Session>> {
+        if !self.tx
+            && self.used.elapsed() >= IDLE_CHECK
+            && let Some(s) = self.session.as_mut().filter(|s| !s.is_closed())
+        {
+            let lost = match tokio::time::timeout(IDLE_CHECK_TIMEOUT, s.ping()).await {
+                Ok(r) => r.is_err_and(|e| e.connection_lost),
+                Err(_) => true,
+            };
+            if lost {
+                info!(tab = %tab.id, "空闲的会话已断开，重新连接");
+                self.discard();
+            }
+        }
+        self.used = Instant::now();
         if !self.connected() {
             let lost = self.tx;
             self.discard();
@@ -201,6 +227,18 @@ impl TabState {
     pub fn discard(&mut self) {
         self.session = None;
         self.tx = false;
+    }
+
+    /// 只读取数据的操作出错后能不能重新执行：连接断开时丢弃会话，第一次断开并且没有事务时可以，
+    /// 重新执行时会重连。
+    pub(super) fn retry_read(&mut self, tab: &Tab, e: &DbError, retried: &mut bool) -> bool {
+        if !e.connection_lost {
+            return false;
+        }
+        let retry = !self.tx && !*retried && !tab.closing.load(Ordering::Relaxed);
+        *retried = true;
+        self.discard();
+        retry
     }
 
     /// 按驱动报告的状态更新 tx，驱动不知道时不变。
@@ -372,6 +410,7 @@ impl DbPool {
 
     /// 先中断正在执行的语句，再关闭会话。
     fn spawn_close_tab(&self, t: Arc<Tab>) {
+        t.closing.store(true, Ordering::Relaxed);
         self.closing.lock().unwrap().push(Arc::downgrade(&t));
         tauri::async_runtime::spawn(async move {
             t.cancel().await;
@@ -573,6 +612,28 @@ impl DbPool {
         }
     }
 
+    /// 一个元数据会话断开后，其他空闲的多半也断开了，一起丢掉，重试时才会新建。
+    /// 正在使用的由使用它的请求自己发现。
+    fn drop_idle_metas(&self, conn_id: &str, key: &str, lost: &Shared) {
+        let mut idle = Vec::new();
+        if let Some(m) = self
+            .opened
+            .lock()
+            .unwrap()
+            .get_mut(conn_id)
+            .and_then(|o| o.meta.get_mut(key))
+        {
+            m.list.retain(|s| {
+                let keep = !Arc::ptr_eq(s, lost) && s.try_lock().is_err();
+                if !keep {
+                    idle.push(s.clone());
+                }
+                keep
+            });
+        }
+        close_shared(idle);
+    }
+
     /// 在元数据会话上执行 f；连接断开时重连再试一次。
     pub(super) async fn with_meta<T, F>(&self, conn_id: &str, database: &str, f: F) -> ApiResult<T>
     where
@@ -587,7 +648,7 @@ impl DbPool {
             drop(g);
             match r {
                 Err(e) if e.connection_lost => {
-                    self.drop_meta(conn_id, &key, &shared);
+                    self.drop_idle_metas(conn_id, &key, &shared);
                     if retried {
                         return Err(e.into());
                     }
@@ -1222,8 +1283,10 @@ impl DbPool {
                 session: None,
                 database: database.to_string(),
                 tx: false,
+                used: Instant::now(),
             }),
             canceller: Mutex::new(None),
+            closing: AtomicBool::new(false),
         });
         {
             let mut st = tab.state.lock().await;

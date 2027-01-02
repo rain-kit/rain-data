@@ -204,12 +204,19 @@ impl Canceller for MysqlCanceller {
     }
 }
 
+/// 服务器断开连接前发来的错误：1927 连接被结束（MariaDB），4031 空闲太久（MySQL 8.0.24 起）。
+const DISCONNECTED: &[u16] = &[1927, 4031];
+
 fn convert(e: mysql_async::Error) -> DbError {
     match e {
-        mysql_async::Error::Server(s) => {
-            DbError::new(format!("ERROR {} ({}): {}", s.code, s.state, s.message))
-        }
+        mysql_async::Error::Server(s) => DbError {
+            connection_lost: DISCONNECTED.contains(&s.code),
+            ..DbError::new(format!("ERROR {} ({}): {}", s.code, s.state, s.message))
+        },
         mysql_async::Error::Io(e) => DbError::lost(e.to_string()),
+        e @ mysql_async::Error::Driver(DriverError::ConnectionClosed) => {
+            DbError::lost(e.to_string())
+        }
         e => DbError::new(e.to_string()),
     }
 }

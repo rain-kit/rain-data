@@ -348,6 +348,43 @@ pub fn page_sql(kind: DbKind, req: &PageReq, order: &str) -> String {
     sql
 }
 
+/// 读取一页，多取一行。返回实际执行的语句和结果。
+async fn read_page(
+    s: &mut dyn Session,
+    kind: DbKind,
+    req: &PageReq,
+) -> DbResult<(String, Collect)> {
+    let mut keyed = req.clone();
+    if kind == DbKind::Mssql && req.sort.is_empty() {
+        // 不排序时各页之间会重复或漏掉行，按主键排。
+        let scope = Scope {
+            kind,
+            database: &req.database,
+            schema: &req.schema,
+        };
+        let q = tsql_objects::primary_key_sql(scope, &req.table);
+        let mut key = Collect::default();
+        s.execute(&q, &mut key).await?;
+        keyed.sort = key
+            .rows
+            .iter()
+            .filter_map(|r| r.first()?.as_text())
+            .map(|column| Sort {
+                column: column.to_string(),
+                desc: false,
+            })
+            .collect();
+    }
+    let mut order = String::new();
+    if kind == DbKind::Clickhouse && req.sort.is_empty() {
+        order = clickhouse_order(s, req).await?;
+    }
+    let sql = page_sql(kind, &keyed, &order);
+    let mut c = Collect::with_limit(req.page_size as usize + 1);
+    s.execute(&sql, &mut c).await?;
+    Ok((sql, c))
+}
+
 pub fn count_sql(kind: DbKind, req: &PageReq) -> String {
     format!(
         "SELECT COUNT(*) FROM {}{}",
@@ -627,41 +664,16 @@ impl QueryService {
         }
         let size = req.page_size as usize;
         let started = Instant::now();
-        let mut c = Collect::with_limit(size + 1);
         let mut st = tab.state.lock().await;
-        let mut keyed = req.clone();
-        if tab.kind == DbKind::Mssql && req.sort.is_empty() {
-            // 不排序时各页之间会重复或漏掉行，按主键排。
-            let scope = Scope {
-                kind: tab.kind,
-                database: &req.database,
-                schema: &req.schema,
-            };
-            let q = tsql_objects::primary_key_sql(scope, &req.table);
-            let mut key = Collect::default();
-            st.session(tab).await?.execute(&q, &mut key).await?;
-            keyed.sort = key
-                .rows
-                .iter()
-                .filter_map(|r| r.first()?.as_text())
-                .map(|column| Sort {
-                    column: column.to_string(),
-                    desc: false,
-                })
-                .collect();
-        }
-        let mut order = String::new();
-        if tab.kind == DbKind::Clickhouse && req.sort.is_empty() {
-            order = clickhouse_order(&mut **st.session(tab).await?, req).await?;
-        }
-        let sql = page_sql(tab.kind, &keyed, &order);
-        let r = st.session(tab).await?.execute(&sql, &mut c).await;
-        if let Err(e) = r {
-            if e.connection_lost {
-                st.discard();
+        let mut retried = false;
+        let (sql, mut c) = loop {
+            let s = st.session(tab).await?;
+            match read_page(&mut **s, tab.kind, req).await {
+                Ok(r) => break r,
+                Err(e) if st.retry_read(tab, &e, &mut retried) => {}
+                Err(e) => return Err(e.into()),
             }
-            return Err(e.into());
-        }
+        };
         let has_more = c.rows.len() > size;
         c.rows.truncate(size);
         Ok(PageResult {
@@ -738,8 +750,15 @@ impl QueryService {
         }
         let sql = count_sql(tab.kind, req);
         let mut st = tab.state.lock().await;
-        let s = st.session(tab).await?;
-        let v = crate::core::db::query_scalar(&mut **s, &sql).await?;
+        let mut retried = false;
+        let v = loop {
+            let s = st.session(tab).await?;
+            match crate::core::db::query_scalar(&mut **s, &sql).await {
+                Ok(v) => break v,
+                Err(e) if st.retry_read(tab, &e, &mut retried) => {}
+                Err(e) => return Err(e.into()),
+            }
+        };
         let count = v
             .parse()
             .map_err(|_| error::DB_EXEC_FAILED.cause(format!("COUNT = {v}")))?;
